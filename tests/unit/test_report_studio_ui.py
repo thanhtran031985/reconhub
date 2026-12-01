@@ -274,23 +274,32 @@ def test_center_four_states_and_filter_helpers(rs_ui_env) -> None:
 
     reports = list_studio_reports(_owner()).data
 
-    sk_dump = _dump(page.render_studio_reports_body(rows=[], loading=True, has_filter=False, error_msg=None))
+    sk_dump = _dump(page.render_studio_reports_body(rows=[], loading=True, error_msg=None))
     assert "Skeleton" in sk_dump
-    empty_raw = _dump(page.render_studio_reports_body(rows=[], loading=False, has_filter=False, error_msg=None))
+    empty_raw = _dump(page.render_studio_reports_body(rows=[], loading=False, error_msg=None))
     assert "Chưa có báo cáo Studio" in empty_raw
-    empty_flt = _dump(page.render_studio_reports_body(rows=[], loading=False, has_filter=True, error_msg=None))
-    assert "Xóa bộ lọc" in empty_flt
     err_dump = _dump(
         page.render_studio_reports_body(
             rows=page.studio_reports_to_grid_rows(reports),
             loading=False,
-            has_filter=False,
             error_msg="Mất kết nối tạm thời",
         )
     )
     assert "Mất kết nối tạm thời" in err_dump
     assert "Thử lại" in err_dump
     assert "RPT_SALES" in err_dump
+
+    # Dữ liệu -> Tabulator (thay AG Grid): div bảng + Store dữ liệu sẵn sàng.
+    tab_dump = _dump(
+        page.render_studio_reports_body(
+            rows=page.studio_reports_to_grid_rows(reports),
+            loading=False,
+            error_msg=None,
+        )
+    )
+    assert "rs-tabulator-table" in tab_dump
+    assert "rs-tabulator-ready-data" in tab_dump
+    assert "RPT_SALES" in tab_dump
 
     filtered_q = page.filter_studio_reports(reports, query="doanh thu")
     assert [r["code"] for r in filtered_q] == ["RPT_SALES"]

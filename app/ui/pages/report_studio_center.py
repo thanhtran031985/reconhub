@@ -1,7 +1,7 @@
 """Trang Report Studio Center (/report-studio) — Bước 3 task 109.
 
-Danh sách báo cáo Studio: tìm kiếm, lọc trạng thái/model, AgGrid + cột
-thao tác (Thiết kế, Xem, Clone, Phát hành, Lưu trữ, Ảnh hưởng), modal
+Danh sách báo cáo Studio: lọc từng cột trong header lưới Tabulator + menu
+thao tác nổi (Thiết kế, Xem, Clone, Phát hành, Lưu trữ, Ảnh hưởng), modal
 tạo báo cáo mới (chỉ liệt kê Semantic Model đang ACTIVE).
 """
 
@@ -12,7 +12,7 @@ from typing import Any
 
 import dash
 import dash_mantine_components as dmc
-from dash import ALL, Input, Output, State, callback, dcc, html
+from dash import ALL, Input, Output, State, callback, clientside_callback, dcc, html
 from dash.exceptions import PreventUpdate
 from dash_iconify import DashIconify
 
@@ -21,6 +21,12 @@ from app.core.session import get_current_ctx
 from app.schemas.errors import ServiceError
 from app.schemas.report_studio import StudioCloneDTO, StudioReportCreateDTO
 from app.services.perm import page_gate
+from app.services.report_center_export import (
+    export_reports_list_docx,
+    export_reports_list_excel,
+    export_reports_list_pdf,
+    send_reports_list_email,
+)
 from app.services.report_studio import (
     archive_studio_report,
     clone_studio_report,
@@ -32,14 +38,13 @@ from app.services.report_studio import (
 from app.services.semantic_model import diff_model_versions, get_model, impact_analysis, list_models
 from app.ui.components.alert_box import alert_box
 from app.ui.components.button import button_primary, button_subtle
-from app.ui.components.command_bar import command_bar
-from app.ui.components.data_grid import data_grid
 from app.ui.components.drawer import drawer_right
 from app.ui.components.empty_state import empty_state
 from app.ui.components.error_state import error_state
 from app.ui.components.modal_confirm import modal_confirm
-from app.ui.components.notification import toast_error, toast_success
+from app.ui.components.notification import notify_success, toast_error, toast_success
 from app.ui.components.page_header import page_header
+from app.ui.components.saved_view_toolbar import saved_view_toolbar
 from app.ui.components.skeleton_grid import skeleton_grid
 
 try:
@@ -59,14 +64,6 @@ STATUS_LABELS: dict[str, str] = {
     "ACTIVE": "Đang phát hành",
     "ARCHIVED": "Đã lưu trữ",
 }
-
-STATUS_OPTIONS: list[dict[str, str]] = [
-    {"label": "Tất cả trạng thái", "value": "ALL"},
-    {"label": "Bản nháp", "value": "DRAFT"},
-    {"label": "Đã kiểm tra", "value": "DRY_RUN_OK"},
-    {"label": "Đang phát hành", "value": "ACTIVE"},
-    {"label": "Đã lưu trữ", "value": "ARCHIVED"},
-]
 
 
 def _fmt_dt(val: Any) -> str:
@@ -117,7 +114,7 @@ def filter_studio_reports(
 
 
 def studio_reports_to_grid_rows(reports: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Chuẩn hóa danh sách báo cáo Studio sang dữ liệu dòng cho AgGrid."""
+    """Chuẩn hóa danh sách báo cáo Studio sang dữ liệu dòng cho Tabulator."""
     rows: list[dict[str, Any]] = []
     for r in reports:
         status = str(r.get("version_status") or "DRAFT").upper()
@@ -141,64 +138,46 @@ def studio_reports_to_grid_rows(reports: list[dict[str, Any]]) -> list[dict[str,
     return rows
 
 
-def _grid_column_defs() -> list[dict[str, Any]]:
-    return [
-        {
-            "field": "code",
-            "headerName": "Mã báo cáo",
-            "width": 165,
-            "pinned": "left",
-            "cellClass": "rh-code",
-        },
-        {
-            "field": "name",
-            "headerName": "Tên báo cáo",
-            "minWidth": 200,
-            "flex": 1,
-        },
-        {
-            "field": "model_code",
-            "headerName": "Semantic Model",
-            "width": 150,
-            "cellClass": "rh-code",
-        },
-        {
-            "field": "version_label",
-            "headerName": "Phiên bản",
-            "width": 90,
-        },
-        {
-            "field": "visual_count",
-            "headerName": "Visual",
-            "width": 80,
-        },
-        {
-            "field": "status_label",
-            "headerName": "Trạng thái",
-            "width": 140,
-            "cellRenderer": "rsStudioStatusCell",
-        },
-        {
-            "colId": "actions",
-            "headerName": "Thao tác",
-            "width": 430,
-            "minWidth": 420,
-            "sortable": False,
-            "filter": False,
-            "resizable": False,
-            "cellRenderer": "rsStudioActionsCell",
-        },
+def _render_tabulator_content(rows: list[dict[str, Any]]) -> Any:
+    """Nội dung lưới Tabulator (thanh Saved Views + bảng + Store dữ liệu)."""
+    model_options = [
+        {"label": code, "value": code}
+        for code in sorted({str(r.get("model_code") or "") for r in rows} - {""})
     ]
+    return dmc.Box(
+        [
+            saved_view_toolbar("rs", mb="xs"),
+            html.Div(
+                id="rs-tabulator-table",
+                style={
+                    "flex": 1,
+                    "minHeight": "360px",
+                    "width": "100%",
+                },
+            ),
+            dcc.Store(
+                id="rs-tabulator-ready-data",
+                data={"items": rows, "model_options": model_options},
+            ),
+            html.Div(id="rs-tabulator-dummy-output", style={"display": "none"}),
+        ],
+        style={
+            "flex": 1,
+            "minHeight": 0,
+            "display": "flex",
+            "flexDirection": "column",
+            "overflow": "hidden",
+        },
+    )
 
 
 def render_studio_reports_body(
     rows: list[dict[str, Any]],
     *,
     loading: bool = False,
-    has_filter: bool = False,
     error_msg: str | None = None,
 ) -> Any:
-    """Dựng vùng hiển thị chính theo đúng 4 trạng thái Fluent Compact."""
+    """Dựng vùng hiển thị chính theo đúng 4 trạng thái Fluent Compact (Tabulator)."""
     if loading:
         return skeleton_grid(rows=8, cols=7, id="rs-center-skeleton")
 
@@ -233,16 +212,6 @@ def render_studio_reports_body(
         )
 
     if not rows:
-        if has_filter:
-            return empty_state(
-                title="Không có báo cáo khớp bộ lọc",
-                description="Hãy đổi từ khóa tìm kiếm hoặc xóa bộ lọc để xem toàn bộ báo cáo.",
-                action=button_subtle(
-                    "Xóa bộ lọc",
-                    id={"type": "rs-center-clear-filter-btn", "k": "empty"},
-                    icon="lucide:x",
-                ),
-            )
         return empty_state(
             title="Chưa có báo cáo Studio",
             description="Tạo báo cáo đầu tiên từ một Semantic Model đang phát hành.",
@@ -253,17 +222,9 @@ def render_studio_reports_body(
             ),
         )
 
-    grid_node = data_grid(
-        id={"type": "rs-center-grid", "k": "main"},
-        columnDefs=_grid_column_defs(),
-        rowData=rows,
-        rowModelType="clientSide",
-        getRowId="params.data.id.toString()",
-        dashGridOptions={"suppressRowClickSelection": True},
-    )
-    parts.append(grid_node)
+    parts.append(_render_tabulator_content(rows))
     if len(parts) == 1:
-        return grid_node
+        return parts[0]
     return dmc.Stack(parts, gap="xs", style={"flex": 1, "minHeight": 0})
 
 
@@ -580,13 +541,6 @@ def build_impact_drawer_content(ctx: Ctx | None, report_id: int | None) -> Any:
     return dmc.Stack(blocks, gap="sm")
 
 
-def _load_model_filter_options(ctx: Ctx) -> list[dict[str, str]]:
-    opts = studio_model_options(ctx)
-    if not opts:
-        return [{"label": "Tất cả model", "value": "ALL"}]
-    return [{"label": "Tất cả model", "value": "ALL"}] + opts
-
-
 def layout() -> Any:
     """Layout chính của Report Studio Center (/report-studio)."""
     ctx = get_current_ctx()
@@ -607,7 +561,6 @@ def layout() -> Any:
         initial_err = exc.message
 
     initial_rows = studio_reports_to_grid_rows(initial_reports)
-    model_filter_opts = _load_model_filter_options(ctx)
 
     clone_modal = dmc.Modal(
         id="rs-center-clone-modal",
@@ -703,17 +656,261 @@ def layout() -> Any:
         ),
     )
 
+    export_menu = dmc.Menu(
+        [
+            dmc.MenuTarget(
+                button_subtle(
+                    "Xuất danh sách",
+                    id="rs-export-menu-btn",
+                    icon="lucide:download",
+                    rightSection=DashIconify(icon="lucide:chevron-down", width=12),
+                    size="xs",
+                )
+            ),
+            dmc.MenuDropdown(
+                [
+                    dmc.MenuItem(
+                        "Xuất Excel (.xlsx)",
+                        id="rs-export-excel-btn",
+                        leftSection=DashIconify(icon="lucide:file-spreadsheet", width=14, color="#1D6F42"),
+                    ),
+                    dmc.MenuItem(
+                        "Xuất Word (.docx)",
+                        id="rs-export-word-btn",
+                        leftSection=DashIconify(icon="lucide:file-text", width=14, color="#185ABD"),
+                    ),
+                    dmc.MenuItem(
+                        "Xuất PDF (.pdf)",
+                        id="rs-export-pdf-btn",
+                        leftSection=DashIconify(icon="lucide:file-type-2", width=14, color="#E02424"),
+                    ),
+                    dmc.MenuDivider(),
+                    dmc.MenuItem(
+                        "Gửi qua Email...",
+                        id="rs-export-email-btn",
+                        leftSection=DashIconify(icon="lucide:mail", width=14, color="#0C8599"),
+                    ),
+                ]
+            ),
+        ],
+        position="bottom-end",
+        withArrow=True,
+    )
+
+    save_view_modal = dmc.Modal(
+        id="rs-save-view-modal",
+        title=dmc.Group(
+            [
+                DashIconify(icon="lucide:layout-grid", width=18, color="var(--primary, #2563EB)"),
+                dmc.Text("Lưu View mới", fw=600, size="sm"),
+            ],
+            gap="xs",
+        ),
+        children=dmc.Stack(
+            [
+                dmc.TextInput(
+                    id="rs-new-view-name",
+                    label="Tên View",
+                    placeholder="Nhập tên view (vd: Xem nhanh, Báo cáo cá nhân...)",
+                    withAsterisk=True,
+                    size="sm",
+                ),
+                dmc.Checkbox(
+                    id="rs-new-view-default",
+                    label="Đặt làm giao diện mặc định khi mở trang",
+                    size="sm",
+                ),
+                dmc.Group(
+                    [
+                        dmc.Button(
+                            "Hủy",
+                            id="rs-cancel-save-view-btn",
+                            variant="subtle",
+                            color="gray",
+                            size="xs",
+                        ),
+                        dmc.Button(
+                            "Lưu View",
+                            id="rs-confirm-save-view-btn",
+                            color="primary",
+                            size="xs",
+                        ),
+                    ],
+                    justify="flex-end",
+                    gap="xs",
+                    mt="sm",
+                ),
+            ],
+            gap="md",
+        ),
+        opened=False,
+        size="sm",
+        centered=True,
+    )
+
+    delete_view_modal = dmc.Modal(
+        id="rs-delete-view-modal",
+        title=dmc.Group(
+            [
+                DashIconify(icon="lucide:trash-2", width=18, color="#DC2626"),
+                dmc.Text("Xóa View", fw=600, size="sm", c="#DC2626"),
+            ],
+            gap="xs",
+        ),
+        children=dmc.Stack(
+            [
+                dmc.Text(
+                    "Bạn có chắc chắn muốn xóa View này? Thao tác này không thể hoàn tác.",
+                    size="sm",
+                    c="dimmed",
+                ),
+                dmc.Group(
+                    [
+                        dmc.Button(
+                            "Hủy",
+                            id="rs-cancel-delete-view-btn",
+                            variant="subtle",
+                            color="gray",
+                            size="xs",
+                        ),
+                        dmc.Button(
+                            "Xóa View",
+                            id="rs-confirm-delete-view-btn",
+                            color="red",
+                            size="xs",
+                        ),
+                    ],
+                    justify="flex-end",
+                    gap="xs",
+                    mt="sm",
+                ),
+            ],
+            gap="md",
+        ),
+        opened=False,
+        size="sm",
+        centered=True,
+    )
+
+    email_modal = dmc.Modal(
+        id="rs-email-modal",
+        title=dmc.Text("Gửi danh sách Báo cáo Studio qua Email", fw=700, size="md"),
+        opened=False,
+        size="md",
+        children=dmc.Stack(
+            [
+                dmc.Text(
+                    "Chọn định dạng tệp đính kèm và nhập danh sách địa chỉ email nhận thư. "
+                    "Hệ thống sẽ kết xuất theo đúng bộ lọc hiện tại và gửi thư qua máy chủ SMTP đã cấu hình.",
+                    size="sm",
+                    c="dimmed",
+                ),
+                dmc.CheckboxGroup(
+                    id="rs-email-formats",
+                    label="Định dạng tệp đính kèm",
+                    description="Chọn ít nhất 1 định dạng",
+                    children=dmc.Group(
+                        [
+                            dmc.Checkbox(label="Excel (.xlsx)", value="XLSX"),
+                            dmc.Checkbox(label="Word (.docx)", value="DOCX"),
+                            dmc.Checkbox(label="PDF (.pdf)", value="PDF"),
+                        ],
+                        gap="md",
+                    ),
+                    value=["XLSX"],
+                ),
+                dmc.TextInput(
+                    id="rs-email-recipients",
+                    label="Người nhận (To)",
+                    placeholder="vd: nguoinhan@company.com, ketoan@company.com",
+                    description="Nhiều email cách nhau bằng dấu phẩy",
+                    required=True,
+                ),
+                dmc.TextInput(
+                    id="rs-email-subject",
+                    label="Tiêu đề email",
+                    placeholder="vd: [ReconHub] Danh sách Báo cáo Studio",
+                    required=True,
+                ),
+                dmc.Textarea(
+                    id="rs-email-notes",
+                    label="Lời nhắn kèm theo (tùy chọn)",
+                    placeholder="Nhập nội dung ghi chú cho người nhận...",
+                    minRows=3,
+                ),
+                html.Div(
+                    [
+                        dmc.Group(
+                            [
+                                DashIconify(icon="lucide:loader-2", width=14, color="#228be6"),
+                                dmc.Text(
+                                    "Đang kết xuất tệp và gửi email qua SMTP...",
+                                    size="xs",
+                                    c="blue",
+                                    fw=500,
+                                ),
+                            ],
+                            gap=6,
+                            mb=4,
+                        ),
+                        dmc.Progress(
+                            value=100,
+                            animated=True,
+                            striped=True,
+                            color="blue",
+                            size="sm",
+                            radius="xs",
+                        ),
+                    ],
+                    id="rs-email-progress-container",
+                    style={"display": "none"},
+                ),
+                html.Div(id="rs-email-alert"),
+                dmc.Group(
+                    [
+                        button_subtle("Hủy", id="rs-email-cancel-btn"),
+                        button_primary("Gửi email", id="rs-email-submit-btn", icon="lucide:send"),
+                    ],
+                    justify="flex-end",
+                    gap="sm",
+                    mt="sm",
+                ),
+            ],
+            gap="sm",
+        ),
+    )
+
     return dmc.Box(
         [
             dcc.Location(id="rs-center-redirect", refresh=True),
             dcc.Store(id="rs-center-reports-store", data=initial_reports),
             dcc.Store(id="rs-center-selected-id", data=None),
             dcc.Store(id="rs-center-selected-version-id", data=None),
+            dcc.Store(id="rs-row-action-trigger"),
+            dcc.Download(id="rs-list-download"),
             dmc.NotificationContainer(id="rs-center-notif", position="top-right", **{"aria-live": "polite"}),
+            # Input ẩn giữ bộ lọc hiện tại từ header filter Tabulator để phục vụ Export / Gửi Email
+            html.Div(
+                [
+                    dcc.Input(id="rs-filter-search", value="", type="hidden"),
+                    dcc.Input(id="rs-filter-status", value="", type="hidden"),
+                    dcc.Input(id="rs-filter-model", value="", type="hidden"),
+                ],
+                style={"display": "none"},
+            ),
             page_header(
                 title="Report Studio",
                 subtitle="Thiết kế báo cáo từ Semantic Model (Table, Matrix, KPI, Bar, Line).",
                 actions=[
+                    dmc.ActionIcon(
+                        DashIconify(icon="lucide:refresh-cw", width=14),
+                        id="rs-center-refresh-btn",
+                        variant="subtle",
+                        color="gray",
+                        size="sm",
+                        **{"aria-label": "Làm mới danh sách"},
+                    ),
+                    export_menu,
                     button_primary(
                         "Tạo báo cáo",
                         id="rs-center-create-btn",
@@ -721,42 +918,7 @@ def layout() -> Any:
                         size="xs",
                         radius="xl",
                         **{"aria-label": "Tạo báo cáo Studio mới"},  # type: ignore[arg-type]
-                    )
-                ],
-                mb=0,
-            ),
-            command_bar(
-                search_id="rs-center-search",
-                search_placeholder="Tìm mã hoặc tên báo cáo...",
-                search_debounce=250,
-                filters=[
-                    dmc.Select(
-                        id="rs-center-status-filter",
-                        data=STATUS_OPTIONS,
-                        value="ALL",
-                        size="xs",
-                        w=175,
-                        **{"aria-label": "Lọc theo trạng thái"},
                     ),
-                    dmc.Select(
-                        id="rs-center-model-filter",
-                        data=model_filter_opts,
-                        value="ALL",
-                        size="xs",
-                        w=220,
-                        **{"aria-label": "Lọc theo Semantic Model"},
-                    ),
-                ],
-                actions=[
-                    dmc.ActionIcon(
-                        DashIconify(icon="lucide:refresh-cw", width=15),
-                        id="rs-center-refresh-btn",
-                        variant="subtle",
-                        color="gray",
-                        size="sm",
-                        radius="xl",
-                        **{"aria-label": "Làm mới danh sách báo cáo"},
-                    )
                 ],
                 mb=0,
             ),
@@ -764,18 +926,21 @@ def layout() -> Any:
                 render_studio_reports_body(
                     initial_rows,
                     loading=False,
-                    has_filter=False,
                     error_msg=initial_err,
                 ),
                 id="rs-center-body",
                 className="rs-center-body",
                 **{"aria-live": "polite"},  # type: ignore[arg-type]
             ),
+            html.Div(id="rs-email-toast"),
             render_create_report_modal(ctx),
             clone_modal,
             impact_drawer,
             archive_modal,
             publish_modal,
+            save_view_modal,
+            delete_view_modal,
+            email_modal,
         ],
         id="rs-center-page",
         className="rs-center-page",
@@ -785,28 +950,17 @@ def layout() -> Any:
 @callback(
     Output("rs-center-reports-store", "data"),
     Output("rs-center-body", "children"),
-    Output("rs-center-search", "value"),
-    Output("rs-center-status-filter", "value"),
-    Output("rs-center-model-filter", "value"),
-    Input("rs-center-search", "value"),
-    Input("rs-center-status-filter", "value"),
-    Input("rs-center-model-filter", "value"),
     Input("rs-center-refresh-btn", "n_clicks"),
     Input({"type": "rs-center-retry-btn", "k": ALL}, "n_clicks"),
-    Input({"type": "rs-center-clear-filter-btn", "k": ALL}, "n_clicks"),
     State("rs-center-reports-store", "data"),
     prevent_initial_call=True,
 )
-def handle_center_filter_or_refresh(
-    query: str | None,
-    status: str | None,
-    model_filter: str | None,
+def handle_center_refresh_or_retry(
     refresh_clicks: int | None,
     retry_clicks: list[int | None] | None,
-    clear_clicks: list[int | None] | None,
     cached_reports: list[dict[str, Any]] | None,
-) -> tuple[Any, Any, Any, Any, Any]:
-    """Lọc client-side hoặc nạp lại danh sách từ service khi bấm Làm mới/Thử lại."""
+) -> tuple[Any, Any]:
+    """Nạp lại danh sách từ service khi bấm Làm mới/Thử lại (lọc ở Tabulator)."""
     ctx = get_current_ctx()
     if ctx is None:
         raise PreventUpdate
@@ -814,51 +968,22 @@ def handle_center_filter_or_refresh(
     trig = dash.callback_context.triggered_id
     if trig is None:
         raise PreventUpdate
-    is_clear = isinstance(trig, dict) and trig.get("type") == "rs-center-clear-filter-btn"
-    if is_clear:
-        if not any(clear_clicks or []):
-            raise PreventUpdate
-        filtered = filter_studio_reports(cached_reports, query="", status="ALL", model_version_id="ALL")
-        return (
-            dash.no_update,
-            render_studio_reports_body(studio_reports_to_grid_rows(filtered), has_filter=False),
-            "",
-            "ALL",
-            "ALL",
-        )
-
     is_retry = isinstance(trig, dict) and trig.get("type") == "rs-center-retry-btn"
     if is_retry and not any(retry_clicks or []):
         raise PreventUpdate
     if trig == "rs-center-refresh-btn" and not refresh_clicks:
         raise PreventUpdate
-
-    is_refresh_req = (trig == "rs-center-refresh-btn") or is_retry
-    if not is_refresh_req and trig not in ("rs-center-search", "rs-center-status-filter", "rs-center-model-filter"):
+    if not is_retry and trig != "rs-center-refresh-btn":
         raise PreventUpdate
-    reports = list(cached_reports or [])
-    err_msg: str | None = None
-    if is_refresh_req:
-        res = list_studio_reports(ctx)
-        if res.ok:
-            reports = list(res.data or [])
-        else:
-            err_msg = res.message or "Không tải được danh sách báo cáo."
 
-    has_filter = bool(
-        (query or "").strip()
-        or (status not in (None, "", "ALL"))
-        or (model_filter not in (None, "", "ALL"))
-    )
-    filtered = filter_studio_reports(reports, query=query, status=status, model_version_id=model_filter)
+    res = list_studio_reports(ctx)
+    if res.ok:
+        reports = list(res.data or [])
+        return reports, render_studio_reports_body(studio_reports_to_grid_rows(reports))
+    err_msg = res.message or "Không tải được danh sách báo cáo."
     return (
-        reports if is_refresh_req and err_msg is None else dash.no_update,
-        render_studio_reports_body(
-            studio_reports_to_grid_rows(filtered), has_filter=has_filter, error_msg=err_msg
-        ),
         dash.no_update,
-        dash.no_update,
-        dash.no_update,
+        render_studio_reports_body(studio_reports_to_grid_rows(list(cached_reports or [])), error_msg=err_msg),
     )
 
 
@@ -934,23 +1059,19 @@ def handle_create_submit(
     Output("rs-center-publish-modal", "opened", allow_duplicate=True),
     Output("rs-center-publish-alert", "children", allow_duplicate=True),
     Output("rs-center-publish-src-label", "children"),
-    Input({"type": "rs-center-grid", "k": ALL}, "cellRendererData"),
+    Input("rs-row-action-trigger", "data"),
     State("rs-center-reports-store", "data"),
     prevent_initial_call=True,
 )
 def handle_grid_action(
-    cell_data_list: list[dict[str, Any] | None] | None,
+    trigger_data: dict[str, Any] | None,
     reports: list[dict[str, Any]] | None,
 ) -> tuple[Any, ...]:
-    cell_data = next((c for c in (cell_data_list or []) if isinstance(c, dict)), None)
-    if not isinstance(cell_data, dict):
+    if not isinstance(trigger_data, dict):
         raise PreventUpdate
-    payload = cell_data.get("value")
-    if not isinstance(payload, dict):
-        raise PreventUpdate
-    action = str(payload.get("action") or "")
-    report_id = payload.get("id")
-    if not report_id:
+    action = str(trigger_data.get("action") or "")
+    report_id = trigger_data.get("id")
+    if not action or not report_id:
         raise PreventUpdate
     ctx = get_current_ctx()
     if ctx is None:
@@ -1015,9 +1136,6 @@ def handle_grid_action(
     State("rs-center-selected-id", "data"),
     State("rs-center-clone-code", "value"),
     State("rs-center-clone-name", "value"),
-    State("rs-center-search", "value"),
-    State("rs-center-status-filter", "value"),
-    State("rs-center-model-filter", "value"),
     prevent_initial_call=True,
 )
 def handle_clone_submit(
@@ -1026,9 +1144,6 @@ def handle_clone_submit(
     src_id: int | None,
     code: str | None,
     name: str | None,
-    query: str | None,
-    st_filter: str | None,
-    model_filter: str | None,
 ) -> tuple[bool, Any, Any, Any, Any]:
     trig = dash.callback_context.triggered_id
     if trig == "rs-center-clone-cancel":
@@ -1040,13 +1155,7 @@ def handle_clone_submit(
     if err or ctx is None:
         return True, alert_box(message=err or "Không thể nhân bản.", tone="crit"), dash.no_update, dash.no_update, dash.no_update
     reports = list_studio_reports(ctx).data or []
-    has_filter = bool(
-        (query or "").strip()
-        or (st_filter not in (None, "", "ALL"))
-        or (model_filter not in (None, "", "ALL"))
-    )
-    filtered = filter_studio_reports(reports, query=query, status=st_filter, model_version_id=model_filter)
-    return False, None, reports, render_studio_reports_body(studio_reports_to_grid_rows(filtered), has_filter=has_filter), [toast] if toast else dash.no_update
+    return False, None, reports, render_studio_reports_body(studio_reports_to_grid_rows(reports)), [toast] if toast else dash.no_update
 
 
 @callback(
@@ -1057,18 +1166,12 @@ def handle_clone_submit(
     Input("rs-center-archive-modal-confirm", "n_clicks"),
     Input("rs-center-archive-modal-cancel", "n_clicks"),
     State("rs-center-selected-id", "data"),
-    State("rs-center-search", "value"),
-    State("rs-center-status-filter", "value"),
-    State("rs-center-model-filter", "value"),
     prevent_initial_call=True,
 )
 def handle_archive_confirm(
     conf_clicks: int | None,
     cancel_clicks: int | None,
     report_id: int | None,
-    query: str | None,
-    st_filter: str | None,
-    model_filter: str | None,
 ) -> tuple[bool, Any, Any, Any]:
     trig = dash.callback_context.triggered_id
     if trig == "rs-center-archive-modal-cancel":
@@ -1080,13 +1183,7 @@ def handle_archive_confirm(
     if err or ctx is None:
         return False, dash.no_update, dash.no_update, [toast_error(err or "Không thể lưu trữ báo cáo.")]
     reports = list_studio_reports(ctx).data or []
-    has_filter = bool(
-        (query or "").strip()
-        or (st_filter not in (None, "", "ALL"))
-        or (model_filter not in (None, "", "ALL"))
-    )
-    filtered = filter_studio_reports(reports, query=query, status=st_filter, model_version_id=model_filter)
-    return False, reports, render_studio_reports_body(studio_reports_to_grid_rows(filtered), has_filter=has_filter), [toast] if toast else dash.no_update
+    return False, reports, render_studio_reports_body(studio_reports_to_grid_rows(reports)), [toast] if toast else dash.no_update
 
 
 @callback(
@@ -1099,9 +1196,6 @@ def handle_archive_confirm(
     Input("rs-center-publish-cancel", "n_clicks"),
     State("rs-center-selected-version-id", "data"),
     State("rs-center-publish-note", "value"),
-    State("rs-center-search", "value"),
-    State("rs-center-status-filter", "value"),
-    State("rs-center-model-filter", "value"),
     prevent_initial_call=True,
 )
 def handle_publish_submit(
@@ -1109,9 +1203,6 @@ def handle_publish_submit(
     cancel_clicks: int | None,
     version_id: int | None,
     note: str | None,
-    query: str | None,
-    st_filter: str | None,
-    model_filter: str | None,
 ) -> tuple[bool, Any, Any, Any, Any]:
     trig = dash.callback_context.triggered_id
     if trig == "rs-center-publish-cancel":
@@ -1125,16 +1216,407 @@ def handle_publish_submit(
     if not res.ok:
         return True, alert_box(message=res.message or "Không thể phát hành.", tone="crit"), dash.no_update, dash.no_update, dash.no_update
     reports = list_studio_reports(ctx).data or []
-    has_filter = bool(
-        (query or "").strip()
-        or (st_filter not in (None, "", "ALL"))
-        or (model_filter not in (None, "", "ALL"))
-    )
-    filtered = filter_studio_reports(reports, query=query, status=st_filter, model_version_id=model_filter)
     return (
         False,
         None,
         reports,
-        render_studio_reports_body(studio_reports_to_grid_rows(filtered), has_filter=has_filter),
+        render_studio_reports_body(studio_reports_to_grid_rows(reports)),
         [toast_success("Đã phát hành báo cáo Studio.")],
     )
+
+
+# Clientside callbacks cho Tabulator Interactive Grid & Saved Views
+clientside_callback(
+    """
+    function(data) {
+        if (!data || !Array.isArray(data.items)) return "";
+        function mountTabulator() {
+            var container = document.getElementById("rs-tabulator-table");
+            if (container && window.reportStudioTabulator && window.reportStudioTabulator.init) {
+                var initFn = function() {
+                    window.reportStudioTabulator.init("rs-tabulator-table", data.items, false, data.model_options || []);
+                };
+                if (window.reconLazy && typeof window.reconLazy.ensureTabulator === "function") {
+                    window.reconLazy.ensureTabulator().then(initFn).catch(function(err) {
+                        console.error("[report-studio] Không tải được Tabulator:", err);
+                    });
+                } else {
+                    initFn();
+                }
+            } else {
+                setTimeout(mountTabulator, 100);
+            }
+        }
+        setTimeout(mountTabulator, 50);
+        return "";
+    }
+    """,
+    Output("rs-tabulator-dummy-output", "children"),
+    Input("rs-tabulator-ready-data", "data"),
+)
+
+clientside_callback(
+    """
+    function(n_clicks) {
+        if (n_clicks && window.reportStudioTabulator) {
+            window.reportStudioTabulator.saveCurrentView();
+        }
+        return "";
+    }
+    """,
+    Output("rs-grid-notification", "children", allow_duplicate=True),
+    Input("rs-btn-save-view", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    """
+    function(n_clicks) {
+        if (!n_clicks) {
+            return [
+                window.dash_clientside.no_update,
+                window.dash_clientside.no_update,
+                window.dash_clientside.no_update,
+                window.dash_clientside.no_update
+            ];
+        }
+        return [true, "", null, false];
+    }
+    """,
+    Output("rs-save-view-modal", "opened"),
+    Output("rs-new-view-name", "value"),
+    Output("rs-new-view-name", "error"),
+    Output("rs-new-view-default", "checked"),
+    Input("rs-btn-save-as-view", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    """
+    function(n_clicks) {
+        if (!n_clicks) return window.dash_clientside.no_update;
+        return false;
+    }
+    """,
+    Output("rs-save-view-modal", "opened", allow_duplicate=True),
+    Input("rs-cancel-save-view-btn", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    """
+    function(n_clicks, name, isDefault) {
+        if (!n_clicks) {
+            return [window.dash_clientside.no_update, window.dash_clientside.no_update];
+        }
+        var vName = (name || "").trim();
+        if (!vName) {
+            return [true, "Vui lòng nhập tên cho View."];
+        }
+        if (window.reportStudioTabulator && window.reportStudioTabulator.saveNewView) {
+            window.reportStudioTabulator.saveNewView(vName, !!isDefault);
+        }
+        return [false, null];
+    }
+    """,
+    Output("rs-save-view-modal", "opened", allow_duplicate=True),
+    Output("rs-new-view-name", "error", allow_duplicate=True),
+    Input("rs-confirm-save-view-btn", "n_clicks"),
+    State("rs-new-view-name", "value"),
+    State("rs-new-view-default", "checked"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    """
+    function(n_clicks, viewId) {
+        if (n_clicks && window.reportStudioTabulator) {
+            window.reportStudioTabulator.setDefaultView(viewId || "default");
+        }
+        return "";
+    }
+    """,
+    Output("rs-grid-notification", "children", allow_duplicate=True),
+    Input("rs-btn-set-default", "n_clicks"),
+    State("rs-view-select", "value"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    """
+    function(n_clicks) {
+        if (n_clicks && window.reportStudioTabulator) {
+            window.reportStudioTabulator.resetToDefault();
+        }
+        return "";
+    }
+    """,
+    Output("rs-grid-notification", "children", allow_duplicate=True),
+    Input("rs-btn-reset-default", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    """
+    function(n_clicks, viewId) {
+        if (!n_clicks) return window.dash_clientside.no_update;
+        var activeId = (window.reportStudioTabulator && window.reportStudioTabulator.activeViewId)
+            ? window.reportStudioTabulator.activeViewId
+            : viewId;
+        if (!activeId || activeId === "default") {
+            if (window.reportStudioTabulator && window.reportStudioTabulator.showStatusNotification) {
+                window.reportStudioTabulator.showStatusNotification("Không thể xóa View mặc định hệ thống.");
+            }
+            return false;
+        }
+        return true;
+    }
+    """,
+    Output("rs-delete-view-modal", "opened"),
+    Input("rs-btn-delete-view", "n_clicks"),
+    State("rs-view-select", "value"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    """
+    function(n_clicks) {
+        if (!n_clicks) return window.dash_clientside.no_update;
+        return false;
+    }
+    """,
+    Output("rs-delete-view-modal", "opened", allow_duplicate=True),
+    Input("rs-cancel-delete-view-btn", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    """
+    function(n_clicks, viewId) {
+        if (!n_clicks) return window.dash_clientside.no_update;
+        var activeId = (window.reportStudioTabulator && window.reportStudioTabulator.activeViewId)
+            ? window.reportStudioTabulator.activeViewId
+            : viewId;
+        if (window.reportStudioTabulator && window.reportStudioTabulator.deleteView) {
+            window.reportStudioTabulator.deleteView(activeId);
+        }
+        return false;
+    }
+    """,
+    Output("rs-delete-view-modal", "opened", allow_duplicate=True),
+    Input("rs-confirm-delete-view-btn", "n_clicks"),
+    State("rs-view-select", "value"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    """
+    function(viewId) {
+        if (viewId && window.reportStudioTabulator) {
+            window.reportStudioTabulator.applyView(viewId);
+        }
+        return "";
+    }
+    """,
+    Output("rs-grid-notification", "children", allow_duplicate=True),
+    Input("rs-view-select", "value"),
+    prevent_initial_call=True,
+)
+
+
+# Callback xuất danh sách báo cáo (Excel / Word / PDF)
+@callback(
+    Output("rs-list-download", "data"),
+    Input("rs-export-excel-btn", "n_clicks"),
+    Input("rs-export-word-btn", "n_clicks"),
+    Input("rs-export-pdf-btn", "n_clicks"),
+    State("rs-filter-search", "value"),
+    State("rs-filter-status", "value"),
+    State("rs-filter-model", "value"),
+    prevent_initial_call=True,
+)
+def handle_export_reports_list(
+    excel_clicks: Any,
+    word_clicks: Any,
+    pdf_clicks: Any,
+    search_val: str | None,
+    status_val: str | None,
+    model_val: str | None,
+) -> Any:
+    ctx_dash = dash.callback_context
+    if not ctx_dash.triggered:
+        return None
+
+    trigger_id = ctx_dash.triggered[0]["prop_id"].split(".")[0]
+    ctx = get_current_ctx()
+    if ctx is None:
+        return None
+
+    q = search_val or ""
+    st = status_val or ""
+    mc = model_val or ""
+
+    if trigger_id == "rs-export-excel-btn":
+        res = export_reports_list_excel(ctx, search_term=q, status_filter=st, model_code=mc)
+        if res.ok and res.data:
+            return dcc.send_bytes(  # type: ignore[attr-defined, no-untyped-call]
+                res.data["content"],
+                filename=str(res.data.get("filename") or "danh_sach_bao_cao.xlsx"),
+            )
+    elif trigger_id == "rs-export-word-btn":
+        res = export_reports_list_docx(ctx, search_term=q, status_filter=st, model_code=mc)
+        if res.ok and res.data:
+            return dcc.send_bytes(  # type: ignore[attr-defined, no-untyped-call]
+                res.data["content"],
+                filename=str(res.data.get("filename") or "danh_sach_bao_cao.docx"),
+            )
+    elif trigger_id == "rs-export-pdf-btn":
+        res = export_reports_list_pdf(ctx, search_term=q, status_filter=st, model_code=mc)
+        if res.ok and res.data:
+            return dcc.send_bytes(  # type: ignore[attr-defined, no-untyped-call]
+                res.data["content"],
+                filename=str(res.data.get("filename") or "danh_sach_bao_cao.pdf"),
+            )
+
+    return None
+
+
+# Clientside callback kích hoạt thanh Progress bar và vô hiệu hóa nút Gửi ngay khi click
+clientside_callback(
+    """
+    function(n_clicks) {
+        if (!n_clicks) return [window.dash_clientside.no_update, window.dash_clientside.no_update];
+        return [{"display": "block", "marginTop": "8px", "marginBottom": "8px"}, true];
+    }
+    """,
+    Output("rs-email-progress-container", "style", allow_duplicate=True),
+    Output("rs-email-submit-btn", "disabled", allow_duplicate=True),
+    Input("rs-email-submit-btn", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+
+# Callback hợp nhất điều khiển mở/đóng và gửi email danh sách báo cáo
+@callback(
+    Output("rs-email-modal", "opened"),
+    Output("rs-email-subject", "value"),
+    Output("rs-email-recipients", "value"),
+    Output("rs-email-alert", "children"),
+    Output("rs-email-toast", "children"),
+    Output("rs-email-progress-container", "style", allow_duplicate=True),
+    Output("rs-email-submit-btn", "disabled", allow_duplicate=True),
+    Input("rs-export-email-btn", "n_clicks"),
+    Input("rs-email-cancel-btn", "n_clicks"),
+    Input("rs-email-submit-btn", "n_clicks"),
+    State("rs-email-modal", "opened"),
+    State("rs-email-recipients", "value"),
+    State("rs-email-formats", "value"),
+    State("rs-email-subject", "value"),
+    State("rs-email-notes", "value"),
+    State("rs-filter-search", "value"),
+    State("rs-filter-status", "value"),
+    State("rs-filter-model", "value"),
+    prevent_initial_call=True,
+)
+def handle_email_modal_actions(
+    export_clicks: Any,
+    cancel_clicks: Any,
+    submit_clicks: Any,
+    is_opened: bool,
+    recipients_val: str | None,
+    formats_val: list[str] | None,
+    subject_val: str | None,
+    notes_val: str | None,
+    search_val: str | None,
+    status_val: str | None,
+    model_val: str | None,
+) -> tuple[Any, Any, Any, Any, Any, dict[str, str], bool]:
+    ctx_dash = dash.callback_context
+    if not ctx_dash.triggered:
+        raise PreventUpdate
+
+    trigger_id = ctx_dash.triggered[0]["prop_id"].split(".")[0]
+
+    # 1. Bấm mở Modal từ menu "Gửi qua Email..."
+    if trigger_id == "rs-export-email-btn":
+        today_str = datetime.now().strftime("%d/%m/%Y")
+        default_subject = f"[ReconHub] Danh sách Báo cáo Studio — {today_str}"
+        return True, default_subject, "", None, dash.no_update, {"display": "none"}, False
+
+    # 2. Bấm nút Hủy
+    if trigger_id == "rs-email-cancel-btn":
+        return False, dash.no_update, dash.no_update, None, dash.no_update, {"display": "none"}, False
+
+    # 3. Bấm nút Gửi email
+    if trigger_id == "rs-email-submit-btn":
+        ctx = get_current_ctx()
+        if ctx is None:
+            return (
+                True,
+                dash.no_update,
+                dash.no_update,
+                alert_box("Lỗi xác thực", "Chưa đăng nhập.", tone="crit"),
+                dash.no_update,
+                {"display": "none"},
+                False,
+            )
+
+        recipients_raw = (recipients_val or "").strip()
+        if not recipients_raw:
+            return (
+                True,
+                dash.no_update,
+                dash.no_update,
+                alert_box("Thiếu thông tin", "Vui lòng nhập ít nhất một địa chỉ email người nhận.", tone="crit"),
+                dash.no_update,
+                {"display": "none"},
+                False,
+            )
+
+        recipients = [r.strip() for r in recipients_raw.split(",") if r.strip()]
+        formats = formats_val or []
+        if not formats:
+            return (
+                True,
+                dash.no_update,
+                dash.no_update,
+                alert_box("Thiếu thông tin", "Vui lòng chọn ít nhất một định dạng tệp đính kèm.", tone="crit"),
+                dash.no_update,
+                {"display": "none"},
+                False,
+            )
+
+        res = send_reports_list_email(
+            ctx=ctx,
+            to_emails=recipients,
+            format_types=formats,
+            search_term=search_val or "",
+            status_filter=status_val or "",
+            model_code=model_val or "",
+            custom_subject=(subject_val or "").strip(),
+            notes=(notes_val or "").strip(),
+        )
+
+        if not res.ok:
+            return (
+                True,
+                dash.no_update,
+                dash.no_update,
+                alert_box("Gửi email thất bại", res.message or "Lỗi không xác định khi gửi email.", tone="crit"),
+                dash.no_update,
+                {"display": "none"},
+                False,
+            )
+
+        recipients_str = ", ".join(res.data.get("to_emails", [])) if res.data else recipients_raw
+        return (
+            False,
+            dash.no_update,
+            dash.no_update,
+            None,
+            notify_success(f"Đã gửi email danh sách báo cáo thành công tới: {recipients_str}"),
+            {"display": "none"},
+            False,
+        )
+
+    raise PreventUpdate

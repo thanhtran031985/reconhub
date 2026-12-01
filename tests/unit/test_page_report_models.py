@@ -164,21 +164,18 @@ def test_four_states_and_filter_helpers(rm_center_env) -> None:
     models = list_models(_owner(), include_archived=True).data
 
     # 1. Loading -> Skeleton
-    sk_dump = _dump(page.render_models_body(rows=[], loading=True, has_filter=False, error_msg=None))
+    sk_dump = _dump(page.render_models_body(rows=[], loading=True, error_msg=None))
     assert "Skeleton" in sk_dump
 
-    # 2. Empty (chưa có model vs do lọc)
-    empty_raw = _dump(page.render_models_body(rows=[], loading=False, has_filter=False, error_msg=None))
+    # 2. Empty (chưa có model — Tabulator placeholder thay nhánh "Xóa bộ lọc")
+    empty_raw = _dump(page.render_models_body(rows=[], loading=False, error_msg=None))
     assert "Chưa có mô hình báo cáo" in empty_raw
-    empty_flt = _dump(page.render_models_body(rows=[], loading=False, has_filter=True, error_msg=None))
-    assert "Xóa bộ lọc" in empty_flt
 
     # 3. Lỗi nhưng giữ lại dữ liệu cũ + nút Thử lại
     err_dump = _dump(
         page.render_models_body(
             rows=page.models_to_grid_rows(models),
             loading=False,
-            has_filter=False,
             error_msg="Mất kết nối tạm thời",
         )
     )
@@ -192,16 +189,15 @@ def test_four_states_and_filter_helpers(rm_center_env) -> None:
     filtered_ds = page.filter_models(models, query="", data_source_id=str(ds_id), status="DRAFT")
     assert len(filtered_ds) == 2
 
-    grid_comp = page.render_models_body(
+    tab_comp = page.render_models_body(
         rows=page.models_to_grid_rows(filtered_ds),
         loading=False,
-        has_filter=False,
         error_msg=None,
     )
-    grid_dump = _dump(grid_comp)
-    assert grid_comp.children.dashGridOptions["rowHeight"] == 32
-    assert grid_comp.children.dashGridOptions["headerHeight"] == 34
-    assert "FIN_SALES" in grid_dump
+    tab_dump = _dump(tab_comp)
+    assert "rm-tabulator-table" in tab_dump
+    assert "rm-tabulator-ready-data" in tab_dump
+    assert "FIN_SALES" in tab_dump
 
 
 def test_create_clone_impact_and_archive_flows(rm_center_env) -> None:
@@ -279,18 +275,18 @@ def test_pattern_matching_callbacks_prevent_mount_trigger_and_actions(rm_center_
         def __init__(self, triggered_id):
             self.triggered_id = triggered_id
 
-    # 1. Clear-filter button mount (n_clicks=None) -> PreventUpdate; click (n_clicks=1) -> reset bộ lọc
-    monkeypatch.setattr(dash, "callback_context", _FakeCtx({"type": "rm-center-clear-filter-btn", "k": "empty"}))
-    with pytest.raises(PreventUpdate):
-        page.handle_center_filter_or_refresh("abc", "DRAFT", None, None, [None], models)
-
-    res = page.handle_center_filter_or_refresh("abc", "DRAFT", None, None, [1], models)
-    assert res[2:] == ("", "ALL")
-
-    # 2. Retry button mount (n_clicks=None) -> PreventUpdate
+    # 1. Retry button mount (n_clicks=None) -> PreventUpdate; click -> nạp lại
     monkeypatch.setattr(dash, "callback_context", _FakeCtx({"type": "rm-center-retry-btn", "k": "full"}))
     with pytest.raises(PreventUpdate):
-        page.handle_center_filter_or_refresh("", "ALL", None, [None], None, models)
+        page.handle_center_refresh_or_retry(None, [None], models)
+
+    res = page.handle_center_refresh_or_retry(None, [1], models)
+    assert res[0] is not None
+
+    # 2. Refresh button mount (n_clicks=None) -> PreventUpdate; click -> nạp lại
+    monkeypatch.setattr(dash, "callback_context", _FakeCtx("rm-center-refresh-btn"))
+    with pytest.raises(PreventUpdate):
+        page.handle_center_refresh_or_retry(None, [None], models)
 
     # 3. Empty create button mount vs click
     monkeypatch.setattr(dash, "callback_context", _FakeCtx({"type": "rm-center-empty-create-btn", "k": "empty"}))
@@ -298,8 +294,8 @@ def test_pattern_matching_callbacks_prevent_mount_trigger_and_actions(rm_center_
         page.handle_create_modal_toggle(None, [None], None)
     assert page.handle_create_modal_toggle(None, [1], None)[0] is True
 
-    # 4. Grid pattern-matching ALL input
+    # 4. Grid action qua trigger Store của Tabulator
     with pytest.raises(PreventUpdate):
-        page.handle_grid_action([None], models)
-    action_res = page.handle_grid_action([{"value": {"action": "open", "id": fin_id}}], models)
+        page.handle_grid_action(None, models)
+    action_res = page.handle_grid_action({"action": "open", "id": fin_id, "ts": 1}, models)
     assert action_res[0] == f"/report-models/{fin_id}"
