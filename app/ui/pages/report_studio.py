@@ -18,7 +18,7 @@ from typing import Any
 
 import dash
 import dash_mantine_components as dmc
-from dash import ALL, Input, Output, State, callback, dcc, html
+from dash import ALL, Input, Output, State, callback, clientside_callback, dcc, html
 from dash.exceptions import PreventUpdate
 from dash_iconify import DashIconify
 
@@ -430,21 +430,40 @@ def _field_row(
     )
 
 
+def _used_keys_for_filter(
+    active_roles: dict[tuple[str, int], list[tuple[str, bool]]],
+    other_used: set[tuple[str, int]],
+    selection: dict[str, Any] | None,
+) -> set[tuple[str, int]]:
+    """Khóa field/measure tính là "Đã kéo" cho switch lọc 3 nấc.
+
+    Follow-up 109f2 mục 1: chỉ tính theo visual ĐANG CHỌN (active_roles);
+    chưa chọn visual nào thì giữ hợp mọi visual để panel không rỗng bất ngờ.
+    Dấu chấm phân biệt field dùng ở visual khác (other_used) không đổi.
+    """
+    if selection and str(selection.get("visual_code") or ""):
+        return set(active_roles)
+    return set(active_roles) | set(other_used)
+
+
 def fields_usage_options(
-    detail: dict[str, Any] | None, bundle: dict[str, Any]
+    detail: dict[str, Any] | None,
+    bundle: dict[str, Any],
+    selection: dict[str, Any] | None = None,
 ) -> list[dict[str, str]]:
     """Lựa chọn cho switch 3 nấc ở panel Trường & Chỉ số (kèm số lượng).
 
-    "Đã kéo" = field/measure đã có trong Data Well của BẤT KỲ visual nào
-    trong báo cáo; "Chưa kéo" = còn lại. Tính in-memory từ draft store.
+    Follow-up 109f2 mục 1: "Đã kéo" = field/measure đã có trong Data Well
+    của visual ĐANG CHỌN; chưa chọn visual nào thì tính hợp mọi visual.
+    "Chưa kéo" = còn lại. Tính in-memory từ draft store.
     """
     fields = _visible_fields(bundle)
     measures = list(bundle.get("measures") or [])
     total = len(fields) + len(measures)
     used_keys: set[tuple[str, int]] = set()
     if detail:
-        active_roles, other_used = _compute_fields_usage(detail, None)
-        used_keys = set(active_roles) | set(other_used)
+        active_roles, other_used = _compute_fields_usage(detail, selection)
+        used_keys = _used_keys_for_filter(active_roles, other_used, selection)
     used = sum(1 for f in fields if ("field", int(f["id"])) in used_keys) + sum(
         1 for m in measures if ("measure", int(m["id"])) in used_keys
     )
@@ -469,14 +488,15 @@ def render_fields_panel(
 
     Tìm kiếm lọc in-memory trên bundle đã tải (không query DB); field HIDDEN
     không bao giờ hiện; đánh dấu màu/chấm tròn cho trường đang gắn trong visual.
-    usage_filter: "all" | "used" (đã kéo vào Data Well của visual bất kỳ)
-    | "unused" (chưa kéo vào well nào).
+    usage_filter: "all" | "used" (đã kéo vào Data Well của visual ĐANG CHỌN;
+    chưa chọn visual nào thì tính hợp mọi visual)
+    | "unused" (chưa kéo vào well của visual đang chọn).
     """
     q = (query or "").strip().lower()
     fields = _visible_fields(bundle)
     measures = [m for m in (bundle.get("measures") or [])]
     active_roles, other_used = _compute_fields_usage(detail, selection)
-    used_keys = set(active_roles) | set(other_used)
+    used_keys = _used_keys_for_filter(active_roles, other_used, selection)
 
     def _kept(kind: str, fid: int) -> bool:
         if usage_filter == "used":
@@ -653,6 +673,104 @@ def preview_filters_from_inputs(
         return []
     values = values_from_param_inputs(param_values, param_ids)
     return build_param_filters(values, params, bundle)
+
+
+_RS_PARAM_PLACEHOLDER_TEXT = "__RS_PARAM__"
+_RS_PARAM_PLACEHOLDER_DATE = "2000-01-01"
+_RS_PARAM_PLACEHOLDER_DATE_TO = "2999-12-31"
+
+
+def _placeholder_param_value(operator: str, data_type: str) -> Any:
+    """Giá trị placeholder cho 1 tham số báo cáo khi biên dịch SQL xem trước.
+
+    Follow-up 109f2 mục 2: param ở chế độ thiết kế chưa có giá trị (giá trị
+    chỉ nhập ở thanh lọc lúc xem trước/chạy). Placeholder chỉ để sinh mệnh
+    đề WHERE — planner bind mọi giá trị qua :bN nên giá trị không bao giờ
+    hiện trong SQL modal (modal chỉ hiện TÊN bind).
+    """
+    op = str(operator or "=").upper()
+    dtype = str(data_type or "STRING").upper()
+    if op == "RELATIVE_DATE":
+        return "THIS_MONTH"
+    if op == "IS_NULL":
+        return 1  # build_param_filters cần giá trị khác rỗng; sẽ shape thành None.
+    if dtype in ("DATE", "DATETIME"):
+        scalar: Any = _RS_PARAM_PLACEHOLDER_DATE
+    elif dtype == "NUMBER":
+        scalar = 0
+    else:
+        scalar = _RS_PARAM_PLACEHOLDER_TEXT
+    if op == "BETWEEN":
+        if dtype in ("DATE", "DATETIME"):
+            return {"from": _RS_PARAM_PLACEHOLDER_DATE, "to": _RS_PARAM_PLACEHOLDER_DATE_TO}
+        if dtype == "NUMBER":
+            return {"from": 0, "to": 0}
+        return {"from": scalar, "to": scalar}
+    if op == "IN":
+        return [scalar]
+    return scalar
+
+
+def report_param_placeholder_filters(
+    detail: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Dựng filter báo cáo từ params với giá trị placeholder (xem SQL modal).
+
+    Trả (filters, skipped_codes): filter dùng được qua build_param_filters;
+    param bị bỏ qua vì filter_column không khớp field đang hiển thị trong
+    bundle thì ghi vào skipped (cùng lý do Xem trước cũng bỏ qua param đó).
+    """
+    if not detail:
+        return [], []
+    bundle = detail.get("model") or {}
+    params = list(detail.get("params") or [])
+    if not params:
+        return [], []
+    resolved: dict[str, Any] = {}
+    for param in params:
+        code = str(param.get("code") or "")
+        if not code:
+            continue
+        resolved[code] = _placeholder_param_value(
+            str(param.get("filter_operator") or "="),
+            str(param.get("data_type") or "STRING"),
+        )
+    filters = build_param_filters(resolved, params, bundle)
+    applied_fields = {int(f.get("field_id") or 0) for f in filters}
+    by_code = {
+        str(field.get("field_code") or "").upper(): int(field.get("id") or 0)
+        for table in (bundle.get("tables") or [])
+        for field in (table.get("fields") or [])
+        if field.get("is_visible", True)
+    }
+    skipped: list[str] = []
+    for param in params:
+        code = str(param.get("code") or "")
+        target = str(param.get("filter_column") or code).upper()
+        field_id = by_code.get(target)
+        if field_id is None or field_id not in applied_fields:
+            skipped.append(code)
+    return filters, skipped
+
+
+def render_preview_progress() -> Any:
+    """Thanh progress "Đang nạp dữ liệu thử" ở chế độ Xem trước.
+
+    Follow-up 109f2 mục 3b: mặc định ẩn; hiện ngay khi bấm Nạp dữ liệu thử
+    (clientside, không chờ server) và ẩn khi fetch xong hoặc lỗi (server).
+    """
+    return html.Div(
+        dmc.Stack(
+            [
+                dmc.Progress(value=100, animated=True, striped=True, size="sm"),
+                dmc.Text("Đang nạp dữ liệu thử…", size="xs", c="dimmed"),
+            ],
+            gap=4,
+        ),
+        id="rs-preview-progress-wrap",
+        style={"display": "none"},
+        **{"aria-live": "polite"},  # type: ignore[arg-type]
+    )
 
 
 def render_preview_filter_bar(detail: dict[str, Any]) -> Any:
@@ -1045,15 +1163,13 @@ def render_canvas_panel(
     bundle = detail.get("model") or {}
     nodes: list[Any] = []
     fetched = bool((previews or {}).get("fetched"))
-    if preview_mode:
+    if preview_mode and fetched:
+        # Follow-up 109f2 mục 3a: chỉ hiện alert khi ĐÃ nạp dữ liệu; lúc
+        # chưa nạp thì không hiện alert "Đang xem cấu trúc bảng..." nữa.
         nodes.append(
             alert_box(
                 title="Chế độ xem trước",
-                message=(
-                    "Đang xem dữ liệu thử từ nguồn với bộ lọc đã chọn. Bấm Quay lại thiết kế để chỉnh sửa."
-                    if fetched
-                    else "Đang xem cấu trúc bảng theo các cột và bộ lọc đã chọn (chưa nạp dữ liệu). Bấm Nạp dữ liệu thử để chạy số liệu hoặc Quay lại thiết kế để sửa."
-                ),
+                message="Đang xem dữ liệu thử từ nguồn với bộ lọc đã chọn. Bấm Quay lại thiết kế để chỉnh sửa.",
                 tone="info",
             )
         )
@@ -2624,13 +2740,13 @@ def render_sql_modal() -> Any:
     """
     return dmc.Modal(
         id="rs-sql-modal",
-        title=dmc.Text("SQL tự sinh", fw=700, size="md", id="rs-sql-modal-title"),
+        title=dmc.Text("SQL tự sinh", fw=700, size="md", id="rs-sql-modal-title-text"),
         opened=False,
         radius="md",
         size="xl",
         children=dmc.Stack(
             [
-                html.Div(id="rs-sql-modal-body"),
+                html.Div(id="rs-sql-modal-content"),
                 dmc.Group(
                     [
                         dcc.Clipboard(
@@ -2767,6 +2883,11 @@ def layout(report_id: str | None = None) -> Any:
             dcc.Location(id="rs-redirect", refresh=True),
             dcc.Store(id="rs-draft-store", data=detail),
             dcc.Store(id="rs-selection-store", data=initial_selection),
+            # Follow-up 109f2 mục 4: trạng thái ẩn/hiện 2 panel bên.
+            dcc.Store(
+                id="rs-panels-store",
+                data={"fields_collapsed": False, "settings_collapsed": False},
+            ),
             dcc.Store(id="rs-preview-store", data=False),
             dcc.Store(id="rs-dirty-store", data=False),
             dcc.Store(id="rs-checked-fields-store", data=[]),
@@ -2804,14 +2925,27 @@ def layout(report_id: str | None = None) -> Any:
                         [
                             dmc.Group(
                                 [
-                                    dmc.Text("Trường & Chỉ số", fw=700, size="xs"),
-                                    dmc.Button(
-                                        "+ Đã chọn",
-                                        id="rs-field-add-checked-btn",
-                                        size="xs",
-                                        variant="light",
-                                        disabled=True,
-                                        **{"aria-label": "Thêm các trường đã chọn"},
+                                    html.Div(
+                                        [
+                                            dmc.Text("Trường & Chỉ số", fw=700, size="xs"),
+                                            dmc.Button(
+                                                "+ Đã chọn",
+                                                id="rs-field-add-checked-btn",
+                                                size="xs",
+                                                variant="light",
+                                                disabled=True,
+                                                **{"aria-label": "Thêm các trường đã chọn"},
+                                            ),
+                                        ],
+                                        className="rs-panel-title",
+                                    ),
+                                    dmc.ActionIcon(
+                                        DashIconify(icon="lucide:chevrons-left", width=14),
+                                        id="rs-fields-collapse-btn",
+                                        variant="subtle",
+                                        color="gray",
+                                        size="sm",
+                                        **{"aria-label": "Thu gọn panel Trường & Chỉ số"},
                                     ),
                                 ],
                                 justify="space-between",
@@ -2843,7 +2977,7 @@ def layout(report_id: str | None = None) -> Any:
                                     # trường theo trạng thái kéo vào Data Well.
                                     dmc.SegmentedControl(
                                         id="rs-fields-usage-seg",
-                                        data=fields_usage_options(detail, bundle),
+                                        data=fields_usage_options(detail, bundle, initial_selection),
                                         value="all",
                                         size="xs",
                                         fullWidth=True,
@@ -2853,6 +2987,7 @@ def layout(report_id: str | None = None) -> Any:
                                 ],
                                 px="xs",
                                 py=6,
+                                className="rs-fields-search-box",
                                 style={"borderBottom": "1px solid var(--line)"},
                             ),
                             html.Div(
@@ -2881,6 +3016,10 @@ def layout(report_id: str | None = None) -> Any:
                             # canvas khi fetch xong không được remount thanh lọc
                             # (kẻo xóa bộ lọc user đang nhập + mất focus).
                             html.Div(id="rs-preview-filter-wrap"),
+                            # Follow-up 109f2 mục 3b: thanh progress khi nạp
+                            # dữ liệu thử — cũng nằm ngoài rs-canvas-body để
+                            # không bị remount khi vẽ lại canvas.
+                            render_preview_progress(),
                             html.Div(
                                 render_canvas_panel(detail, selection=initial_selection, is_editable=is_editable),
                                 id="rs-canvas-body",
@@ -2893,7 +3032,21 @@ def layout(report_id: str | None = None) -> Any:
                     html.Div(
                         [
                             dmc.Group(
-                                [dmc.Text("Thiết lập", fw=700, size="xs")],
+                                [
+                                    html.Div(
+                                        [dmc.Text("Thiết lập", fw=700, size="xs")],
+                                        className="rs-panel-title",
+                                    ),
+                                    dmc.ActionIcon(
+                                        DashIconify(icon="lucide:chevrons-right", width=14),
+                                        id="rs-settings-collapse-btn",
+                                        variant="subtle",
+                                        color="gray",
+                                        size="sm",
+                                        **{"aria-label": "Thu gọn panel Thiết lập"},
+                                    ),
+                                ],
+                                justify="space-between",
                                 p="xs",
                                 style={"borderBottom": "1px solid var(--line)"},
                             ),
@@ -2972,7 +3125,7 @@ def handle_fields_search(
             checked_items=checked_items,
             usage_filter=mode,
         ),
-        fields_usage_options(detail, bundle),
+        fields_usage_options(detail, bundle, selection),
     )
 
 
@@ -3018,7 +3171,7 @@ def handle_fields_usage_sync(
     editable = _is_detail_editable(detail)
     active_roles, other_used = _compute_fields_usage(detail, selection)
     mode = str(usage_filter or "all")
-    seg_data = fields_usage_options(detail, bundle)
+    seg_data = fields_usage_options(detail, bundle, selection)
     mounted_ids = list(row_ids or [])
     n_rows = len(mounted_ids)
 
@@ -3153,8 +3306,8 @@ def handle_fields_hint(
 
 @callback(
     Output("rs-sql-modal", "opened"),
-    Output("rs-sql-modal-title", "children"),
-    Output("rs-sql-modal-body", "children"),
+    Output("rs-sql-modal-title-text", "children"),
+    Output("rs-sql-modal-content", "children"),
     Input({"type": "rs-visual-sql-btn", "code": ALL}, "n_clicks"),
     Input("rs-sql-close", "n_clicks"),
     State("rs-draft-store", "data"),
@@ -3186,7 +3339,24 @@ def handle_visual_sql(
     ctx = get_current_ctx()
     if ctx is None:
         raise PreventUpdate
-    res = get_studio_visual_sql(ctx, int(detail["version"]["id"]), code, visual=visual)
+    # Follow-up 109f2 mục 2: biên dịch kèm Bộ lọc báo cáo (params) như lúc
+    # Xem trước — param chưa có giá trị ở chế độ thiết kế nên dùng giá trị
+    # placeholder chỉ để sinh WHERE; modal chỉ hiện TÊN bind.
+    try:
+        report_filters, skipped_params = report_param_placeholder_filters(detail)
+    except ServiceError as exc:
+        return (
+            True,
+            f"SQL tự sinh — {code}",
+            alert_box(
+                title="Chưa đủ dữ liệu để sinh SQL",
+                message=exc.message or "Bộ lọc báo cáo không hợp lệ.",
+                tone="warning",
+            ),
+        )
+    res = get_studio_visual_sql(
+        ctx, int(detail["version"]["id"]), code, visual=visual, extra_filters=report_filters
+    )
     if not res.ok:
         return (
             True,
@@ -3206,6 +3376,40 @@ def handle_visual_sql(
         + (" · RLS đang áp dụng" if data.get("rls_applied") else "")
     )
     body_children: list[Any] = [dmc.Text(meta, size="xs", c="dimmed")]
+    if report_filters:
+        applied_labels = []
+        for param in detail.get("params") or []:
+            pcode = str(param.get("code") or "")
+            if pcode and pcode not in skipped_params:
+                applied_labels.append(
+                    f"{param.get('label') or pcode} "
+                    f"({param.get('filter_column') or pcode} "
+                    f"{param.get('filter_operator') or '='})"
+                )
+        body_children.append(
+            dmc.Text(
+                "Bộ lọc báo cáo áp dụng: " + "; ".join(applied_labels)
+                + " — giá trị nhập lúc xem trước/chạy, SQL chỉ hiện tên bind.",
+                size="xs",
+                c="dimmed",
+            )
+        )
+    if skipped_params:
+        skipped_labels = [
+            f"{p.get('label') or p.get('code')} ({p.get('filter_column') or p.get('code')})"
+            for p in (detail.get("params") or [])
+            if str(p.get("code") or "") in skipped_params
+        ]
+        body_children.append(
+            alert_box(
+                title="Bỏ qua bộ lọc báo cáo",
+                message=(
+                    "Các lọc sau không có trong SQL vì cột lọc không có trong mô hình "
+                    "(Xem trước cũng bỏ qua): " + "; ".join(skipped_labels) + "."
+                ),
+                tone="warning",
+            )
+        )
     warnings = list(data.get("warnings") or [])
     if warnings:
         body_children.append(
@@ -3219,6 +3423,61 @@ def handle_visual_sql(
         html.Pre(str(data.get("sql") or ""), id="rs-sql-code", className="rs-sql-code")
     )
     return True, f"SQL tự sinh — {data.get('visual_title') or code}", body_children
+
+
+@callback(
+    Output("rs-panels-store", "data"),
+    Output("rs-fields-panel", "className"),
+    Output("rs-settings-panel", "className"),
+    Output("rs-fields-collapse-btn", "children"),
+    Output("rs-settings-collapse-btn", "children"),
+    Input("rs-fields-collapse-btn", "n_clicks"),
+    Input("rs-settings-collapse-btn", "n_clicks"),
+    State("rs-panels-store", "data"),
+    prevent_initial_call=True,
+)
+def handle_panels_toggle(
+    fields_clicks: int | None,
+    settings_clicks: int | None,
+    state: dict[str, Any] | None,
+) -> tuple[dict[str, Any], str, str, Any, Any]:
+    """Ẩn/hiện 2 panel bên để mở rộng Report Canvas (follow-up 109f2 mục 4).
+
+    Thu gọn chỉ đổi class CSS (panel vẫn mount để các callback nhắm vào
+    rs-fields-body / rs-settings-body không vỡ); canvas flex: 1 tự giãn
+    chiếm phần rộng vừa ẩn. Hai bên độc lập.
+    """
+    trig = dash.callback_context.triggered_id
+    cur = dict(state or {})
+    fields_collapsed = bool(cur.get("fields_collapsed"))
+    settings_collapsed = bool(cur.get("settings_collapsed"))
+    if trig == "rs-fields-collapse-btn" and fields_clicks:
+        fields_collapsed = not fields_collapsed
+    elif trig == "rs-settings-collapse-btn" and settings_clicks:
+        settings_collapsed = not settings_collapsed
+    else:
+        raise PreventUpdate
+    new_state = {
+        "fields_collapsed": fields_collapsed,
+        "settings_collapsed": settings_collapsed,
+    }
+    fields_cls = (
+        "rs-fields-panel rs-panel-collapsed" if fields_collapsed else "rs-fields-panel"
+    )
+    settings_cls = (
+        "rs-settings-panel rs-panel-collapsed"
+        if settings_collapsed
+        else "rs-settings-panel"
+    )
+    fields_icon = DashIconify(
+        icon="lucide:chevrons-right" if fields_collapsed else "lucide:chevrons-left",
+        width=14,
+    )
+    settings_icon = DashIconify(
+        icon="lucide:chevrons-left" if settings_collapsed else "lucide:chevrons-right",
+        width=14,
+    )
+    return new_state, fields_cls, settings_cls, fields_icon, settings_icon
 
 
 @callback(
@@ -4258,9 +4517,42 @@ def handle_visual_filter(
     )
 
 
+# Follow-up 109f2 mục 3b: hiện thanh progress NGAY khi bấm Nạp dữ liệu thử
+# (clientside — chạy đồng bộ trong trình duyệt, không chờ server — nên không
+# bị race với response của fetch; fetch lỗi hay xong đều có callback server
+# ẩn lại).
+clientside_callback(
+    """
+    function(run_clicks, retry_clicks) {
+        var clicked = (run_clicks || []).some(function (n) { return !!n; }) ||
+            (retry_clicks || []).some(function (n) { return !!n; });
+        if (!clicked) return window.dash_clientside.no_update;
+        return {"display": "block"};
+    }
+    """,
+    Output("rs-preview-progress-wrap", "style"),
+    Input({"type": "rs-preview-run-btn", "k": ALL}, "n_clicks"),
+    Input({"type": "rs-visual-retry", "code": ALL}, "n_clicks"),
+    prevent_initial_call=True,
+)
+
+
+@callback(
+    Output("rs-preview-progress-wrap", "style", allow_duplicate=True),
+    Input("rs-preview-data-store", "data"),
+    prevent_initial_call=True,
+)
+def handle_preview_loading_hide(previews: dict[str, Any] | None) -> dict[str, str]:
+    """Ẩn thanh progress khi fetch xong (dữ liệu mới về, kể cả lỗi từng visual)."""
+    if not previews:
+        raise PreventUpdate
+    return {"display": "none"}
+
+
 @callback(
     Output("rs-preview-data-store", "data"),
     Output("rs-studio-notif", "sendNotifications", allow_duplicate=True),
+    Output("rs-preview-progress-wrap", "style", allow_duplicate=True),
     Input({"type": "rs-preview-run-btn", "k": ALL}, "n_clicks"),
     Input({"type": "rs-visual-retry", "code": ALL}, "n_clicks"),
     State("rs-preview-store", "data"),
@@ -4278,7 +4570,7 @@ def handle_preview_fetch(
     param_vals: list[Any] | None,
     param_ids: list[dict[str, Any]] | None,
     seq: int | None,
-) -> tuple[Any, Any]:
+) -> tuple[Any, Any, Any]:
     """Chạy nạp dữ liệu thử theo Bộ lọc báo cáo đã chọn khi bấm Nạp dữ liệu thử."""
     if not preview_on or not detail:
         raise PreventUpdate
@@ -4296,7 +4588,9 @@ def handle_preview_fetch(
     try:
         report_filters = preview_filters_from_inputs(detail, param_vals, param_ids)
     except ServiceError as exc:
-        return dash.no_update, [toast_error(exc.message)]
+        # Follow-up 109f2 mục 3b: fetch lỗi validation thì data-store không
+        # đổi (không có callback ẩn) nên tự ẩn progress ở đây.
+        return dash.no_update, [toast_error(exc.message)], {"display": "none"}
     new_seq = int(seq or 0) + 1
     version_id = int(detail["version"]["id"])
     results: dict[str, Any] = {}
@@ -4316,7 +4610,7 @@ def handle_preview_fetch(
             }
         else:
             results[code] = {"state": "data", "data": res.data}
-    return {"seq": new_seq, "fetched": True, "results": results}, dash.no_update
+    return {"seq": new_seq, "fetched": True, "results": results}, dash.no_update, dash.no_update
 
 
 @callback(

@@ -1224,6 +1224,38 @@ main > div > div,
   background-color: var(--surface-2, #FAFAFA);
 }
 
+/* Follow-up 109f2 mục 4: panel bên thu gọn — chỉ còn dải hẹp + nút mở,
+   canvas giữa (flex: 1) tự giãn chiếm phần rộng vừa ẩn. Panel vẫn mount
+   (chỉ đổi class) để các callback nhắm vào body không vỡ. */
+.rs-fields-panel.rs-panel-collapsed,
+.rs-settings-panel.rs-panel-collapsed {
+  width: 36px;
+  min-width: 36px;
+  max-width: 36px;
+}
+
+.rs-panel-collapsed > div:first-child {
+  padding: 4px 2px;
+  justify-content: center;
+}
+
+/* Hàng tiêu đề panel bên (tiêu đề + nút hành động). Đặt layout ở đây —
+   KHÔNG dùng inline display:flex — để rule ẩn khi thu gọn thắng được. */
+.rs-panel-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex: 1;
+  min-width: 0;
+}
+
+.rs-panel-collapsed .rs-panel-title,
+.rs-panel-collapsed .rs-fields-search-box,
+.rs-panel-collapsed .rs-fields-scroll,
+.rs-panel-collapsed .rs-settings-scroll {
+  display: none;
+}
+
 .rs-settings-scroll {
   flex: 1;
   min-height: 0;

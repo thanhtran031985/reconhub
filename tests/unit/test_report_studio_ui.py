@@ -1399,8 +1399,9 @@ def test_fields_panel_marks_used_roles_and_toggle_and_filter(rs_ui_env) -> None:
     ]
     assert len(checks) == 1 and getattr(checks[0], "checked", False) is True
 
-    # Chế độ lọc "Đã kéo": giữ field/measure trong Data Well của BẤT KỲ
-    # visual nào (V_001: CUSTOMER_NAME + REV_SUM; V_002: SEGMENT).
+    # Chế độ lọc "Đã kéo" (follow-up 109f2 mục 1): chỉ giữ field/measure
+    # trong Data Well của visual ĐANG CHỌN (V_001: CUSTOMER_NAME + REV_SUM);
+    # SEGMENT chỉ có trong V_002 nên bị lọc ra.
     used_panel = studio.render_fields_panel(
         bundle,
         query="",
@@ -1412,9 +1413,10 @@ def test_fields_panel_marks_used_roles_and_toggle_and_filter(rs_ui_env) -> None:
     used_dump = _dump(used_panel)
     assert "CUSTOMER_NAME" in used_dump
     assert "REV_SUM" in used_dump
-    assert "SEGMENT" in used_dump
+    assert "SEGMENT" not in used_dump
 
-    # Chế độ lọc "Chưa kéo": chỉ giữ field/measure chưa có trong well nào.
+    # Chế độ lọc "Chưa kéo": giữ field/measure chưa có trong well của
+    # visual đang chọn — SEGMENT (chỉ ở V_002) vẫn hiện.
     unused_panel = studio.render_fields_panel(
         bundle,
         query="",
@@ -1426,7 +1428,7 @@ def test_fields_panel_marks_used_roles_and_toggle_and_filter(rs_ui_env) -> None:
     unused_dump = _dump(unused_panel)
     assert "CUSTOMER_NAME" not in unused_dump
     assert "REV_SUM" not in unused_dump
-    assert "SEGMENT" not in unused_dump
+    assert "SEGMENT" in unused_dump
     assert "REVENUE" in unused_dump
 
     # Chế độ chỉ đọc (ACTIVE): giữ màu đánh dấu nhưng nút bị khóa và giữ aria-label Thêm trường.
@@ -1574,6 +1576,36 @@ def test_fields_usage_options_counts(rs_ui_env) -> None:
     assert total == used + unused and total > used > 0
 
 
+def test_fields_usage_options_counts_per_selected_visual(rs_ui_env) -> None:
+    """Follow-up 109f2 mục 1: số đếm "Đã kéo" tính theo visual ĐANG CHỌN.
+
+    V_001 (Table) có 2 well, V_002 (Bar) có 1 well; hợp cả 2 là 3.
+    Chưa chọn visual nào thì giữ nghĩa cũ (hợp mọi visual) để panel không
+    rỗng bất ngờ.
+    """
+    import app.ui.pages.report_studio as studio
+
+    _, _, _, bundle, created = rs_ui_env
+    cust = _ui_field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    seg = _ui_field_id(bundle, "DIM_CUSTOMER", "SEGMENT")
+    rev_sum = _ui_measure_id(bundle, "REV_SUM")
+    vis_tbl = _ui_visual(
+        "V_001",
+        "TABLE",
+        [_ui_well("X", cust, display_order=10), _ui_well("Y", measure_id=rev_sum, display_order=20)],
+    )
+    vis_bar = _ui_visual("V_002", "BAR", [_ui_well("X", seg, display_order=10)])
+    detail = _ui_detail(bundle, created, [vis_tbl, vis_bar])
+
+    def _labels(selection: dict[str, Any] | None) -> dict[str, str]:
+        return {o["value"]: o["label"] for o in studio.fields_usage_options(detail, bundle, selection)}
+
+    assert _labels({"visual_code": "V_001"})["used"] == "Đã kéo (2)"
+    assert _labels({"visual_code": "V_002"})["used"] == "Đã kéo (1)"
+    assert _labels({"visual_code": "V_001"})["unused"].startswith("Chưa kéo (")
+    assert _labels(None)["used"] == "Đã kéo (3)"
+
+
 def test_well_chip_x_vertically_centered() -> None:
     """Mục 3: nút X trên chip Data Well căn giữa dọc (CSS .rs-well-chip)."""
     root = Path(__file__).resolve().parent.parent.parent
@@ -1640,6 +1672,230 @@ def test_studio_visual_sql_incomplete_visual_reports_reason(rs_ui_env) -> None:
     )
     assert not res.ok
     assert res.message
+
+
+def _ui_report_params(bundle) -> list[dict[str, Any]]:
+    """3 bộ lọc báo cáo như /report-studio/16 thật + 1 param cột không khớp."""
+    return [
+        {
+            "code": "P_ORG_CODE", "label": "Org Code", "data_type": "STRING",
+            "control_type": "TEXT", "filter_column": "ORG_CODE",
+            "filter_operator": "=", "is_visible": True,
+        },
+        {
+            "code": "P_FROM", "label": "Từ ngày", "data_type": "DATE",
+            "control_type": "DATE", "filter_column": "SALE_DAY",
+            "filter_operator": ">=", "is_visible": True,
+        },
+        {
+            "code": "P_TO", "label": "Đến ngày", "data_type": "DATE",
+            "control_type": "DATE", "filter_column": "SALE_DAY",
+            "filter_operator": "<=", "is_visible": True,
+        },
+        {
+            "code": "P_NOPE", "label": "Không có", "data_type": "STRING",
+            "control_type": "TEXT", "filter_column": "DATE_VALUE",
+            "filter_operator": "=", "is_visible": True,
+        },
+    ]
+
+
+def test_report_param_placeholder_filters(rs_ui_env) -> None:
+    """Follow-up 109f2 mục 2: dựng filter báo cáo từ params với giá trị
+    placeholder theo kiểu dữ liệu; param có filter_column không khớp field
+    trong model thì bị bỏ qua và ghi vào skipped."""
+    import app.ui.pages.report_studio as studio
+
+    _, _, _, bundle, created = rs_ui_env
+    org = _ui_field_id(bundle, "DIM_CUSTOMER", "ORG_CODE")
+    day = _ui_field_id(bundle, "FACT_SALES", "SALE_DAY")
+    detail = _ui_detail(bundle, created, [])
+    detail["params"] = _ui_report_params(bundle)
+    filters, skipped = studio.report_param_placeholder_filters(detail)
+    assert [f["operator"] for f in filters] == ["=", ">=", "<="]
+    assert {f["field_id"] for f in filters} == {org, day}
+    assert skipped == ["P_NOPE"]
+    assert studio.report_param_placeholder_filters({**detail, "params": []}) == ([], [])
+
+
+def test_preview_canvas_no_alert_before_fetch(rs_ui_env) -> None:
+    """Follow-up 109f2 mục 3a: chế độ Xem trước lúc CHƯA nạp dữ liệu không
+    còn alert "Đang xem cấu trúc bảng..."; lúc đã nạp thì giữ alert."""
+    import app.ui.pages.report_studio as studio
+
+    _, _, _, bundle, created = rs_ui_env
+    cust = _ui_field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    rev_sum = _ui_measure_id(bundle, "REV_SUM")
+    vis = _ui_visual(
+        "V_001", "TABLE", [_ui_well("X", cust), _ui_well("Y", measure_id=rev_sum)]
+    )
+    detail = _ui_detail(bundle, created, [vis])
+
+    before = _dump(studio.render_canvas_panel(detail, preview_mode=True, previews=None))
+    assert "Đang xem cấu trúc bảng" not in before
+    assert "Chế độ xem trước" not in before
+
+    after = _dump(
+        studio.render_canvas_panel(
+            detail, preview_mode=True, previews={"fetched": True, "results": {}}
+        )
+    )
+    assert "Đang xem dữ liệu thử" in after
+
+
+def test_preview_progress_bar_hidden_by_default(rs_ui_env) -> None:
+    """Follow-up 109f2 mục 3b: thanh progress "Đang nạp dữ liệu thử" có sẵn
+    trong layout, mặc định ẩn, dùng Progress chạy động của DMC."""
+    import app.ui.pages.report_studio as studio
+
+    wrap = studio.render_preview_progress()
+    assert getattr(wrap, "id", None) == "rs-preview-progress-wrap"
+    assert (getattr(wrap, "style", None) or {}).get("display") == "none"
+    dump = _dump(wrap)
+    assert "Đang nạp dữ liệu thử" in dump
+    bars = _ui_find_all(wrap, "Progress")
+    assert len(bars) == 1
+    assert getattr(bars[0], "animated", False) is True
+
+
+def test_preview_loading_hide_callback(rs_ui_env, monkeypatch) -> None:
+    """Follow-up 109f2 mục 3b: khi preview-data-store có dữ liệu mới thì
+    thanh progress ẩn đi (callback ẩn chạy sau khi fetch xong)."""
+    import app.ui.pages.report_studio as studio
+
+    assert studio.handle_preview_loading_hide({"seq": 1, "fetched": True, "results": {}}) == {
+        "display": "none"
+    }
+
+
+def test_designer_panels_have_collapse_toggles(rs_ui_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Follow-up 109f2 mục 4: mỗi panel bên có nút thu gọn + Store trạng thái
+    ẩn/hiện trong layout Designer."""
+    import app.ui.pages.report_studio as studio
+
+    _, _, _, _, created = rs_ui_env
+    monkeypatch.setattr(studio, "get_current_ctx", _owner)
+    dump = _dump(studio.layout(report_id=str(created["report"]["id"])))
+    assert "rs-panels-store" in dump
+    assert "rs-fields-collapse-btn" in dump
+    assert "rs-settings-collapse-btn" in dump
+
+
+def test_panel_title_row_has_no_inline_display(rs_ui_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hồi quy (live check 109f2): hàng tiêu đề panel (.rs-panel-title)
+    KHÔNG được mang inline display — inline thắng CSS nên rule ẩn
+    `.rs-panel-collapsed .rs-panel-title { display: none; }` không có tác
+    dụng, chữ tiêu đề vẫn rò ra dải hẹp khi thu gọn."""
+    import app.ui.pages.report_studio as studio
+
+    _, _, _, _, created = rs_ui_env
+    monkeypatch.setattr(studio, "get_current_ctx", _owner)
+    layout = studio.layout(report_id=str(created["report"]["id"]))
+    titles = [
+        node
+        for node in _walk_components(layout)
+        if getattr(node, "className", None) == "rs-panel-title"
+    ]
+    assert len(titles) == 2, f"can 2 hang tieu de panel, thay {len(titles)}"
+    for node in titles:
+        style = getattr(node, "style", None) or {}
+        assert "display" not in style, f"hang tieu de con inline display: {style!r}"
+
+
+def test_panels_toggle_collapses_independently(monkeypatch) -> None:
+    """Follow-up 109f2 mục 4: bấm thu gọn panel trái thì chỉ panel trái thu
+    lại (class rs-panel-collapsed), icon đổi chiều; bấm lại thì mở ra.
+    Panel phải độc lập."""
+    import dash
+
+    import app.ui.pages.report_studio as studio
+
+    class _FakeCtx:
+        triggered_id = "rs-fields-collapse-btn"
+
+    monkeypatch.setattr(dash, "callback_context", _FakeCtx())
+    store, f_cls, s_cls, f_icon, _s_icon = studio.handle_panels_toggle(
+        1, None, {"fields_collapsed": False, "settings_collapsed": False}
+    )
+    assert store == {"fields_collapsed": True, "settings_collapsed": False}
+    assert "rs-panel-collapsed" in f_cls
+    assert "rs-panel-collapsed" not in s_cls
+    assert "chevrons-right" in _dump(f_icon)
+    store2, f_cls2, _s_cls2, f_icon2, _s_icon2 = studio.handle_panels_toggle(
+        2, None, store
+    )
+    assert store2 == {"fields_collapsed": False, "settings_collapsed": False}
+    assert "rs-panel-collapsed" not in f_cls2
+    assert "chevrons-left" in _dump(f_icon2)
+
+
+def test_panels_collapsed_css() -> None:
+    """Follow-up 109f2 mục 4: class .rs-panel-collapsed thu panel còn dải hẹp
+    36px và ẩn tiêu đề + nội dung, chỉ chừa nút toggle."""
+    root = Path(__file__).resolve().parent.parent.parent
+    css = (root / "app" / "ui" / "assets" / "custom.css").read_text(encoding="utf-8")
+    assert ".rs-panel-collapsed" in css
+    assert "36px" in css.split(".rs-panel-collapsed", 1)[1].split("}", 1)[0]
+    assert ".rs-panel-collapsed .rs-panel-title" in css
+
+
+def test_studio_visual_sql_with_extra_filters(rs_ui_env) -> None:
+    """Follow-up 109f2 mục 2: get_studio_visual_sql với extra_filters (bộ lọc
+    báo cáo) thì SQL có WHERE + tên bind, không lộ giá trị literal."""
+    from app.services.report_studio import get_studio_visual_sql
+
+    _, _, _, bundle, created = rs_ui_env
+    cust = _ui_field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    seg = _ui_field_id(bundle, "DIM_CUSTOMER", "SEGMENT")
+    rev_sum = _ui_measure_id(bundle, "REV_SUM")
+    vis = _ui_visual(
+        "V_001", "BAR", [_ui_well("X", cust), _ui_well("Y", measure_id=rev_sum)]
+    )
+    res = get_studio_visual_sql(
+        _owner(),
+        int(created["version"]["id"]),
+        "V_001",
+        visual=vis,
+        extra_filters=[{"field_id": seg, "operator": "=", "value": "VIP"}],
+    )
+    assert res.ok, res.message
+    sql = str(res.data["sql"])
+    assert "WHERE" in sql.upper()
+    assert ":b0" in sql
+    assert "VIP" not in sql
+
+
+def test_visual_sql_modal_includes_report_filters(rs_ui_env, monkeypatch) -> None:
+    """Follow-up 109f2 mục 2: modal SQL kèm WHERE của bộ lọc báo cáo (chỉ tên
+    bind, không lộ giá trị placeholder) + ghi chú param bị bỏ qua."""
+    import dash
+
+    import app.ui.pages.report_studio as studio
+
+    _, _, _, bundle, created = rs_ui_env
+    cust = _ui_field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    rev_sum = _ui_measure_id(bundle, "REV_SUM")
+    vis = _ui_visual(
+        "V_001", "BAR", [_ui_well("X", cust), _ui_well("Y", measure_id=rev_sum)]
+    )
+    detail = _ui_detail(bundle, created, [vis])
+    detail["params"] = _ui_report_params(bundle)
+
+    class _FakeCtx:
+        triggered_id = {"type": "rs-visual-sql-btn", "code": "V_001"}
+
+    monkeypatch.setattr(studio, "get_current_ctx", _owner)
+    monkeypatch.setattr(dash, "callback_context", _FakeCtx())
+    opened, _title, body = studio.handle_visual_sql([1], None, detail)
+    assert opened is True
+    dump = _dump(body)
+    assert "WHERE" in dump.upper()
+    assert "ORG_CODE" in dump
+    assert "SALE_DAY" in dump
+    assert "DATE_VALUE" in dump
+    assert "VIP" not in dump
+    assert "2000-01-01" not in dump
+    assert "__RS_PARAM__" not in dump
 
 
 def test_draft_roundtrips_visual_with_nonempty_config(rs_ui_env) -> None:
@@ -1712,6 +1968,10 @@ def test_sql_modal_component() -> None:
 
     dump = _dump(studio.render_sql_modal())
     assert "rs-sql-modal" in dump
-    assert "rs-sql-modal-body" in dump
+    assert "rs-sql-modal-content" in dump
     assert "rs-sql-copy" in dump
     assert "rs-sql-code" in dump
+    # DMC tự sinh id "-body"/"-title" từ id Modal nên div nội dung KHÔNG
+    # được dùng lại "rs-sql-modal-body" (trùng id DOM, check live 109f2 bắt).
+    assert "rs-sql-modal-body" not in dump
+    assert "rs-sql-modal-title-text" in dump
