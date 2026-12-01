@@ -1490,6 +1490,21 @@ main > div > div,
   box-shadow: 0 0 0 1px var(--primary, #0F6CBD);
 }
 
+/* Follow-up 109f mục 6: khối SQL trong modal xem SQL tự sinh. */
+.rs-sql-code {
+  font-family: var(--mantine-font-family-monospace);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow: auto;
+  max-height: 420px;
+  padding: 10px 12px;
+  border: 1px solid var(--line, #E0E0E0);
+  border-radius: 6px;
+  background-color: var(--surface, #FFFFFF);
+  margin: 0;
+}
+
 .rs-visual-card-body {
   display: block;
   cursor: pointer;
@@ -1513,6 +1528,16 @@ main > div > div,
   border: 1px solid var(--line, #E0E0E0);
   border-radius: 6px;
   background-color: var(--surface, #FFFFFF);
+}
+
+/* Follow-up 109f mục 4: dòng "Đang gắn vào..." ở header (inline, gọn). */
+.rs-header-hint {
+  color: var(--muted, #757575);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 460px;
 }
 
 .rs-fields-hint {
@@ -1728,7 +1753,8 @@ main > div > div,
 
 .rs-well-chip {
   display: flex;
-  align-items: flex-start;
+  /* Follow-up 109f mục 3: nhóm icon phải (X + bánh răng) căn giữa dọc. */
+  align-items: center;
   justify-content: space-between;
   gap: 4px;
   padding: 4px 6px;

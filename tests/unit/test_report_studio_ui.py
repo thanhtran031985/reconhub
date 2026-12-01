@@ -835,7 +835,8 @@ def test_settings_panel_controls(rs_ui_env) -> None:
     dump = _dump(studio.render_settings_panel(detail, {"visual_code": "V_001"}))
     assert "rs-set-title" in dump
     assert "rs-set-type" in dump
-    assert "rs-set-grid-span" in dump
+    # Follow-up 109f mục 1: bỏ dropdown "Rộng (cột)" — mọi card luôn full width.
+    assert "rs-set-grid-span" not in dump
     assert "rs-set-height-size" in dump
     assert "rs-well-agg" in dump
     assert "rs-well-sort" in dump
@@ -845,7 +846,9 @@ def test_settings_panel_controls(rs_ui_env) -> None:
     assert "rs-visual-delete-btn" in dump
 
 
-def test_canvas_grid_spans_and_move_buttons(rs_ui_env) -> None:
+def test_canvas_visuals_full_width(rs_ui_env) -> None:
+    """Follow-up 109f mục 1: mọi visual trên canvas luôn full width 12/12,
+    kể cả khi GRID_SPAN lưu trong DB là 6."""
     import app.ui.pages.report_studio as studio
 
     _, _, _, bundle, created = rs_ui_env
@@ -864,7 +867,8 @@ def test_canvas_grid_spans_and_move_buttons(rs_ui_env) -> None:
     assert "rs-visual-delete" in dump
     assert "GridCol" in dump
     cols = _ui_find_all(canvas, "GridCol")
-    assert sorted(c.span for c in cols) == [6, 6]
+    assert sorted(c.span for c in cols) == [12, 12]
+    assert "6/12 cột" not in dump
 
 
 def _walk_components(node: Any) -> Any:
@@ -1127,7 +1131,7 @@ def test_studio_readonly_active_blocks_edit_callbacks(rs_ui_env, monkeypatch: py
     assert add_btns and all(getattr(b, "disabled", False) is True for b in add_btns)
 
     with pytest.raises(PreventUpdate):
-        studio.handle_settings_change("Sửa tên", "TABLE", "6", "M", active_detail, {"visual_code": "V_001"})
+        studio.handle_settings_change("Sửa tên", "TABLE", "M", active_detail, {"visual_code": "V_001"})
     with pytest.raises(PreventUpdate):
         studio.handle_dnd_drop(
             {"kind": "field-drop", "field_kind": "field", "field_id": cust, "visual_code": "V_001", "well_role": "X"},
@@ -1288,7 +1292,9 @@ def test_canvas_field_chips_show_label_and_code_and_reorder(rs_ui_env) -> None:
     canvas = studio.render_canvas_panel(detail, selection={"visual_code": "V_001"}, is_editable=True)
     canvas_dump = _dump(canvas)
     assert "rs-field-chip" in canvas_dump
-    assert "rs-chip-remove" in canvas_dump
+    # Follow-up 109f mục 5: bỏ nút X trên chip field trong card canvas
+    # (gỡ field chỉ ở Data Well panel Thiết lập).
+    assert "rs-chip-remove" not in canvas_dump
     # Hiện đủ cả Label (display_name / measure name) lẫn tên field (code).
     assert "Customer Name" in canvas_dump and "CUSTOMER_NAME" in canvas_dump
     assert "Tong doanh thu" in canvas_dump and "REV_SUM" in canvas_dump
@@ -1384,19 +1390,35 @@ def test_fields_panel_marks_used_roles_and_toggle_and_filter(rs_ui_env) -> None:
     ]
     assert len(checks) == 1 and getattr(checks[0], "checked", False) is True
 
-    # Chế độ lọc Đang dùng: chỉ giữ field/measure thuộc visual V_001.
+    # Chế độ lọc "Đã kéo": giữ field/measure trong Data Well của BẤT KỲ
+    # visual nào (V_001: CUSTOMER_NAME + REV_SUM; V_002: SEGMENT).
     used_panel = studio.render_fields_panel(
         bundle,
         query="",
         is_editable=True,
         detail=detail,
         selection={"visual_code": "V_001"},
-        used_only=True,
+        usage_filter="used",
     )
     used_dump = _dump(used_panel)
     assert "CUSTOMER_NAME" in used_dump
     assert "REV_SUM" in used_dump
-    assert "SEGMENT" not in used_dump
+    assert "SEGMENT" in used_dump
+
+    # Chế độ lọc "Chưa kéo": chỉ giữ field/measure chưa có trong well nào.
+    unused_panel = studio.render_fields_panel(
+        bundle,
+        query="",
+        is_editable=True,
+        detail=detail,
+        selection={"visual_code": "V_001"},
+        usage_filter="unused",
+    )
+    unused_dump = _dump(unused_panel)
+    assert "CUSTOMER_NAME" not in unused_dump
+    assert "REV_SUM" not in unused_dump
+    assert "SEGMENT" not in unused_dump
+    assert "REVENUE" in unused_dump
 
     # Chế độ chỉ đọc (ACTIVE): giữ màu đánh dấu nhưng nút bị khóa và giữ aria-label Thêm trường.
     ro_panel = studio.render_fields_panel(
@@ -1499,3 +1521,188 @@ def test_preview_schema_mode_and_configured_params_without_db_query(rs_ui_env) -
         [{"type": "rs-preview-param", "index": "P_CUSTOMER_NAME"}],
     )
     assert qfilters == [{"field_id": cust, "operator": "LIKE_PREFIX", "value": "Cong ty A"}]
+
+
+# ─── Follow-up 109f (01/12/2026) ─────────────────────────────────────────────
+
+
+def test_new_visual_defaults_full_width(rs_ui_env) -> None:
+    """Mục 1: visual mới tạo mặc định full width 12/12 (mọi loại)."""
+    import app.ui.pages.report_studio as studio
+
+    _, _, _, bundle, created = rs_ui_env
+    detail = _ui_detail(bundle, created, [])
+    for vtype in ("TABLE", "BAR", "LINE", "KPI", "MATRIX"):
+        new_detail, _msg = studio.add_empty_visual_to_draft(detail, vtype)
+        assert new_detail["visuals"][-1]["grid_span"] == 12, vtype
+
+
+def test_fields_usage_options_counts(rs_ui_env) -> None:
+    """Mục 2: switch 3 nấc có đủ nhãn + số lượng theo Data Well mọi visual."""
+    import app.ui.pages.report_studio as studio
+
+    _, _, _, bundle, created = rs_ui_env
+    cust = _ui_field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    seg = _ui_field_id(bundle, "DIM_CUSTOMER", "SEGMENT")
+    rev_sum = _ui_measure_id(bundle, "REV_SUM")
+    vis_tbl = _ui_visual(
+        "V_001",
+        "TABLE",
+        [_ui_well("X", cust, display_order=10), _ui_well("Y", measure_id=rev_sum, display_order=20)],
+    )
+    vis_bar = _ui_visual("V_002", "BAR", [_ui_well("X", seg, display_order=10)])
+    detail = _ui_detail(bundle, created, [vis_tbl, vis_bar])
+
+    options = studio.fields_usage_options(detail, bundle)
+    assert [o["value"] for o in options] == ["all", "used", "unused"]
+    labels = {o["value"]: o["label"] for o in options}
+    assert labels["all"].startswith("Tất cả (")
+    assert labels["used"] == "Đã kéo (3)"
+    assert labels["unused"].startswith("Chưa kéo (")
+    total = int(labels["all"].split("(")[1].rstrip(")"))
+    used = int(labels["used"].split("(")[1].rstrip(")"))
+    unused = int(labels["unused"].split("(")[1].rstrip(")"))
+    assert total == used + unused and total > used > 0
+
+
+def test_well_chip_x_vertically_centered() -> None:
+    """Mục 3: nút X trên chip Data Well căn giữa dọc (CSS .rs-well-chip)."""
+    root = Path(__file__).resolve().parent.parent.parent
+    css = (root / "app" / "ui" / "assets" / "custom.css").read_text(encoding="utf-8")
+    block = css.split(".rs-well-chip")[1].split("}")[0]
+    assert "align-items: center" in block
+
+
+def test_designer_header_shows_attach_hint(rs_ui_env) -> None:
+    """Mục 4: dòng 'Đang gắn vào...' nằm trong header, sau badge trạng thái."""
+    import app.ui.pages.report_studio as studio
+
+    _, _, _, bundle, created = rs_ui_env
+    cust = _ui_field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    rev_sum = _ui_measure_id(bundle, "REV_SUM")
+    vis = _ui_visual("V_001", "TABLE", [_ui_well("X", cust), _ui_well("Y", measure_id=rev_sum)])
+    detail = _ui_detail(bundle, created, [vis])
+
+    header = studio.render_designer_header(
+        detail, is_editable=True, selection={"visual_code": "V_001"}
+    )
+    dump = _dump(header)
+    assert "rs-header-hint" in dump
+    assert "Đang gắn vào: V_001" in dump
+
+    header_none = studio.render_designer_header(detail, is_editable=True, selection=None)
+    assert "Chưa chọn visual" in _dump(header_none)
+
+
+def test_studio_visual_sql_returns_compiled_sql(rs_ui_env) -> None:
+    """Mục 6: SQL tự sinh của visual — chủ báo cáo (TEMPLATE_OWNER, không
+    ADMIN) vẫn xem được; chỉ trả TÊN bind, không lộ giá trị."""
+    from app.services.report_studio import get_studio_visual_sql
+
+    _, _, _, bundle, created = rs_ui_env
+    cust = _ui_field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    rev_sum = _ui_measure_id(bundle, "REV_SUM")
+    vis = _ui_visual(
+        "V_001", "BAR", [_ui_well("X", cust), _ui_well("Y", measure_id=rev_sum)]
+    )
+    res = get_studio_visual_sql(
+        _owner(), int(created["version"]["id"]), "V_001", visual=vis
+    )
+    assert res.ok, res.message
+    data = res.data
+    assert "SELECT" in str(data["sql"]).upper()
+    assert "FACT_SALES" in str(data["sql"]).upper()
+    assert isinstance(data["binds"], list)
+    assert all(isinstance(b, str) for b in data["binds"])
+    assert "values" not in data
+    assert str(data["sql"]) not in ("", None)
+
+
+def test_studio_visual_sql_incomplete_visual_reports_reason(rs_ui_env) -> None:
+    """Mục 6: visual chưa đủ field (BAR thiếu Giá trị Y) thì trả lý do
+    thay vì SQL — UI hiện lý do đó trong modal."""
+    from app.services.report_studio import get_studio_visual_sql
+
+    _, _, _, bundle, created = rs_ui_env
+    cust = _ui_field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    vis = _ui_visual("V_001", "BAR", [_ui_well("X", cust)])
+    res = get_studio_visual_sql(
+        _owner(), int(created["version"]["id"]), "V_001", visual=vis
+    )
+    assert not res.ok
+    assert res.message
+
+
+def test_draft_roundtrips_visual_with_nonempty_config(rs_ui_env) -> None:
+    """Hồi quy (phát hiện khi kiểm chứng live 109f): visual có config không
+    rỗng (vd filter SEGMENT = VIP) phải đọc lại được qua get_studio_draft.
+
+    CONFIG_JSON là kiểu JsonText (tự parse dict khi đọc) nên _visual_dict
+    không được json.loads() lại giá trị đã parse — trước fix, Designer vỡ
+    hoàn toàn (service_internal_error) khi mở báo cáo có visual như vậy.
+    """
+    from app.services.report_studio import (
+        get_studio_draft,
+        open_or_create_studio_draft,
+        save_studio_draft,
+    )
+
+    _, _, _, bundle, created = rs_ui_env
+    report_id = int(created["report"]["id"])
+    cust = _ui_field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    seg = _ui_field_id(bundle, "DIM_CUSTOMER", "SEGMENT")
+    rev = _ui_measure_id(bundle, "REV_SUM")
+    vis = _ui_visual(
+        "V_001",
+        "BAR",
+        [_ui_well("X", cust), _ui_well("Y", None, rev), _ui_well("SERIES", seg)],
+        config={"filters": [{"field_id": seg, "operator": "=", "value": "VIP"}]},
+    )
+    opened = open_or_create_studio_draft(_owner(), report_id)
+    assert opened.ok, opened.message
+    vid = int(opened.data["version"]["id"])
+    rv = int(opened.data["version"]["row_version"])
+    assert save_studio_draft(_owner(), vid, {"row_version": rv, "visuals": [vis]}).ok
+    reloaded = get_studio_draft(_owner(), vid)
+    assert reloaded.ok, reloaded.message
+    assert reloaded.data["visuals"][0]["config"] == {
+        "filters": [{"field_id": seg, "operator": "=", "value": "VIP"}]
+    }
+
+
+def test_canvas_card_has_sql_button_outside_clickable(rs_ui_env) -> None:
+    """Mục 6: mỗi card canvas có nút SQL trên header, KHÔNG nằm trong div
+    clickable chọn visual (tránh bubble như Bước 6)."""
+    import app.ui.pages.report_studio as studio
+
+    _, _, _, bundle, created = rs_ui_env
+    cust = _ui_field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    rev_sum = _ui_measure_id(bundle, "REV_SUM")
+    visuals = [
+        _ui_visual("V_001", "TABLE", [_ui_well("X", cust), _ui_well("Y", rev_sum)]),
+    ]
+    detail = _ui_detail(bundle, created, visuals)
+    canvas = studio.render_canvas_panel(detail)
+    for node in _walk_components(canvas):
+        node_id = getattr(node, "id", None)
+        if isinstance(node_id, dict) and node_id.get("type") == "rs-visual-card":
+            for desc in _walk_components(node):
+                desc_id = getattr(desc, "id", None)
+                assert not (
+                    isinstance(desc_id, dict) and desc_id.get("type") == "rs-visual-sql-btn"
+                ), "Nút SQL còn nằm trong div clickable của card"
+            break
+    else:
+        raise AssertionError("Không tìm thấy div clickable rs-visual-card")
+    assert "rs-visual-sql-btn" in _dump(canvas)
+
+
+def test_sql_modal_component() -> None:
+    """Mục 6: modal SQL có đủ id để callback mở/đóng và nút Sao chép."""
+    import app.ui.pages.report_studio as studio
+
+    dump = _dump(studio.render_sql_modal())
+    assert "rs-sql-modal" in dump
+    assert "rs-sql-modal-body" in dump
+    assert "rs-sql-copy" in dump
+    assert "rs-sql-code" in dump

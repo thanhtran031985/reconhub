@@ -565,7 +565,7 @@ def test_report_studio_playwright_e2e(live_report_studio_server: dict[str, Any])
         page.wait_for_timeout(400)
         page.locator("#rs-set-title").fill("Tổng doanh thu")
         page.wait_for_function(
-            "() => document.querySelector('#rs-fields-hint-wrap').innerText.includes('Tổng doanh thu')",
+            "() => document.querySelector('#rs-header-hint').innerText.includes('Tổng doanh thu')",
             timeout=5000,
         )
         page.screenshot(path=str(shot_dir / "studio_design_1440.png"))
@@ -632,13 +632,13 @@ def test_report_studio_playwright_e2e(live_report_studio_server: dict[str, Any])
         )
         assert page.locator(".rs-field-chip").first.is_visible()
         assert page.locator(".rs-role-tag").first.is_visible()
-        page.locator("#rs-fields-used-btn").click()
+        page.locator("#rs-fields-usage-seg label:has-text('Đã kéo')").click()
         page.wait_for_function(
             "() => document.querySelector('#rs-fields-body').innerText.includes('TOTAL_REV') "
             "&& !document.querySelector('#rs-fields-body').innerText.includes('REGION')",
             timeout=5000,
         )
-        page.locator("#rs-fields-used-btn").click()
+        page.locator("#rs-fields-usage-seg label:has-text('Tất cả')").click()
         page.wait_for_function(
             "() => document.querySelector('#rs-fields-body').innerText.includes('REGION')",
             timeout=5000,

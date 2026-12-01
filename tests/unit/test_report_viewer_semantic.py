@@ -874,6 +874,38 @@ def test_viewer_matrix_renders_populated_pivot_grid(viewer_sem_env, monkeypatch)
     assert by_cust["Cong ty B"]["STD"] == 200000
 
 
+def test_viewer_semantic_cards_full_width(viewer_sem_env, monkeypatch) -> None:
+    """Mục 1 (follow-up 109f): mọi visual trên Viewer luôn full width 12/12,
+    kể cả khi GRID_SPAN lưu trong DB là 6."""
+    import app.ui.pages.report_viewer as page
+
+    _, ds_id, ctxs = viewer_sem_env
+    ver_id, bundle = _build_published_model(ctxs["owner"], ds_id)
+    table = _table_visual(bundle, code="V_TABLE")
+    bar = _bar_visual(bundle, code="V_BAR")  # grid_span=6 trong dữ liệu
+    report_id, vid, _vis = _publish_studio_report(ctxs["owner"], ver_id, bundle, [table, bar])
+    from app.services.report_template import list_templates
+
+    tpl_id = int(list_templates(ctxs["viewer"], report_id).data[0]["id"])
+    monkeypatch.setattr(page, "get_current_ctx", lambda: ctxs["viewer"])
+    store, _pg, _err, _loading = page._run_semantic_report(
+        ctxs["viewer"], report_id, tpl_id, vid, {}
+    )
+    body, _cnt = page._render_semantic_results(store, False)
+    spans = []
+    stack = [body]
+    while stack:
+        node = stack.pop()
+        if type(node).__name__ == "GridCol":
+            spans.append(node.span)
+        children = getattr(node, "children", None)
+        if isinstance(children, (list, tuple)):
+            stack.extend(children)
+        elif children is not None:
+            stack.append(children)
+    assert sorted(spans) == [12, 12]
+
+
 def test_viewer_switch_tab_updates_export_controls_visibility(viewer_sem_env, monkeypatch) -> None:
     """Đổi giữa tab Classic và Studio phải ẩn/hiện đúng viewer-export-controls."""
     from sqlalchemy import text

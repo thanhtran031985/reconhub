@@ -31,6 +31,7 @@ from app.services.report_param import build_param_layout
 from app.services.report_studio import (
     build_param_filters,
     get_studio_draft,
+    get_studio_visual_sql,
     list_studio_reports,
     open_or_create_studio_draft,
     preview_studio_visual,
@@ -429,6 +430,31 @@ def _field_row(
     )
 
 
+def fields_usage_options(
+    detail: dict[str, Any] | None, bundle: dict[str, Any]
+) -> list[dict[str, str]]:
+    """Lựa chọn cho switch 3 nấc ở panel Trường & Chỉ số (kèm số lượng).
+
+    "Đã kéo" = field/measure đã có trong Data Well của BẤT KỲ visual nào
+    trong báo cáo; "Chưa kéo" = còn lại. Tính in-memory từ draft store.
+    """
+    fields = _visible_fields(bundle)
+    measures = list(bundle.get("measures") or [])
+    total = len(fields) + len(measures)
+    used_keys: set[tuple[str, int]] = set()
+    if detail:
+        active_roles, other_used = _compute_fields_usage(detail, None)
+        used_keys = set(active_roles) | set(other_used)
+    used = sum(1 for f in fields if ("field", int(f["id"])) in used_keys) + sum(
+        1 for m in measures if ("measure", int(m["id"])) in used_keys
+    )
+    return [
+        {"label": f"Tất cả ({total})", "value": "all"},
+        {"label": f"Đã kéo ({used})", "value": "used"},
+        {"label": f"Chưa kéo ({total - used})", "value": "unused"},
+    ]
+
+
 def render_fields_panel(
     bundle: dict[str, Any],
     *,
@@ -437,17 +463,28 @@ def render_fields_panel(
     detail: dict[str, Any] | None = None,
     selection: dict[str, Any] | None = None,
     checked_items: list[dict[str, Any]] | None = None,
-    used_only: bool = False,
+    usage_filter: str = "all",
 ) -> Any:
     """Panel trái: trường nhóm theo Dimensions / Ngày (phân cấp ảo) / Measures.
 
     Tìm kiếm lọc in-memory trên bundle đã tải (không query DB); field HIDDEN
     không bao giờ hiện; đánh dấu màu/chấm tròn cho trường đang gắn trong visual.
+    usage_filter: "all" | "used" (đã kéo vào Data Well của visual bất kỳ)
+    | "unused" (chưa kéo vào well nào).
     """
     q = (query or "").strip().lower()
     fields = _visible_fields(bundle)
     measures = [m for m in (bundle.get("measures") or [])]
     active_roles, other_used = _compute_fields_usage(detail, selection)
+    used_keys = set(active_roles) | set(other_used)
+
+    def _kept(kind: str, fid: int) -> bool:
+        if usage_filter == "used":
+            return (kind, fid) in used_keys
+        if usage_filter == "unused":
+            return (kind, fid) not in used_keys
+        return True
+
     checked_keys = {
         (str(item.get("kind") or "field"), int(item.get("id") or 0))
         for item in (checked_items or [])
@@ -458,25 +495,30 @@ def render_fields_panel(
         for f in fields
         if str(f.get("data_type") or "").upper() not in _DATE_TYPES
         and (not q or q in _field_hay(f))
-        and (not used_only or ("field", int(f["id"])) in active_roles)
+        and _kept("field", int(f["id"]))
     ]
     date_fields = [
         f
         for f in fields
         if str(f.get("data_type") or "").upper() in _DATE_TYPES
         and (not q or q in _field_hay(f))
-        and (not used_only or ("field", int(f["id"])) in active_roles)
+        and _kept("field", int(f["id"]))
     ]
     shown_measures = [
         m
         for m in measures
         if (not q or q in str(m.get("code", "")).lower() or q in str(m.get("name", "")).lower())
-        and (not used_only or ("measure", int(m["id"])) in active_roles)
+        and _kept("measure", int(m["id"]))
     ]
-    if used_only and not dim_fields and not date_fields and not shown_measures:
+    if usage_filter == "used" and not dim_fields and not date_fields and not shown_measures:
         return empty_state(
-            title="Visual này chưa có trường nào",
-            description="Tắt lọc Đang dùng hoặc bấm + để thêm trường vào visual.",
+            title="Chưa có trường nào được kéo",
+            description="Bấm + để thêm trường vào visual.",
+        )
+    if usage_filter == "unused" and not dim_fields and not date_fields and not shown_measures:
+        return empty_state(
+            title="Tất cả trường đã được kéo",
+            description="Mọi trường đều đã có trong Data Well.",
         )
     if q and not dim_fields and not date_fields and not shown_measures:
         return empty_state(
@@ -838,17 +880,8 @@ def _render_canvas_chip(
             className="rh-code rs-chip-code",
         )
     )
-    if is_editable:
-        parts.append(
-            dmc.ActionIcon(
-                DashIconify(icon="lucide:x", width=11),
-                id={"type": "rs-chip-remove", "code": visual_code, "idx": idx},
-                variant="subtle",
-                color="gray",
-                size="xs",
-                **{"aria-label": f"Gỡ {tech_code} khỏi visual {visual_code}"},
-            )
-        )
+    # Follow-up 109f mục 5: không vẽ nút X trên chip trong card canvas —
+    # gỡ field chỉ ở Data Well panel Thiết lập (rs-well-remove).
     return html.Div(
         dmc.Group(parts, gap=4, align="center", wrap="nowrap"),
         className=chip_cls,
@@ -1093,7 +1126,7 @@ def render_canvas_panel(
                                 [
                                     dmc.Text(str(vis.get("title") or code), fw=600, size="sm"),
                                     dmc.Text(
-                                        f"{code} · {vtype} · {vis.get('grid_span')}/12 cột · Cao {vis.get('height_size')}",
+                                        f"{code} · {vtype} · Cao {vis.get('height_size')}",
                                         size="xs",
                                         c="dimmed",
                                     ),
@@ -1116,10 +1149,32 @@ def render_canvas_panel(
                 id={"type": "rs-visual-card", "code": code},
                 n_clicks=0,
                 className="rs-visual-card-body",
+                style={"flex": 1, "minWidth": 0},
                 **{"data-visual-code": code, "role": "button", "tabIndex": "0"},  # type: ignore[arg-type]
             )
+            # Follow-up 109f mục 6: nút SQL nằm NGOÀI div clickable (cùng
+            # pattern nút hành động) để click không bubble vào chọn visual.
+            card_head = dmc.Group(
+                [
+                    card_body,
+                    dmc.Tooltip(
+                        label="Xem SQL tự sinh",
+                        children=dmc.ActionIcon(
+                            DashIconify(icon="lucide:code", width=14),
+                            id={"type": "rs-visual-sql-btn", "code": code},
+                            variant="subtle",
+                            color="gray",
+                            size="sm",
+                            **{"aria-label": f"Xem SQL tự sinh của visual {code}"},
+                        ),
+                    ),
+                ],
+                gap="xs",
+                align="flex-start",
+                wrap="nowrap",
+            )
             card_items: list[Any] = [
-                card_body,
+                card_head,
                 _render_visual_schematic(vis, bundle, is_editable=editable),
             ]
             if readiness_hint:
@@ -1174,7 +1229,9 @@ def render_canvas_panel(
                 className="rs-visual-card rs-selected" if is_sel else "rs-visual-card",
                 **{"data-visual-code": code},  # type: ignore[arg-type]
             )
-            cols.append(dmc.GridCol(card, span=int(vis.get("grid_span") or 12)))
+            # Follow-up 109f mục 1: mọi card luôn full width 12/12, không
+            # theo GRID_SPAN lưu trong DB nữa (giá trị cũ vẫn hợp lệ khi lưu).
+            cols.append(dmc.GridCol(card, span=12))
         nodes.append(dmc.Grid(cols, gutter="sm"))
     return dmc.Stack(nodes, gap="sm")
 
@@ -1530,29 +1587,16 @@ def render_settings_panel(
             )
         visual_nodes.extend(
             [
-                dmc.Group(
-                    [
-                        dmc.Select(
-                            id="rs-set-grid-span",
-                            label="Rộng (cột)",
-                            data=[{"label": f"{s}/12 cột", "value": str(s)} for s in (3, 4, 6, 8, 12)],
-                            value=str(selected.get("grid_span") or 12),
-                            size="xs",
-                            disabled=not editable,
-                            style={"flex": 1},
-                        ),
-                        dmc.Select(
-                            id="rs-set-height-size",
-                            label="Cao",
-                            data=[{"label": s, "value": s} for s in ("S", "M", "L")],
-                            value=str(selected.get("height_size") or "M"),
-                            size="xs",
-                            disabled=not editable,
-                            style={"flex": 1},
-                        ),
-                    ],
-                    gap="xs",
-                    grow=True,
+                # Follow-up 109f mục 1: bỏ dropdown "Rộng (cột)" — mọi card
+                # luôn full width; chỉ còn chọn Cao (S/M/L).
+                dmc.Select(
+                    id="rs-set-height-size",
+                    label="Cao",
+                    data=[{"label": s, "value": s} for s in ("S", "M", "L")],
+                    value=str(selected.get("height_size") or "M"),
+                    size="xs",
+                    disabled=not editable,
+                    style={"flex": 1},
                 ),
                 dmc.Divider(),
             ]
@@ -1751,7 +1795,11 @@ def render_status_bar(
 
 
 def render_designer_header(
-    detail: dict[str, Any], *, is_editable: bool, preview_mode: bool = False
+    detail: dict[str, Any],
+    *,
+    is_editable: bool,
+    preview_mode: bool = False,
+    selection: dict[str, Any] | None = None,
 ) -> Any:
     """Header designer: tiêu đề báo cáo + Xem trước / Kiểm tra / Lưu nháp / Phát hành."""
     report = detail["report"]
@@ -1762,6 +1810,14 @@ def render_designer_header(
             dmc.Text(str(report.get("name") or ""), fw=700, size="md"),
             dmc.Badge(str(report.get("code") or ""), size="xs", variant="light", className="rh-code"),
             status_chip(status, size="xs"),
+            # Follow-up 109f mục 4: dòng "Đang gắn vào..." dời từ panel
+            # trái lên header, ngay sau badge trạng thái; cập nhật động
+            # theo visual đang chọn qua callback handle_fields_hint.
+            html.Span(
+                _render_fields_hint(detail, selection),
+                id="rs-header-hint",
+                className="rs-header-hint",
+            ),
         ],
         gap="xs",
     )
@@ -2204,7 +2260,7 @@ def add_empty_visual_to_draft(
     base_title = meta["default_title"]
     same_count = sum(1 for v in visuals if str(v.get("visual_type") or "").upper() == vtype)
     title = base_title if same_count == 0 else f"{base_title} {same_count + 1}"
-    span = 4 if vtype == "KPI" else (6 if vtype in ("BAR", "LINE") else 12)
+    span = 12
     visuals.append(
         {
             "code": code,
@@ -2560,6 +2616,40 @@ def remove_studio_param(detail: dict[str, Any], param_code: str) -> tuple[dict[s
     return new_detail, True
 
 
+def render_sql_modal() -> Any:
+    """Modal xem SQL tự sinh của visual (follow-up 109f mục 6, chỉ Designer).
+
+    Nội dung (tiêu đề + thân) do callback handle_visual_sql điền khi mở;
+    nút Sao chép dùng dcc.Clipboard trỏ tới khối <pre id="rs-sql-code">.
+    """
+    return dmc.Modal(
+        id="rs-sql-modal",
+        title=dmc.Text("SQL tự sinh", fw=700, size="md", id="rs-sql-modal-title"),
+        opened=False,
+        radius="md",
+        size="xl",
+        children=dmc.Stack(
+            [
+                html.Div(id="rs-sql-modal-body"),
+                dmc.Group(
+                    [
+                        dcc.Clipboard(
+                            id="rs-sql-copy",
+                            target_id="rs-sql-code",
+                            title="Sao chép SQL",
+                        ),
+                        button_subtle("Đóng", id="rs-sql-close", size="xs"),
+                    ],
+                    justify="flex-end",
+                    gap="xs",
+                    mt="xs",
+                ),
+            ],
+            gap="xs",
+        ),
+    )
+
+
 def layout(report_id: str | None = None) -> Any:
     """Layout chính của Report Studio Designer (/report-studio/<report_id>)."""
     ctx = get_current_ctx()
@@ -2671,7 +2761,6 @@ def layout(report_id: str | None = None) -> Any:
     initial_selection: dict[str, Any] | None = (
         {"visual_code": str(visuals_sorted[0]["code"])} if visuals_sorted else None
     )
-    initial_active, _ = _compute_fields_usage(detail, initial_selection)
 
     return dmc.Box(
         [
@@ -2681,14 +2770,13 @@ def layout(report_id: str | None = None) -> Any:
             dcc.Store(id="rs-preview-store", data=False),
             dcc.Store(id="rs-dirty-store", data=False),
             dcc.Store(id="rs-checked-fields-store", data=[]),
-            dcc.Store(id="rs-used-only-store", data=False),
             dcc.Store(id="rs-dnd-store", data=None),
             dcc.Store(id="rs-preview-data-store", data={"seq": 0, "fetched": False, "results": {}}),
             dcc.Store(id="rs-preview-seq-store", data=0),
             dcc.Store(id="rs-dark-mode-store", data=False),
             dcc.Store(id="rs-type-pending-store", data=None),
             dmc.NotificationContainer(id="rs-studio-notif", position="top-right", **{"aria-live": "polite"}),
-            html.Div(render_designer_header(detail, is_editable=is_editable), id="rs-header-wrap", className="rs-header-wrap"),
+            html.Div(render_designer_header(detail, is_editable=is_editable, selection=initial_selection), id="rs-header-wrap", className="rs-header-wrap"),
             html.Div(
                 alert_box(
                     title="Chỉ đọc — phiên bản đã phát hành",
@@ -2743,40 +2831,29 @@ def layout(report_id: str | None = None) -> Any:
                                     ),
                                     dmc.Group(
                                         [
-                                            dmc.Group(
-                                                [
-                                                    html.Span(className="rs-used-dot rs-dot-dim"),
-                                                    dmc.Text("Dim", size="xs", c="dimmed"),
-                                                    html.Span(className="rs-used-dot rs-dot-meas"),
-                                                    dmc.Text("Measure", size="xs", c="dimmed"),
-                                                ],
-                                                gap=4,
-                                                align="center",
-                                            ),
-                                            dmc.Button(
-                                                f"Đang dùng ({len(initial_active)})",
-                                                id="rs-fields-used-btn",
-                                                size="xs",
-                                                variant="default",
-                                                color="gray",
-                                                className="rs-used-filter-btn",
-                                                attributes={"title": "Chỉ hiện các trường đang gắn trong visual đang chọn"},
-                                                **{"aria-label": "Lọc trường đang dùng"},
-                                            ),
+                                            html.Span(className="rs-used-dot rs-dot-dim"),
+                                            dmc.Text("Dim", size="xs", c="dimmed"),
+                                            html.Span(className="rs-used-dot rs-dot-meas"),
+                                            dmc.Text("Measure", size="xs", c="dimmed"),
                                         ],
-                                        justify="space-between",
+                                        gap=4,
                                         align="center",
+                                    ),
+                                    # Follow-up 109f mục 2: switch 3 nấc lọc
+                                    # trường theo trạng thái kéo vào Data Well.
+                                    dmc.SegmentedControl(
+                                        id="rs-fields-usage-seg",
+                                        data=fields_usage_options(detail, bundle),
+                                        value="all",
+                                        size="xs",
+                                        fullWidth=True,
                                         mt=6,
+                                        **{"aria-label": "Lọc trường theo trạng thái sử dụng"},
                                     ),
                                 ],
                                 px="xs",
                                 py=6,
                                 style={"borderBottom": "1px solid var(--line)"},
-                            ),
-                            html.Div(
-                                _render_fields_hint(detail, initial_selection),
-                                id="rs-fields-hint-wrap",
-                                className="rs-fields-hint",
                             ),
                             html.Div(
                                 render_fields_panel(
@@ -2843,24 +2920,12 @@ def layout(report_id: str | None = None) -> Any:
             publish_modal,
             stale_modal,
             type_confirm_modal,
+            render_sql_modal(),
         ],
         id="rs-page",
         className="rs-page",
         **{"data-editable": "true" if is_editable else "false"},
     )
-
-
-@callback(
-    Output("rs-used-only-store", "data"),
-    Input("rs-fields-used-btn", "n_clicks"),
-    State("rs-used-only-store", "data"),
-    prevent_initial_call=True,
-)
-def handle_toggle_used_only(n_clicks: int | None, cur: bool | None) -> bool:
-    """Bật/tắt chế độ chỉ hiển thị các trường đang dùng trong visual đang chọn."""
-    if not n_clicks:
-        raise PreventUpdate
-    return not bool(cur)
 
 
 def _extract_role_key(role_child: Any) -> str:
@@ -2877,11 +2942,9 @@ def _extract_role_key(role_child: Any) -> str:
 
 @callback(
     Output("rs-fields-body", "children"),
-    Output("rs-fields-used-btn", "children"),
-    Output("rs-fields-used-btn", "variant"),
-    Output("rs-fields-used-btn", "color"),
+    Output("rs-fields-usage-seg", "data"),
     Input("rs-fields-search", "value"),
-    Input("rs-used-only-store", "data"),
+    Input("rs-fields-usage-seg", "value"),
     State("rs-draft-store", "data"),
     State("rs-selection-store", "data"),
     State("rs-checked-fields-store", "data"),
@@ -2889,17 +2952,16 @@ def _extract_role_key(role_child: Any) -> str:
 )
 def handle_fields_search(
     query: str | None,
-    used_only: bool | None = None,
+    usage_filter: str | None = None,
     detail: dict[str, Any] | None = None,
     selection: dict[str, Any] | None = None,
     checked_items: list[dict[str, Any]] | None = None,
-) -> tuple[Any, str, str, str]:
-    """Dựng lại panel Trường & Chỉ số khi người dùng đổi từ khóa tìm kiếm hoặc bật/tắt lọc Đang dùng."""
+) -> tuple[Any, list[dict[str, str]]]:
+    """Dựng lại panel Trường & Chỉ số khi người dùng đổi từ khóa tìm kiếm hoặc switch lọc 3 nấc."""
     if not detail:
         raise PreventUpdate
     bundle = detail.get("model") or {}
-    used = bool(used_only)
-    active_roles, _ = _compute_fields_usage(detail, selection)
+    mode = str(usage_filter or "all")
     return (
         render_fields_panel(
             bundle,
@@ -2908,17 +2970,15 @@ def handle_fields_search(
             detail=detail,
             selection=selection,
             checked_items=checked_items,
-            used_only=used,
+            usage_filter=mode,
         ),
-        f"Đang dùng ({len(active_roles)})",
-        "filled" if used else "default",
-        "primary" if used else "gray",
+        fields_usage_options(detail, bundle),
     )
 
 
 @callback(
     Output("rs-fields-body", "children", allow_duplicate=True),
-    Output("rs-fields-used-btn", "children", allow_duplicate=True),
+    Output("rs-fields-usage-seg", "data", allow_duplicate=True),
     Output({"type": "rs-field-row", "kind": ALL, "id": ALL}, "className"),
     Output({"type": "rs-field-dot", "kind": ALL, "id": ALL}, "children"),
     Output({"type": "rs-field-role", "kind": ALL, "id": ALL}, "children"),
@@ -2930,7 +2990,7 @@ def handle_fields_search(
     Input("rs-selection-store", "data"),
     Input("rs-draft-store", "data"),
     State("rs-fields-search", "value"),
-    State("rs-used-only-store", "data"),
+    State("rs-fields-usage-seg", "value"),
     State("rs-checked-fields-store", "data"),
     State({"type": "rs-field-row", "kind": ALL, "id": ALL}, "id"),
     State({"type": "rs-field-row", "kind": ALL, "id": ALL}, "className"),
@@ -2943,25 +3003,26 @@ def handle_fields_usage_sync(
     selection: dict[str, Any] | None,
     detail: dict[str, Any] | None,
     query: str | None,
-    used_only: bool | None,
+    usage_filter: str | None,
     checked_items: list[dict[str, Any]] | None,
     row_ids: list[dict[str, Any]] | None,
     cur_classes: list[str | None] | None,
     cur_dots: list[Any] | None,
     cur_roles: list[Any] | None,
     cur_arias: list[str | None] | None,
-) -> tuple[Any, str, list[Any], list[Any], list[Any], list[Any], list[Any], list[Any], list[Any], list[Any]]:
+) -> tuple[Any, list[dict[str, str]], list[Any], list[Any], list[Any], list[Any], list[Any], list[Any], list[Any], list[Any]]:
     """Cập nhật màu/chấm/badge và nút +/✓ tại chỗ (không remount toàn bộ 178 dòng)."""
     if not detail:
         raise PreventUpdate
     bundle = detail.get("model") or {}
     editable = _is_detail_editable(detail)
     active_roles, other_used = _compute_fields_usage(detail, selection)
-    used_btn_label = f"Đang dùng ({len(active_roles)})"
+    mode = str(usage_filter or "all")
+    seg_data = fields_usage_options(detail, bundle)
     mounted_ids = list(row_ids or [])
     n_rows = len(mounted_ids)
 
-    if bool(used_only):
+    if mode in ("used", "unused"):
         noop: list[Any] = [dash.no_update] * n_rows
         return (
             render_fields_panel(
@@ -2971,9 +3032,9 @@ def handle_fields_usage_sync(
                 detail=detail,
                 selection=selection,
                 checked_items=checked_items,
-                used_only=True,
+                usage_filter=mode,
             ),
-            used_btn_label,
+            seg_data,
             noop,
             noop,
             noop,
@@ -2985,7 +3046,7 @@ def handle_fields_usage_sync(
         )
 
     if n_rows == 0:
-        return dash.no_update, used_btn_label, [], [], [], [], [], [], [], []
+        return dash.no_update, seg_data, [], [], [], [], [], [], [], []
 
     q = (query or "").strip().lower()
     fields_by_id = {int(f["id"]): f for f in _visible_fields(bundle)}
@@ -3064,7 +3125,7 @@ def handle_fields_usage_sync(
 
     return (
         dash.no_update,
-        used_btn_label,
+        seg_data,
         cls_out,
         dot_out,
         role_out,
@@ -3077,7 +3138,7 @@ def handle_fields_usage_sync(
 
 
 @callback(
-    Output("rs-fields-hint-wrap", "children"),
+    Output("rs-header-hint", "children"),
     Input("rs-selection-store", "data"),
     Input("rs-draft-store", "data"),
     prevent_initial_call=True,
@@ -3086,8 +3147,78 @@ def handle_fields_hint(
     selection: dict[str, Any] | None,
     detail: dict[str, Any] | None,
 ) -> Any:
-    """Cập nhật dòng gợi ý đầu panel Trường & Chỉ số theo visual đang chọn."""
+    """Cập nhật dòng "Đang gắn vào..." ở header theo visual đang chọn."""
     return _render_fields_hint(detail, selection)
+
+
+@callback(
+    Output("rs-sql-modal", "opened"),
+    Output("rs-sql-modal-title", "children"),
+    Output("rs-sql-modal-body", "children"),
+    Input({"type": "rs-visual-sql-btn", "code": ALL}, "n_clicks"),
+    Input("rs-sql-close", "n_clicks"),
+    State("rs-draft-store", "data"),
+    prevent_initial_call=True,
+)
+def handle_visual_sql(
+    sql_clicks: list[int | None] | None,
+    close_clicks: int | None,
+    detail: dict[str, Any] | None,
+) -> tuple[bool, Any, Any]:
+    """Mở modal SQL tự sinh của visual (follow-up 109f mục 6).
+
+    Biên dịch từ visual nháp HIỆN TẠI (kể cả thay đổi chưa lưu) qua cùng
+    đường planner như Xem trước; chỉ hiện TÊN bind, không lộ giá trị.
+    Visual chưa đủ field -> modal hiện lý do thay vì SQL.
+    """
+    trig = dash.callback_context.triggered_id
+    if trig == "rs-sql-close" or not any(sql_clicks or []):
+        return False, dash.no_update, dash.no_update
+    if not isinstance(trig, dict) or not detail:
+        raise PreventUpdate
+    code = str(trig.get("code") or "")
+    visual = next(
+        (v for v in (detail.get("visuals") or []) if str(v.get("code")) == code),
+        None,
+    )
+    if visual is None:
+        raise PreventUpdate
+    ctx = get_current_ctx()
+    if ctx is None:
+        raise PreventUpdate
+    res = get_studio_visual_sql(ctx, int(detail["version"]["id"]), code, visual=visual)
+    if not res.ok:
+        return (
+            True,
+            f"SQL tự sinh — {code}",
+            alert_box(
+                title="Chưa đủ dữ liệu để sinh SQL",
+                message=res.message or "Visual chưa đủ trường.",
+                tone="warning",
+            ),
+        )
+    data = res.data or {}
+    binds = list(data.get("binds") or [])
+    meta = (
+        f"Dialect: {data.get('dialect')} · "
+        f"Bind: {', '.join(':' + str(b) for b in binds) or '—'} · "
+        f"Bảng: {', '.join(str(t) for t in (data.get('tables_used') or [])) or '—'}"
+        + (" · RLS đang áp dụng" if data.get("rls_applied") else "")
+    )
+    body_children: list[Any] = [dmc.Text(meta, size="xs", c="dimmed")]
+    warnings = list(data.get("warnings") or [])
+    if warnings:
+        body_children.append(
+            alert_box(
+                title="Lưu ý",
+                message="; ".join(str(w) for w in warnings),
+                tone="warning",
+            )
+        )
+    body_children.append(
+        html.Pre(str(data.get("sql") or ""), id="rs-sql-code", className="rs-sql-code")
+    )
+    return True, f"SQL tự sinh — {data.get('visual_title') or code}", body_children
 
 
 @callback(
@@ -3571,7 +3702,7 @@ def handle_preview_toggle(
             selection=selection,
             dark_mode=bool(dark_mode),
         ),
-        render_designer_header(detail, is_editable=is_editable, preview_mode=new_preview),
+        render_designer_header(detail, is_editable=is_editable, preview_mode=new_preview, selection=selection),
         render_preview_filter_bar(detail) if new_preview else None,
         {"seq": 0, "fetched": False, "results": {}},
     )
@@ -3741,50 +3872,6 @@ def handle_dnd_drop(
     Output("rs-dirty-store", "data", allow_duplicate=True),
     Output("rs-settings-body", "children", allow_duplicate=True),
     Output("rs-studio-notif", "sendNotifications", allow_duplicate=True),
-    Input({"type": "rs-chip-remove", "code": ALL, "idx": ALL}, "n_clicks"),
-    State("rs-draft-store", "data"),
-    State("rs-selection-store", "data"),
-    prevent_initial_call=True,
-)
-def handle_chip_remove(
-    remove_clicks: list[int | None] | None,
-    detail: dict[str, Any] | None,
-    selection: dict[str, Any] | None,
-) -> tuple[Any, Any, Any, Any, Any, Any]:
-    """Gỡ một trường/cột khi bấm × trên chip trong Card Canvas."""
-    if not detail or not _is_detail_editable(detail) or not any(remove_clicks or []):
-        raise PreventUpdate
-    trig = dash.callback_context.triggered_id
-    if not isinstance(trig, dict):
-        raise PreventUpdate
-    code = str(trig.get("code") or "")
-    raw_idx = trig.get("idx")
-    idx = int(str(raw_idx)) if raw_idx is not None else -1
-    new_detail, ok = remove_visual_field(detail, code, idx)
-    if not ok:
-        raise PreventUpdate
-    next_sel = selection or {"visual_code": code}
-    return (
-        new_detail,
-        render_canvas_panel(new_detail, selection=next_sel),
-        render_status_bar(
-            new_detail,
-            dirty=True,
-            status_note=f"Đã gỡ trường khỏi visual {code}.",
-        ),
-        True,
-        render_settings_panel(new_detail, next_sel),
-        dash.no_update,
-    )
-
-
-@callback(
-    Output("rs-draft-store", "data", allow_duplicate=True),
-    Output("rs-canvas-body", "children", allow_duplicate=True),
-    Output("rs-status-wrap", "children", allow_duplicate=True),
-    Output("rs-dirty-store", "data", allow_duplicate=True),
-    Output("rs-settings-body", "children", allow_duplicate=True),
-    Output("rs-studio-notif", "sendNotifications", allow_duplicate=True),
     Output("rs-selection-store", "data", allow_duplicate=True),
     Input({"type": "rs-visual-move-up", "code": ALL}, "n_clicks"),
     Input({"type": "rs-visual-move-down", "code": ALL}, "n_clicks"),
@@ -3866,7 +3953,6 @@ def handle_visual_actions(
     Output("rs-type-pending-store", "data"),
     Input("rs-set-title", "value"),
     Input("rs-set-type", "value"),
-    Input("rs-set-grid-span", "value"),
     Input("rs-set-height-size", "value"),
     State("rs-draft-store", "data"),
     State("rs-selection-store", "data"),
@@ -3875,12 +3961,11 @@ def handle_visual_actions(
 def handle_settings_change(
     title: str | None,
     vtype: str | None,
-    grid_span: str | None,
     height_size: str | None,
     detail: dict[str, Any] | None,
     selection: dict[str, Any] | None,
 ) -> tuple[Any, Any, Any, Any, Any, bool, Any, Any]:
-    """Tiêu đề / loại / rộng / cao của visual đang chọn (guard mount-firing).
+    """Tiêu đề / loại / cao của visual đang chọn (guard mount-firing).
 
     Đổi loại visual có field bị loại -> mở modal xác nhận thay vì áp ngay.
     """
@@ -3895,15 +3980,10 @@ def handle_settings_change(
         raise PreventUpdate
     new_title = str(title or "")
     new_type = str(vtype or visual.get("visual_type"))
-    try:
-        new_span = int(grid_span or 12)
-    except (TypeError, ValueError):
-        new_span = 12
     new_height = str(height_size or "M")
     changed = (
         new_title != str(visual.get("title") or "")
         or new_type != str(visual.get("visual_type"))
-        or new_span != int(visual.get("grid_span") or 12)
         or new_height != str(visual.get("height_size") or "M")
     )
     if not changed:
@@ -3948,7 +4028,6 @@ def handle_settings_change(
         visual["fields"] = kept
         type_changed = True
     visual["title"] = new_title
-    visual["grid_span"] = new_span
     visual["height_size"] = new_height
     return (
         detail,
@@ -3956,7 +4035,7 @@ def handle_settings_change(
         render_status_bar(detail, dirty=True),
         True,
         # Chỉ vẽ lại panel phải khi đổi loại visual (wells đổi cấu trúc).
-        # Đổi tiêu đề/span/height: control đã hiển thị giá trị mới, vẽ lại
+        # Đổi tiêu đề/cao: control đã hiển thị giá trị mới, vẽ lại
         # chỉ làm mất focus khi user đang gõ tiêu đề (debounce 300ms).
         render_settings_panel(detail, selection) if type_changed else dash.no_update,
         False,

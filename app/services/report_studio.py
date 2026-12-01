@@ -22,6 +22,7 @@ from pydantic import ValidationError
 from sqlalchemy import Connection, func, select
 
 from app.core.audit import write_audit_log
+from app.core.config import get_settings
 from app.core.context import Ctx
 from app.db.engine import get_recon_engine
 from app.db.metadata import (
@@ -36,6 +37,7 @@ from app.db.metadata import (
     recon_rpt_visual_field,
 )
 from app.engine.semantic_planner import resolve_semantic_plan
+from app.engine.sql_guard import check_report_sql
 from app.schemas.errors import ErrorCode, ServiceError
 from app.schemas.report_studio import (
     StudioCloneDTO,
@@ -64,7 +66,7 @@ from app.services.report_template import (
     _version_dict,
 )
 from app.services.semantic_model import _pk_from_insert, load_version_bundle
-from app.services.semantic_query import execute_semantic_preview
+from app.services.semantic_query import _intent_from_payload, _load_plan, execute_semantic_preview
 
 # Giới hạn pivot Matrix ở server (hàng x cột) — vượt thì cắt + báo truncated.
 _MATRIX_MAX_ROWS = 50
@@ -152,6 +154,13 @@ def _field_dict(row: Any) -> dict[str, Any]:
 
 
 def _visual_dict(vis: Any, fields: list[dict[str, Any]]) -> dict[str, Any]:
+    # CONFIG_JSON là kiểu JsonText: khi đọc từ DB đã là dict (tự parse),
+    # chỉ json.loads() khi còn là chuỗi (vd đọc từ nguồn ngoài metadata).
+    # Trước fix, visual có config không rỗng làm get_studio_draft vỡ
+    # (TypeError) và Designer không mở được — hồi quy ở
+    # test_draft_roundtrips_visual_with_nonempty_config.
+    cfg = vis["CONFIG_JSON"]
+    config = json.loads(cfg) if isinstance(cfg, str) else (cfg or {})
     return {
         "id": int(vis["ID"]),
         "code": str(vis["CODE"]),
@@ -160,7 +169,7 @@ def _visual_dict(vis: Any, fields: list[dict[str, Any]]) -> dict[str, Any]:
         "display_order": int(vis["DISPLAY_ORDER"]),
         "grid_span": int(vis["GRID_SPAN"]),
         "height_size": str(vis["HEIGHT_SIZE"]),
-        "config": json.loads(vis["CONFIG_JSON"]) if vis["CONFIG_JSON"] else {},
+        "config": config,
         "fields": fields,
     }
 
@@ -1715,3 +1724,76 @@ def preview_studio_visual(
         out["pivot"] = pivot
         out["truncated"] = bool(out["truncated"] or pivot["truncated"])
     return out
+
+
+@service
+@requires_menu("report_studio")
+def get_studio_visual_sql(
+    ctx: Ctx,
+    version_id: int,
+    visual_code: str,
+    visual: dict[str, Any] | None = None,
+    extra_filters: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """SQL tự sinh của một visual để xem trong Designer (follow-up 109f mục 6).
+
+    Chỉ biên dịch intent qua planner (không chạy SQL, không chạm dữ liệu)
+    nên KHÔNG cần quyền ADMIN như get_semantic_sql_debug — chủ báo cáo
+    (TEMPLATE_OWNER) xem được SQL của chính báo cáo mình. Chỉ trả TÊN
+    bind, không lộ giá trị. Visual chưa đủ field thì planner lỗi rõ ràng
+    (UI hiện lý do đó trong modal thay vì SQL).
+    """
+    engine = get_recon_engine()
+    with engine.connect() as conn:
+        version_row = _load_studio_version(conn, version_id)
+        bundle = load_version_bundle(conn, int(version_row["MODEL_VERSION_ID"]))
+        if visual is not None:
+            try:
+                dto = StudioVisualDTO(**visual)
+            except ValidationError as exc:
+                raise ServiceError(
+                    ErrorCode.VALIDATION_ERROR,
+                    "Visual không hợp lệ.",
+                    details={"errors": [str(e) for e in exc.errors()]},
+                ) from exc
+            if dto.code != visual_code:
+                raise ServiceError(
+                    ErrorCode.NOT_FOUND, f"Không tìm thấy visual {visual_code}."
+                )
+            _validate_visuals_against_bundle([dto], bundle)
+            visual_dict = dto.model_dump()
+        else:
+            visuals = _load_visuals(conn, version_id)
+            matches = [v for v in visuals if v["code"] == visual_code]
+            if not matches:
+                raise ServiceError(
+                    ErrorCode.NOT_FOUND, f"Không tìm thấy visual {visual_code}."
+                )
+            visual_dict = matches[0]
+    filters = list((visual_dict.get("config") or {}).get("filters") or []) + list(
+        extra_filters or []
+    )
+    intent = _intent_from_payload(build_visual_intent(visual_dict, bundle, filters=filters))
+    settings = get_settings()
+    _bundle, plan, db_type, _file_path, _admin = _load_plan(
+        ctx,
+        intent,
+        org_scopes=None,
+        preview_max_rows=settings.PREVIEW_MAX_ROWS,
+        chart_max_points=settings.CHART_MAX_POINTS,
+        check_prod=False,  # chỉ xem SQL, không chạm dữ liệu nên không cần rào PROD
+    )
+    ok, reason, _discovered = check_report_sql(plan.sql)
+    if not ok:
+        raise ServiceError(ErrorCode.SQL_NOT_ALLOWED, reason or "SQL không được phép.")
+    return {
+        "visual_code": visual_dict["code"],
+        "visual_title": str(visual_dict.get("title") or visual_dict["code"]),
+        "sql": plan.sql,
+        "binds": sorted(plan.binds.keys()),
+        "dialect": db_type,
+        "tables_used": list(plan.tables_used),
+        "output_columns": list(plan.output_columns),
+        "rls_applied": bool(plan.rls_applied),
+        "warnings": list(plan.warnings),
+    }

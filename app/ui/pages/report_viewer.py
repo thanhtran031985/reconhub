@@ -805,7 +805,9 @@ def _render_semantic_results(run_store: dict[str, Any] | None, dark_mode: bool |
                     radius="sm",
                     p="xs",
                 ),
-                span=int(entry.get("grid_span") or 12),
+                # Follow-up 109f mục 1: mọi visual luôn full width 12/12,
+                # không theo GRID_SPAN lưu trong DB nữa.
+                span=12,
             )
         )
     return dmc.Grid(cards, gutter="sm"), f"{len(runs)} visual"
