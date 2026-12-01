@@ -15,6 +15,7 @@
 
   var draggedField = null; // {kind, id}
   var draggedVisual = null; // code
+  var draggedChip = null; // {visualCode, fieldIdx, wellGroup}
   var lastSentTs = 0;
 
   function sendDndEvent(payload) {
@@ -59,6 +60,7 @@
   function cleanup() {
     draggedField = null;
     draggedVisual = null;
+    draggedChip = null;
     document.querySelectorAll('.rs-dragging').forEach(function (el) {
       el.classList.remove('rs-dragging');
     });
@@ -72,10 +74,17 @@
     return !page || page.getAttribute('data-editable') !== 'false';
   }
 
-  // Bật draggable khi di chuột/bấm vào tay cầm kéo.
+  // Bật draggable khi di chuột/bấm vào tay cầm kéo hoặc chip trên canvas.
   function enableDraggable(e) {
     if (!isDesignerEditable()) return;
     if (!e.target || typeof e.target.closest !== 'function') return;
+    var chip = e.target.closest('.rs-field-chip');
+    if (chip && !e.target.closest('button')) {
+      if (chip.getAttribute('draggable') !== 'true') {
+        chip.setAttribute('draggable', 'true');
+      }
+      return;
+    }
     var handle = e.target.closest('.rs-drag-handle');
     if (!handle) return;
     var fieldRow = handle.closest('.rs-field-row');
@@ -94,6 +103,21 @@
   document.addEventListener('dragstart', function (e) {
     if (!isDesignerEditable()) return;
     if (!e.target || typeof e.target.closest !== 'function') return;
+    var chip = e.target.closest('.rs-field-chip');
+    if (chip && !e.target.closest('button')) {
+      e.stopPropagation();
+      draggedChip = {
+        visualCode: chip.getAttribute('data-visual-code') || '',
+        fieldIdx: Number(chip.getAttribute('data-field-idx') || '-1'),
+        wellGroup: chip.getAttribute('data-well-group') || '',
+      };
+      if (e.dataTransfer) {
+        e.dataTransfer.setData('text/plain', 'chip:' + draggedChip.visualCode + ':' + draggedChip.fieldIdx);
+        e.dataTransfer.effectAllowed = 'move';
+      }
+      chip.classList.add('rs-dragging');
+      return;
+    }
     var fieldRow = e.target.closest('.rs-field-row');
     if (fieldRow) {
       draggedField = {
@@ -120,6 +144,17 @@
 
   document.addEventListener('dragover', function (e) {
     if (!e.target || typeof e.target.closest !== 'function') return;
+    var targetChip = e.target.closest('.rs-field-chip');
+    if (draggedChip && targetChip && targetChip.getAttribute('data-visual-code') === draggedChip.visualCode) {
+      var targetIdx = Number(targetChip.getAttribute('data-field-idx') || '-1');
+      if (targetIdx !== draggedChip.fieldIdx) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+        targetChip.classList.add('rs-drag-over');
+        return;
+      }
+    }
     var well = e.target.closest('.rs-well-drop');
     if (well && draggedField) {
       e.preventDefault();
@@ -137,6 +172,8 @@
 
   document.addEventListener('dragleave', function (e) {
     if (!e.target || typeof e.target.closest !== 'function') return;
+    var chip = e.target.closest('.rs-field-chip');
+    if (chip) chip.classList.remove('rs-drag-over');
     var well = e.target.closest('.rs-well-drop');
     if (well) well.classList.remove('rs-drag-over');
     var card = e.target.closest('.rs-visual-card');
@@ -145,6 +182,22 @@
 
   document.addEventListener('drop', function (e) {
     if (!e.target || typeof e.target.closest !== 'function') return;
+    var targetChip = e.target.closest('.rs-field-chip');
+    if (draggedChip && targetChip && targetChip.getAttribute('data-visual-code') === draggedChip.visualCode) {
+      var toIdx = Number(targetChip.getAttribute('data-field-idx') || '-1');
+      if (toIdx >= 0 && toIdx !== draggedChip.fieldIdx) {
+        e.preventDefault();
+        e.stopPropagation();
+        sendDndEvent({
+          kind: 'visual-field-reorder',
+          visual_code: draggedChip.visualCode,
+          from_idx: draggedChip.fieldIdx,
+          to_idx: toIdx,
+        });
+        cleanup();
+        return;
+      }
+    }
     var well = e.target.closest('.rs-well-drop');
     if (well && draggedField) {
       e.preventDefault();
@@ -171,6 +224,17 @@
   });
 
   document.addEventListener('dragend', cleanup);
+
+  // Click vùng khung/chip (không phải nút ×) -> chọn luôn visual card tương ứng.
+  document.addEventListener('click', function (e) {
+    if (!e.target || typeof e.target.closest !== 'function') return;
+    if (e.target.closest('button, a, input, select')) return;
+    var wire = e.target.closest('.rs-card-wire');
+    if (!wire) return;
+    var card = wire.closest('.rs-visual-card');
+    var body = card && card.querySelector('.rs-visual-card-body');
+    if (body) body.click();
+  });
 
   // Đồng bộ chế độ sáng/tối cho biểu đồ Plotly.
   sendDarkMode();

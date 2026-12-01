@@ -80,6 +80,13 @@ class StudioDraftSaveDTO(BaseModel):
     params: list[dict[str, Any]] | None = None
 
 
+class StudioParamsSaveDTO(BaseModel):
+    """Payload lưu nhanh tham số lọc báo cáo (RECON_RPT_PARAM) cho version đang nháp."""
+
+    row_version: int = Field(ge=1)
+    params: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class StudioPublishDTO(BaseModel):
     """Payload phát hành: change note bắt buộc (không được rỗng)."""
 

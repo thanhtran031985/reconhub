@@ -24,16 +24,19 @@ from dash_iconify import DashIconify
 
 from app.core.context import Ctx
 from app.core.session import get_current_ctx
-from app.schemas.errors import ErrorCode
+from app.schemas.errors import ErrorCode, ServiceError
 from app.schemas.semantic_model import allowed_aggregations_for
 from app.services.perm import page_gate
+from app.services.report_param import build_param_layout
 from app.services.report_studio import (
+    build_param_filters,
     get_studio_draft,
     list_studio_reports,
     open_or_create_studio_draft,
     preview_studio_visual,
     publish_studio_report,
     save_studio_draft,
+    save_studio_params,
     validate_studio_report,
 )
 from app.ui.components.alert_box import alert_box
@@ -43,6 +46,7 @@ from app.ui.components.empty_state import empty_state
 from app.ui.components.error_state import error_state
 from app.ui.components.notification import toast_error, toast_success
 from app.ui.components.page_header import page_header
+from app.ui.components.report_widgets import render_param_form, values_from_param_inputs
 from app.ui.components.semantic_visuals import render_semantic_visual
 from app.ui.components.status_chip import status_chip
 
@@ -61,6 +65,45 @@ MENU_CODE = "report_studio"
 _EDITABLE_STATUSES = ("DRAFT", "DRY_RUN_OK")
 _DATE_TYPES = ("DATE", "DATETIME")
 
+_VISUAL_TYPE_ORDER: tuple[str, ...] = ("TABLE", "MATRIX", "KPI", "BAR", "LINE")
+_VISUAL_TYPE_META: dict[str, dict[str, str]] = {
+    "TABLE": {
+        "label": "Bảng",
+        "option_label": "Bảng (TABLE)",
+        "icon": "lucide:table",
+        "default_title": "Bảng dữ liệu",
+        "guide": "Bảng: gắn cột phân nhóm vào Trục X và số liệu vào Giá trị Y.",
+    },
+    "MATRIX": {
+        "label": "Matrix",
+        "option_label": "Ma trận (MATRIX)",
+        "icon": "lucide:grid-3x3",
+        "default_title": "Bảng xoay chiều (Matrix)",
+        "guide": "Ma trận: cần đủ 1 Hàng, 1 Cột và 1 Giá trị tổng hợp.",
+    },
+    "KPI": {
+        "label": "Thẻ KPI",
+        "option_label": "Thẻ KPI (KPI)",
+        "icon": "lucide:gauge",
+        "default_title": "Thẻ chỉ số KPI",
+        "guide": "KPI: đặt 1 Measure hoặc cột số tổng hợp vào ô Giá trị.",
+    },
+    "BAR": {
+        "label": "Biểu đồ cột",
+        "option_label": "Biểu đồ cột (BAR)",
+        "icon": "lucide:bar-chart-3",
+        "default_title": "Biểu đồ cột",
+        "guide": "Biểu đồ cột: cần Trục X và Giá trị Y; thêm Chuỗi nếu muốn tách nhóm màu.",
+    },
+    "LINE": {
+        "label": "Biểu đồ đường",
+        "option_label": "Biểu đồ đường (LINE)",
+        "icon": "lucide:trending-up",
+        "default_title": "Biểu đồ đường",
+        "guide": "Biểu đồ đường: đặt cột Thời gian/Nhóm ở Trục X và số liệu ở Giá trị Y.",
+    },
+}
+
 # Well cho phép theo loại visual (đồng bộ _VISUAL_WELLS ở service report_studio).
 _VISUAL_WELLS_UI: dict[str, tuple[str, ...]] = {
     "TABLE": ("X", "Y"),
@@ -73,13 +116,13 @@ _DIMENSION_WELLS_UI = ("X", "ROWS", "COLUMNS", "SERIES")
 _MEASURE_WELLS_UI = ("Y", "VALUES", "VALUE")
 _SINGLE_SLOT_WELLS = ("ROWS", "COLUMNS", "VALUES", "VALUE")
 _WELL_LABELS: dict[str, str] = {
-    "X": "Trục X — Dimension",
-    "Y": "Giá trị — Measure",
+    "X": "Trục X / Cột nhóm — Dimension",
+    "Y": "Giá trị Y — Measure",
     "ROWS": "Hàng — Dimension",
     "COLUMNS": "Cột — Dimension",
     "VALUES": "Giá trị — Measure",
     "VALUE": "Giá trị — Measure",
-    "SERIES": "Chuỗi — Dimension",
+    "SERIES": "Chuỗi phân màu — Dimension",
 }
 # Remap well khi đổi loại visual: (well cũ, loại mới) -> well mới.
 _REMAP_WELL: dict[tuple[str, str], str] = {
@@ -172,11 +215,111 @@ def _is_detail_editable(detail: dict[str, Any] | None) -> bool:
     return status in _EDITABLE_STATUSES
 
 
+_ROLE_SHORT_TAGS: dict[str, str] = {
+    "X": "X",
+    "Y": "Y",
+    "SERIES": "Chuỗi",
+    "ROWS": "Hàng",
+    "COLUMNS": "Cột",
+    "VALUES": "GT",
+    "VALUE": "M",
+}
+
+
+def _compute_fields_usage(
+    detail: dict[str, Any] | None,
+    selection: dict[str, Any] | None,
+) -> tuple[dict[tuple[str, int], list[tuple[str, bool]]], set[tuple[str, int]]]:
+    """Tính trạng thái đang dùng của từng field/measure trên visual chọn và visual khác."""
+    active_roles: dict[tuple[str, int], list[tuple[str, bool]]] = {}
+    other_used: set[tuple[str, int]] = set()
+    if not detail:
+        return active_roles, other_used
+    sel_code = str((selection or {}).get("visual_code") or "")
+    for vis in detail.get("visuals") or []:
+        vcode = str(vis.get("code") or "")
+        vtype = str(vis.get("visual_type") or "TABLE").upper()
+        is_selected = bool(sel_code) and vcode == sel_code
+        for f in vis.get("fields") or []:
+            if f.get("measure_id"):
+                key = ("measure", int(f["measure_id"]))
+            elif f.get("field_id"):
+                key = ("field", int(f["field_id"]))
+            else:
+                continue
+            if not is_selected:
+                other_used.add(key)
+                continue
+            role = str(f.get("well_role") or "")
+            is_meas_style = key[0] == "measure" or role in _MEASURE_WELLS_UI
+            tag = "M" if (vtype == "TABLE" and is_meas_style) else _ROLE_SHORT_TAGS.get(role, role)
+            bucket = active_roles.setdefault(key, [])
+            if (tag, is_meas_style) not in bucket:
+                bucket.append((tag, is_meas_style))
+    for key in active_roles:
+        other_used.discard(key)
+    return active_roles, other_used
+
+
 def _field_hay(f: dict[str, Any]) -> str:
     return (
         f"{f.get('table_alias', '')} {f.get('source_column', '')} "
         f"{f.get('field_code', '')} {f.get('display_name', '')}"
     ).lower()
+
+
+def _field_row_state(
+    *,
+    code: str,
+    kind: str,
+    matched: bool,
+    is_editable: bool,
+    active_roles: list[tuple[str, bool]] | None,
+    other_used: bool,
+) -> tuple[str, Any, Any, str, Any, str, str, str, dict[str, Any]]:
+    """Tính nhanh className, chấm/badge vai trò và props nút +/✓ của 1 dòng field."""
+    is_active = bool(active_roles)
+    is_meas_style = any(m for _, m in (active_roles or [])) or (is_active and kind == "measure")
+    cls_parts = ["rs-field-row"]
+    if is_active:
+        cls_parts.append("rs-field-active-meas" if is_meas_style else "rs-field-active-dim")
+    if matched:
+        cls_parts.append("rs-match")
+    row_cls = " ".join(cls_parts)
+
+    dot_node: Any = None
+    if is_active:
+        dot_cls = "rs-used-dot rs-dot-meas" if is_meas_style else "rs-used-dot rs-dot-dim"
+        dot_node = html.Span(className=dot_cls, title="Đang dùng trong visual đang chọn")
+    elif other_used:
+        dot_node = html.Span(className="rs-used-dot rs-dot-other", title="Đang dùng ở visual khác")
+
+    role_node: Any = None
+    role_key = ""
+    if is_active and active_roles:
+        tag_text = "·".join(t for t, _ in active_roles)
+        tag_cls = "rs-role-tag rs-role-meas" if is_meas_style else "rs-role-tag rs-role-dim"
+        role_node = html.Span(tag_text, className=tag_cls)
+        role_key = f"{'M' if is_meas_style else 'D'}:{tag_text}"
+
+    show_remove = bool(is_editable and is_active)
+    btn_children = html.Span(
+        className="rs-icon-check" if show_remove else "rs-icon-plus",
+        **{"aria-hidden": "true"},  # type: ignore[arg-type]
+    )
+    btn_variant = "light" if show_remove else "subtle"
+    btn_color = ("violet" if is_meas_style else "primary") if show_remove else "gray"
+    btn_attrs = {
+        "title": (
+            "Đang dùng trong visual này — bấm để gỡ khỏi visual"
+            if show_remove
+            else "Thêm vào visual đang chọn (hoặc tạo Bảng mới nếu chưa chọn)"
+        )
+    }
+    btn_aria = (
+        f"Gỡ trường {code} khỏi visual" if show_remove else f"Thêm trường {code} vào visual"
+    )
+    return row_cls, dot_node, role_node, role_key, btn_children, btn_variant, btn_color, btn_aria, btn_attrs
 
 
 def _field_row(
@@ -185,48 +328,102 @@ def _field_row(
     kind: str,
     matched: bool = False,
     is_editable: bool = True,
+    active_roles: list[tuple[str, bool]] | None = None,
+    other_used: bool = False,
+    checked: bool = False,
 ) -> Any:
-    """Một dòng field: checkbox + tên/kiểu + nút + (thêm vào visual)."""
+    """Một dòng field: checkbox + chấm/badge trạng thái + tên/kiểu + badge vai trò & nút thêm/gỡ."""
     fid = int(f["id"])
-    row_cls = "rs-field-row rs-match" if matched else "rs-field-row"
     label = str(f.get("display_name") or f.get("field_code") or f.get("source_column"))
     code = str(f.get("field_code") or f.get("source_column") or "")
     dtype = str(f.get("data_type") or "")
+    is_active = bool(active_roles)
+
+    (
+        row_cls,
+        dot_node,
+        role_node,
+        _role_key,
+        btn_children,
+        btn_variant,
+        btn_color,
+        btn_aria,
+        btn_attrs,
+    ) = _field_row_state(
+        code=code,
+        kind=kind,
+        matched=matched,
+        is_editable=is_editable,
+        active_roles=active_roles,
+        other_used=other_used,
+    )
+
+    name_items: list[Any] = [
+        html.Span(
+            dot_node,
+            id={"type": "rs-field-dot", "kind": kind, "id": fid},
+            className="rs-dot-slot",
+        ),
+        dmc.Text(
+            label,
+            size="xs",
+            fw=600 if (matched or is_active) else 500,
+            className="rh-code rs-field-name",
+            style={"flex": 1},
+        ),
+    ]
+
     return html.Div(
         dmc.Group(
             [
                 html.Span(
-                    DashIconify(icon="lucide:grip-vertical", width=13),
-                    className="rs-drag-handle",
+                    className="rs-drag-handle rs-grip-dots",
+                    **{"aria-hidden": "true"},  # type: ignore[arg-type]
                 ),
                 dmc.Checkbox(
                     id={"type": "rs-field-check", "kind": kind, "id": fid},
+                    checked=checked,
                     size="xs",
                     disabled=not is_editable,
                     **{"aria-label": f"Chọn trường {code}"},
                 ),
                 dmc.Stack(
                     [
-                        dmc.Text(label, size="xs", fw=600 if matched else 500, className="rh-code"),
-                        dmc.Text(f"{code} · {dtype}", size="xs", c="dimmed", className="rh-code"),
+                        dmc.Group(name_items, gap=5, align="center", wrap="nowrap"),
+                        dmc.Text(f"{code} · {dtype}", size="xs", c="dimmed", className="rh-code rs-field-name"),
                     ],
-                    gap=0,
+                    gap=1,
                     style={"flex": 1, "minWidth": 0},
                 ),
-                dmc.ActionIcon(
-                    DashIconify(icon="lucide:plus", width=14),
-                    id={"type": "rs-field-add-btn", "kind": kind, "id": fid},
-                    variant="subtle",
-                    color="gray",
-                    size="sm",
-                    disabled=not is_editable,
-                    **{"aria-label": f"Thêm trường {code} vào visual"},
+                html.Div(
+                    [
+                        html.Span(
+                            role_node,
+                            id={"type": "rs-field-role", "kind": kind, "id": fid},
+                            className="rs-role-slot",
+                        ),
+                        dmc.ActionIcon(
+                            btn_children,
+                            id={"type": "rs-field-add-btn", "kind": kind, "id": fid},
+                            variant=btn_variant,
+                            color=btn_color,
+                            radius="xl",
+                            size="sm",
+                            className="rs-field-action-badge",
+                            disabled=not is_editable,
+                            attributes=btn_attrs,
+                            **{"aria-label": btn_aria},
+                        ),
+                    ],
+                    className="rs-field-actions",
                 ),
             ],
             gap="xs",
             align="center",
             wrap="nowrap",
+            style={"width": "100%"},
         ),
+        id={"type": "rs-field-row", "kind": kind, "id": fid},
         className=row_cls,
         **{"data-kind": kind, "data-field-id": str(fid)},  # type: ignore[arg-type]
     )
@@ -237,33 +434,50 @@ def render_fields_panel(
     *,
     query: str = "",
     is_editable: bool = True,
+    detail: dict[str, Any] | None = None,
+    selection: dict[str, Any] | None = None,
+    checked_items: list[dict[str, Any]] | None = None,
+    used_only: bool = False,
 ) -> Any:
     """Panel trái: trường nhóm theo Dimensions / Ngày (phân cấp ảo) / Measures.
 
     Tìm kiếm lọc in-memory trên bundle đã tải (không query DB); field HIDDEN
-    không bao giờ hiện; từ khóa khớp tên bảng cũng mở rộng nhóm liên quan.
+    không bao giờ hiện; đánh dấu màu/chấm tròn cho trường đang gắn trong visual.
     """
     q = (query or "").strip().lower()
     fields = _visible_fields(bundle)
     measures = [m for m in (bundle.get("measures") or [])]
+    active_roles, other_used = _compute_fields_usage(detail, selection)
+    checked_keys = {
+        (str(item.get("kind") or "field"), int(item.get("id") or 0))
+        for item in (checked_items or [])
+    }
 
     dim_fields = [
         f
         for f in fields
         if str(f.get("data_type") or "").upper() not in _DATE_TYPES
         and (not q or q in _field_hay(f))
+        and (not used_only or ("field", int(f["id"])) in active_roles)
     ]
     date_fields = [
         f
         for f in fields
         if str(f.get("data_type") or "").upper() in _DATE_TYPES
         and (not q or q in _field_hay(f))
+        and (not used_only or ("field", int(f["id"])) in active_roles)
     ]
     shown_measures = [
         m
         for m in measures
-        if not q or q in str(m.get("code", "")).lower() or q in str(m.get("name", "")).lower()
+        if (not q or q in str(m.get("code", "")).lower() or q in str(m.get("name", "")).lower())
+        and (not used_only or ("measure", int(m["id"])) in active_roles)
     ]
+    if used_only and not dim_fields and not date_fields and not shown_measures:
+        return empty_state(
+            title="Visual này chưa có trường nào",
+            description="Tắt lọc Đang dùng hoặc bấm + để thêm trường vào visual.",
+        )
     if q and not dim_fields and not date_fields and not shown_measures:
         return empty_state(
             title="Không tìm thấy trường",
@@ -276,7 +490,15 @@ def render_fields_panel(
         group_nodes.append(
             dmc.Stack(
                 [
-                    _field_row(f, kind="field", matched=bool(q and q in _field_hay(f)), is_editable=is_editable)
+                    _field_row(
+                        f,
+                        kind="field",
+                        matched=bool(q and q in _field_hay(f)),
+                        is_editable=is_editable,
+                        active_roles=active_roles.get(("field", int(f["id"]))),
+                        other_used=("field", int(f["id"])) in other_used,
+                        checked=("field", int(f["id"])) in checked_keys,
+                    )
                     for f in dim_fields
                 ],
                 gap=2,
@@ -289,7 +511,15 @@ def render_fields_panel(
         group_nodes.append(
             dmc.Stack(
                 [
-                    _field_row(f, kind="field", matched=bool(q and q in _field_hay(f)), is_editable=is_editable)
+                    _field_row(
+                        f,
+                        kind="field",
+                        matched=bool(q and q in _field_hay(f)),
+                        is_editable=is_editable,
+                        active_roles=active_roles.get(("field", int(f["id"]))),
+                        other_used=("field", int(f["id"])) in other_used,
+                        checked=("field", int(f["id"])) in checked_keys,
+                    )
                     for f in date_fields
                 ],
                 gap=2,
@@ -313,6 +543,9 @@ def render_fields_panel(
                         kind="measure",
                         matched=bool(q),
                         is_editable=is_editable,
+                        active_roles=active_roles.get(("measure", int(m["id"]))),
+                        other_used=("measure", int(m["id"])) in other_used,
+                        checked=("measure", int(m["id"])) in checked_keys,
                     )
                     for m in shown_measures
                 ],
@@ -347,61 +580,420 @@ def _visual_wells_summary(visual: dict[str, Any], bundle: dict[str, Any]) -> str
     return " · ".join(parts) if parts else "Chưa có trường"
 
 
-def render_preview_filter_bar(detail: dict[str, Any]) -> Any:
-    """Thanh lọc xem thử trên canvas (chế độ Xem trước): 1 bộ lọc report-level."""
+def _normalize_preview_params(params: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Chuẩn hóa bộ lọc báo cáo (bổ sung display_row/display_order cho param nháp)."""
+    out: list[dict[str, Any]] = []
+    for idx, p in enumerate(params):
+        item = dict(p)
+        if item.get("id") is None:
+            item["id"] = idx + 1
+        item.setdefault("required", False)
+        item.setdefault("display_row", 1)
+        item.setdefault("display_order", (idx + 1) * 10)
+        item.setdefault("grid_span", 6)
+        item.setdefault("is_visible", True)
+        if item.get("is_visible", True):
+            out.append(item)
+    return out
+
+
+def preview_filters_from_inputs(
+    detail: dict[str, Any] | None,
+    param_values: list[Any] | None,
+    param_ids: list[dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    """Đổi giá trị từ form Bộ lọc báo cáo xem trước thành danh sách QueryFilter."""
+    if not detail:
+        return []
     bundle = detail.get("model") or {}
-    options = [
-        {
-            "label": str(f.get("display_name") or f.get("field_code")),
-            "value": str(f["id"]),
-        }
-        for f in _visible_fields(bundle)
-        if str(f.get("data_type") or "").upper() not in _DATE_TYPES
-    ]
-    return dmc.Group(
+    params = list(detail.get("params") or [])
+    if not params:
+        return []
+    values = values_from_param_inputs(param_values, param_ids)
+    return build_param_filters(values, params, bundle)
+
+
+def render_preview_filter_bar(detail: dict[str, Any]) -> Any:
+    """Thanh bộ lọc ở chế độ Xem trước: hiện các Bộ lọc báo cáo đã chọn + nút Nạp dữ liệu thử."""
+    params = _normalize_preview_params(list(detail.get("params") or []))
+    run_btn = dmc.Button(
+        "Nạp dữ liệu thử",
+        id={"type": "rs-preview-run-btn", "k": "main"},
+        size="xs",
+        variant="light",
+        color="primary",
+        leftSection=DashIconify(icon="lucide:play", width=13),
+        **{"aria-label": "Nạp dữ liệu thử"},
+    )
+    if not params:
+        return dmc.Group(
+            [
+                dmc.Text(
+                    "Bộ lọc báo cáo đã chọn: Chưa có bộ lọc báo cáo nào được cấu hình.",
+                    size="xs",
+                    c="dimmed",
+                    style={"flex": 1},
+                ),
+                run_btn,
+            ],
+            justify="space-between",
+            align="center",
+            gap="xs",
+            className="rs-preview-filter-bar",
+        )
+    layout_detail = build_param_layout({"params": params}, columns=12)
+    return dmc.Stack(
         [
-            dmc.Select(
-                id="rs-preview-filter-field",
-                data=options,
-                placeholder="Trường lọc",
-                value=None,
-                size="xs",
-                w=200,
-                clearable=True,
-                **{"aria-label": "Trường lọc xem trước"},
-            ),
-            dmc.Select(
-                id="rs-preview-filter-op",
-                data=[
-                    {"label": _FILTER_OPERATOR_LABELS[o], "value": o}
-                    for o in _FILTER_OPERATORS
+            dmc.Group(
+                [
+                    dmc.Text(f"Bộ lọc báo cáo đã chọn ({len(params)})", size="xs", fw=600),
+                    dmc.Text(
+                        "Điền tham số (nếu cần) rồi bấm Nạp dữ liệu thử để chạy số liệu thật.",
+                        size="xs",
+                        c="dimmed",
+                    ),
                 ],
-                value="=",
-                size="xs",
-                w=150,
-                **{"aria-label": "Toán tử lọc xem trước"},
+                justify="space-between",
+                align="center",
+                gap="xs",
             ),
-            dmc.TextInput(
-                id="rs-preview-filter-value",
-                placeholder="Giá trị lọc...",
-                value="",
-                size="xs",
-                debounce=300,
-                style={"flex": 1},
-                **{"aria-label": "Giá trị lọc xem trước"},
-            ),
-            dmc.ActionIcon(
-                DashIconify(icon="lucide:x", width=14),
-                id="rs-preview-filter-clear",
-                variant="subtle",
-                color="gray",
-                size="sm",
-                **{"aria-label": "Xóa bộ lọc xem trước"},
+            render_param_form(
+                layout_detail,
+                {},
+                action=run_btn,
+                id_type="rs-preview-param",
             ),
         ],
         gap="xs",
         className="rs-preview-filter-bar",
     )
+
+
+def _build_schema_preview(visual: dict[str, Any], bundle: dict[str, Any]) -> dict[str, Any]:
+    """Tạo metadata cột cho chế độ Xem trước khung tức thì (không query DB)."""
+    by_role: dict[str, list[dict[str, Any]]] = {}
+    for f in sorted(visual.get("fields") or [], key=lambda x: int(x.get("display_order") or 0)):
+        by_role.setdefault(str(f.get("well_role") or ""), []).append(f)
+    role_order = ("X", "ROWS", "COLUMNS", "SERIES", "Y", "VALUES", "VALUE")
+    ordered_fields = [f for role in role_order for f in by_role.get(role, [])]
+    columns: list[dict[str, Any]] = []
+    for f in ordered_fields:
+        display_name, tech_code, is_meas = _field_display_pair(
+            bundle, field_id=f.get("field_id"), measure_id=f.get("measure_id")
+        )
+        out_name = str(f.get("alias") or tech_code)
+        override = f.get("label_override")
+        if override:
+            header = str(override)
+        elif display_name and display_name.upper() != tech_code.upper():
+            header = f"{display_name} ({tech_code})"
+        else:
+            header = tech_code
+        dtype = "NUMBER" if is_meas else "STRING"
+        if f.get("field_id"):
+            fmeta = next(
+                (item for item in _visible_fields(bundle) if int(item["id"]) == int(f["field_id"])),
+                None,
+            )
+            if fmeta is not None:
+                dtype = str(fmeta.get("data_type") or "STRING").upper()
+        columns.append(
+            {
+                "name": out_name,
+                "label": header,
+                "data_type": dtype,
+                "well_role": str(f.get("well_role") or ""),
+                "format_mask": f.get("format_mask"),
+            }
+        )
+    return {"columns": columns, "rows": []}
+
+
+def _visual_type_meta(vtype: str | None) -> dict[str, str]:
+    key = str(vtype or "TABLE").upper()
+    return _VISUAL_TYPE_META.get(
+        key,
+        {
+            "label": key,
+            "option_label": key,
+            "icon": "lucide:bar-chart-2",
+            "default_title": f"Visual {key}",
+            "guide": "",
+        },
+    )
+
+
+def _visual_readiness_hint(visual: dict[str, Any]) -> str | None:
+    """Gợi ý ngắn nếu visual còn thiếu well bắt buộc (trước khi bấm Kiểm tra)."""
+    fields = list(visual.get("fields") or [])
+    if not fields:
+        return "Chưa có trường — bấm + ở panel trái hoặc kéo trường vào Data Wells bên phải."
+    vtype = str(visual.get("visual_type") or "TABLE").upper()
+    roles = {str(f.get("well_role") or "") for f in fields}
+    if vtype in ("BAR", "LINE"):
+        if "X" not in roles:
+            return "Cần thêm Trục X (Dimension) để phân nhóm."
+        if "Y" not in roles:
+            return "Cần thêm Giá trị Y (Measure hoặc cột số tổng hợp)."
+    elif vtype == "KPI" and "VALUE" not in roles:
+        return "KPI cần 1 Giá trị (Measure hoặc cột số tổng hợp)."
+    elif vtype == "MATRIX" and not ({"ROWS", "COLUMNS", "VALUES"} <= roles):
+        return "Ma trận cần đủ 3 ô: Hàng, Cột và Giá trị."
+    return None
+
+
+def _field_display_pair(
+    bundle: dict[str, Any], *, field_id: int | None, measure_id: int | None
+) -> tuple[str, str, bool]:
+    """Trả về (nhãn_hiển_thị, mã_kỹ_thuật, is_measure) của field hoặc measure."""
+    if measure_id is not None:
+        for m in bundle.get("measures") or []:
+            if int(m["id"]) == int(measure_id):
+                code = str(m.get("code") or f"M#{measure_id}")
+                name = str(m.get("name") or code)
+                return name, code, True
+        return f"Measure #{measure_id}", f"M#{measure_id}", True
+    for f in _visible_fields(bundle):
+        if int(f["id"]) == int(field_id or 0):
+            code = str(f.get("field_code") or f.get("source_column") or f"F#{field_id}")
+            name = str(f.get("display_name") or code)
+            return name, code, False
+    return f"Field #{field_id}", f"F#{field_id}", False
+
+
+def _field_options_with_table(bundle: dict[str, Any]) -> list[dict[str, str]]:
+    """Options Select kèm TABLE.FIELD_CODE để không trùng nhãn giữa các bảng."""
+    opts: list[dict[str, str]] = []
+    for f in _visible_fields(bundle):
+        name = str(f.get("display_name") or f.get("field_code") or f.get("source_column") or "")
+        code = str(f.get("field_code") or f.get("source_column") or "")
+        alias = str(f.get("table_alias") or "")
+        qualified = f"{alias}.{code}" if alias else code
+        opts.append({"label": f"{name} ({qualified})", "value": str(f["id"])})
+    return opts
+
+
+def _well_field_short_tag(f: dict[str, Any], bundle: dict[str, Any]) -> str:
+    label = _field_label(bundle, field_id=f.get("field_id"), measure_id=f.get("measure_id"))
+    agg = str(f.get("aggregation") or "").upper()
+    if agg and agg != "NONE":
+        return f"{label} ({agg})"
+    dp = str(f.get("date_part") or "").upper()
+    if dp:
+        return f"{label} ({dp})"
+    return label
+
+
+def _chip_suffix(f: dict[str, Any]) -> str:
+    parts: list[str] = []
+    agg = str(f.get("aggregation") or "").upper()
+    if agg and agg != "NONE":
+        parts.append(agg)
+    dp = str(f.get("date_part") or "").upper()
+    if dp:
+        parts.append(dp)
+    sort_dir = str(f.get("sort_direction") or "").upper()
+    if sort_dir == "ASC":
+        parts.append("↑")
+    elif sort_dir == "DESC":
+        parts.append("↓")
+    return f" · {' '.join(parts)}" if parts else ""
+
+
+def _render_canvas_chip(
+    visual_code: str,
+    f: dict[str, Any],
+    idx: int,
+    bundle: dict[str, Any],
+    *,
+    is_editable: bool = True,
+    role_prefix: str | None = None,
+) -> Any:
+    """Một chip/badge cột có thể kéo đổi vị trí ngay bên trong Card Canvas."""
+    display_name, tech_code, is_meas = _field_display_pair(
+        bundle, field_id=f.get("field_id"), measure_id=f.get("measure_id")
+    )
+    well_role = str(f.get("well_role") or "")
+    is_meas_well = is_meas or well_role in _MEASURE_WELLS_UI
+    well_group = "MEAS" if well_role in _MEASURE_WELLS_UI else ("DIM" if well_role == "X" else well_role)
+    chip_cls = "rs-field-chip rs-chip-meas" if is_meas_well else "rs-field-chip"
+    parts: list[Any] = []
+    if is_editable:
+        parts.append(
+            html.Span(
+                DashIconify(icon="lucide:grip-vertical", width=11),
+                className="rs-chip-grip",
+            )
+        )
+    if role_prefix:
+        parts.append(dmc.Badge(role_prefix, size="xs", variant="light", radius="sm"))
+    elif is_meas_well:
+        parts.append(dmc.Badge("M", size="xs", variant="light", color="violet", radius="sm"))
+    parts.append(dmc.Text(display_name, size="xs", fw=600, className="rs-chip-label"))
+    parts.append(
+        dmc.Text(
+            f"{tech_code}{_chip_suffix(f)}",
+            size="xs",
+            c="dimmed",
+            className="rh-code rs-chip-code",
+        )
+    )
+    if is_editable:
+        parts.append(
+            dmc.ActionIcon(
+                DashIconify(icon="lucide:x", width=11),
+                id={"type": "rs-chip-remove", "code": visual_code, "idx": idx},
+                variant="subtle",
+                color="gray",
+                size="xs",
+                **{"aria-label": f"Gỡ {tech_code} khỏi visual {visual_code}"},
+            )
+        )
+    return html.Div(
+        dmc.Group(parts, gap=4, align="center", wrap="nowrap"),
+        className=chip_cls,
+        **{
+            "data-visual-code": visual_code,
+            "data-field-idx": str(idx),
+            "data-well-role": well_role,
+            "data-well-group": well_group,
+        },  # type: ignore[arg-type]
+    )
+
+
+def _render_visual_schematic(
+    visual: dict[str, Any], bundle: dict[str, Any], *, is_editable: bool = True
+) -> Any:
+    """Khung mô phỏng trực quan bên trong Card Thiết kế dùng chip/badge kéo thả được."""
+    code = str(visual.get("code") or "")
+    vtype = str(visual.get("visual_type") or "TABLE").upper()
+    fields = list(visual.get("fields") or [])
+    indexed_by_role: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+    for idx, f in enumerate(fields):
+        indexed_by_role.setdefault(str(f.get("well_role") or ""), []).append((idx, f))
+
+    if vtype == "TABLE":
+        ordered_cols = [*indexed_by_role.get("X", []), *indexed_by_role.get("Y", [])]
+        if not ordered_cols:
+            return html.Div(
+                dmc.Text("Bảng trống — bấm + ở panel trái để thêm cột hiển thị", size="xs", c="dimmed"),
+                className="rs-card-wire",
+            )
+        chips = [
+            _render_canvas_chip(code, f, idx, bundle, is_editable=is_editable)
+            for idx, f in ordered_cols
+        ]
+        return html.Div(
+            html.Div(chips, className="rs-wire-chips"),
+            className="rs-card-wire",
+        )
+
+    if vtype == "MATRIX":
+        role_tags = [("ROWS", "Hàng"), ("COLUMNS", "Cột"), ("VALUES", "Giá trị")]
+        chips = [
+            _render_canvas_chip(code, f, idx, bundle, is_editable=is_editable, role_prefix=tag)
+            for role, tag in role_tags
+            for idx, f in indexed_by_role.get(role, [])
+        ]
+        if not chips:
+            return html.Div(
+                dmc.Text("Ma trận trống — thêm Hàng, Cột và Giá trị", size="xs", c="dimmed"),
+                className="rs-card-wire",
+            )
+        return html.Div(html.Div(chips, className="rs-wire-chips"), className="rs-card-wire")
+
+    if vtype == "KPI":
+        vals = indexed_by_role.get("VALUE", [])
+        if vals:
+            idx0, f0 = vals[0]
+            chip_or_text: Any = _render_canvas_chip(code, f0, idx0, bundle, is_editable=is_editable)
+            mask = f0.get("format_mask")
+        else:
+            chip_or_text = dmc.Text("Chưa chọn Giá trị", size="xs", c="dimmed")
+            mask = None
+        return html.Div(
+            html.Div(
+                [
+                    dmc.Stack(
+                        [
+                            chip_or_text,
+                            dmc.Text(f"Định dạng: {mask}" if mask else "Tổng hợp KPI", size="xs", c="dimmed"),
+                        ],
+                        gap=2,
+                    ),
+                    html.Div("--", className="rs-wire-kpi-val rh-code"),
+                ],
+                className="rs-wire-kpi",
+            ),
+            className="rs-card-wire",
+        )
+
+    graphic = (
+        html.Div(
+            [html.Div(className=f"rs-wire-bar rs-wire-bar-{i}") for i in (1, 2, 3, 4)],
+            className="rs-wire-bars",
+        )
+        if vtype == "BAR"
+        else html.Div(DashIconify(icon="lucide:trending-up", width=22), className="rs-wire-line-box")
+    )
+    chart_chips = [
+        _render_canvas_chip(code, f, idx, bundle, is_editable=is_editable, role_prefix=tag)
+        for role, tag in (("X", "X"), ("Y", "Y"), ("SERIES", "Chuỗi"))
+        for idx, f in indexed_by_role.get(role, [])
+    ]
+    chip_area: Any = (
+        html.Div(chart_chips, className="rs-wire-chips", style={"flex": 1, "minWidth": 0})
+        if chart_chips
+        else dmc.Text("Chưa gắn trục X / Giá trị Y", size="xs", c="dimmed")
+    )
+    return html.Div(
+        html.Div([graphic, chip_area], className="rs-wire-chart"),
+        className="rs-card-wire",
+    )
+
+
+def _render_quick_add_buttons(*, is_editable: bool, slot: str = "canvas") -> list[Any]:
+    return [
+        dmc.Button(
+            _VISUAL_TYPE_META[vt]["label"],
+            id={"type": "rs-quick-add-visual", "vtype": vt, "slot": slot},
+            size="xs",
+            variant="light",
+            color="primary",
+            disabled=not is_editable,
+            leftSection=DashIconify(icon=_VISUAL_TYPE_META[vt]["icon"], width=13),
+            **{"aria-label": f"Thêm visual {_VISUAL_TYPE_META[vt]['label']}"},
+        )
+        for vt in _VISUAL_TYPE_ORDER
+    ]
+
+
+def _render_canvas_toolbar(*, is_editable: bool, has_visuals: bool) -> Any:
+    if is_editable:
+        return html.Div(
+            [
+                dmc.Group(
+                    [
+                        dmc.Text("Thêm visual:", size="xs", fw=600, c="dimmed"),
+                        *_render_quick_add_buttons(is_editable=True, slot="canvas"),
+                    ],
+                    gap=6,
+                    wrap="wrap",
+                    align="center",
+                ),
+            ],
+            className="rs-canvas-toolbar",
+        )
+    if has_visuals:
+        return html.Div(
+            dmc.Text(
+                "Đang xem cấu hình đã phát hành — click vào từng card để xem Data Wells bên phải, hoặc bấm Xem trước để xem số liệu.",
+                size="xs",
+                c="dimmed",
+            ),
+            className="rs-canvas-toolbar",
+        )
+    return None
 
 
 def render_canvas_panel(
@@ -419,20 +1011,44 @@ def render_canvas_panel(
     sel_code = (selection or {}).get("visual_code")
     bundle = detail.get("model") or {}
     nodes: list[Any] = []
+    fetched = bool((previews or {}).get("fetched"))
     if preview_mode:
         nodes.append(
             alert_box(
                 title="Chế độ xem trước",
-                message="Đang xem báo cáo như người đọc. Bấm Quay lại thiết kế để chỉnh sửa.",
+                message=(
+                    "Đang xem dữ liệu thử từ nguồn với bộ lọc đã chọn. Bấm Quay lại thiết kế để chỉnh sửa."
+                    if fetched
+                    else "Đang xem cấu trúc bảng theo các cột và bộ lọc đã chọn (chưa nạp dữ liệu). Bấm Nạp dữ liệu thử để chạy số liệu hoặc Quay lại thiết kế để sửa."
+                ),
                 tone="info",
             )
         )
+    else:
+        toolbar = _render_canvas_toolbar(is_editable=editable, has_visuals=bool(visuals))
+        if toolbar is not None:
+            nodes.append(toolbar)
     if not visuals:
         nodes.append(
             empty_state(
                 title="Chưa có visual",
-                description="Chọn trường ở panel trái rồi bấm + để thêm visual đầu tiên.",
+                description=(
+                    "Chọn loại biểu đồ ở thanh trên (Bảng, Matrix, Thẻ KPI, Cột, Đường) hoặc "
+                    "chọn trường ở panel trái rồi bấm + để thêm visual đầu tiên."
+                ),
                 icon="lucide:bar-chart-2",
+                action=html.Div(
+                    dmc.Stack(
+                        [
+                            dmc.Text("Quy trình nhanh 3 bước:", size="xs", fw=600),
+                            dmc.Text("1. Tạo visual theo loại mong muốn bằng các nút phía trên.", size="xs", c="dimmed"),
+                            dmc.Text("2. Bấm + ở panel Trường & Chỉ số để đưa cột/measure vào visual đang chọn.", size="xs", c="dimmed"),
+                            dmc.Text("3. Bấm Xem trước để kiểm tra bố cục cột và bộ lọc rồi Lưu nháp và Phát hành.", size="xs", c="dimmed"),
+                        ],
+                        gap=2,
+                    ),
+                    className="rs-empty-steps",
+                ),
             )
         )
     elif preview_mode:
@@ -443,7 +1059,13 @@ def render_canvas_panel(
                 dmc.Stack(
                     [
                         dmc.Text(str(vis.get("title") or code), fw=600, size="sm"),
-                        _preview_visual_node(vis, preview_results.get(code), dark_mode=dark_mode),
+                        _preview_visual_node(
+                            vis,
+                            preview_results.get(code),
+                            dark_mode=dark_mode,
+                            bundle=bundle,
+                            fetched=fetched,
+                        ),
                     ],
                     gap="xs",
                 )
@@ -453,11 +1075,12 @@ def render_canvas_panel(
         for vis in visuals:
             code = str(vis.get("code"))
             is_sel = str(sel_code) == code
-            # Nút hành động (lên/xuống/nhân bản/xóa) KHÔNG được nằm trong div
-            # clickable chọn visual: click nút sẽ bubble lên n_clicks của
-            # card, bắn thêm handle_visual_select và vẽ lại canvas từ
-            # store cũ — đè kết quả của action (visual mới nhân bản biến
-            # mất khỏi canvas dù store đã có; xóa xong visual hiện lại).
+            vtype = str(vis.get("visual_type") or "TABLE")
+            meta = _visual_type_meta(vtype)
+            readiness_hint = _visual_readiness_hint(vis)
+            # Nút hành động + chip nằm NGOÀI div clickable chọn visual:
+            # click nút × trên chip hay nút lên/xuống/nhân bản/xóa không bubble
+            # vào n_clicks của card_body gây race state cũ.
             card_body = html.Div(
                 [
                     dmc.Group(
@@ -470,7 +1093,7 @@ def render_canvas_panel(
                                 [
                                     dmc.Text(str(vis.get("title") or code), fw=600, size="sm"),
                                     dmc.Text(
-                                        f"{vis.get('visual_type')} · {vis.get('grid_span')} cột · {vis.get('height_size')}",
+                                        f"{code} · {vtype} · {vis.get('grid_span')}/12 cột · Cao {vis.get('height_size')}",
                                         size="xs",
                                         c="dimmed",
                                     ),
@@ -478,17 +1101,16 @@ def render_canvas_panel(
                                 gap=2,
                                 style={"flex": 1, "minWidth": 0},
                             ),
-                            dmc.Badge(str(vis.get("visual_type") or ""), size="xs", variant="light"),
+                            dmc.Badge(
+                                meta["label"],
+                                size="xs",
+                                variant="light",
+                                leftSection=DashIconify(icon=meta["icon"], width=12),
+                            ),
                         ],
                         gap="xs",
                         align="flex-start",
                         wrap="nowrap",
-                    ),
-                    dmc.Text(
-                        _visual_wells_summary(vis, bundle),
-                        size="xs",
-                        c="dimmed",
-                        className="rh-code",
                     ),
                 ],
                 id={"type": "rs-visual-card", "code": code},
@@ -496,52 +1118,59 @@ def render_canvas_panel(
                 className="rs-visual-card-body",
                 **{"data-visual-code": code, "role": "button", "tabIndex": "0"},  # type: ignore[arg-type]
             )
+            card_items: list[Any] = [
+                card_body,
+                _render_visual_schematic(vis, bundle, is_editable=editable),
+            ]
+            if readiness_hint:
+                card_items.append(html.Div(readiness_hint, className="rs-card-hint"))
+            card_items.append(
+                dmc.Group(
+                    [
+                        dmc.ActionIcon(
+                            DashIconify(icon="lucide:arrow-up", width=14),
+                            id={"type": "rs-visual-move-up", "code": code},
+                            variant="subtle",
+                            color="gray",
+                            size="sm",
+                            disabled=not editable,
+                            **{"aria-label": f"Di chuyển visual {code} lên"},
+                        ),
+                        dmc.ActionIcon(
+                            DashIconify(icon="lucide:arrow-down", width=14),
+                            id={"type": "rs-visual-move-down", "code": code},
+                            variant="subtle",
+                            color="gray",
+                            size="sm",
+                            disabled=not editable,
+                            **{"aria-label": f"Di chuyển visual {code} xuống"},
+                        ),
+                        dmc.ActionIcon(
+                            DashIconify(icon="lucide:copy", width=14),
+                            id={"type": "rs-visual-duplicate", "code": code},
+                            variant="subtle",
+                            color="gray",
+                            size="sm",
+                            disabled=not editable,
+                            **{"aria-label": f"Nhân bản visual {code}"},
+                        ),
+                        dmc.ActionIcon(
+                            DashIconify(icon="lucide:trash-2", width=14),
+                            id={"type": "rs-visual-delete", "code": code},
+                            variant="subtle",
+                            color="red",
+                            size="sm",
+                            disabled=not editable,
+                            **{"aria-label": f"Xóa visual {code}"},
+                        ),
+                    ],
+                    gap=4,
+                    justify="flex-end",
+                    mt=4,
+                )
+            )
             card = html.Div(
-                [
-                    card_body,
-                    dmc.Group(
-                        [
-                            dmc.ActionIcon(
-                                DashIconify(icon="lucide:arrow-up", width=14),
-                                id={"type": "rs-visual-move-up", "code": code},
-                                variant="subtle",
-                                color="gray",
-                                size="sm",
-                                disabled=not editable,
-                                **{"aria-label": f"Di chuyển visual {code} lên"},
-                            ),
-                            dmc.ActionIcon(
-                                DashIconify(icon="lucide:arrow-down", width=14),
-                                id={"type": "rs-visual-move-down", "code": code},
-                                variant="subtle",
-                                color="gray",
-                                size="sm",
-                                disabled=not editable,
-                                **{"aria-label": f"Di chuyển visual {code} xuống"},
-                            ),
-                            dmc.ActionIcon(
-                                DashIconify(icon="lucide:copy", width=14),
-                                id={"type": "rs-visual-duplicate", "code": code},
-                                variant="subtle",
-                                color="gray",
-                                size="sm",
-                                disabled=not editable,
-                                **{"aria-label": f"Nhân bản visual {code}"},
-                            ),
-                            dmc.ActionIcon(
-                                DashIconify(icon="lucide:trash-2", width=14),
-                                id={"type": "rs-visual-delete", "code": code},
-                                variant="subtle",
-                                color="red",
-                                size="sm",
-                                disabled=not editable,
-                                **{"aria-label": f"Xóa visual {code}"},
-                            ),
-                        ],
-                        gap=4,
-                        justify="flex-end",
-                    ),
-                ],
+                card_items,
                 className="rs-visual-card rs-selected" if is_sel else "rs-visual-card",
                 **{"data-visual-code": code},  # type: ignore[arg-type]
             )
@@ -551,9 +1180,21 @@ def render_canvas_panel(
 
 
 def _preview_visual_node(
-    visual: dict[str, Any], item: dict[str, Any] | None, *, dark_mode: bool = False
+    visual: dict[str, Any],
+    item: dict[str, Any] | None,
+    *,
+    dark_mode: bool = False,
+    bundle: dict[str, Any] | None = None,
+    fetched: bool = False,
 ) -> Any:
-    """Một visual trong chế độ Xem trước: loading / error+retry / data."""
+    """Một visual trong chế độ Xem trước: mặc định khung schema; khi đã nạp thì data/error."""
+    if not fetched:
+        return render_semantic_visual(
+            visual,
+            _build_schema_preview(visual, bundle or {}),
+            state="schema",
+            dark_mode=dark_mode,
+        )
     if item is None:
         return render_semantic_visual(visual, None, state="loading")
     if item.get("state") == "error":
@@ -573,42 +1214,81 @@ def _well_field_row(
     *,
     is_editable: bool = True,
 ) -> Any:
-    """Một dòng field trong Data Well: nhãn + Aggregation / Date part / Sort / Format / Xóa."""
+    """Một chip gọn trong Data Well (mở rộng tùy chỉnh Agg/Sort/Format khi cần)."""
     code = str(visual.get("code"))
-    label = _field_label(bundle, field_id=f.get("field_id"), measure_id=f.get("measure_id"))
+    display_name, label, is_meas = _field_display_pair(
+        bundle, field_id=f.get("field_id"), measure_id=f.get("measure_id")
+    )
     well_role = str(f.get("well_role") or "")
     field_meta = (
         next((x for x in _visible_fields(bundle) if int(x["id"]) == int(f.get("field_id") or 0)), None)
         if f.get("measure_id") is None
         else None
     )
-    controls: list[Any] = [
-        dmc.Text(label, size="xs", fw=500, className="rh-code", style={"flex": 1, "minWidth": 0}),
-    ]
-    if f.get("measure_id") is not None:
-        controls.append(dmc.Text("NONE", size="xs", c="dimmed"))
-    elif well_role in _MEASURE_WELLS_UI:
+    badges: list[Any] = []
+    if is_meas:
+        badges.append(dmc.Badge("M", size="xs", variant="light", color="violet"))
+    agg = str(f.get("aggregation") or "").upper()
+    if agg and agg != "NONE":
+        badges.append(dmc.Badge(agg, size="xs", variant="light"))
+    dp = str(f.get("date_part") or "").upper()
+    if dp:
+        badges.append(dmc.Badge(dp, size="xs", variant="light"))
+    sdir = str(f.get("sort_direction") or "").upper()
+    if sdir in ("ASC", "DESC"):
+        badges.append(dmc.Badge("↑" if sdir == "ASC" else "↓", size="xs", variant="outline"))
+    if f.get("format_mask"):
+        badges.append(dmc.Badge(str(f["format_mask"]), size="xs", variant="outline"))
+
+    summary_node = html.Summary(
+        [
+            dmc.Stack(
+                [
+                    dmc.Text(
+                        display_name,
+                        size="xs",
+                        fw=600,
+                        style={"overflow": "hidden", "textOverflow": "ellipsis", "whiteSpace": "nowrap"},
+                    ),
+                    dmc.Text(label, size="xs", c="dimmed", className="rh-code"),
+                ],
+                gap=0,
+                style={"flex": 1, "minWidth": 0},
+            ),
+            dmc.Group(
+                [*badges, DashIconify(icon="lucide:sliders-horizontal", width=12)],
+                gap=4,
+                wrap="nowrap",
+                align="center",
+            ),
+        ],
+        className="rs-well-summary",
+    )
+
+    sub_controls: list[Any] = []
+    if f.get("measure_id") is None and well_role in _MEASURE_WELLS_UI:
         options = [
             a
             for a in allowed_aggregations_for(str((field_meta or {}).get("data_type") or ""))
             if a != "NONE"
         ]
-        controls.append(
+        sub_controls.append(
             dmc.Select(
                 id={"type": "rs-well-agg", "code": code, "idx": idx},
                 data=[{"label": a, "value": a} for a in options],
                 value=str(f.get("aggregation") or "NONE"),
                 size="xs",
-                w=96,
+                w=90,
                 disabled=not is_editable,
                 **{"aria-label": f"Aggregation của {label}"},
             )
         )
     elif (
-        well_role in _DIMENSION_WELLS_UI
+        f.get("measure_id") is None
+        and well_role in _DIMENSION_WELLS_UI
         and str((field_meta or {}).get("data_type") or "").upper() in _DATE_TYPES
     ):
-        controls.append(
+        sub_controls.append(
             dmc.Select(
                 id={"type": "rs-well-datepart", "code": code, "idx": idx},
                 data=[
@@ -625,45 +1305,57 @@ def _well_field_row(
                 **{"aria-label": f"Phân cấp ngày của {label}"},
             )
         )
-    controls.append(
-        dmc.Select(
-            id={"type": "rs-well-sort", "code": code, "idx": idx},
-            data=[
-                {"label": "Không sắp xếp", "value": ""},
-                {"label": "Tăng dần", "value": "ASC"},
-                {"label": "Giảm dần", "value": "DESC"},
-            ],
-            value=str(f.get("sort_direction") or ""),
-            size="xs",
-            w=110,
-            disabled=not is_editable,
-            **{"aria-label": f"Sắp xếp của {label}"},
-        )
+    sub_controls.extend(
+        [
+            dmc.Select(
+                id={"type": "rs-well-sort", "code": code, "idx": idx},
+                data=[
+                    {"label": "Không sắp xếp", "value": ""},
+                    {"label": "Tăng dần", "value": "ASC"},
+                    {"label": "Giảm dần", "value": "DESC"},
+                ],
+                value=str(f.get("sort_direction") or ""),
+                size="xs",
+                w=118,
+                disabled=not is_editable,
+                **{"aria-label": f"Sắp xếp của {label}"},
+            ),
+            dmc.TextInput(
+                id={"type": "rs-well-format", "code": code, "idx": idx},
+                value=str(f.get("format_mask") or ""),
+                placeholder="#,##0.00",
+                size="xs",
+                debounce=300,
+                disabled=not is_editable,
+                style={"flex": 1, "minWidth": 72},
+                **{"aria-label": f"Định dạng của {label}"},
+            ),
+        ]
     )
-    controls.append(
-        dmc.TextInput(
-            id={"type": "rs-well-format", "code": code, "idx": idx},
-            value=str(f.get("format_mask") or ""),
-            placeholder="#,##0.00",
-            size="xs",
-            w=90,
-            debounce=300,
-            disabled=not is_editable,
-            **{"aria-label": f"Định dạng của {label}"},
-        )
+    return html.Div(
+        [
+            html.Details(
+                [
+                    summary_node,
+                    html.Div(
+                        dmc.Group(sub_controls, gap=4, align="center", wrap="wrap"),
+                        className="rs-well-controls",
+                    ),
+                ],
+                className="rs-well-details",
+            ),
+            dmc.ActionIcon(
+                DashIconify(icon="lucide:x", width=13),
+                id={"type": "rs-well-remove", "code": code, "idx": idx},
+                variant="subtle",
+                color="gray",
+                size="xs",
+                disabled=not is_editable,
+                **{"aria-label": f"Gỡ {label} khỏi visual"},
+            ),
+        ],
+        className="rs-well-chip",
     )
-    controls.append(
-        dmc.ActionIcon(
-            DashIconify(icon="lucide:x", width=13),
-            id={"type": "rs-well-remove", "code": code, "idx": idx},
-            variant="subtle",
-            color="gray",
-            size="xs",
-            disabled=not is_editable,
-            **{"aria-label": f"Gỡ {label} khỏi visual"},
-        )
-    )
-    return dmc.Group(controls, gap="xs", align="center", wrap="nowrap")
 
 
 def _render_report_params_section(detail: dict[str, Any], *, is_editable: bool) -> list[Any]:
@@ -673,6 +1365,11 @@ def _render_report_params_section(detail: dict[str, Any], *, is_editable: bool) 
     nodes: list[Any] = [
         dmc.Divider(),
         dmc.Text("Tham số / Bộ lọc báo cáo (Viewer)", fw=700, size="xs"),
+        dmc.Text(
+            "Chọn trường, đặt nhãn và bấm Thêm bộ lọc để lưu ngay cho trang /reports.",
+            size="xs",
+            c="dimmed",
+        ),
     ]
     for p in params:
         pcode = str(p.get("code") or "")
@@ -702,13 +1399,7 @@ def _render_report_params_section(detail: dict[str, Any], *, is_editable: bool) 
         )
     if not params:
         nodes.append(dmc.Text("Chưa có tham số báo cáo nào.", size="xs", c="dimmed"))
-    field_options = [
-        {
-            "label": str(f.get("display_name") or f.get("field_code")),
-            "value": str(f["id"]),
-        }
-        for f in _visible_fields(bundle)
-    ]
+    field_options = _field_options_with_table(bundle)
     nodes.append(
         dmc.Stack(
             [
@@ -717,8 +1408,10 @@ def _render_report_params_section(detail: dict[str, Any], *, is_editable: bool) 
                         dmc.Select(
                             id={"type": "rs-param-field", "k": "main"},
                             data=field_options,
-                            placeholder="Trường lọc",
+                            placeholder="Tìm & chọn trường lọc...",
                             size="xs",
+                            searchable=True,
+                            nothingFoundMessage="Không tìm thấy trường",
                             clearable=True,
                             disabled=not is_editable,
                             style={"flex": 1},
@@ -747,11 +1440,13 @@ def _render_report_params_section(detail: dict[str, Any], *, is_editable: bool) 
                             disabled=not is_editable,
                             style={"flex": 1},
                         ),
-                        dmc.ActionIcon(
-                            DashIconify(icon="lucide:plus", width=14),
+                        dmc.Button(
+                            "Thêm bộ lọc",
                             id={"type": "rs-param-add-btn", "k": "main"},
                             variant="light",
-                            size="sm",
+                            color="primary",
+                            size="xs",
+                            leftSection=DashIconify(icon="lucide:plus", width=13),
                             disabled=not is_editable,
                             **{"aria-label": "Thêm tham số báo cáo"},
                         ),
@@ -771,213 +1466,283 @@ def render_settings_panel(
     selection: dict[str, Any] | None = None,
     *,
     is_editable: bool | None = None,
+    active_tab: str | None = None,
 ) -> Any:
-    """Panel phải: thiết lập visual đang chọn (loại, lưới, Data Wells, bộ lọc) hoặc tham số báo cáo."""
+    """Panel phải: tab Visual (loại, Data Wells, bộ lọc) + tab Bộ lọc báo cáo (Viewer)."""
     editable = _is_detail_editable(detail) if is_editable is None else bool(is_editable)
     visuals = list(detail.get("visuals") or [])
     sel_code = (selection or {}).get("visual_code")
     selected = next((v for v in visuals if str(v.get("code")) == str(sel_code)), None) if sel_code else None
+    bundle = detail.get("model") or {}
+    params_count = len(detail.get("params") or [])
+    default_tab = active_tab or ("visual" if selected is not None else "report")
+
     if selected is None:
-        return dmc.Stack(
+        visual_nodes: list[Any] = [
+            dmc.Text("Thiết lập biểu đồ & dữ liệu", fw=700, size="xs"),
+            dmc.Text(
+                "Chọn một visual trên canvas để thiết lập loại biểu đồ, Data Wells, format và bộ lọc.",
+                size="xs",
+                c="dimmed",
+            ),
+        ]
+        if editable:
+            visual_nodes.append(
+                dmc.Group(
+                    _render_quick_add_buttons(is_editable=True, slot="settings"),
+                    gap=4,
+                    wrap="wrap",
+                )
+            )
+    else:
+        code = str(selected.get("code"))
+        vtype = str(selected.get("visual_type") or "TABLE").upper()
+        meta = _visual_type_meta(vtype)
+        visual_nodes = [
+            dmc.Text(f"Visual {code}", fw=700, size="xs"),
+            dmc.TextInput(
+                id="rs-set-title",
+                label="Tiêu đề biểu đồ",
+                value=str(selected.get("title") or ""),
+                size="xs",
+                debounce=300,
+                disabled=not editable,
+            ),
+            dmc.Select(
+                id="rs-set-type",
+                label="Loại visual",
+                data=[
+                    {"label": _VISUAL_TYPE_META[t]["option_label"], "value": t}
+                    for t in _VISUAL_TYPE_ORDER
+                ],
+                value=vtype,
+                leftSection=DashIconify(icon=meta["icon"], width=14),
+                size="xs",
+                disabled=not editable,
+            ),
+        ]
+        if meta.get("guide"):
+            visual_nodes.append(
+                html.Div(
+                    dmc.Text(meta["guide"], size="xs", c="dimmed"),
+                    className="rs-type-guide",
+                )
+            )
+        visual_nodes.extend(
             [
-                dmc.Text("Thiết lập biểu đồ & dữ liệu", fw=700, size="xs"),
-                dmc.Text(
-                    "Chọn một visual trên canvas để thiết lập loại biểu đồ, Data Wells, format và bộ lọc.",
-                    size="xs",
-                    c="dimmed",
+                dmc.Group(
+                    [
+                        dmc.Select(
+                            id="rs-set-grid-span",
+                            label="Rộng (cột)",
+                            data=[{"label": f"{s}/12 cột", "value": str(s)} for s in (3, 4, 6, 8, 12)],
+                            value=str(selected.get("grid_span") or 12),
+                            size="xs",
+                            disabled=not editable,
+                            style={"flex": 1},
+                        ),
+                        dmc.Select(
+                            id="rs-set-height-size",
+                            label="Cao",
+                            data=[{"label": s, "value": s} for s in ("S", "M", "L")],
+                            value=str(selected.get("height_size") or "M"),
+                            size="xs",
+                            disabled=not editable,
+                            style={"flex": 1},
+                        ),
+                    ],
+                    gap="xs",
+                    grow=True,
                 ),
                 dmc.Divider(),
-                dmc.Text("Báo cáo", fw=700, size="xs"),
-                dmc.Text(f"Mô hình: {(detail.get('model') or {}).get('model', {}).get('code', '—')}", size="xs"),
-                dmc.Text(f"Phiên bản: v{detail['version']['version_no']} ({detail['version']['status']})", size="xs"),
-                *_render_report_params_section(detail, is_editable=editable),
-            ],
-            gap="xs",
-            p="xs",
+            ]
         )
-    bundle = detail.get("model") or {}
-    code = str(selected.get("code"))
-    vtype = str(selected.get("visual_type") or "TABLE")
-    nodes: list[Any] = [
-        dmc.Text("Thiết lập biểu đồ & dữ liệu", fw=700, size="xs"),
-        dmc.TextInput(
-            id="rs-set-title",
-            label="Tiêu đề biểu đồ",
-            value=str(selected.get("title") or ""),
-            size="xs",
-            debounce=300,
-            disabled=not editable,
-        ),
-        dmc.Select(
-            id="rs-set-type",
-            label="Loại visual",
-            data=[{"label": t, "value": t} for t in ("TABLE", "MATRIX", "KPI", "BAR", "LINE")],
-            value=vtype,
-            size="xs",
-            disabled=not editable,
-        ),
-        dmc.Group(
-            [
-                dmc.Select(
-                    id="rs-set-grid-span",
-                    label="Rộng (cột)",
-                    data=[{"label": str(s), "value": str(s)} for s in (3, 4, 6, 8, 12)],
-                    value=str(selected.get("grid_span") or 12),
-                    size="xs",
-                    disabled=not editable,
-                    style={"flex": 1},
-                ),
-                dmc.Select(
-                    id="rs-set-height-size",
-                    label="Cao",
-                    data=[{"label": s, "value": s} for s in ("S", "M", "L")],
-                    value=str(selected.get("height_size") or "M"),
-                    size="xs",
-                    disabled=not editable,
-                    style={"flex": 1},
-                ),
-            ],
-            gap="xs",
-            grow=True,
-        ),
-        dmc.Divider(),
-    ]
-    fields = list(selected.get("fields") or [])
-    for role in _VISUAL_WELLS_UI.get(vtype, ()):
-        nodes.append(dmc.Text(_WELL_LABELS.get(role, role), fw=600, size="xs"))
-        well_rows: list[Any] = []
-        for idx, f in enumerate(fields):
-            if str(f.get("well_role")) == role:
-                well_rows.append(_well_field_row(selected, f, idx, bundle, is_editable=editable))
-        nodes.append(
-            html.Div(
-                well_rows
-                + [
-                    dmc.Text(
-                        "Kéo field vào đây hoặc bấm + ở panel trái.",
-                        size="xs",
-                        c="dimmed",
-                    )
-                ],
-                className="rs-well-drop",
-                **{"data-visual-code": code, "data-well-role": role},  # type: ignore[arg-type]
+        fields = list(selected.get("fields") or [])
+        for role in _VISUAL_WELLS_UI.get(vtype, ()):
+            visual_nodes.append(dmc.Text(_WELL_LABELS.get(role, role), fw=600, size="xs"))
+            well_rows: list[Any] = []
+            for idx, f in enumerate(fields):
+                if str(f.get("well_role")) == role:
+                    well_rows.append(_well_field_row(selected, f, idx, bundle, is_editable=editable))
+            visual_nodes.append(
+                html.Div(
+                    well_rows
+                    + [
+                        dmc.Text(
+                            "Kéo field vào đây hoặc bấm + ở panel trái.",
+                            size="xs",
+                            c="dimmed",
+                        )
+                    ],
+                    className="rs-well-drop",
+                    **{"data-visual-code": code, "data-well-role": role},  # type: ignore[arg-type]
+                )
             )
-        )
-    filters = list((selected.get("config") or {}).get("filters") or [])
-    nodes.append(dmc.Divider())
-    nodes.append(dmc.Text("Bộ lọc visual", fw=600, size="xs"))
-    for i, flt in enumerate(filters):
-        label = _field_label(bundle, field_id=flt.get("field_id"), measure_id=None)
-        nodes.append(
-            dmc.Group(
+        filters = list((selected.get("config") or {}).get("filters") or [])
+        visual_nodes.append(dmc.Divider())
+        visual_nodes.append(dmc.Text("Bộ lọc visual", fw=600, size="xs"))
+        for i, flt in enumerate(filters):
+            label = _field_label(bundle, field_id=flt.get("field_id"), measure_id=None)
+            visual_nodes.append(
+                dmc.Group(
+                    [
+                        dmc.Text(
+                            f"{label} {flt.get('operator')} {flt.get('value')}",
+                            size="xs",
+                            className="rh-code",
+                            style={"flex": 1, "minWidth": 0},
+                        ),
+                        dmc.ActionIcon(
+                            DashIconify(icon="lucide:x", width=13),
+                            id={"type": "rs-visual-filter-remove", "code": code, "idx": i},
+                            variant="subtle",
+                            color="gray",
+                            size="xs",
+                            disabled=not editable,
+                            **{"aria-label": "Xóa bộ lọc visual"},
+                        ),
+                    ],
+                    gap="xs",
+                    justify="space-between",
+                    wrap="nowrap",
+                )
+            )
+        field_options = _field_options_with_table(bundle)
+        visual_nodes.append(
+            dmc.Stack(
                 [
-                    dmc.Text(
-                        f"{label} {flt.get('operator')} {flt.get('value')}",
-                        size="xs",
-                        className="rh-code",
-                        style={"flex": 1, "minWidth": 0},
+                    dmc.Group(
+                        [
+                            dmc.Select(
+                                id="rs-filter-field",
+                                data=field_options,
+                                placeholder="Tìm trường...",
+                                size="xs",
+                                searchable=True,
+                                nothingFoundMessage="Không tìm thấy trường",
+                                style={"flex": 1},
+                                clearable=True,
+                                disabled=not editable,
+                            ),
+                            dmc.Select(
+                                id="rs-filter-op",
+                                data=[
+                                    {"label": _FILTER_OPERATOR_LABELS[o], "value": o}
+                                    for o in _FILTER_OPERATORS
+                                ],
+                                value="=",
+                                size="xs",
+                                w=115,
+                                disabled=not editable,
+                            ),
+                        ],
+                        gap="xs",
+                        wrap="nowrap",
                     ),
-                    dmc.ActionIcon(
-                        DashIconify(icon="lucide:x", width=13),
-                        id={"type": "rs-visual-filter-remove", "code": code, "idx": i},
-                        variant="subtle",
-                        color="gray",
-                        size="xs",
-                        disabled=not editable,
-                        **{"aria-label": "Xóa bộ lọc visual"},
+                    dmc.Group(
+                        [
+                            dmc.TextInput(
+                                id="rs-filter-value",
+                                placeholder="Giá trị lọc...",
+                                size="xs",
+                                disabled=not editable,
+                                style={"flex": 1},
+                            ),
+                            dmc.ActionIcon(
+                                DashIconify(icon="lucide:plus", width=14),
+                                id="rs-filter-add-btn",
+                                variant="light",
+                                size="sm",
+                                disabled=not editable,
+                                **{"aria-label": "Thêm bộ lọc visual"},
+                            ),
+                        ],
+                        gap="xs",
+                        wrap="nowrap",
                     ),
                 ],
                 gap="xs",
-                justify="space-between",
-                wrap="nowrap",
             )
         )
-    field_options = [
-        {
-            "label": str(f.get("display_name") or f.get("field_code")),
-            "value": str(f["id"]),
-        }
-        for f in _visible_fields(bundle)
+        visual_nodes.append(dmc.Divider())
+        visual_nodes.append(
+            dmc.Button(
+                "Xóa visual",
+                id={"type": "rs-visual-delete-btn", "code": code},
+                size="xs",
+                variant="outline",
+                color="red",
+                disabled=not editable,
+                leftSection=DashIconify(icon="lucide:trash-2", width=14),
+            )
+        )
+
+    report_nodes: list[Any] = [
+        dmc.Text("Báo cáo", fw=700, size="xs"),
+        dmc.Text(f"Mô hình: {bundle.get('model', {}).get('code', '—')}", size="xs"),
+        dmc.Text(f"Phiên bản: v{detail['version']['version_no']} ({detail['version']['status']})", size="xs"),
+        *_render_report_params_section(detail, is_editable=editable),
     ]
-    nodes.append(
-        dmc.Group(
-            [
-                dmc.Select(
-                    id="rs-filter-field",
-                    data=field_options,
-                    placeholder="Trường",
-                    size="xs",
-                    style={"flex": 1},
-                    clearable=True,
-                    disabled=not editable,
-                ),
-                dmc.Select(
-                    id="rs-filter-op",
-                    data=[
-                        {"label": _FILTER_OPERATOR_LABELS[o], "value": o}
-                        for o in _FILTER_OPERATORS
-                    ],
-                    value="=",
-                    size="xs",
-                    w=110,
-                    disabled=not editable,
-                ),
-                dmc.TextInput(
-                    id="rs-filter-value",
-                    placeholder="Giá trị",
-                    size="xs",
-                    disabled=not editable,
-                    style={"flex": 1},
-                ),
-                dmc.ActionIcon(
-                    DashIconify(icon="lucide:plus", width=14),
-                    id="rs-filter-add-btn",
-                    variant="light",
-                    size="sm",
-                    disabled=not editable,
-                    **{"aria-label": "Thêm bộ lọc visual"},
-                ),
-            ],
-            gap="xs",
-            wrap="nowrap",
-        )
+    report_tab_label = f"Bộ lọc báo cáo ({params_count})" if params_count else "Bộ lọc báo cáo"
+    return dmc.Tabs(
+        id="rs-settings-tabs",
+        value=default_tab,
+        children=[
+            dmc.TabsList(
+                [
+                    dmc.TabsTab("Visual", value="visual", leftSection=DashIconify(icon="lucide:sliders-horizontal", width=13)),
+                    dmc.TabsTab(report_tab_label, value="report", leftSection=DashIconify(icon="lucide:filter", width=13)),
+                ],
+                px="xs",
+            ),
+            dmc.TabsPanel(dmc.Stack(visual_nodes, gap="xs", p="xs"), value="visual"),
+            dmc.TabsPanel(dmc.Stack(report_nodes, gap="xs", p="xs"), value="report"),
+        ],
     )
-    nodes.append(dmc.Divider())
-    nodes.append(
-        dmc.Button(
-            "Xóa visual",
-            id={"type": "rs-visual-delete-btn", "code": code},
-            size="xs",
-            variant="outline",
-            color="red",
-            disabled=not editable,
-            leftSection=DashIconify(icon="lucide:trash-2", width=14),
-        )
-    )
-    return dmc.Stack(nodes, gap="xs", p="xs")
 
 
-def render_status_bar(detail: dict[str, Any], *, dirty: bool = False) -> Any:
-    """Thanh trạng thái dưới cùng: version, model, số visual, trạng thái lưu."""
+def render_status_bar(
+    detail: dict[str, Any], *, dirty: bool = False, status_note: str | None = None
+) -> Any:
+    """Thanh trạng thái dưới cùng: version, model, số visual, ghi chú thao tác, trạng thái lưu."""
     version = detail["version"]
     model = (detail.get("model") or {}).get("model") or {}
     status = str(version.get("status") or "DRAFT")
+    items: list[Any] = [
+        status_chip(status, size="xs"),
+        dmc.Text(
+            f"{detail['report']['code']} · v{version.get('version_no')} · Model {model.get('code', '—')}",
+            size="xs",
+            className="rh-code",
+        ),
+        dmc.Text(f"{len(detail.get('visuals') or [])} visual", size="xs", c="dimmed"),
+    ]
+    if status_note:
+        items.append(
+            dmc.Text(
+                status_note,
+                id="rs-status-note",
+                size="xs",
+                c="dimmed",
+                style={
+                    "flex": 1,
+                    "minWidth": 0,
+                    "overflow": "hidden",
+                    "textOverflow": "ellipsis",
+                    "whiteSpace": "nowrap",
+                },
+            )
+        )
+    items.append(
+        dmc.Text(
+            "Chưa lưu thay đổi" if dirty else "Đã lưu",
+            size="xs",
+            c="orange" if dirty else "dimmed",
+            fw=600 if dirty else 400,
+        )
+    )
     return dmc.Group(
-        [
-            status_chip(status, size="xs"),
-            dmc.Text(
-                f"{detail['report']['code']} · v{version.get('version_no')} · Model {model.get('code', '—')}",
-                size="xs",
-                className="rh-code",
-            ),
-            dmc.Text(f"{len(detail.get('visuals') or [])} visual", size="xs", c="dimmed"),
-            dmc.Text(
-                "Chưa lưu thay đổi" if dirty else "Đã lưu",
-                size="xs",
-                c="orange" if dirty else "dimmed",
-                fw=600 if dirty else 400,
-            ),
-        ],
+        items,
         gap="md",
         justify="space-between",
         id="rs-status-bar",
@@ -1073,6 +1838,22 @@ def render_designer_header(
         ),
     ]
     if not is_editable:
+        actions.append(
+            dcc.Link(
+                dmc.Button(
+                    "Mở Viewer",
+                    id="rs-open-viewer-btn",
+                    size="xs",
+                    radius="xl",
+                    variant="light",
+                    color="primary",
+                    leftSection=DashIconify(icon="lucide:external-link", width=14),
+                    **{"aria-label": "Mở trang xem báo cáo cho người đọc"},
+                ),
+                href=f"/reports/{int(report['id'])}",
+                style={"textDecoration": "none"},
+            )
+        )
         actions.append(
             button_primary(
                 "Tạo bản nháp mới",
@@ -1305,6 +2086,70 @@ def reorder_visual(
     return new_detail, True
 
 
+def _field_well_group(visual_type: str, field_entry: dict[str, Any]) -> str:
+    role = str(field_entry.get("well_role") or "")
+    if visual_type.upper() == "TABLE":
+        return "MEAS" if role in _MEASURE_WELLS_UI else "DIM"
+    return role
+
+
+def reorder_visual_field(
+    detail: dict[str, Any], visual_code: str, from_idx: int, to_idx: int
+) -> tuple[dict[str, Any], bool, str | None]:
+    """Kéo-thả đổi vị trí cột/chip bên trong cùng một visual card."""
+    visuals = list(detail.get("visuals") or [])
+    src_vis = next((v for v in visuals if str(v.get("code")) == str(visual_code)), None)
+    if src_vis is None:
+        return detail, False, f"Không tìm thấy visual {visual_code}."
+    src_fields = list(src_vis.get("fields") or [])
+    if (
+        from_idx < 0
+        or to_idx < 0
+        or from_idx >= len(src_fields)
+        or to_idx >= len(src_fields)
+        or from_idx == to_idx
+    ):
+        return detail, False, None
+    vtype = str(src_vis.get("visual_type") or "TABLE")
+    g_from = _field_well_group(vtype, src_fields[from_idx])
+    g_to = _field_well_group(vtype, src_fields[to_idx])
+    if g_from != g_to:
+        return (
+            detail,
+            False,
+            "Cột phân nhóm (Dim) chỉ sắp xếp trong nhóm Dim; Chỉ số (Measure) sắp xếp trong nhóm Measure.",
+        )
+    new_detail = copy.deepcopy(detail)
+    vis = next(v for v in new_detail["visuals"] if str(v.get("code")) == str(visual_code))
+    fields = list(vis.get("fields") or [])
+    moved = fields.pop(from_idx)
+    fields.insert(to_idx, moved)
+    for i, f in enumerate(fields):
+        f["display_order"] = (i + 1) * 10
+    vis["fields"] = fields
+    return new_detail, True, None
+
+
+def remove_visual_field(
+    detail: dict[str, Any], visual_code: str, idx: int
+) -> tuple[dict[str, Any], bool]:
+    """Gỡ một trường/cột khỏi visual bằng nút × trên chip Canvas."""
+    visuals = list(detail.get("visuals") or [])
+    src_vis = next((v for v in visuals if str(v.get("code")) == str(visual_code)), None)
+    if src_vis is None:
+        return detail, False
+    src_fields = list(src_vis.get("fields") or [])
+    if idx < 0 or idx >= len(src_fields):
+        return detail, False
+    new_detail = copy.deepcopy(detail)
+    vis = next(v for v in new_detail["visuals"] if str(v.get("code")) == str(visual_code))
+    fields = [f for i, f in enumerate(vis.get("fields") or []) if i != idx]
+    for i, f in enumerate(fields):
+        f["display_order"] = (i + 1) * 10
+    vis["fields"] = fields
+    return new_detail, True
+
+
 def duplicate_visual(detail: dict[str, Any], code: str) -> dict[str, Any]:
     """Nhân bản visual: giữ bindings, mã mới, tiêu đề thêm '(bản sao)'."""
     visuals = list(detail.get("visuals") or [])
@@ -1345,6 +2190,62 @@ def apply_preview_result(
     return new_store, True
 
 
+def add_empty_visual_to_draft(
+    detail: dict[str, Any], visual_type: str
+) -> tuple[dict[str, Any], str]:
+    """Tạo một visual trống mới theo loại được chọn trên toolbar Canvas."""
+    vtype = str(visual_type or "TABLE").upper()
+    if vtype not in _VISUAL_WELLS_UI:
+        vtype = "TABLE"
+    cur = copy.deepcopy(detail)
+    visuals = list(cur.get("visuals") or [])
+    code = _next_visual_code(visuals)
+    meta = _visual_type_meta(vtype)
+    base_title = meta["default_title"]
+    same_count = sum(1 for v in visuals if str(v.get("visual_type") or "").upper() == vtype)
+    title = base_title if same_count == 0 else f"{base_title} {same_count + 1}"
+    span = 4 if vtype == "KPI" else (6 if vtype in ("BAR", "LINE") else 12)
+    visuals.append(
+        {
+            "code": code,
+            "title": title,
+            "visual_type": vtype,
+            "display_order": (max([int(v.get("display_order") or 0) for v in visuals], default=0) + 10),
+            "grid_span": span,
+            "height_size": "M",
+            "config": {},
+            "fields": [],
+        }
+    )
+    cur["visuals"] = visuals
+    return cur, code
+
+
+def _render_fields_hint(detail: dict[str, Any] | None, selection: dict[str, Any] | None) -> Any:
+    """Dòng hướng dẫn ngắn ngay đầu panel trái cho biết nút + đang gắn vào visual nào."""
+    editable = _is_detail_editable(detail) if detail else False
+    if not editable:
+        return dmc.Text("Báo cáo đang ở chế độ chỉ đọc.", size="xs", c="dimmed")
+    sel_code = (selection or {}).get("visual_code")
+    visual = (
+        next((v for v in ((detail or {}).get("visuals") or []) if str(v.get("code")) == str(sel_code)), None)
+        if sel_code
+        else None
+    )
+    if visual is None:
+        return dmc.Text(
+            "Chưa chọn visual · Bấm + để tạo Bảng mới hoặc chọn loại ở Canvas.",
+            size="xs",
+            c="dimmed",
+        )
+    title = str(visual.get("title") or visual.get("code") or "")
+    return dmc.Text(
+        f"Đang gắn vào: {title} · Bấm + hoặc kéo thả vào Data Well.",
+        size="xs",
+        fw=500,
+    )
+
+
 def add_field_to_draft(
     detail: dict[str, Any],
     *,
@@ -1354,14 +2255,17 @@ def add_field_to_draft(
 ) -> tuple[dict[str, Any], str | None]:
     """Thêm field/measure vào bản nháp trong Store (chưa lưu DB).
 
-    Chưa chọn visual -> tạo visual TABLE mới; đã chọn visual TABLE/BAR/LINE ->
-    thêm field vào well X (measure vào well Y); MATRIX/KPI không suy ra được
-    well nên tạo visual TABLE mới.
+    - Chưa chọn visual -> tạo visual TABLE mới.
+    - Đang chọn TABLE/BAR/LINE -> thêm field vào X, measure vào Y.
+    - Đang chọn KPI -> gắn vào VALUE nếu trống; đầy rồi mới tạo TABLE mới.
+    - Đang chọn MATRIX -> gắn vào VALUES/ROWS/COLUMNS còn trống; đầy hết tạo TABLE mới.
     """
-    bundle = detail.get("model") or {}
-    visuals = list(detail.get("visuals") or [])
+    cur = copy.deepcopy(detail)
+    bundle = cur.get("model") or {}
+    visuals = list(cur.get("visuals") or [])
     sel_code = (selection or {}).get("visual_code")
     selected = next((v for v in visuals if str(v.get("code")) == str(sel_code)), None) if sel_code else None
+    field_meta: dict[str, Any] | None = None
     if kind == "measure":
         entry: dict[str, Any] = {
             "well_role": "Y",
@@ -1380,12 +2284,12 @@ def add_field_to_draft(
             f"#{field_id}",
         )
     else:
-        field = next(
+        field_meta = next(
             (f for f in _visible_fields(bundle) if int(f["id"]) == int(field_id)),
             None,
         )
-        if field is None:
-            return detail, "Không tìm thấy trường trong mô hình."
+        if field_meta is None:
+            return cur, "Không tìm thấy trường trong mô hình."
         entry = {
             "well_role": "X",
             "field_id": int(field_id),
@@ -1398,26 +2302,64 @@ def add_field_to_draft(
             "sort_direction": None,
             "display_order": 0,
         }
-        label = str(field.get("field_code") or field.get("source_column"))
-    if selected is not None and str(selected.get("visual_type")) in ("TABLE", "BAR", "LINE"):
+        label = str(field_meta.get("field_code") or field_meta.get("source_column"))
+
+    sel_type = str(selected.get("visual_type") or "").upper() if selected is not None else ""
+    if selected is not None and sel_type in ("TABLE", "BAR", "LINE"):
         fields = list(selected.get("fields") or [])
         if kind == "measure":
             if any(int(f.get("measure_id") or 0) == int(field_id) for f in fields if f.get("well_role") == "Y"):
-                return detail, "Measure này đã có trong visual."
+                return cur, "Measure này đã có trong visual."
         elif any(int(f.get("field_id") or 0) == int(field_id) for f in fields if f.get("well_role") == "X"):
-            return detail, "Trường này đã có trong visual."
-        if kind == "measure":
-            entry["display_order"] = (max([int(f.get("display_order") or 0) for f in fields], default=0) + 10)
-            fields.append(entry)
-            selected["fields"] = fields
-            detail["visuals"] = visuals
-            return detail, f"Đã thêm {label} vào visual {selected.get('code')}."
-        entry["aggregation"] = "NONE"
-        entry["display_order"] = (max([int(f.get("display_order") or 0) for f in fields], default=0) + 10)
+            return cur, "Trường này đã có trong visual."
+        entry["display_order"] = max([int(f.get("display_order") or 0) for f in fields], default=0) + 10
         fields.append(entry)
         selected["fields"] = fields
-        detail["visuals"] = visuals
-        return detail, f"Đã thêm {label} vào visual {selected.get('code')}."
+        cur["visuals"] = visuals
+        return cur, f"Đã thêm {label} vào visual {selected.get('code')}."
+
+    if selected is not None and sel_type == "KPI":
+        fields = list(selected.get("fields") or [])
+        if not any(f.get("well_role") == "VALUE" for f in fields):
+            if kind == "measure":
+                entry["well_role"] = "VALUE"
+                entry["display_order"] = 10
+                fields.append(entry)
+                selected["fields"] = fields
+                cur["visuals"] = visuals
+                return cur, f"Đã thêm {label} vào visual {selected.get('code')}."
+            agg = _default_aggregation(str((field_meta or {}).get("data_type") or ""))
+            if agg is not None:
+                entry["well_role"] = "VALUE"
+                entry["aggregation"] = agg
+                entry["display_order"] = 10
+                fields.append(entry)
+                selected["fields"] = fields
+                cur["visuals"] = visuals
+                return cur, f"Đã thêm {label} vào visual {selected.get('code')}."
+
+    if selected is not None and sel_type == "MATRIX":
+        fields = list(selected.get("fields") or [])
+        roles = {str(f.get("well_role") or "") for f in fields}
+        if kind == "measure" and "VALUES" not in roles:
+            entry["well_role"] = "VALUES"
+            entry["display_order"] = max([int(f.get("display_order") or 0) for f in fields], default=0) + 10
+            fields.append(entry)
+            selected["fields"] = fields
+            cur["visuals"] = visuals
+            return cur, f"Đã thêm {label} vào visual {selected.get('code')}."
+        if kind != "measure":
+            if any(int(f.get("field_id") or 0) == int(field_id) for f in fields):
+                return cur, "Trường này đã có trong visual."
+            target_role = "ROWS" if "ROWS" not in roles else ("COLUMNS" if "COLUMNS" not in roles else None)
+            if target_role is not None:
+                entry["well_role"] = target_role
+                entry["display_order"] = max([int(f.get("display_order") or 0) for f in fields], default=0) + 10
+                fields.append(entry)
+                selected["fields"] = fields
+                cur["visuals"] = visuals
+                return cur, f"Đã thêm {label} vào visual {selected.get('code')}."
+
     code = _next_visual_code(visuals)
     entry["display_order"] = 10
     visuals.append(
@@ -1432,18 +2374,76 @@ def add_field_to_draft(
             "fields": [entry],
         }
     )
-    detail["visuals"] = visuals
-    return detail, f"Đã tạo visual {code} với trường {label}."
+    cur["visuals"] = visuals
+    return cur, f"Đã tạo visual {code} với trường {label}."
 
 
-def add_checked_fields_to_draft(
+def add_field_with_selection(
+    detail: dict[str, Any],
+    *,
+    kind: str,
+    field_id: int,
+    selection: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str | None, dict[str, Any] | None]:
+    """Gọi add_field_to_draft và tự chọn visual mới nếu vừa tạo để lần bấm + sau gộp cùng card."""
+    before = {str(v.get("code")) for v in (detail.get("visuals") or [])}
+    new_detail, msg = add_field_to_draft(detail, kind=kind, field_id=field_id, selection=selection)
+    created = [str(v.get("code")) for v in (new_detail.get("visuals") or []) if str(v.get("code")) not in before]
+    new_selection = {"visual_code": created[-1]} if created else selection
+    return new_detail, msg, new_selection
+
+
+def toggle_field_with_selection(
+    detail: dict[str, Any],
+    *,
+    kind: str,
+    field_id: int,
+    selection: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str | None, dict[str, Any] | None]:
+    """Nếu trường/measure đã nằm trong visual đang chọn -> gỡ ra; chưa có -> thêm vào."""
+    sel_code = str((selection or {}).get("visual_code") or "")
+    visuals = list(detail.get("visuals") or [])
+    selected = next((v for v in visuals if str(v.get("code") or "") == sel_code), None) if sel_code else None
+    if selected is not None:
+        fields = list(selected.get("fields") or [])
+        fid = int(field_id)
+        is_bound = any(
+            int(f.get("measure_id") or 0) == fid if kind == "measure" else int(f.get("field_id") or 0) == fid
+            for f in fields
+        )
+        if is_bound:
+            cur = copy.deepcopy(detail)
+            cur_vis = next(v for v in cur["visuals"] if str(v.get("code") or "") == sel_code)
+            kept = [
+                f
+                for f in (cur_vis.get("fields") or [])
+                if not (
+                    int(f.get("measure_id") or 0) == fid
+                    if kind == "measure"
+                    else int(f.get("field_id") or 0) == fid
+                )
+            ]
+            for i, f in enumerate(kept):
+                f["display_order"] = (i + 1) * 10
+            cur_vis["fields"] = kept
+            bundle = cur.get("model") or {}
+            lbl = _field_label(
+                bundle,
+                field_id=None if kind == "measure" else fid,
+                measure_id=fid if kind == "measure" else None,
+            )
+            return cur, f"Đã gỡ {lbl} khỏi visual {sel_code}.", selection
+    return add_field_with_selection(detail, kind=kind, field_id=field_id, selection=selection)
+
+
+def add_checked_fields_with_selection(
     detail: dict[str, Any],
     checked_items: list[dict[str, Any]],
     selection: dict[str, Any] | None = None,
-) -> tuple[dict[str, Any], str | None]:
-    """Thêm hàng loạt các field/measure đã tick vào visual đang chọn hoặc tạo visual mới."""
+) -> tuple[dict[str, Any], str | None, dict[str, Any] | None]:
+    """Thêm hàng loạt các field/measure đã tick và trả selection visual đích."""
     if not checked_items:
-        return detail, None
+        return detail, None, selection
     cur_detail = copy.deepcopy(detail)
     cur_sel = dict(selection) if selection else None
     added = 0
@@ -1452,17 +2452,25 @@ def add_checked_fields_to_draft(
         fid = int(item.get("id") or 0)
         if fid <= 0:
             continue
-        before = {str(v.get("code")) for v in (cur_detail.get("visuals") or [])}
-        cur_detail, msg = add_field_to_draft(cur_detail, kind=kind, field_id=fid, selection=cur_sel)
-        after_new = [str(v.get("code")) for v in (cur_detail.get("visuals") or []) if str(v.get("code")) not in before]
-        if after_new:
-            cur_sel = {"visual_code": after_new[-1]}
-            added += 1
-        elif msg and msg.startswith("Đã thêm"):
+        cur_detail, msg, next_sel = add_field_with_selection(
+            cur_detail, kind=kind, field_id=fid, selection=cur_sel
+        )
+        if msg and (msg.startswith("Đã tạo") or msg.startswith("Đã thêm")):
+            cur_sel = next_sel
             added += 1
     if added == 0:
-        return detail, "Không có trường mới nào phù hợp để thêm."
-    return cur_detail, f"Đã thêm {added} trường đã chọn."
+        return detail, "Không có trường mới nào phù hợp để thêm.", selection
+    return cur_detail, f"Đã thêm {added} trường đã chọn.", cur_sel
+
+
+def add_checked_fields_to_draft(
+    detail: dict[str, Any],
+    checked_items: list[dict[str, Any]],
+    selection: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], str | None]:
+    """Thêm hàng loạt các field/measure đã tick vào visual đang chọn hoặc tạo visual mới."""
+    new_detail, msg, _ = add_checked_fields_with_selection(detail, checked_items, selection=selection)
+    return new_detail, msg
 
 
 def _param_payload_from_store(p: dict[str, Any]) -> dict[str, Any]:
@@ -1528,6 +2536,8 @@ def add_studio_param(
             "required": False,
             "default_type": "NONE",
             "default_value": None,
+            "display_row": 1,
+            "display_order": (len(params) + 1) * 10,
             "grid_span": 6,
             "filter_column": fcode,
             "filter_operator": op,
@@ -1657,26 +2667,35 @@ def layout(report_id: str | None = None) -> Any:
         ),
     )
 
+    visuals_sorted = sorted(detail.get("visuals") or [], key=lambda v: int(v.get("display_order") or 0))
+    initial_selection: dict[str, Any] | None = (
+        {"visual_code": str(visuals_sorted[0]["code"])} if visuals_sorted else None
+    )
+    initial_active, _ = _compute_fields_usage(detail, initial_selection)
+
     return dmc.Box(
         [
             dcc.Location(id="rs-redirect", refresh=True),
             dcc.Store(id="rs-draft-store", data=detail),
-            dcc.Store(id="rs-selection-store", data=None),
+            dcc.Store(id="rs-selection-store", data=initial_selection),
             dcc.Store(id="rs-preview-store", data=False),
             dcc.Store(id="rs-dirty-store", data=False),
             dcc.Store(id="rs-checked-fields-store", data=[]),
+            dcc.Store(id="rs-used-only-store", data=False),
             dcc.Store(id="rs-dnd-store", data=None),
-            dcc.Store(id="rs-preview-data-store", data={"seq": 0, "results": {}}),
+            dcc.Store(id="rs-preview-data-store", data={"seq": 0, "fetched": False, "results": {}}),
             dcc.Store(id="rs-preview-seq-store", data=0),
-            dcc.Store(id="rs-preview-filters-store", data=[]),
             dcc.Store(id="rs-dark-mode-store", data=False),
             dcc.Store(id="rs-type-pending-store", data=None),
             dmc.NotificationContainer(id="rs-studio-notif", position="top-right", **{"aria-live": "polite"}),
-            html.Div(render_designer_header(detail, is_editable=is_editable), id="rs-header-wrap"),
+            html.Div(render_designer_header(detail, is_editable=is_editable), id="rs-header-wrap", className="rs-header-wrap"),
             html.Div(
                 alert_box(
                     title="Chỉ đọc — phiên bản đã phát hành",
-                    message="Báo cáo đang ở trạng thái ACTIVE. Bấm Tạo bản nháp mới để chỉnh sửa.",
+                    message=(
+                        "Báo cáo đang ở trạng thái ACTIVE cho người đọc sử dụng. "
+                        "Bấm Xem trước hoặc Mở Viewer để xem số liệu; bấm Tạo bản nháp mới để chỉnh sửa."
+                    ),
                     tone="info",
                 )
                 if not is_editable
@@ -1712,21 +2731,61 @@ def layout(report_id: str | None = None) -> Any:
                                 style={"borderBottom": "1px solid var(--line)"},
                             ),
                             dmc.Box(
-                                dmc.TextInput(
-                                    id="rs-fields-search",
-                                    placeholder="Tìm trường hoặc chỉ số...",
-                                    value="",
-                                    leftSection=DashIconify(icon="lucide:search", width=13),
-                                    size="xs",
-                                    debounce=200,
-                                    **{"aria-label": "Tìm trường hoặc chỉ số"},
-                                ),
+                                [
+                                    dmc.TextInput(
+                                        id="rs-fields-search",
+                                        placeholder="Tìm trường hoặc chỉ số...",
+                                        value="",
+                                        leftSection=DashIconify(icon="lucide:search", width=13),
+                                        size="xs",
+                                        debounce=200,
+                                        **{"aria-label": "Tìm trường hoặc chỉ số"},
+                                    ),
+                                    dmc.Group(
+                                        [
+                                            dmc.Group(
+                                                [
+                                                    html.Span(className="rs-used-dot rs-dot-dim"),
+                                                    dmc.Text("Dim", size="xs", c="dimmed"),
+                                                    html.Span(className="rs-used-dot rs-dot-meas"),
+                                                    dmc.Text("Measure", size="xs", c="dimmed"),
+                                                ],
+                                                gap=4,
+                                                align="center",
+                                            ),
+                                            dmc.Button(
+                                                f"Đang dùng ({len(initial_active)})",
+                                                id="rs-fields-used-btn",
+                                                size="xs",
+                                                variant="default",
+                                                color="gray",
+                                                className="rs-used-filter-btn",
+                                                attributes={"title": "Chỉ hiện các trường đang gắn trong visual đang chọn"},
+                                                **{"aria-label": "Lọc trường đang dùng"},
+                                            ),
+                                        ],
+                                        justify="space-between",
+                                        align="center",
+                                        mt=6,
+                                    ),
+                                ],
                                 px="xs",
                                 py=6,
                                 style={"borderBottom": "1px solid var(--line)"},
                             ),
                             html.Div(
-                                render_fields_panel(bundle, query="", is_editable=is_editable),
+                                _render_fields_hint(detail, initial_selection),
+                                id="rs-fields-hint-wrap",
+                                className="rs-fields-hint",
+                            ),
+                            html.Div(
+                                render_fields_panel(
+                                    bundle,
+                                    query="",
+                                    is_editable=is_editable,
+                                    detail=detail,
+                                    selection=initial_selection,
+                                ),
                                 id="rs-fields-body",
                                 className="rs-fields-scroll",
                             ),
@@ -1746,7 +2805,7 @@ def layout(report_id: str | None = None) -> Any:
                             # (kẻo xóa bộ lọc user đang nhập + mất focus).
                             html.Div(id="rs-preview-filter-wrap"),
                             html.Div(
-                                render_canvas_panel(detail, is_editable=is_editable),
+                                render_canvas_panel(detail, selection=initial_selection, is_editable=is_editable),
                                 id="rs-canvas-body",
                                 className="rs-canvas-scroll",
                             ),
@@ -1762,7 +2821,7 @@ def layout(report_id: str | None = None) -> Any:
                                 style={"borderBottom": "1px solid var(--line)"},
                             ),
                             html.Div(
-                                render_settings_panel(detail, None, is_editable=is_editable),
+                                render_settings_panel(detail, initial_selection, is_editable=is_editable),
                                 id="rs-settings-body",
                                 className="rs-settings-scroll",
                             ),
@@ -1792,20 +2851,243 @@ def layout(report_id: str | None = None) -> Any:
 
 
 @callback(
+    Output("rs-used-only-store", "data"),
+    Input("rs-fields-used-btn", "n_clicks"),
+    State("rs-used-only-store", "data"),
+    prevent_initial_call=True,
+)
+def handle_toggle_used_only(n_clicks: int | None, cur: bool | None) -> bool:
+    """Bật/tắt chế độ chỉ hiển thị các trường đang dùng trong visual đang chọn."""
+    if not n_clicks:
+        raise PreventUpdate
+    return not bool(cur)
+
+
+def _extract_role_key(role_child: Any) -> str:
+    """Trích chuỗi khóa vai trò hiện có từ span con của rs-field-role."""
+    if not isinstance(role_child, dict):
+        return ""
+    props = role_child.get("props") or {}
+    tag = str(props.get("children") or "")
+    cls = str(props.get("className") or "")
+    if not tag:
+        return ""
+    return f"{'M' if 'meas' in cls else 'D'}:{tag}"
+
+
+@callback(
     Output("rs-fields-body", "children"),
+    Output("rs-fields-used-btn", "children"),
+    Output("rs-fields-used-btn", "variant"),
+    Output("rs-fields-used-btn", "color"),
     Input("rs-fields-search", "value"),
+    Input("rs-used-only-store", "data"),
     State("rs-draft-store", "data"),
+    State("rs-selection-store", "data"),
+    State("rs-checked-fields-store", "data"),
     prevent_initial_call=True,
 )
 def handle_fields_search(
     query: str | None,
-    detail: dict[str, Any] | None,
-) -> Any:
-    """Tìm kiếm trường in-memory trên bundle đã tải (không query DB)."""
+    used_only: bool | None = None,
+    detail: dict[str, Any] | None = None,
+    selection: dict[str, Any] | None = None,
+    checked_items: list[dict[str, Any]] | None = None,
+) -> tuple[Any, str, str, str]:
+    """Dựng lại panel Trường & Chỉ số khi người dùng đổi từ khóa tìm kiếm hoặc bật/tắt lọc Đang dùng."""
     if not detail:
         raise PreventUpdate
     bundle = detail.get("model") or {}
-    return render_fields_panel(bundle, query=query or "", is_editable=_is_detail_editable(detail))
+    used = bool(used_only)
+    active_roles, _ = _compute_fields_usage(detail, selection)
+    return (
+        render_fields_panel(
+            bundle,
+            query=query or "",
+            is_editable=_is_detail_editable(detail),
+            detail=detail,
+            selection=selection,
+            checked_items=checked_items,
+            used_only=used,
+        ),
+        f"Đang dùng ({len(active_roles)})",
+        "filled" if used else "default",
+        "primary" if used else "gray",
+    )
+
+
+@callback(
+    Output("rs-fields-body", "children", allow_duplicate=True),
+    Output("rs-fields-used-btn", "children", allow_duplicate=True),
+    Output({"type": "rs-field-row", "kind": ALL, "id": ALL}, "className"),
+    Output({"type": "rs-field-dot", "kind": ALL, "id": ALL}, "children"),
+    Output({"type": "rs-field-role", "kind": ALL, "id": ALL}, "children"),
+    Output({"type": "rs-field-add-btn", "kind": ALL, "id": ALL}, "children"),
+    Output({"type": "rs-field-add-btn", "kind": ALL, "id": ALL}, "variant"),
+    Output({"type": "rs-field-add-btn", "kind": ALL, "id": ALL}, "color"),
+    Output({"type": "rs-field-add-btn", "kind": ALL, "id": ALL}, "aria-label"),
+    Output({"type": "rs-field-add-btn", "kind": ALL, "id": ALL}, "attributes"),
+    Input("rs-selection-store", "data"),
+    Input("rs-draft-store", "data"),
+    State("rs-fields-search", "value"),
+    State("rs-used-only-store", "data"),
+    State("rs-checked-fields-store", "data"),
+    State({"type": "rs-field-row", "kind": ALL, "id": ALL}, "id"),
+    State({"type": "rs-field-row", "kind": ALL, "id": ALL}, "className"),
+    State({"type": "rs-field-dot", "kind": ALL, "id": ALL}, "children"),
+    State({"type": "rs-field-role", "kind": ALL, "id": ALL}, "children"),
+    State({"type": "rs-field-add-btn", "kind": ALL, "id": ALL}, "aria-label"),
+    prevent_initial_call=True,
+)
+def handle_fields_usage_sync(
+    selection: dict[str, Any] | None,
+    detail: dict[str, Any] | None,
+    query: str | None,
+    used_only: bool | None,
+    checked_items: list[dict[str, Any]] | None,
+    row_ids: list[dict[str, Any]] | None,
+    cur_classes: list[str | None] | None,
+    cur_dots: list[Any] | None,
+    cur_roles: list[Any] | None,
+    cur_arias: list[str | None] | None,
+) -> tuple[Any, str, list[Any], list[Any], list[Any], list[Any], list[Any], list[Any], list[Any], list[Any]]:
+    """Cập nhật màu/chấm/badge và nút +/✓ tại chỗ (không remount toàn bộ 178 dòng)."""
+    if not detail:
+        raise PreventUpdate
+    bundle = detail.get("model") or {}
+    editable = _is_detail_editable(detail)
+    active_roles, other_used = _compute_fields_usage(detail, selection)
+    used_btn_label = f"Đang dùng ({len(active_roles)})"
+    mounted_ids = list(row_ids or [])
+    n_rows = len(mounted_ids)
+
+    if bool(used_only):
+        noop: list[Any] = [dash.no_update] * n_rows
+        return (
+            render_fields_panel(
+                bundle,
+                query=query or "",
+                is_editable=editable,
+                detail=detail,
+                selection=selection,
+                checked_items=checked_items,
+                used_only=True,
+            ),
+            used_btn_label,
+            noop,
+            noop,
+            noop,
+            noop,
+            noop,
+            noop,
+            noop,
+            noop,
+        )
+
+    if n_rows == 0:
+        return dash.no_update, used_btn_label, [], [], [], [], [], [], [], []
+
+    q = (query or "").strip().lower()
+    fields_by_id = {int(f["id"]): f for f in _visible_fields(bundle)}
+    measures_by_id = {int(m["id"]): m for m in (bundle.get("measures") or [])}
+
+    cls_out: list[Any] = []
+    dot_out: list[Any] = []
+    role_out: list[Any] = []
+    btn_ch_out: list[Any] = []
+    btn_var_out: list[Any] = []
+    btn_col_out: list[Any] = []
+    btn_aria_out: list[Any] = []
+    btn_attr_out: list[Any] = []
+
+    cls_list = list(cur_classes or [])
+    dot_list = list(cur_dots or [])
+    role_list = list(cur_roles or [])
+    aria_list = list(cur_arias or [])
+
+    for idx, rid in enumerate(mounted_ids):
+        kind = str((rid or {}).get("kind") or "field")
+        fid = int((rid or {}).get("id") or 0)
+        if kind == "measure":
+            mmeta = measures_by_id.get(fid)
+            code = str((mmeta or {}).get("code") or "")
+            matched = bool(q)
+        else:
+            fmeta = fields_by_id.get(fid)
+            code = str((fmeta or {}).get("field_code") or (fmeta or {}).get("source_column") or "")
+            matched = bool(q and fmeta is not None and q in _field_hay(fmeta))
+
+        key = (kind, fid)
+        (
+            row_cls,
+            dot_node,
+            role_node,
+            role_key,
+            btn_children,
+            btn_variant,
+            btn_color,
+            btn_aria,
+            btn_attrs,
+        ) = _field_row_state(
+            code=code,
+            kind=kind,
+            matched=matched,
+            is_editable=editable,
+            active_roles=active_roles.get(key),
+            other_used=key in other_used,
+        )
+        cur_cls = str(cls_list[idx] or "") if idx < len(cls_list) else ""
+        cur_has_dot = (dot_list[idx] is not None) if idx < len(dot_list) else False
+        cur_role_key = _extract_role_key(role_list[idx]) if idx < len(role_list) else ""
+        cur_aria = str(aria_list[idx] or "") if idx < len(aria_list) else ""
+
+        cls_changed = row_cls != cur_cls
+        dot_changed = ((dot_node is not None) != cur_has_dot) or (cls_changed and dot_node is not None)
+        role_changed = role_key != cur_role_key
+        btn_changed = (btn_aria != cur_aria) or (cls_changed and bool(active_roles.get(key)))
+
+        cls_out.append(row_cls if cls_changed else dash.no_update)
+        dot_out.append(dot_node if dot_changed else dash.no_update)
+        role_out.append(role_node if role_changed else dash.no_update)
+        if btn_changed:
+            btn_ch_out.append(btn_children)
+            btn_var_out.append(btn_variant)
+            btn_col_out.append(btn_color)
+            btn_aria_out.append(btn_aria)
+            btn_attr_out.append(btn_attrs)
+        else:
+            btn_ch_out.append(dash.no_update)
+            btn_var_out.append(dash.no_update)
+            btn_col_out.append(dash.no_update)
+            btn_aria_out.append(dash.no_update)
+            btn_attr_out.append(dash.no_update)
+
+    return (
+        dash.no_update,
+        used_btn_label,
+        cls_out,
+        dot_out,
+        role_out,
+        btn_ch_out,
+        btn_var_out,
+        btn_col_out,
+        btn_aria_out,
+        btn_attr_out,
+    )
+
+
+@callback(
+    Output("rs-fields-hint-wrap", "children"),
+    Input("rs-selection-store", "data"),
+    Input("rs-draft-store", "data"),
+    prevent_initial_call=True,
+)
+def handle_fields_hint(
+    selection: dict[str, Any] | None,
+    detail: dict[str, Any] | None,
+) -> Any:
+    """Cập nhật dòng gợi ý đầu panel Trường & Chỉ số theo visual đang chọn."""
+    return _render_fields_hint(detail, selection)
 
 
 @callback(
@@ -1815,6 +3097,7 @@ def handle_fields_search(
     Output("rs-dirty-store", "data"),
     Output("rs-studio-notif", "sendNotifications"),
     Output("rs-settings-body", "children", allow_duplicate=True),
+    Output("rs-selection-store", "data", allow_duplicate=True),
     Input({"type": "rs-field-add-btn", "kind": ALL, "id": ALL}, "n_clicks"),
     State("rs-draft-store", "data"),
     State("rs-selection-store", "data"),
@@ -1826,8 +3109,8 @@ def handle_field_add(
     detail: dict[str, Any] | None,
     selection: dict[str, Any] | None,
     dirty: bool | None,
-) -> tuple[Any, Any, Any, Any, Any, Any]:
-    """Nút +: thêm field/measure vào visual đang chọn hoặc tạo visual TABLE mới."""
+) -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+    """Nút +/✓: thêm hoặc gỡ field/measure khỏi visual đang chọn."""
     if not detail or not _is_detail_editable(detail) or not any(add_clicks or []):
         raise PreventUpdate
     trig = dash.callback_context.triggered_id
@@ -1837,16 +3120,20 @@ def handle_field_add(
     fid = int(trig.get("id") or 0)
     if fid <= 0:
         raise PreventUpdate
-    new_detail, msg = add_field_to_draft(detail, kind=kind, field_id=fid, selection=selection)
+    new_detail, msg, new_selection = toggle_field_with_selection(
+        detail, kind=kind, field_id=fid, selection=selection
+    )
     if msg is None:
         raise PreventUpdate
+    sel_out: Any = dash.no_update if new_selection == selection else new_selection
     return (
         new_detail,
-        render_canvas_panel(new_detail, selection=selection),
-        render_status_bar(new_detail, dirty=True),
+        render_canvas_panel(new_detail, selection=new_selection),
+        render_status_bar(new_detail, dirty=True, status_note=msg),
         True,
-        [toast_success(msg)],
-        render_settings_panel(new_detail, selection),
+        dash.no_update,
+        render_settings_panel(new_detail, new_selection),
+        sel_out,
     )
 
 
@@ -1882,13 +3169,14 @@ def handle_field_check(
     Output("rs-dirty-store", "data", allow_duplicate=True),
     Output("rs-studio-notif", "sendNotifications", allow_duplicate=True),
     Output("rs-settings-body", "children", allow_duplicate=True),
-    Output("rs-fields-body", "children", allow_duplicate=True),
     Output("rs-checked-fields-store", "data", allow_duplicate=True),
+    Output("rs-selection-store", "data", allow_duplicate=True),
+    Output({"type": "rs-field-check", "kind": ALL, "id": ALL}, "checked", allow_duplicate=True),
     Input("rs-field-add-checked-btn", "n_clicks"),
     State("rs-checked-fields-store", "data"),
     State("rs-draft-store", "data"),
     State("rs-selection-store", "data"),
-    State("rs-fields-search", "value"),
+    State({"type": "rs-field-check", "kind": ALL, "id": ALL}, "id"),
     prevent_initial_call=True,
 )
 def handle_bulk_field_add(
@@ -1896,22 +3184,66 @@ def handle_bulk_field_add(
     checked_items: list[dict[str, Any]] | None,
     detail: dict[str, Any] | None,
     selection: dict[str, Any] | None,
-    search_query: str | None,
-) -> tuple[Any, Any, Any, Any, Any, Any, Any, Any]:
-    """Thêm hàng loạt các trường đã tick rồi bỏ tick danh sách chọn."""
+    check_ids: list[dict[str, Any]] | None,
+) -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, list[bool]]:
+    """Thêm hàng loạt các trường đã tick rồi bỏ tick tại chỗ."""
     if not n_clicks or not detail or not _is_detail_editable(detail) or not checked_items:
         raise PreventUpdate
-    new_detail, msg = add_checked_fields_to_draft(detail, checked_items, selection=selection)
-    bundle = new_detail.get("model") or {}
+    new_detail, msg, new_selection = add_checked_fields_with_selection(
+        detail, checked_items, selection=selection
+    )
+    sel_out: Any = dash.no_update if new_selection == selection else new_selection
     return (
         new_detail,
-        render_canvas_panel(new_detail, selection=selection),
-        render_status_bar(new_detail, dirty=True),
+        render_canvas_panel(new_detail, selection=new_selection),
+        render_status_bar(new_detail, dirty=True, status_note=msg or "Đã thêm trường đã chọn."),
         True,
-        [toast_success(msg or "Đã thêm trường đã chọn.")],
-        render_settings_panel(new_detail, selection),
-        render_fields_panel(bundle, query=search_query or "", is_editable=True),
+        dash.no_update,
+        render_settings_panel(new_detail, new_selection),
         [],
+        sel_out,
+        [False for _ in (check_ids or [])],
+    )
+
+
+@callback(
+    Output("rs-draft-store", "data", allow_duplicate=True),
+    Output("rs-canvas-body", "children", allow_duplicate=True),
+    Output("rs-status-wrap", "children", allow_duplicate=True),
+    Output("rs-dirty-store", "data", allow_duplicate=True),
+    Output("rs-settings-body", "children", allow_duplicate=True),
+    Output("rs-studio-notif", "sendNotifications", allow_duplicate=True),
+    Output("rs-selection-store", "data", allow_duplicate=True),
+    Input({"type": "rs-quick-add-visual", "vtype": ALL, "slot": ALL}, "n_clicks"),
+    State("rs-draft-store", "data"),
+    prevent_initial_call=True,
+)
+def handle_quick_add_visual(
+    add_clicks: list[int | None] | None,
+    detail: dict[str, Any] | None,
+) -> tuple[Any, Any, Any, Any, Any, Any, Any]:
+    """Thanh thêm nhanh trên Canvas/Settings: tạo visual trống đúng loại và chọn ngay."""
+    if not detail or not _is_detail_editable(detail) or not any(add_clicks or []):
+        raise PreventUpdate
+    trig = dash.callback_context.triggered_id
+    if not isinstance(trig, dict):
+        raise PreventUpdate
+    vtype = str(trig.get("vtype") or "TABLE").upper()
+    new_detail, new_code = add_empty_visual_to_draft(detail, vtype)
+    new_selection = {"visual_code": new_code}
+    meta = _visual_type_meta(vtype)
+    return (
+        new_detail,
+        render_canvas_panel(new_detail, selection=new_selection),
+        render_status_bar(
+            new_detail,
+            dirty=True,
+            status_note=f"Đã tạo {meta['label']} ({new_code}).",
+        ),
+        True,
+        render_settings_panel(new_detail, new_selection),
+        dash.no_update,
+        new_selection,
     )
 
 
@@ -1946,32 +3278,55 @@ def handle_visual_select(
     Output("rs-validate-drawer-body", "children"),
     Output("rs-draft-store", "data", allow_duplicate=True),
     Output("rs-status-wrap", "children", allow_duplicate=True),
+    Output("rs-dirty-store", "data", allow_duplicate=True),
     Input("rs-validate-btn", "n_clicks"),
     State("rs-draft-store", "data"),
+    State("rs-dirty-store", "data"),
     prevent_initial_call=True,
 )
 def handle_validate(
     n_clicks: int | None,
     detail: dict[str, Any] | None,
-) -> tuple[bool, Any, Any, Any]:
-    """Kiểm tra: gọi validate_studio_report, lỗi liệt kê theo từng visual."""
+    dirty: bool | None = None,
+) -> tuple[bool, Any, Any, Any, Any]:
+    """Kiểm tra: tự lưu thay đổi chưa lưu (nếu có) rồi gọi validate_studio_report."""
     if not n_clicks or not detail:
         raise PreventUpdate
     ctx = get_current_ctx()
     if ctx is None:
         raise PreventUpdate
-    version_id = int(detail["version"]["id"])
+    working = dict(detail)
+    version_id = int(working["version"]["id"])
+    saved_dirty: Any = dash.no_update
+    if dirty:
+        rv = int(working["version"]["row_version"])
+        save_payload: dict[str, Any] = {
+            "row_version": rv,
+            "visuals": [_visual_payload_from_store(v) for v in (working.get("visuals") or [])],
+        }
+        if working.get("params") is not None:
+            save_payload["params"] = [_param_payload_from_store(p) for p in working["params"]]
+        sres = save_studio_draft(ctx, version_id, save_payload)
+        if not sres.ok:
+            body = error_state(
+                title="Chưa thể lưu bản nháp để kiểm tra",
+                message=sres.message or "Vui lòng kiểm tra lại cấu hình các visual rồi bấm Lưu nháp.",
+            )
+            return True, body, dash.no_update, dash.no_update, dash.no_update
+        working["version"] = dict(working["version"])
+        working["version"]["row_version"] = int((sres.data or {}).get("row_version") or rv + 1)
+        saved_dirty = False
     res = validate_studio_report(ctx, version_id)
     if not res.ok or not res.data:
         body = error_state(title="Không kiểm tra được báo cáo", message=res.message or "Vui lòng thử lại.")
-        return True, body, dash.no_update, dash.no_update
+        return True, body, dash.no_update, dash.no_update, saved_dirty
     data = res.data
     errors = list(data.get("errors") or [])
     warnings = list(data.get("warnings") or [])
     if not errors:
         body = alert_box(
             title="Báo cáo hợp lệ",
-            message=f"Đã kiểm tra {len(detail.get('visuals') or [])} visual, không có lỗi. Trạng thái: {data.get('status')}.",
+            message=f"Đã kiểm tra {len(working.get('visuals') or [])} visual, không có lỗi. Trạng thái: {data.get('status')}.",
             tone="ok",
         )
     else:
@@ -2004,11 +3359,11 @@ def handle_validate(
         )
     if warnings:
         body = dmc.Stack([body, dmc.Text(f"Có {len(warnings)} cảnh báo.", size="xs", c="dimmed")], gap="sm")
-    new_detail = dict(detail)
-    new_detail["version"] = dict(detail["version"])
-    new_detail["version"]["status"] = str(data.get("status") or detail["version"]["status"])
-    new_detail["version"]["row_version"] = int(data.get("row_version") or detail["version"]["row_version"])
-    return True, body, new_detail, render_status_bar(new_detail, dirty=False)
+    new_detail = dict(working)
+    new_detail["version"] = dict(working["version"])
+    new_detail["version"]["status"] = str(data.get("status") or working["version"]["status"])
+    new_detail["version"]["row_version"] = int(data.get("row_version") or working["version"]["row_version"])
+    return True, body, new_detail, render_status_bar(new_detail, dirty=False), False
 
 
 @callback(
@@ -2018,26 +3373,46 @@ def handle_validate(
     Output("rs-studio-notif", "sendNotifications", allow_duplicate=True),
     Output("rs-stale-modal", "opened"),
     Output("rs-stale-modal-body", "children"),
+    Output("rs-settings-body", "children", allow_duplicate=True),
     Input("rs-save-btn", "n_clicks"),
     State("rs-draft-store", "data"),
+    State("rs-selection-store", "data"),
+    State({"type": "rs-param-field", "k": ALL}, "value"),
+    State({"type": "rs-param-op", "k": ALL}, "value"),
+    State({"type": "rs-param-label", "k": ALL}, "value"),
     prevent_initial_call=True,
 )
 def handle_save_draft(
     n_clicks: int | None,
     detail: dict[str, Any] | None,
-) -> tuple[Any, Any, Any, Any, bool, Any]:
-    """Lưu nháp: ghi visuals trong Store xuống DB kèm kiểm tra ROW_VERSION."""
+    selection: dict[str, Any] | None = None,
+    param_field_vals: list[str | None] | None = None,
+    param_op_vals: list[str | None] | None = None,
+    param_label_vals: list[str | None] | None = None,
+) -> tuple[Any, Any, Any, Any, bool, Any, Any]:
+    """Lưu nháp: tự gộp bộ lọc đang chọn dở (nếu có) và ghi visuals + params xuống DB."""
     if not n_clicks or not detail:
         raise PreventUpdate
     ctx = get_current_ctx()
     if ctx is None:
         raise PreventUpdate
-    version_id = int(detail["version"]["id"])
-    row_version = int(detail["version"]["row_version"])
-    visuals = [_visual_payload_from_store(v) for v in (detail.get("visuals") or [])]
+    working = dict(detail)
+    pending_added = False
+    fid_raw = next((v for v in (param_field_vals or []) if v not in (None, "")), None)
+    if fid_raw:
+        op = str(next((v for v in (param_op_vals or []) if v), "="))
+        lbl = next((v for v in (param_label_vals or []) if v is not None), None)
+        added_detail, p_err = add_studio_param(working, field_id=int(fid_raw), operator=op, label=lbl)
+        if not p_err:
+            working = added_detail
+            pending_added = True
+
+    version_id = int(working["version"]["id"])
+    row_version = int(working["version"]["row_version"])
+    visuals = [_visual_payload_from_store(v) for v in (working.get("visuals") or [])]
     save_payload: dict[str, Any] = {"row_version": row_version, "visuals": visuals}
-    if detail.get("params") is not None:
-        save_payload["params"] = [_param_payload_from_store(p) for p in detail["params"]]
+    if working.get("params") is not None:
+        save_payload["params"] = [_param_payload_from_store(p) for p in working["params"]]
     res = save_studio_draft(ctx, version_id, save_payload)
     if not res.ok:
         if res.code == ErrorCode.STALE_DATA:
@@ -2051,6 +3426,7 @@ def handle_save_draft(
                     "Bản nháp đã bị thay đổi bởi người khác. Bấm Tải lại bản mới để lấy phiên bản mới nhất (thay đổi chưa lưu sẽ mất).",
                     size="sm",
                 ),
+                dash.no_update,
             )
         return (
             dash.no_update,
@@ -2059,18 +3435,30 @@ def handle_save_draft(
             [toast_error(res.message or "Không lưu được bản nháp.")],
             False,
             dash.no_update,
+            dash.no_update,
         )
-    new_detail = dict(detail)
-    new_detail["version"] = dict(detail["version"])
+    new_detail = dict(working)
+    new_detail["version"] = dict(working["version"])
     new_detail["version"]["status"] = "DRAFT"
     new_detail["version"]["row_version"] = int((res.data or {}).get("row_version") or row_version + 1)
+    settings_out: Any = (
+        render_settings_panel(new_detail, selection, active_tab="report")
+        if pending_added
+        else dash.no_update
+    )
+    msg = (
+        "Đã lưu bản nháp (kèm bộ lọc báo cáo vừa chọn)."
+        if pending_added
+        else "Đã lưu bản nháp."
+    )
     return (
         new_detail,
         render_status_bar(new_detail, dirty=False),
         False,
-        [toast_success("Đã lưu bản nháp.")],
+        [toast_success(msg)],
         False,
         dash.no_update,
+        settings_out,
     )
 
 
@@ -2151,11 +3539,10 @@ def handle_new_draft(
     Output("rs-canvas-body", "children", allow_duplicate=True),
     Output("rs-header-wrap", "children"),
     Output("rs-preview-filter-wrap", "children"),
-    Output("rs-preview-filters-store", "data", allow_duplicate=True),
+    Output("rs-preview-data-store", "data", allow_duplicate=True),
     Input("rs-preview-btn", "n_clicks"),
     State("rs-draft-store", "data"),
     State("rs-preview-store", "data"),
-    State("rs-preview-data-store", "data"),
     State("rs-selection-store", "data"),
     State("rs-dark-mode-store", "data"),
     prevent_initial_call=True,
@@ -2164,11 +3551,10 @@ def handle_preview_toggle(
     n_clicks: int | None,
     detail: dict[str, Any] | None,
     preview: bool | None,
-    previews: dict[str, Any] | None,
     selection: dict[str, Any] | None,
     dark_mode: bool | None,
-) -> tuple[bool, Any, Any, Any, Any]:
-    """Chuyển đổi chế độ Xem trước / Quay lại thiết kế (dữ liệu qua fetch callback)."""
+) -> tuple[bool, Any, Any, Any, dict[str, Any]]:
+    """Chuyển đổi chế độ Xem trước khung (không tự query DB) / Quay lại thiết kế."""
     if not n_clicks or not detail:
         raise PreventUpdate
     ctx = get_current_ctx()
@@ -2181,13 +3567,13 @@ def handle_preview_toggle(
         render_canvas_panel(
             detail,
             preview_mode=new_preview,
-            previews=previews if new_preview else None,
+            previews=None,
             selection=selection,
             dark_mode=bool(dark_mode),
         ),
         render_designer_header(detail, is_editable=is_editable, preview_mode=new_preview),
         render_preview_filter_bar(detail) if new_preview else None,
-        [],
+        {"seq": 0, "fetched": False, "results": {}},
     )
 
 
@@ -2293,10 +3679,14 @@ def handle_dnd_drop(
         return (
             new_detail,
             render_canvas_panel(new_detail, selection=selection),
-            render_status_bar(new_detail, dirty=True),
+            render_status_bar(
+                new_detail,
+                dirty=True,
+                status_note=f"Đã thêm trường vào visual {payload.get('visual_code')}.",
+            ),
             True,
             render_settings_panel(new_detail, selection),
-            [toast_success(f"Đã thêm trường vào visual {payload.get('visual_code')}.")],
+            dash.no_update,
         )
     if kind == "visual-reorder":
         new_detail, ok = reorder_visual(
@@ -2309,12 +3699,83 @@ def handle_dnd_drop(
         return (
             new_detail,
             render_canvas_panel(new_detail, selection=selection),
-            render_status_bar(new_detail, dirty=True),
+            render_status_bar(new_detail, dirty=True, status_note="Đã đổi thứ tự visual."),
             True,
             render_settings_panel(new_detail, selection),
-            [toast_success("Đã đổi thứ tự visual.")],
+            dash.no_update,
+        )
+    if kind == "visual-field-reorder":
+        vcode = str(payload.get("visual_code") or "")
+        raw_from = payload.get("from_idx")
+        raw_to = payload.get("to_idx")
+        from_idx = int(str(raw_from)) if raw_from is not None else -1
+        to_idx = int(str(raw_to)) if raw_to is not None else -1
+        new_detail, ok, err = reorder_visual_field(detail, vcode, from_idx, to_idx)
+        if err:
+            return (
+                dash.no_update,
+                dash.no_update,
+                dash.no_update,
+                dash.no_update,
+                dash.no_update,
+                [toast_error(err)],
+            )
+        if not ok:
+            raise PreventUpdate
+        next_sel = selection or {"visual_code": vcode}
+        return (
+            new_detail,
+            render_canvas_panel(new_detail, selection=next_sel),
+            render_status_bar(new_detail, dirty=True, status_note="Đã đổi thứ tự cột trên card."),
+            True,
+            render_settings_panel(new_detail, next_sel),
+            dash.no_update,
         )
     raise PreventUpdate
+
+
+@callback(
+    Output("rs-draft-store", "data", allow_duplicate=True),
+    Output("rs-canvas-body", "children", allow_duplicate=True),
+    Output("rs-status-wrap", "children", allow_duplicate=True),
+    Output("rs-dirty-store", "data", allow_duplicate=True),
+    Output("rs-settings-body", "children", allow_duplicate=True),
+    Output("rs-studio-notif", "sendNotifications", allow_duplicate=True),
+    Input({"type": "rs-chip-remove", "code": ALL, "idx": ALL}, "n_clicks"),
+    State("rs-draft-store", "data"),
+    State("rs-selection-store", "data"),
+    prevent_initial_call=True,
+)
+def handle_chip_remove(
+    remove_clicks: list[int | None] | None,
+    detail: dict[str, Any] | None,
+    selection: dict[str, Any] | None,
+) -> tuple[Any, Any, Any, Any, Any, Any]:
+    """Gỡ một trường/cột khi bấm × trên chip trong Card Canvas."""
+    if not detail or not _is_detail_editable(detail) or not any(remove_clicks or []):
+        raise PreventUpdate
+    trig = dash.callback_context.triggered_id
+    if not isinstance(trig, dict):
+        raise PreventUpdate
+    code = str(trig.get("code") or "")
+    raw_idx = trig.get("idx")
+    idx = int(str(raw_idx)) if raw_idx is not None else -1
+    new_detail, ok = remove_visual_field(detail, code, idx)
+    if not ok:
+        raise PreventUpdate
+    next_sel = selection or {"visual_code": code}
+    return (
+        new_detail,
+        render_canvas_panel(new_detail, selection=next_sel),
+        render_status_bar(
+            new_detail,
+            dirty=True,
+            status_note=f"Đã gỡ trường khỏi visual {code}.",
+        ),
+        True,
+        render_settings_panel(new_detail, next_sel),
+        dash.no_update,
+    )
 
 
 @callback(
@@ -2372,17 +3833,23 @@ def handle_visual_actions(
             new_detail = delete_visual(detail, code)
             msg = f"Đã xóa visual {code} khỏi bản nháp."
         new_selection = selection
-        if kind in ("rs-visual-delete", "rs-visual-delete-btn") and (
+        if kind == "rs-visual-duplicate" and new_detail.get("visuals"):
+            new_selection = {"visual_code": str(new_detail["visuals"][-1].get("code") or "")}
+        elif kind in ("rs-visual-delete", "rs-visual-delete-btn") and (
             selection or {}
         ).get("visual_code") == code:
-            new_selection = None
+            remaining = sorted(
+                new_detail.get("visuals") or [],
+                key=lambda v: int(v.get("display_order") or 0),
+            )
+            new_selection = {"visual_code": str(remaining[0].get("code"))} if remaining else None
         return (
             new_detail,
             render_canvas_panel(new_detail, selection=new_selection),
-            render_status_bar(new_detail, dirty=True),
+            render_status_bar(new_detail, dirty=True, status_note=msg),
             True,
             render_settings_panel(new_detail, new_selection),
-            [toast_success(msg)] if msg else dash.no_update,
+            dash.no_update,
             new_selection,
         )
     raise PreventUpdate
@@ -2622,10 +4089,11 @@ def handle_well_change(
         field["date_part"] = str(new_val) or None
     else:
         raise PreventUpdate
+    note = f"Đã gỡ trường khỏi visual {code}." if kind == "rs-well-remove" else None
     return (
         detail,
         render_canvas_panel(detail, selection=selection),
-        render_status_bar(detail, dirty=True),
+        render_status_bar(detail, dirty=True, status_note=note),
         True,
         # Chỉ vẽ lại panel phải khi gỡ field (hàng biến mất). Đổi
         # agg/sort/format/datepart: control đã hiển thị giá trị mới,
@@ -2712,69 +4180,47 @@ def handle_visual_filter(
 
 
 @callback(
-    Output("rs-preview-filters-store", "data"),
-    Output("rs-preview-filter-field", "value"),
-    Output("rs-preview-filter-op", "value"),
-    Output("rs-preview-filter-value", "value"),
-    Input("rs-preview-filter-field", "value"),
-    Input("rs-preview-filter-op", "value"),
-    Input("rs-preview-filter-value", "value"),
-    Input("rs-preview-filter-clear", "n_clicks"),
-    prevent_initial_call=True,
-)
-def handle_preview_filter_change(
-    field_id: str | None,
-    op: str | None,
-    value: str | None,
-    clear_clicks: int | None,
-) -> tuple[Any, Any, Any, Any]:
-    """Thanh lọc xem thử: giá trị debounce 300ms rồi ghi Store -> fetch lại."""
-    trig = dash.callback_context.triggered_id
-    if trig == "rs-preview-filter-clear" and clear_clicks:
-        return [], None, "=", ""
-    if not field_id or value is None or str(value).strip() == "":
-        return [], dash.no_update, dash.no_update, dash.no_update
-    return (
-        [{"field_id": int(field_id), "operator": str(op or "="), "value": str(value).strip()}],
-        dash.no_update,
-        dash.no_update,
-        dash.no_update,
-    )
-
-
-@callback(
     Output("rs-preview-data-store", "data"),
-    Input("rs-preview-store", "data"),
-    Input("rs-preview-filters-store", "data"),
-    Input("rs-draft-store", "data"),
+    Output("rs-studio-notif", "sendNotifications", allow_duplicate=True),
+    Input({"type": "rs-preview-run-btn", "k": ALL}, "n_clicks"),
     Input({"type": "rs-visual-retry", "code": ALL}, "n_clicks"),
+    State("rs-preview-store", "data"),
+    State("rs-draft-store", "data"),
+    State({"type": "rs-preview-param", "index": ALL}, "value"),
+    State({"type": "rs-preview-param", "index": ALL}, "id"),
     State("rs-preview-seq-store", "data"),
     prevent_initial_call=True,
 )
 def handle_preview_fetch(
-    preview_on: bool | None,
-    filters: list[dict[str, Any]] | None,
-    detail: dict[str, Any] | None,
+    run_clicks: list[int | None] | None,
     retry_clicks: list[int | None] | None,
+    preview_on: bool | None,
+    detail: dict[str, Any] | None,
+    param_vals: list[Any] | None,
+    param_ids: list[dict[str, Any]] | None,
     seq: int | None,
-) -> dict[str, Any]:
-    """Lấy dữ liệu xem trước cho mọi visual (visual chưa lưu qua override).
-
-    request_seq tăng mỗi lần fetch; render chỉ nhận seq mới nhất.
-    """
+) -> tuple[Any, Any]:
+    """Chạy nạp dữ liệu thử theo Bộ lọc báo cáo đã chọn khi bấm Nạp dữ liệu thử."""
     if not preview_on or not detail:
         raise PreventUpdate
     trig = dash.callback_context.triggered_id
-    if isinstance(trig, dict) and trig.get("type") == "rs-visual-retry":
-        if not any(retry_clicks or []):
-            raise PreventUpdate
+    if not isinstance(trig, dict):
+        raise PreventUpdate
+    ttype = str(trig.get("type") or "")
+    if ttype == "rs-preview-run-btn" and not any(run_clicks or []):
+        raise PreventUpdate
+    if ttype == "rs-visual-retry" and not any(retry_clicks or []):
+        raise PreventUpdate
     ctx = get_current_ctx()
     if ctx is None:
         raise PreventUpdate
+    try:
+        report_filters = preview_filters_from_inputs(detail, param_vals, param_ids)
+    except ServiceError as exc:
+        return dash.no_update, [toast_error(exc.message)]
     new_seq = int(seq or 0) + 1
     version_id = int(detail["version"]["id"])
     results: dict[str, Any] = {}
-    report_filters = list(filters or [])
     for vis in detail.get("visuals") or []:
         code = str(vis.get("code"))
         res = preview_studio_visual(
@@ -2791,7 +4237,7 @@ def handle_preview_fetch(
             }
         else:
             results[code] = {"state": "data", "data": res.data}
-    return {"seq": new_seq, "results": results}
+    return {"seq": new_seq, "fetched": True, "results": results}, dash.no_update
 
 
 @callback(
@@ -2813,8 +4259,8 @@ def handle_preview_render(
     dark_mode: bool | None,
     applied_seq: int | None,
 ) -> tuple[Any, int]:
-    """Vẽ canvas xem trước; bỏ qua response có request_seq cũ hơn đã nhận."""
-    if not detail or not preview_on or not previews:
+    """Vẽ canvas xem trước; bỏ qua khi chưa nạp hoặc response có request_seq cũ hơn."""
+    if not detail or not preview_on or not previews or not previews.get("fetched"):
         raise PreventUpdate
     incoming_seq = int(previews.get("seq") or 0)
     if incoming_seq < int(applied_seq or 0):
@@ -2874,6 +4320,7 @@ def handle_validation_issue_click(
     State({"type": "rs-param-field", "k": ALL}, "value"),
     State({"type": "rs-param-op", "k": ALL}, "value"),
     State({"type": "rs-param-label", "k": ALL}, "value"),
+    State("rs-dirty-store", "data"),
     prevent_initial_call=True,
 )
 def handle_report_param_action(
@@ -2884,8 +4331,9 @@ def handle_report_param_action(
     field_vals: list[str | None] | None,
     op_vals: list[str | None] | None,
     label_vals: list[str | None] | None,
+    dirty: bool | None = None,
 ) -> tuple[Any, Any, Any, Any, Any]:
-    """Thêm / xóa tham số báo cáo (RECON_RPT_PARAM) trong panel phải."""
+    """Thêm / xóa tham số báo cáo và lưu thẳng xuống DB (save_studio_params)."""
     if not detail or not _is_detail_editable(detail):
         raise PreventUpdate
     trig = dash.callback_context.triggered_id
@@ -2909,7 +4357,7 @@ def handle_report_param_action(
         new_detail, err = add_studio_param(detail, field_id=int(fid_raw), operator=op, label=lbl)
         if err:
             return dash.no_update, dash.no_update, dash.no_update, dash.no_update, [toast_error(err)]
-        msg = "Đã thêm tham số báo cáo."
+        msg = "Đã thêm và lưu bộ lọc báo cáo."
     elif kind == "rs-param-remove":
         if not any(remove_clicks or []):
             raise PreventUpdate
@@ -2917,13 +4365,42 @@ def handle_report_param_action(
         new_detail, ok = remove_studio_param(detail, pcode)
         if not ok:
             raise PreventUpdate
-        msg = f"Đã xóa tham số {pcode}."
+        msg = f"Đã xóa và lưu bộ lọc {pcode}."
     else:
         raise PreventUpdate
+
+    ctx = get_current_ctx()
+    saved_dirty: Any = bool(dirty)
+    if ctx is not None:
+        version_id = int(new_detail["version"]["id"])
+        row_version = int(new_detail["version"]["row_version"])
+        res = save_studio_params(
+            ctx,
+            version_id,
+            {
+                "row_version": row_version,
+                "params": [_param_payload_from_store(p) for p in (new_detail.get("params") or [])],
+            },
+        )
+        if not res.ok:
+            return (
+                dash.no_update,
+                dash.no_update,
+                dash.no_update,
+                dash.no_update,
+                [toast_error(res.message or "Không lưu được bộ lọc báo cáo.")],
+            )
+        data = res.data or {}
+        new_detail = dict(new_detail)
+        new_detail["version"] = dict(new_detail["version"])
+        new_detail["version"]["status"] = str(data.get("status") or "DRAFT")
+        new_detail["version"]["row_version"] = int(data.get("row_version") or row_version + 1)
+        if data.get("params") is not None:
+            new_detail["params"] = list(data["params"])
     return (
         new_detail,
-        render_settings_panel(new_detail, selection),
-        render_status_bar(new_detail, dirty=True),
-        True,
+        render_settings_panel(new_detail, selection, active_tab="report"),
+        render_status_bar(new_detail, dirty=bool(saved_dirty)),
+        dash.no_update,
         [toast_success(msg)],
     )

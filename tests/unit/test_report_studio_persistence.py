@@ -1336,3 +1336,43 @@ def test_delete_studio_report_with_fk_enabled(studio_svc_env) -> None:
         assert conn.execute(select(recon_report.c.ID).where(recon_report.c.ID == report_id)).first() is None
         assert conn.execute(select(recon_rpt_visual.c.ID).where(recon_rpt_visual.c.VERSION_ID == vid)).first() is None
         assert conn.execute(select(recon_rpt_visual_field.c.ID).where(recon_rpt_visual_field.c.VISUAL_ID == vis_id)).first() is None
+
+
+def test_save_studio_params_persists_independently_and_bumps_row_version(studio_svc_env) -> None:
+    """save_studio_params lưu ngay tham số ngay cả khi visual chưa xong và tăng ROW_VERSION."""
+    from app.services.report_studio import open_or_create_studio_draft, save_studio_params
+
+    _, ds_id, ctxs = studio_svc_env
+    ver_id, _ = _build_published_model(ctxs["owner"], ds_id)
+    created = _create_studio_report(ctxs["owner"], ver_id)
+    opened = open_or_create_studio_draft(ctxs["owner"], created["report"]["id"])
+    assert opened.ok
+    vid = int(opened.data["version"]["id"])
+    rv = int(opened.data["version"]["row_version"])
+
+    params_payload = [
+        {
+            "code": "P_CUSTOMER_NAME",
+            "label": "Tên khách hàng",
+            "data_type": "STRING",
+            "control_type": "TEXT",
+            "required": False,
+            "filter_column": "CUSTOMER_NAME",
+            "filter_operator": "LIKE_PREFIX",
+        }
+    ]
+    denied = save_studio_params(ctxs["viewer"], vid, {"row_version": rv, "params": params_payload})
+    assert not denied.ok and denied.code == ErrorCode.FORBIDDEN
+
+    stale = save_studio_params(ctxs["owner"], vid, {"row_version": rv + 9, "params": params_payload})
+    assert not stale.ok and stale.code == ErrorCode.STALE_DATA
+
+    saved = save_studio_params(ctxs["owner"], vid, {"row_version": rv, "params": params_payload})
+    assert saved.ok, saved.message
+    assert saved.data["row_version"] == rv + 1
+    assert len(saved.data["params"]) == 1
+    assert saved.data["params"][0]["label"] == "Tên khách hàng"
+
+    reloaded = open_or_create_studio_draft(ctxs["owner"], created["report"]["id"])
+    assert reloaded.ok
+    assert [p["code"] for p in reloaded.data["params"]] == ["P_CUSTOMER_NAME"]

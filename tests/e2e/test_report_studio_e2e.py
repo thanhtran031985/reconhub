@@ -266,8 +266,8 @@ def _select_dmc_option(page: Page, input_selector: str, option_text: str) -> Non
     opt.click()
 
 
-def _insert_viewer_param(app_db: Path) -> int:
-    """Chèn param P_CUST (LIKE_PREFIX trên CUSTOMER_NAME) vào version ACTIVE.
+def _verify_active_viewer_param(app_db: Path) -> int:
+    """Kiểm tra param đã tạo từ UI (CUSTOMER_NAME LIKE_PREFIX) tồn tại ở version ACTIVE.
 
     Trả report id để mở /reports/<id>.
     """
@@ -283,17 +283,19 @@ def _insert_viewer_param(app_db: Path) -> int:
             )
         ).mappings().first()
         assert row is not None, "Không tìm thấy version ACTIVE của E2E_RPT_SALES"
-        conn.execute(
+        params = conn.execute(
             text(
-                "INSERT INTO RECON_RPT_PARAM "
-                "(VERSION_ID, CODE, LABEL, DATA_TYPE, CONTROL_TYPE, REQUIRED, "
-                " DEFAULT_TYPE, DISPLAY_ROW, DISPLAY_ORDER, GRID_SPAN, "
-                " FILTER_COLUMN, FILTER_OPERATOR, IS_VISIBLE) "
-                "VALUES (:vid, 'P_CUST', 'Khách hàng', 'STRING', 'TEXT', 'N', "
-                " 'NONE', 1, 10, 6, 'CUSTOMER_NAME', 'LIKE_PREFIX', 'Y')"
+                "SELECT CODE, LABEL, FILTER_COLUMN, FILTER_OPERATOR "
+                "FROM RECON_RPT_PARAM WHERE VERSION_ID = :vid"
             ),
             {"vid": int(row["version_id"])},
-        )
+        ).mappings().all()
+        assert any(
+            p["FILTER_COLUMN"] == "CUSTOMER_NAME"
+            and p["FILTER_OPERATOR"] == "LIKE_PREFIX"
+            and p["LABEL"] == "Khách hàng"
+            for p in params
+        ), f"Thiếu bộ lọc báo cáo vừa lưu từ UI trên version ACTIVE: {params}"
         report_id = int(row["report_id"])
     eng.dispose()
     return report_id
@@ -562,11 +564,41 @@ def test_report_studio_playwright_e2e(live_report_studio_server: dict[str, Any])
         page.wait_for_selector("#rs-type-confirm-body", state="hidden", timeout=5000)
         page.wait_for_timeout(400)
         page.locator("#rs-set-title").fill("Tổng doanh thu")
-        page.wait_for_timeout(400)
+        page.wait_for_function(
+            "() => document.querySelector('#rs-fields-hint-wrap').innerText.includes('Tổng doanh thu')",
+            timeout=5000,
+        )
         page.screenshot(path=str(shot_dir / "studio_design_1440.png"))
 
-        # 10. Xem trước: Table hiện Cong ty A/B, KPI hiện tổng 400,000
+        # 9b. Lưu nháp + thêm Bộ lọc báo cáo trực tiếp ở tab Bộ lọc báo cáo để kiểm tra ngay trong Xem trước.
+        page.locator("#rs-save-btn").click()
+        page.wait_for_selector("text=Đã lưu bản nháp", timeout=15000)
+        page.get_by_role("tab", name="Bộ lọc báo cáo").click()
+        add_param_btn = page.locator("button[aria-label='Thêm tham số báo cáo']:visible")
+        add_param_btn.wait_for(state="visible", timeout=5000)
+        _select_dmc_option(page, "input[placeholder='Tìm & chọn trường lọc...']:visible", "CUSTOMER_NAME")
+        _select_dmc_option(page, ".rs-settings-panel .mantine-Tabs-panel:visible input.mantine-Select-input >> nth=1", "Bắt đầu bằng")
+        page.locator("input[placeholder='Nhãn hiển thị ở Viewer...']:visible").fill("Khách hàng")
+        add_param_btn.click()
+        page.wait_for_function(
+            "() => document.querySelector('#rs-settings-body').innerText.includes('CUSTOMER_NAME LIKE_PREFIX')",
+            timeout=10000,
+        )
+
+        # 10. Xem trước mặc định: dựng ngay Table theo cột đã chọn (chưa nạp data) + Bộ lọc báo cáo đã chọn
         page.locator("#rs-preview-btn").click()
+        page.wait_for_selector("button[aria-label='Nạp dữ liệu thử']", timeout=10000)
+        page.wait_for_function(
+            "() => document.querySelector('#rs-canvas-body').innerText.includes('CUSTOMER_NAME') "
+            "&& document.querySelector('#rs-canvas-body').innerText.includes('TOTAL_REV') "
+            "&& !document.querySelector('#rs-canvas-body').innerText.includes('Cong ty A')",
+            timeout=15000,
+        )
+        assert page.locator("input[aria-label='Khách hàng']:visible").is_visible()
+        page.screenshot(path=str(shot_dir / "studio_preview_schema_1440.png"))
+
+        # Bấm Nạp dữ liệu thử -> mới tải Cong ty A/B và 400,000
+        page.locator("button[aria-label='Nạp dữ liệu thử']").click()
         page.wait_for_function(
             "() => document.querySelector('#rs-canvas-body').innerText.includes('Cong ty A')",
             timeout=15000,
@@ -577,28 +609,40 @@ def test_report_studio_playwright_e2e(live_report_studio_server: dict[str, Any])
         )
         page.screenshot(path=str(shot_dir / "studio_preview_1440.png"))
 
-        # Lọc xem trước: chỉ còn Cong ty A
-        _select_dmc_option(page, "#rs-preview-filter-field", "Customer Name")
-        page.locator("#rs-preview-filter-value").fill("Cong ty A")
+        # Lọc theo Bộ lọc báo cáo đã cấu hình rồi bấm Nạp dữ liệu thử
+        page.locator("input[aria-label='Khách hàng']:visible").fill("Cong ty A")
+        page.locator("button[aria-label='Nạp dữ liệu thử']").click()
         page.wait_for_function(
             "() => document.querySelector('#rs-canvas-body').innerText.includes('Cong ty A') "
             "&& !document.querySelector('#rs-canvas-body').innerText.includes('Cong ty B')",
             timeout=15000,
         )
-        page.locator("#rs-preview-filter-clear").click()
+        page.locator("input[aria-label='Khách hàng']:visible").fill("")
+        page.locator("button[aria-label='Nạp dữ liệu thử']").click()
         page.wait_for_function(
             "() => document.querySelector('#rs-canvas-body').innerText.includes('Cong ty B')",
             timeout=15000,
         )
 
-        # 11. Quay lại thiết kế -> Lưu nháp -> Kiểm tra -> Phát hành
+        # 11. Quay lại thiết kế -> kiểm tra chip + nút lọc Đang dùng -> Kiểm tra -> Phát hành
         page.locator("#rs-preview-btn").click()
         page.wait_for_function(
             "() => document.querySelectorAll('.rs-visual-card').length === 3",
             timeout=10000,
         )
-        page.locator("#rs-save-btn").click()
-        page.wait_for_selector("text=Đã lưu bản nháp", timeout=15000)
+        assert page.locator(".rs-field-chip").first.is_visible()
+        assert page.locator(".rs-role-tag").first.is_visible()
+        page.locator("#rs-fields-used-btn").click()
+        page.wait_for_function(
+            "() => document.querySelector('#rs-fields-body').innerText.includes('TOTAL_REV') "
+            "&& !document.querySelector('#rs-fields-body').innerText.includes('REGION')",
+            timeout=5000,
+        )
+        page.locator("#rs-fields-used-btn").click()
+        page.wait_for_function(
+            "() => document.querySelector('#rs-fields-body').innerText.includes('REGION')",
+            timeout=5000,
+        )
         page.locator("#rs-validate-btn").click()
         # DMC Drawer cũng không render id gốc (như Modal): body bên trong mới
         # là dấu hiệu drawer đang mở.
@@ -616,12 +660,24 @@ def test_report_studio_playwright_e2e(live_report_studio_server: dict[str, Any])
         page.wait_for_selector("#rs-new-draft-btn", timeout=15000)
         page.wait_for_selector("#rs-publish-modal", state="hidden", timeout=5000)
         page.wait_for_timeout(350)
-        # Khi ACTIVE (chỉ đọc), nút thêm trường và lưu/phát hành đều khóa.
+        # Khi ACTIVE (chỉ đọc), nút thêm trường và lưu/phát hành đều khóa, hiện nút Mở Viewer.
         assert page.locator("button[aria-label='Thêm trường CUSTOMER_NAME vào visual']").is_disabled()
         assert page.locator("#rs-save-btn").is_disabled()
+        assert page.locator("#rs-open-viewer-btn").is_visible()
+        ov_studio_1440 = _overflow(page)
+        assert ov_studio_1440["sw"] <= ov_studio_1440["iw"], f"Tràn ngang Studio ACTIVE 1440: {ov_studio_1440}"
+        assert ov_studio_1440["sh"] <= ov_studio_1440["ih"], f"Tràn dọc Studio ACTIVE 1440: {ov_studio_1440}"
+        page.screenshot(path=str(shot_dir / "studio_active_1440.png"))
+        page.set_viewport_size({"width": 1366, "height": 768})
+        page.wait_for_timeout(250)
+        ov_studio_1366 = _overflow(page)
+        assert ov_studio_1366["sw"] <= ov_studio_1366["iw"], f"Tràn ngang Studio ACTIVE 1366: {ov_studio_1366}"
+        assert ov_studio_1366["sh"] <= ov_studio_1366["ih"], f"Tràn dọc Studio ACTIVE 1366: {ov_studio_1366}"
+        page.screenshot(path=str(shot_dir / "studio_active_1366.png"))
+        page.set_viewport_size({"width": 1440, "height": 900})
 
-        # 12. Chèn param lọc + mở Viewer
-        report_id = _insert_viewer_param(app_db)
+        # 12. Kiểm tra param vừa tạo từ UI đã nằm trong DB ở version ACTIVE + mở Viewer
+        report_id = _verify_active_viewer_param(app_db)
         page.goto(f"{base_url}/reports/{report_id}", wait_until="networkidle")
         page.wait_for_selector("#viewer-run-btn", timeout=15000)
         page.screenshot(path=str(shot_dir / "viewer_before_run_1440.png"))

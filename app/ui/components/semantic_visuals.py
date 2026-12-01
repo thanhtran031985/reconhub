@@ -338,6 +338,57 @@ def _render_chart(
     )
 
 
+def _render_schema(
+    visual: dict[str, Any],
+    preview: dict[str, Any] | None,
+    *,
+    height: int,
+    dark_mode: bool = False,
+) -> Any:
+    """Dựng khung bố cục tức thì theo các cột đã chọn (chưa truy vấn dữ liệu)."""
+    cols = _columns_of(preview or {})
+    if not cols:
+        return empty_state(
+            title="Chưa chọn cột hoặc chỉ số",
+            description="Quay lại thiết kế để gắn trường vào visual này.",
+        )
+    vtype = str(visual.get("visual_type") or "TABLE").upper()
+    if vtype in ("TABLE", "MATRIX"):
+        return dmc.Stack(
+            [
+                dmc.Text(
+                    "Xem trước cấu trúc cột đã chọn (chưa nạp dữ liệu — bấm Nạp dữ liệu thử để xem số liệu).",
+                    size="xs",
+                    c="dimmed",
+                ),
+                _table_grid(cols, [], min(height, 220), visual=visual),
+            ],
+            gap=4,
+        )
+    if vtype == "KPI":
+        last = cols[-1]
+        meas_label = str(last.get("label") or last.get("name") or "")
+        return kpi_card(
+            label=str(visual.get("title") or visual.get("code") or "KPI"),
+            value="—",
+            meta=f"{meas_label} · Chưa nạp dữ liệu",
+            icon="lucide:gauge",
+        )
+    if vtype in ("BAR", "LINE"):
+        return dmc.Stack(
+            [
+                dmc.Text(
+                    "Khung biểu đồ theo các trường đã chọn — bấm Nạp dữ liệu thử để tải số liệu.",
+                    size="xs",
+                    c="dimmed",
+                ),
+                _render_chart(visual, {"columns": cols, "rows": []}, kind=vtype, dark_mode=dark_mode),
+            ],
+            gap=4,
+        )
+    return _table_grid(cols, [], min(height, 220), visual=visual)
+
+
 def render_semantic_visual(
     visual: dict[str, Any],
     preview: dict[str, Any] | None,
@@ -348,14 +399,16 @@ def render_semantic_visual(
 ) -> Any:
     """Render một visual semantic theo loại + trạng thái.
 
-    state: "loading" | "empty" | "error" | "data". Khi state="data" nhưng
-    preview không có dòng thì hiển thị trạng thái trống.
+    state: "loading" | "schema" | "empty" | "error" | "data". Khi state="data"
+    nhưng preview không có dòng thì hiển thị trạng thái trống.
     """
     vtype = str(visual.get("visual_type") or "TABLE").upper()
     code = str(visual.get("code") or "")
     height = _height_px(visual)
     if state == "loading":
         return dmc.Skeleton(height=height, radius="sm")
+    if state == "schema":
+        return _render_schema(visual, preview, height=height, dark_mode=dark_mode)
     if state == "error":
         return error_state(
             title="Không xem trước được visual",

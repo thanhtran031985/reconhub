@@ -40,6 +40,7 @@ from app.schemas.errors import ErrorCode, ServiceError
 from app.schemas.report_studio import (
     StudioCloneDTO,
     StudioDraftSaveDTO,
+    StudioParamsSaveDTO,
     StudioPublishDTO,
     StudioReportCreateDTO,
     StudioVisualDTO,
@@ -1301,6 +1302,45 @@ def save_studio_draft(ctx: Ctx, version_id: int, payload: dict[str, Any]) -> dic
             "status": "DRAFT",
             "row_version": new_rv,
             "visual_count": len(dto.visuals),
+        }
+
+
+@service
+@requires_menu("report_studio")
+def save_studio_params(ctx: Ctx, version_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+    """Lưu nhanh danh sách tham số lọc báo cáo (RECON_RPT_PARAM) cho version DRAFT/DRY_RUN_OK.
+
+    Tách riêng khỏi kiểm tra visuals để người dùng thêm/xóa Bộ lọc báo cáo lưu
+    được ngay xuống DB ngay cả khi trên Canvas còn visual chưa gắn đủ trường.
+    """
+    dto = StudioParamsSaveDTO(**payload)
+    engine = get_recon_engine()
+    with engine.begin() as conn:
+        version_row = _load_studio_version(conn, version_id)
+        if str(version_row["STATUS"]) not in _EDITABLE_STATUSES:
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR,
+                "Chỉ lưu được tham số ở bản nháp (DRAFT/DRY_RUN_OK).",
+            )
+        if int(version_row["ROW_VERSION"]) != dto.row_version:
+            raise ServiceError(
+                ErrorCode.STALE_DATA,
+                "Bản nháp đã bị thay đổi bởi người khác. Tải lại trước khi lưu.",
+            )
+        now = _now()
+        _replace_params(conn, version_id, dto.params, ctx.username, now)
+        new_rv = int(version_row["ROW_VERSION"]) + 1
+        conn.execute(
+            recon_rpt_tpl_ver.update()
+            .where(recon_rpt_tpl_ver.c.ID == version_id)
+            .values(STATUS="DRAFT", UPDATED_BY=ctx.username, UPDATED_AT=now, ROW_VERSION=new_rv)
+        )
+        return {
+            "version_id": version_id,
+            "version_no": int(version_row["VERSION_NO"]),
+            "status": "DRAFT",
+            "row_version": new_rv,
+            "params": _load_params_with_lov(conn, version_id),
         }
 
 

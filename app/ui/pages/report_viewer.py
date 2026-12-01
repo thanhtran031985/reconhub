@@ -41,6 +41,7 @@ from app.ui.components.report_widgets import (
     render_param_form,
     render_result_grid,
     render_result_table,
+    values_from_param_inputs,
 )
 from app.ui.components.semantic_visuals import render_semantic_visual
 
@@ -387,20 +388,7 @@ def layout(report_id: str | int | None = 1, **kwargs: Any) -> Any:
 
 
 def _values_from_inputs(param_values: list[Any] | None, param_ids: list[dict[str, Any]] | None) -> dict[str, Any]:
-    values: dict[str, Any] = {}
-    for val, pid in zip(param_values or [], param_ids or [], strict=False):
-        code = str(pid.get("index", ""))
-        if code.endswith("__from") or code.endswith("__to"):
-            base = code.rsplit("__", 1)[0]
-            slot = "from" if code.endswith("__from") else "to"
-            if val is not None and val != "":
-                values.setdefault(base, {})[slot] = val
-            continue
-        if isinstance(val, list) and len(val) == 2:
-            values[code] = {"from": val[0], "to": val[1]}
-        elif val is not None and val != "":
-            values[code] = val
-    return values
+    return values_from_param_inputs(param_values, param_ids)
 
 
 def _total_pages(total: int, page_size: int) -> int:

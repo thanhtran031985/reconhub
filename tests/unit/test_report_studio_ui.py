@@ -1197,3 +1197,305 @@ def test_center_impact_drawer_scopes_to_report_and_shows_draft_breaking(rs_ui_en
     drawer_a = _dump(center.build_impact_drawer_content(_owner(), created_a["report"]["id"]))
     assert "Visual B" not in drawer_a
     assert "Visual A" not in drawer_a
+
+
+def test_quick_add_visual_and_auto_selection_on_field_add(rs_ui_env) -> None:
+    """Thêm nhanh 5 loại visual + tự chọn visual vừa tạo để click + lần sau gộp cùng card."""
+    import app.ui.pages.report_studio as studio
+
+    _, _, _, bundle, created = rs_ui_env
+    cust = _ui_field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    rev_sum = _ui_measure_id(bundle, "REV_SUM")
+
+    empty_detail = _ui_detail(bundle, created, [])
+    empty_detail["params"] = []
+
+    # 1. Click + lần 1 (chưa chọn visual) -> tạo V_001 và trả về selection V_001.
+    d1, msg1, sel1 = studio.add_field_with_selection(
+        empty_detail, kind="field", field_id=cust, selection=None
+    )
+    assert msg1 and sel1 == {"visual_code": "V_001"}
+    assert len(d1["visuals"]) == 1
+
+    # 2. Click + lần 2 dùng sel1 -> gộp vào V_001 (không đẻ thêm visual V_002 rời).
+    d2, msg2, sel2 = studio.add_field_with_selection(
+        d1, kind="measure", field_id=rev_sum, selection=sel1
+    )
+    assert msg2 and sel2 == {"visual_code": "V_001"}
+    assert len(d2["visuals"]) == 1
+    assert [f["well_role"] for f in d2["visuals"][0]["fields"]] == ["X", "Y"]
+
+    # 3. Thêm nhanh KPI rỗng rồi bấm + vào measure -> gắn thẳng vào well VALUE.
+    d3, kpi_code = studio.add_empty_visual_to_draft(empty_detail, "KPI")
+    assert d3["visuals"][0]["visual_type"] == "KPI"
+    d4, _, sel4 = studio.add_field_with_selection(
+        d3, kind="measure", field_id=rev_sum, selection={"visual_code": kpi_code}
+    )
+    assert sel4 == {"visual_code": kpi_code}
+    assert len(d4["visuals"]) == 1
+    assert [f["well_role"] for f in d4["visuals"][0]["fields"]] == ["VALUE"]
+
+
+def test_canvas_schematic_tabs_and_active_viewer_link(rs_ui_env) -> None:
+    """Canvas có toolbar 5 loại, wireframe trực quan, panel phải có tab, ACTIVE có link Mở Viewer."""
+    import app.ui.pages.report_studio as studio
+
+    _, _, _, bundle, created = rs_ui_env
+    cust = _ui_field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    rev_sum = _ui_measure_id(bundle, "REV_SUM")
+    vis_bar = _ui_visual("V_001", "BAR", [_ui_well("X", cust)])
+    vis_tbl = _ui_visual("V_002", "TABLE", [_ui_well("X", cust), _ui_well("Y", measure_id=rev_sum)])
+    detail = _ui_detail(bundle, created, [vis_bar, vis_tbl])
+    detail["params"] = []
+
+    canvas_dump = _dump(studio.render_canvas_panel(detail, selection={"visual_code": "V_001"}, is_editable=True))
+    assert "rs-quick-add-visual" in canvas_dump
+    assert "rs-card-wire" in canvas_dump
+    # Bar thiếu Y -> hiện gợi ý ngay trên card.
+    assert "Giá trị Y" in canvas_dump
+
+    settings_dump = _dump(studio.render_settings_panel(detail, {"visual_code": "V_001"}, is_editable=True))
+    assert "rs-settings-tabs" in settings_dump
+    assert "Bộ lọc báo cáo" in settings_dump
+    assert "Bảng (TABLE)" in settings_dump
+    assert "Biểu đồ cột (BAR)" in settings_dump
+
+    active_header = _dump(studio.render_designer_header(detail, is_editable=False))
+    assert "rs-open-viewer-btn" in active_header
+    assert f"/reports/{int(created['report']['id'])}" in active_header
+
+
+def test_canvas_field_chips_show_label_and_code_and_reorder(rs_ui_env) -> None:
+    """Thành phần cột trong Card Canvas hiển thị dạng chip (đủ label + code) và kéo đổi vị trí được."""
+    import app.ui.pages.report_studio as studio
+
+    _, _, _, bundle, created = rs_ui_env
+    cust = _ui_field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    seg = _ui_field_id(bundle, "DIM_CUSTOMER", "SEGMENT")
+    rev_sum = _ui_measure_id(bundle, "REV_SUM")
+    vis_tbl = _ui_visual(
+        "V_001",
+        "TABLE",
+        [
+            _ui_well("X", cust, display_order=10),
+            _ui_well("X", seg, display_order=20),
+            _ui_well("Y", measure_id=rev_sum, display_order=30),
+        ],
+    )
+    detail = _ui_detail(bundle, created, [vis_tbl])
+    detail["params"] = []
+
+    canvas = studio.render_canvas_panel(detail, selection={"visual_code": "V_001"}, is_editable=True)
+    canvas_dump = _dump(canvas)
+    assert "rs-field-chip" in canvas_dump
+    assert "rs-chip-remove" in canvas_dump
+    # Hiện đủ cả Label (display_name / measure name) lẫn tên field (code).
+    assert "Customer Name" in canvas_dump and "CUSTOMER_NAME" in canvas_dump
+    assert "Tong doanh thu" in canvas_dump and "REV_SUM" in canvas_dump
+
+    # Kéo đổi vị trí hai cột Dimension X trong cùng Table.
+    reordered, ok, err = studio.reorder_visual_field(detail, "V_001", from_idx=0, to_idx=1)
+    assert ok is True and err is None
+    x_fields = [f for f in reordered["visuals"][0]["fields"] if f["well_role"] == "X"]
+    assert [f["field_id"] for f in x_fields] == [seg, cust]
+    assert [f["display_order"] for f in reordered["visuals"][0]["fields"]] == [10, 20, 30]
+
+    # Kéo Dimension X sang Measure Y phải bị chặn kèm lý do rõ ràng.
+    _, ok_cross, err_cross = studio.reorder_visual_field(detail, "V_001", from_idx=0, to_idx=2)
+    assert ok_cross is False and err_cross
+
+    # Xóa chip trực tiếp trên card.
+    trimmed, ok_rm = studio.remove_visual_field(reordered, "V_001", idx=0)
+    assert ok_rm is True
+    assert len(trimmed["visuals"][0]["fields"]) == 2
+
+    # Thanh trạng thái hiển thị status_note dạng text thay vì notification popup.
+    bar_dump = _dump(studio.render_status_bar(trimmed, dirty=True, status_note="Đã đổi thứ tự cột trên card."))
+    assert "rs-status-note" in bar_dump
+    assert "Đã đổi thứ tự cột trên card." in bar_dump
+
+
+def test_settings_compact_well_chips_and_searchable_table_qualified_params(rs_ui_env) -> None:
+    """Data Well dạng chip gọn có popover/collapsible, Bộ lọc báo cáo có searchable và tên bảng.field."""
+    import app.ui.pages.report_studio as studio
+
+    _, _, _, bundle, created = rs_ui_env
+    cust = _ui_field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    rev_sum = _ui_measure_id(bundle, "REV_SUM")
+    vis_tbl = _ui_visual("V_001", "TABLE", [_ui_well("X", cust), _ui_well("Y", measure_id=rev_sum)])
+    detail = _ui_detail(bundle, created, [vis_tbl])
+    detail["params"] = []
+
+    panel = studio.render_settings_panel(detail, {"visual_code": "V_001"}, is_editable=True)
+    panel_dump = _dump(panel)
+    assert "rs-well-chip" in panel_dump
+    assert "Thêm bộ lọc" in panel_dump
+    assert "DIM_CUSTOMER.CUSTOMER_NAME" in panel_dump
+    param_selects = [
+        n
+        for n in _walk_components(panel)
+        if isinstance(getattr(n, "id", None), dict) and n.id.get("type") == "rs-param-field"
+    ]
+    assert len(param_selects) == 1
+    assert getattr(param_selects[0], "searchable", False) is True
+
+
+def test_fields_panel_marks_used_roles_and_toggle_and_filter(rs_ui_env) -> None:
+    """Panel trái tô màu + chấm tròn + badge vai trò cho field đang gắn, lọc Đang dùng và bấm toggle gỡ."""
+    import app.ui.pages.report_studio as studio
+
+    _, _, _, bundle, created = rs_ui_env
+    cust = _ui_field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    seg = _ui_field_id(bundle, "DIM_CUSTOMER", "SEGMENT")
+    rev_sum = _ui_measure_id(bundle, "REV_SUM")
+    vis_tbl = _ui_visual(
+        "V_001",
+        "TABLE",
+        [_ui_well("X", cust, display_order=10), _ui_well("Y", measure_id=rev_sum, display_order=20)],
+    )
+    vis_bar = _ui_visual("V_002", "BAR", [_ui_well("X", seg, display_order=10)])
+    detail = _ui_detail(bundle, created, [vis_tbl, vis_bar])
+
+    panel = studio.render_fields_panel(
+        bundle,
+        query="",
+        is_editable=True,
+        detail=detail,
+        selection={"visual_code": "V_001"},
+        checked_items=[{"kind": "field", "id": cust}],
+    )
+    panel_dump = _dump(panel)
+    assert "rs-field-active-dim" in panel_dump
+    assert "rs-field-active-meas" in panel_dump
+    assert "rs-dot-dim" in panel_dump
+    assert "rs-dot-meas" in panel_dump
+    assert "rs-dot-other" in panel_dump
+    assert "Gỡ trường CUSTOMER_NAME khỏi visual" in panel_dump
+    assert "Gỡ trường REV_SUM khỏi visual" in panel_dump
+    assert "Thêm trường SEGMENT vào visual" in panel_dump
+
+    # Giữ trạng thái checkbox đã tick khi re-render.
+    checks = [
+        n
+        for n in _walk_components(panel)
+        if isinstance(getattr(n, "id", None), dict)
+        and n.id.get("type") == "rs-field-check"
+        and int(n.id.get("id") or 0) == cust
+    ]
+    assert len(checks) == 1 and getattr(checks[0], "checked", False) is True
+
+    # Chế độ lọc Đang dùng: chỉ giữ field/measure thuộc visual V_001.
+    used_panel = studio.render_fields_panel(
+        bundle,
+        query="",
+        is_editable=True,
+        detail=detail,
+        selection={"visual_code": "V_001"},
+        used_only=True,
+    )
+    used_dump = _dump(used_panel)
+    assert "CUSTOMER_NAME" in used_dump
+    assert "REV_SUM" in used_dump
+    assert "SEGMENT" not in used_dump
+
+    # Chế độ chỉ đọc (ACTIVE): giữ màu đánh dấu nhưng nút bị khóa và giữ aria-label Thêm trường.
+    ro_panel = studio.render_fields_panel(
+        bundle,
+        query="",
+        is_editable=False,
+        detail=detail,
+        selection={"visual_code": "V_001"},
+    )
+    ro_dump = _dump(ro_panel)
+    assert "rs-field-active-dim" in ro_dump
+    assert "Thêm trường CUSTOMER_NAME vào visual" in ro_dump
+
+    # Toggle: bấm vào field đang dùng -> gỡ khỏi V_001; bấm vào field chưa dùng -> thêm vào V_001.
+    removed_detail, rm_msg, rm_sel = studio.toggle_field_with_selection(
+        detail, kind="field", field_id=cust, selection={"visual_code": "V_001"}
+    )
+    assert rm_msg and "Đã gỡ" in rm_msg
+    assert rm_sel == {"visual_code": "V_001"}
+    assert all(f.get("field_id") != cust for f in removed_detail["visuals"][0]["fields"])
+
+    added_detail, add_msg, add_sel = studio.toggle_field_with_selection(
+        removed_detail, kind="field", field_id=seg, selection={"visual_code": "V_001"}
+    )
+    assert add_msg and "Đã thêm" in add_msg
+    assert add_sel == {"visual_code": "V_001"}
+    assert any(f.get("field_id") == seg for f in added_detail["visuals"][0]["fields"])
+
+
+def test_preview_schema_mode_and_configured_params_without_db_query(rs_ui_env) -> None:
+    """Xem trước dựng ngay bảng các cột đã chọn (không data) + bộ lọc đã chọn; Nạp dữ liệu thử mới query."""
+    import app.ui.pages.report_studio as studio
+
+    _, _, _, bundle, created = rs_ui_env
+    cust = _ui_field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    rev_sum = _ui_measure_id(bundle, "REV_SUM")
+    vis_tbl = _ui_visual(
+        "V_001",
+        "TABLE",
+        [
+            _ui_well("X", cust, display_order=10),
+            _ui_well("Y", measure_id=rev_sum, display_order=20),
+        ],
+    )
+    vis_kpi = _ui_visual("V_002", "KPI", [_ui_well("VALUE", measure_id=rev_sum)])
+    vis_bar = _ui_visual("V_003", "BAR", [_ui_well("X", cust), _ui_well("Y", measure_id=rev_sum)])
+    detail = _ui_detail(bundle, created, [vis_tbl, vis_kpi, vis_bar])
+    detail["params"] = [
+        {
+            "code": "P_CUSTOMER_NAME",
+            "label": "Khách hàng",
+            "data_type": "STRING",
+            "control_type": "TEXT",
+            "required": False,
+            "default_type": "NONE",
+            "default_value": None,
+            "grid_span": 6,
+            "filter_column": "CUSTOMER_NAME",
+            "filter_operator": "LIKE_PREFIX",
+            "is_visible": True,
+            "lov": None,
+        }
+    ]
+
+    # 1. Thanh lọc xem trước hiển thị Bộ lọc báo cáo đã chọn + nút Nạp dữ liệu thử, bỏ Trường lọc tự do cũ.
+    fbar = studio.render_preview_filter_bar(detail)
+    fbar_dump = _dump(fbar)
+    assert "Khách hàng" in fbar_dump
+    assert "rs-preview-run-btn" in fbar_dump
+    assert "Nạp dữ liệu thử" in fbar_dump
+    assert "rs-preview-filter-field" not in fbar_dump
+    param_inputs = [
+        n
+        for n in _walk_components(fbar)
+        if isinstance(getattr(n, "id", None), dict) and n.id.get("type") == "rs-preview-param"
+    ]
+    assert len(param_inputs) == 1
+
+    # Khi chưa có bộ lọc báo cáo: vẫn hiện thông báo gọn + nút Nạp dữ liệu thử.
+    detail_no_param = dict(detail, params=[])
+    empty_fbar_dump = _dump(studio.render_preview_filter_bar(detail_no_param))
+    assert "rs-preview-run-btn" in empty_fbar_dump
+    assert "Chưa có bộ lọc báo cáo" in empty_fbar_dump
+
+    # 2. Canvas Preview mặc định (previews=None): dựng TABLE với cột đã chọn + 0 data, không loading Skeleton.
+    canvas = studio.render_canvas_panel(detail, preview_mode=True, previews=None)
+    grids = _ui_find_all(canvas, "AgGrid")
+    assert len(grids) == 1
+    assert [c["field"] for c in grids[0].columnDefs] == ["CUSTOMER_NAME", "REV_SUM"]
+    assert grids[0].rowData == []
+    assert len(_ui_find_all(canvas, "Skeleton")) == 0
+    canvas_dump = _dump(canvas)
+    assert "Customer Name" in canvas_dump and "REV_SUM" in canvas_dump
+    assert "—" in canvas_dump
+
+    # 3. Khi bấm Nạp dữ liệu thử -> convert giá trị rs-preview-param thành QueryFilter của Studio.
+    qfilters = studio.preview_filters_from_inputs(
+        detail,
+        ["Cong ty A"],
+        [{"type": "rs-preview-param", "index": "P_CUSTOMER_NAME"}],
+    )
+    assert qfilters == [{"field_id": cust, "operator": "LIKE_PREFIX", "value": "Cong ty A"}]
