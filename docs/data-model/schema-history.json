@@ -799,5 +799,32 @@
     "migration_id": "0019_report_studio",
     "task_id": null,
     "timestamp": "2026-11-27T05:46:32.630727+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_RPT_SHARED_LOV",
+    "migration_id": "0020_shared_lov",
+    "task_id": null,
+    "timestamp": "2026-12-02T02:28:53.987237+00:00"
+  },
+  {
+    "after": "INTEGER, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_RPT_PARAM_LOV.SHARED_LOV_ID",
+    "migration_id": "0020_shared_lov",
+    "task_id": null,
+    "timestamp": "2026-12-02T02:28:53.987237+00:00"
+  },
+  {
+    "after": "DATA_SOURCE_ID->RECON_DATA_SOURCE.ID; PARAM_ID->RECON_RPT_PARAM.ID; SHARED_LOV_ID->RECON_RPT_SHARED_LOV.ID",
+    "before": "DATA_SOURCE_ID->RECON_DATA_SOURCE.ID; PARAM_ID->RECON_RPT_PARAM.ID",
+    "change_type": "FK_CHANGED",
+    "entity": "RECON_RPT_PARAM_LOV",
+    "migration_id": "0020_shared_lov",
+    "task_id": null,
+    "timestamp": "2026-12-02T02:28:53.987237+00:00"
   }
 ]

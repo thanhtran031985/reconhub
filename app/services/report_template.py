@@ -36,6 +36,7 @@ from app.services.lookup import get_db_column_mappings
 from app.services.perm import is_admin, requires_menu
 from app.services.report import load_report_row
 from app.services.report_param import (
+    _lov_dict,
     invalidate_lov_cache_for_version,
     layout_violations,
 )
@@ -193,19 +194,7 @@ def _version_detail(conn: Connection, version_row: Any) -> dict[str, Any]:
                 "filter_column": param["FILTER_COLUMN"],
                 "filter_operator": param["FILTER_OPERATOR"],
                 "is_visible": param["IS_VISIBLE"] == "Y",
-                "lov": (
-                    {
-                        "lov_type": str(lov["LOV_TYPE"]),
-                        "data_source_id": lov["DATA_SOURCE_ID"],
-                        "sql_text": lov["SQL_TEXT"],
-                        "lookup_type": lov["LOOKUP_TYPE"],
-                        "static_json": lov["STATIC_JSON"],
-                        "cache_seconds": int(lov["CACHE_SECONDS"]),
-                        "max_rows": int(lov["MAX_ROWS"]),
-                    }
-                    if lov is not None
-                    else None
-                ),
+                "lov": _lov_dict(lov, conn=conn),
             }
         )
     columns = (
@@ -623,6 +612,7 @@ def clone_version(ctx: Ctx, version_id: int) -> dict[str, Any]:
                         STATIC_JSON=lov["STATIC_JSON"],
                         CACHE_SECONDS=lov["CACHE_SECONDS"],
                         MAX_ROWS=lov["MAX_ROWS"],
+                        SHARED_LOV_ID=lov["SHARED_LOV_ID"],
                     )
                 )
         columns = (

@@ -53,8 +53,9 @@ Bảng tổng các task, chia theo giai đoạn GĐ0–GĐ3 (docs/PRD.md Phần 
 | 106 | [106-semantic-model-core](106-semantic-model-core/task.md) — Semantic Model Core, Catalog Constraints & Impact Analysis (REPORT-STUDIO-01A) | ✅ | 02, 19, 20, 21, 22, 31 | feat/106-semantic-model-core |
 | 107 | [107-model-studio-ui](107-model-studio-ui/task.md) — Model Center & Semantic Model Studio UI (REPORT-STUDIO-01B) | ✅ | 106, 31, 104 | feat/107-model-studio-ui |
 | 108 | [108-semantic-query-planner](108-semantic-query-planner/task.md) — Semantic Query Planner, Dialect & RLS Metadata Enforcement (REPORT-STUDIO-01C) | ✅ | 106 | feat/108-semantic-query-planner |
-| 109 | [109-report-studio-viewer](109-report-studio-viewer/task.md) — Report Studio UI, Persistence & Viewer / Per-Visual Export Integration (REPORT-STUDIO-01D) | 🔄 | 106, 107, 108, 25, 26, 27, 29 | feat/109-report-studio-viewer |
-| 110 | [110-report-centers-tabulator](110-report-centers-tabulator/task.md) — Thiết kế lại /report-models và /report-studio giống /templates (Tabulator) | 🔄 | 109 | feat/110-report-centers-tabulator |
+| 109 | [109-report-studio-viewer](109-report-studio-viewer/task.md) — Report Studio UI, Persistence & Viewer / Per-Visual Export Integration (REPORT-STUDIO-01D) | ✅ | 106, 107, 108, 25, 26, 27, 29 | feat/109-report-studio-viewer |
+| 110 | [110-report-centers-tabulator](110-report-centers-tabulator/task.md) — Thiết kế lại /report-models và /report-studio giống /templates (Tabulator) | ✅ | 109 | feat/110-report-centers-tabulator |
+| 111 | [111-shared-lov-and-studio-params](111-shared-lov-and-studio-params/task.md) — Thư viện Shared LOV (kiểu APEX) và đồng bộ Tham số/LOV ở Report Studio | ✅ | 109, 110 | feat/111-shared-lov-and-studio-params |
 
 Thiết kế: 11 màn (designs/components/Screen01–Screen11), 13 thành phần, Gallery. Giao diện dựng bằng Dash Mantine Components.
 

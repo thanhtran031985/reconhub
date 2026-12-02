@@ -87,6 +87,7 @@ TABLE_DESCRIPTIONS: dict[str, str] = {
     "RECON_REPORT_TEMPLATE": "Template báo cáo",
     "RECON_RPT_TPL_VER": "Phiên bản template báo cáo",
     "RECON_RPT_PARAM": "Tham số báo cáo",
+    "RECON_RPT_SHARED_LOV": "Thư viện danh sách giá trị (Shared LOV)",
     "RECON_RPT_PARAM_LOV": "Danh sách giá trị tham số",
     "RECON_RPT_COLUMN": "Cột báo cáo",
     "RECON_REPORT_RUN": "Lần chạy báo cáo",

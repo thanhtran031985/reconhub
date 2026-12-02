@@ -18,7 +18,7 @@ from typing import Any
 
 import dash
 import dash_mantine_components as dmc
-from dash import ALL, Input, Output, State, callback, clientside_callback, dcc, html
+from dash import ALL, MATCH, Input, Output, State, callback, clientside_callback, dcc, html
 from dash.exceptions import PreventUpdate
 from dash_iconify import DashIconify
 
@@ -45,11 +45,23 @@ from app.ui.components.button import button_primary, button_subtle
 from app.ui.components.drawer import drawer_right
 from app.ui.components.empty_state import empty_state
 from app.ui.components.error_state import error_state
+from app.ui.components.lov_helpers import run_sql_test_helper
 from app.ui.components.notification import toast_error, toast_success
 from app.ui.components.page_header import page_header
-from app.ui.components.report_widgets import render_param_form, values_from_param_inputs
+from app.ui.components.report_widgets import _lov_options, render_param_form, values_from_param_inputs
 from app.ui.components.semantic_visuals import render_semantic_visual
 from app.ui.components.status_chip import status_chip
+from app.ui.components.studio_params_modal import (
+    PARAM_OPERATOR_OPTIONS,
+    _lov_badge_text,
+    apply_lov_to_studio_param,
+    auto_layout_studio_params,
+    compute_param_layout_violations,
+    render_studio_params_modal,
+    render_studio_params_modal_body,
+    reorder_studio_param_card,
+    sync_studio_params_from_inputs,
+)
 
 try:
     dash.register_page(  # type: ignore[no-untyped-call]
@@ -802,6 +814,52 @@ def render_preview_filter_bar(detail: dict[str, Any]) -> Any:
             className="rs-preview-filter-bar",
         )
     layout_detail = build_param_layout({"params": params}, columns=12)
+    ctx = get_current_ctx()
+    version_id = int((detail.get("version") or {}).get("id") or 0)
+    by_code = {str(p.get("code") or ""): p for p in params}
+    options_by_code: dict[str, list[dict[str, str]]] = {}
+    for code, p in by_code.items():
+        lov = p.get("lov") or {}
+        ltype = str(lov.get("lov_type") or "NONE")
+        if ltype == "NONE":
+            continue
+        if ctx is not None:
+            options_by_code[code] = _lov_options(ctx, version_id, p)
+        elif ltype == "STATIC":
+            items = lov.get("static_json") or []
+            options_by_code[code] = [
+                {"label": str(i.get("label", i.get("value"))), "value": str(i.get("value"))}
+                for i in items
+                if isinstance(i, dict)
+            ]
+
+    today_iso = datetime.now().date().isoformat()
+    for row in layout_detail.get("rows") or []:
+        for entry in row.get("params") or []:
+            if entry.get("value") is not None:
+                continue
+            code = str(entry.get("code") or "")
+            src_p = by_code.get(code) or entry
+            deft = str(src_p.get("default_type") or "NONE").upper()
+            if deft == "TODAY":
+                entry["value"] = (
+                    today_iso
+                    if str(src_p.get("data_type") or "DATE") == "DATE"
+                    else f"{today_iso}T00:00:00"
+                )
+            elif deft == "STATIC" and src_p.get("default_value") not in (None, ""):
+                entry["value"] = src_p.get("default_value")
+            elif deft == "FIRST_LOV":
+                opts = options_by_code.get(code) or []
+                if opts:
+                    first_v = opts[0]["value"]
+                    entry["value"] = (
+                        [first_v]
+                        if str(src_p.get("control_type") or "") == "MULTI_SELECT"
+                        or str(src_p.get("filter_operator") or "") == "IN"
+                        else first_v
+                    )
+
     return dmc.Stack(
         [
             dmc.Group(
@@ -819,7 +877,7 @@ def render_preview_filter_bar(detail: dict[str, Any]) -> Any:
             ),
             render_param_form(
                 layout_detail,
-                {},
+                options_by_code,
                 action=run_btn,
                 id_type="rs-preview-param",
             ),
@@ -1163,17 +1221,7 @@ def render_canvas_panel(
     bundle = detail.get("model") or {}
     nodes: list[Any] = []
     fetched = bool((previews or {}).get("fetched"))
-    if preview_mode and fetched:
-        # Follow-up 109f2 mục 3a: chỉ hiện alert khi ĐÃ nạp dữ liệu; lúc
-        # chưa nạp thì không hiện alert "Đang xem cấu trúc bảng..." nữa.
-        nodes.append(
-            alert_box(
-                title="Chế độ xem trước",
-                message="Đang xem dữ liệu thử từ nguồn với bộ lọc đã chọn. Bấm Quay lại thiết kế để chỉnh sửa.",
-                tone="info",
-            )
-        )
-    else:
+    if not preview_mode:
         toolbar = _render_canvas_toolbar(is_editable=editable, has_visuals=bool(visuals))
         if toolbar is not None:
             nodes.append(toolbar)
@@ -1207,7 +1255,25 @@ def render_canvas_panel(
             nodes.append(
                 dmc.Stack(
                     [
-                        dmc.Text(str(vis.get("title") or code), fw=600, size="sm"),
+                        dmc.Group(
+                            [
+                                dmc.Text(str(vis.get("title") or code), fw=600, size="sm"),
+                                dmc.Tooltip(
+                                    label="Xem SQL tự sinh",
+                                    children=dmc.ActionIcon(
+                                        DashIconify(icon="lucide:code", width=14),
+                                        id={"type": "rs-visual-sql-btn", "code": code},
+                                        variant="subtle",
+                                        color="gray",
+                                        size="sm",
+                                        **{"aria-label": f"Xem SQL tự sinh của visual {code}"},
+                                    ),
+                                ),
+                            ],
+                            justify="space-between",
+                            align="center",
+                            wrap="nowrap",
+                        ),
                         _preview_visual_node(
                             vis,
                             preview_results.get(code),
@@ -1375,7 +1441,11 @@ def _preview_visual_node(
             visual, None, state="error", error_message=str(item.get("error") or "")
         )
     return render_semantic_visual(
-        visual, item.get("data"), state="data", dark_mode=dark_mode
+        visual,
+        item.get("data"),
+        state="data",
+        dark_mode=dark_mode,
+        show_truncation_banner=False,
     )
 
 
@@ -1537,37 +1607,101 @@ def _render_report_params_section(detail: dict[str, Any], *, is_editable: bool) 
     params = list(detail.get("params") or [])
     nodes: list[Any] = [
         dmc.Divider(),
-        dmc.Text("Tham số / Bộ lọc báo cáo (Viewer)", fw=700, size="xs"),
-        dmc.Text(
-            "Chọn trường, đặt nhãn và bấm Thêm bộ lọc để lưu ngay cho trang /reports.",
-            size="xs",
-            c="dimmed",
+        dmc.Group(
+            [
+                dmc.Text("Tham số / Bộ lọc báo cáo (Viewer)", fw=700, size="xs"),
+                dmc.Button(
+                    "Cấu hình Tham số & LOV",
+                    id={"type": "rs-param-open-modal-btn", "k": "main"},
+                    variant="light",
+                    color="primary",
+                    size="compact-xs",
+                    leftSection=DashIconify(icon="lucide:sliders", width=12),
+                    **{"aria-label": "Mở cấu hình đầy đủ Tham số, LOV và Layout 12 cột"},
+                ),
+            ],
+            justify="space-between",
+            align="center",
         ),
     ]
     for p in params:
         pcode = str(p.get("code") or "")
+        lov_txt, lov_color = _lov_badge_text(p.get("lov"))
+        r_no = int(p.get("display_row") or 1)
+        span_no = int(p.get("grid_span") or 6)
         nodes.append(
-            dmc.Group(
-                [
-                    dmc.Text(
-                        f"{p.get('label') or pcode} ({p.get('filter_column') or pcode} {p.get('filter_operator') or '='})",
-                        size="xs",
-                        className="rh-code",
-                        style={"flex": 1, "minWidth": 0},
-                    ),
-                    dmc.ActionIcon(
-                        DashIconify(icon="lucide:x", width=13),
-                        id={"type": "rs-param-remove", "code": pcode},
-                        variant="subtle",
-                        color="gray",
-                        size="xs",
-                        disabled=not is_editable,
-                        **{"aria-label": f"Xóa tham số {pcode}"},
-                    ),
-                ],
-                gap="xs",
-                justify="space-between",
-                wrap="nowrap",
+            dmc.Paper(
+                withBorder=True,
+                p="xs",
+                radius="sm",
+                children=dmc.Group(
+                    [
+                        dmc.Stack(
+                            [
+                                dmc.Text(
+                                    f"{p.get('label') or pcode} ({p.get('filter_column') or pcode} {p.get('filter_operator') or '='})",
+                                    size="xs",
+                                    fw=600,
+                                    className="rh-code",
+                                ),
+                                dmc.Group(
+                                    [
+                                        dmc.Badge(
+                                            str(p.get("control_type") or "TEXT"),
+                                            size="xs",
+                                            variant="outline",
+                                            color="gray",
+                                            tt="none",
+                                        ),
+                                        dmc.Badge(
+                                            lov_txt,
+                                            size="xs",
+                                            variant="light",
+                                            color=lov_color,
+                                            tt="none",
+                                        ),
+                                        dmc.Badge(
+                                            f"H{r_no} · {span_no}/12",
+                                            size="xs",
+                                            variant="light",
+                                            color="blue",
+                                            tt="none",
+                                        ),
+                                    ],
+                                    gap=4,
+                                ),
+                            ],
+                            gap=2,
+                            style={"flex": 1, "minWidth": 0},
+                        ),
+                        dmc.Group(
+                            [
+                                dmc.ActionIcon(
+                                    DashIconify(icon="lucide:settings-2", width=13),
+                                    id={"type": "rs-param-edit-btn", "code": pcode},
+                                    variant="subtle",
+                                    color="blue",
+                                    size="xs",
+                                    **{"aria-label": f"Cấu hình LOV & Layout cho {pcode}"},
+                                ),
+                                dmc.ActionIcon(
+                                    DashIconify(icon="lucide:x", width=13),
+                                    id={"type": "rs-param-remove", "code": pcode},
+                                    variant="subtle",
+                                    color="gray",
+                                    size="xs",
+                                    disabled=not is_editable,
+                                    **{"aria-label": f"Xóa tham số {pcode}"},
+                                ),
+                            ],
+                            gap=2,
+                            wrap="nowrap",
+                        ),
+                    ],
+                    gap="xs",
+                    justify="space-between",
+                    wrap="nowrap",
+                ),
             )
         )
     if not params:
@@ -1591,13 +1725,10 @@ def _render_report_params_section(detail: dict[str, Any], *, is_editable: bool) 
                         ),
                         dmc.Select(
                             id={"type": "rs-param-op", "k": "main"},
-                            data=[
-                                {"label": _FILTER_OPERATOR_LABELS[o], "value": o}
-                                for o in _FILTER_OPERATORS
-                            ],
+                            data=PARAM_OPERATOR_OPTIONS,
                             value="=",
                             size="xs",
-                            w=110,
+                            w=125,
                             disabled=not is_editable,
                         ),
                     ],
@@ -2678,7 +2809,8 @@ def add_studio_param(
     if field is None:
         return detail, "Không tìm thấy trường lọc trong mô hình."
     op = str(operator or "=").upper()
-    if op not in _FILTER_OPERATORS:
+    valid_param_ops = {o["value"] for o in PARAM_OPERATOR_OPTIONS}
+    if op not in valid_param_ops:
         return detail, f"Toán tử {op} không được hỗ trợ cho tham số Studio."
     fcode = str(field.get("field_code") or field.get("source_column") or "PARAM").upper()
     dtype = str(field.get("data_type") or "STRING").upper()
@@ -2896,6 +3028,8 @@ def layout(report_id: str | None = None) -> Any:
             dcc.Store(id="rs-preview-seq-store", data=0),
             dcc.Store(id="rs-dark-mode-store", data=False),
             dcc.Store(id="rs-type-pending-store", data=None),
+            dcc.Store(id="rs-params-modal-store", data={"editing_code": None, "params": []}),
+            dcc.Store(id="rs-pmodal-drag-store", data=None),
             dmc.NotificationContainer(id="rs-studio-notif", position="top-right", **{"aria-live": "polite"}),
             html.Div(render_designer_header(detail, is_editable=is_editable, selection=initial_selection), id="rs-header-wrap", className="rs-header-wrap"),
             html.Div(
@@ -3074,6 +3208,7 @@ def layout(report_id: str | None = None) -> Any:
             stale_modal,
             type_confirm_modal,
             render_sql_modal(),
+            render_studio_params_modal(),
         ],
         id="rs-page",
         className="rs-page",
@@ -3311,17 +3446,24 @@ def handle_fields_hint(
     Input({"type": "rs-visual-sql-btn", "code": ALL}, "n_clicks"),
     Input("rs-sql-close", "n_clicks"),
     State("rs-draft-store", "data"),
+    State("rs-preview-store", "data"),
+    State({"type": "rs-preview-param", "index": ALL}, "value"),
+    State({"type": "rs-preview-param", "index": ALL}, "id"),
     prevent_initial_call=True,
 )
 def handle_visual_sql(
     sql_clicks: list[int | None] | None,
     close_clicks: int | None,
     detail: dict[str, Any] | None,
+    preview_mode: bool | None = False,
+    param_values: list[Any] | None = None,
+    param_ids: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, Any, Any]:
     """Mở modal SQL tự sinh của visual (follow-up 109f mục 6).
 
     Biên dịch từ visual nháp HIỆN TẠI (kể cả thay đổi chưa lưu) qua cùng
     đường planner như Xem trước; chỉ hiện TÊN bind, không lộ giá trị.
+    Ở chế độ Xem trước: áp dụng đúng giá trị bộ lọc đang nhập trên thanh lọc.
     Visual chưa đủ field -> modal hiện lý do thay vì SQL.
     """
     trig = dash.callback_context.triggered_id
@@ -3339,11 +3481,12 @@ def handle_visual_sql(
     ctx = get_current_ctx()
     if ctx is None:
         raise PreventUpdate
-    # Follow-up 109f2 mục 2: biên dịch kèm Bộ lọc báo cáo (params) như lúc
-    # Xem trước — param chưa có giá trị ở chế độ thiết kế nên dùng giá trị
-    # placeholder chỉ để sinh WHERE; modal chỉ hiện TÊN bind.
+    skipped_params: list[str] = []
     try:
-        report_filters, skipped_params = report_param_placeholder_filters(detail)
+        if preview_mode:
+            report_filters = preview_filters_from_inputs(detail, param_values, param_ids)
+        else:
+            report_filters, skipped_params = report_param_placeholder_filters(detail)
     except ServiceError as exc:
         return (
             True,
@@ -4023,7 +4166,9 @@ def _triggered_input_value(group_idx: int, code: str, idx: int) -> Any:
         return None
     for item in groups[group_idx] or []:
         ident = (item or {}).get("id") or {}
-        if str(ident.get("code") or "") == code and int(ident.get("idx") or -1) == idx:
+        raw_idx = ident.get("idx")
+        item_idx = int(raw_idx) if raw_idx is not None else -1
+        if str(ident.get("code") or "") == code and item_idx == idx:
             return (item or {}).get("value")
     return None
 
@@ -4392,7 +4537,8 @@ def handle_well_change(
     if not isinstance(trig, dict):
         raise PreventUpdate
     code = str(trig.get("code") or "")
-    idx = int(trig.get("idx") or -1)
+    raw_idx = trig.get("idx")
+    idx = int(raw_idx) if raw_idx is not None else -1
     visual = next(
         (v for v in (detail.get("visuals") or []) if str(v.get("code")) == code),
         None,
@@ -4500,7 +4646,8 @@ def handle_visual_filter(
     elif isinstance(trig, dict) and trig.get("type") == "rs-visual-filter-remove":
         if not any(remove_clicks or []):
             raise PreventUpdate
-        idx = int(trig.get("idx") or -1)
+        raw_idx = trig.get("idx")
+        idx = int(raw_idx) if raw_idx is not None else -1
         if idx < 0 or idx >= len(filters):
             raise PreventUpdate
         filters = [f for i, f in enumerate(filters) if i != idx]
@@ -4776,4 +4923,458 @@ def handle_report_param_action(
         render_status_bar(new_detail, dirty=bool(saved_dirty)),
         dash.no_update,
         [toast_success(msg)],
+    )
+
+
+# ─── Task 111 Bước 4: Modal Cấu hình Tham số, LOV & Layout 12 cột ────────────
+
+
+@callback(
+    Output("rs-params-modal", "opened", allow_duplicate=True),
+    Output("rs-params-modal-store", "data", allow_duplicate=True),
+    Output("rs-params-modal-body", "children", allow_duplicate=True),
+    Input({"type": "rs-param-open-modal-btn", "k": ALL}, "n_clicks"),
+    Input({"type": "rs-param-edit-btn", "code": ALL}, "n_clicks"),
+    Input("rs-pmodal-cancel-btn", "n_clicks"),
+    State("rs-draft-store", "data"),
+    prevent_initial_call=True,
+)
+def handle_open_or_close_params_modal(
+    open_clicks: list[int | None] | None,
+    edit_clicks: list[int | None] | None,
+    cancel_clicks: int | None,
+    detail: dict[str, Any] | None,
+) -> tuple[bool, Any, Any]:
+    """Mở hoặc đóng Modal cấu hình đầy đủ Tham số, LOV và Layout 12 cột."""
+    trig = dash.callback_context.triggered_id
+    if trig == "rs-pmodal-cancel-btn":
+        if not cancel_clicks:
+            raise PreventUpdate
+        return False, dash.no_update, dash.no_update
+    if not detail or not isinstance(trig, dict):
+        raise PreventUpdate
+    kind = str(trig.get("type") or "")
+    if kind == "rs-param-open-modal-btn":
+        if not any(open_clicks or []):
+            raise PreventUpdate
+        editing_code = None
+    elif kind == "rs-param-edit-btn":
+        if not any(edit_clicks or []):
+            raise PreventUpdate
+        editing_code = str(trig.get("code") or "") or None
+    else:
+        raise PreventUpdate
+
+    params = copy.deepcopy(list(detail.get("params") or []))
+    if editing_code is None and params:
+        editing_code = str(params[0].get("code") or "")
+    ctx = get_current_ctx()
+    editable = _is_detail_editable(detail)
+    modal_state = {"editing_code": editing_code, "params": params}
+    body = render_studio_params_modal_body(
+        detail,
+        params,
+        editing_code=editing_code,
+        ctx=ctx,
+        is_editable=editable,
+    )
+    return True, modal_state, body
+
+
+@callback(
+    Output({"type": "rs-pm-lov-none-box", "k": MATCH}, "style"),
+    Output({"type": "rs-pm-lov-shared-box", "k": MATCH}, "style"),
+    Output({"type": "rs-pm-lov-static-box", "k": MATCH}, "style"),
+    Output({"type": "rs-pm-lov-sql-box", "k": MATCH}, "style"),
+    Output({"type": "rs-pm-lov-lookup-box", "k": MATCH}, "style"),
+    Input({"type": "rs-pm-lov-type", "k": MATCH}, "value"),
+    prevent_initial_call=True,
+)
+def handle_pm_lov_type_switch(
+    lov_type: str | None,
+) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
+    """Chuyển khung cấu hình LOV trong Modal mà không vẽ lại toàn bộ bảng."""
+    t = str(lov_type or "NONE").upper()
+    return (
+        {"display": "block" if t == "NONE" else "none"},
+        {"display": "block" if t == "SHARED" else "none"},
+        {"display": "block" if t == "STATIC" else "none"},
+        {"display": "block" if t == "SQL" else "none"},
+        {"display": "block" if t == "LOOKUP" else "none"},
+    )
+
+
+@callback(
+    Output({"type": "rs-pm-test-sql-result", "k": ALL}, "children"),
+    Output("rs-studio-notif", "sendNotifications", allow_duplicate=True),
+    Input({"type": "rs-pm-test-sql-btn", "k": ALL}, "n_clicks"),
+    State({"type": "rs-pm-lov-ds", "k": ALL}, "value"),
+    State({"type": "rs-pm-lov-sql", "k": ALL}, "value"),
+    prevent_initial_call=True,
+)
+def handle_pm_test_sql(
+    n_clicks_list: list[int | None] | None,
+    ds_vals: list[str | None] | None,
+    sql_texts: list[str | None] | None,
+) -> tuple[list[Any], list[Any]]:
+    """Kiểm tra cú pháp & xem trước dữ liệu SQL LOV ngay trong Modal của Studio."""
+    clicks = n_clicks_list or []
+    if not clicks or not any(clicks):
+        raise PreventUpdate
+    ctx = get_current_ctx()
+    if ctx is None:
+        raise PreventUpdate
+    ds_val = (ds_vals or [None])[0]
+    sql_text = (sql_texts or [None])[0]
+    preview, notifs = run_sql_test_helper(ctx, ds_val=ds_val, sql_text=sql_text)
+    return [preview for _ in clicks], notifs
+
+
+@callback(
+    Output("rs-params-modal-store", "data", allow_duplicate=True),
+    Output("rs-params-modal-body", "children", allow_duplicate=True),
+    Output("rs-studio-notif", "sendNotifications", allow_duplicate=True),
+    Input({"type": "rs-pm-sel", "code": ALL}, "n_clicks"),
+    Input({"type": "rs-pm-new-btn", "k": ALL}, "n_clicks"),
+    Input({"type": "rs-pm-del", "code": ALL}, "n_clicks"),
+    Input({"type": "rs-pm-autolayout-btn", "k": ALL}, "n_clicks"),
+    Input({"type": "rs-pm-row", "code": ALL}, "value"),
+    Input({"type": "rs-pm-span", "code": ALL}, "value"),
+    Input({"type": "rs-pm-apply-lov-btn", "k": ALL}, "n_clicks"),
+    Input("rs-pmodal-drag-store", "data"),
+    State("rs-params-modal-store", "data"),
+    State("rs-draft-store", "data"),
+    State({"type": "rs-pm-new-field", "k": ALL}, "value"),
+    State({"type": "rs-pm-new-op", "k": ALL}, "value"),
+    State({"type": "rs-pm-label", "code": ALL}, "id"),
+    State({"type": "rs-pm-label", "code": ALL}, "value"),
+    State({"type": "rs-pm-fcol", "code": ALL}, "value"),
+    State({"type": "rs-pm-op", "code": ALL}, "value"),
+    State({"type": "rs-pm-dtype", "code": ALL}, "value"),
+    State({"type": "rs-pm-ctype", "code": ALL}, "value"),
+    State({"type": "rs-pm-vis", "code": ALL}, "checked"),
+    State({"type": "rs-pm-req", "code": ALL}, "checked"),
+    State({"type": "rs-pm-deftype", "code": ALL}, "value"),
+    State({"type": "rs-pm-defval", "code": ALL}, "value"),
+    State({"type": "rs-pm-order", "code": ALL}, "value"),
+    State({"type": "rs-pm-row", "code": ALL}, "id"),
+    State({"type": "rs-pm-lov-type", "k": ALL}, "value"),
+    State({"type": "rs-pm-lov-shared", "k": ALL}, "value"),
+    State({"type": "rs-pm-lov-ds", "k": ALL}, "value"),
+    State({"type": "rs-pm-lov-sql", "k": ALL}, "value"),
+    State({"type": "rs-pm-lov-lookup", "k": ALL}, "value"),
+    State({"type": "rs-pm-lov-static", "k": ALL}, "value"),
+    State({"type": "rs-pm-lov-cache", "k": ALL}, "value"),
+    State({"type": "rs-pm-lov-maxrows", "k": ALL}, "value"),
+    prevent_initial_call=True,
+)
+def handle_pm_modal_actions(
+    sel_clicks: list[int | None] | None,
+    new_clicks: list[int | None] | None,
+    del_clicks: list[int | None] | None,
+    autolayout_clicks: list[int | None] | None,
+    row_vals: list[int | float | None] | None,
+    span_vals: list[int | float | None] | None,
+    apply_lov_clicks: list[int | None] | None,
+    pmodal_drag_data: dict[str, Any] | None,
+    modal_state: dict[str, Any] | None,
+    detail: dict[str, Any] | None,
+    new_field_vals: list[str | None] | None,
+    new_op_vals: list[str | None] | None,
+    label_ids: list[dict[str, Any]] | None,
+    labels: list[str | None] | None,
+    fcols: list[str | None] | None,
+    ops: list[str | None] | None,
+    dtypes: list[str | None] | None,
+    ctypes: list[str | None] | None,
+    vis_list: list[bool | None] | None,
+    req_list: list[bool | None] | None,
+    deftypes: list[str | None] | None,
+    defvals: list[str | None] | None,
+    orders: list[int | float | None] | None,
+    row_ids: list[dict[str, Any]] | None,
+    lov_types: list[str | None] | None,
+    lov_shared_vals: list[str | None] | None,
+    lov_ds_vals: list[str | None] | None,
+    lov_sql_vals: list[str | None] | None,
+    lov_lk_vals: list[str | None] | None,
+    lov_static_vals: list[str | None] | None,
+    lov_cache_vals: list[int | float | None] | None,
+    lov_maxrow_vals: list[int | float | None] | None,
+) -> tuple[Any, Any, Any]:
+    """Xử lý chọn dòng, thêm/xóa tham số, tự xếp layout 12 cột và gán LOV trong Modal."""
+    if not detail or not modal_state:
+        raise PreventUpdate
+    trig = dash.callback_context.triggered_id
+    triggered = dash.callback_context.triggered or []
+    if not any(t.get("value") is not None for t in triggered):
+        raise PreventUpdate
+
+    is_drag = trig == "rs-pmodal-drag-store"
+    if not is_drag and not isinstance(trig, dict):
+        raise PreventUpdate
+
+    kind = "rs-pmodal-drag" if is_drag else str(trig.get("type") or "")
+    params = sync_studio_params_from_inputs(
+        list(modal_state.get("params") or []),
+        label_ids=label_ids,
+        labels=labels,
+        fcols=fcols,
+        ops=ops,
+        dtypes=dtypes,
+        ctypes=ctypes,
+        vis_list=vis_list,
+        req_list=req_list,
+        deftypes=deftypes,
+        defvals=defvals,
+        orders=orders,
+        row_ids=row_ids,
+        rows=row_vals,
+        spans=span_vals,
+    )
+    editing_code = modal_state.get("editing_code")
+    notifs: Any = dash.no_update
+    ctx = get_current_ctx()
+
+    if kind == "rs-pm-sel":
+        if not any(sel_clicks or []):
+            raise PreventUpdate
+        editing_code = str(trig.get("code") or "")
+    elif kind == "rs-pm-new-btn":
+        if not any(new_clicks or []):
+            raise PreventUpdate
+        fcode = next((v for v in (new_field_vals or []) if v), None)
+        if not fcode:
+            return dash.no_update, dash.no_update, [toast_error("Vui lòng chọn trường trong Semantic Model.")]
+        op_new = str(next((v for v in (new_op_vals or []) if v), "="))
+        bundle = detail.get("model") or {}
+        fld = next(
+            (f for f in _visible_fields(bundle) if str(f.get("field_code") or "").upper() == str(fcode).upper()),
+            None,
+        )
+        if fld is None:
+            return dash.no_update, dash.no_update, [toast_error("Không tìm thấy trường trong mô hình.")]
+        tmp_detail = dict(detail)
+        tmp_detail["params"] = params
+        added_detail, err = add_studio_param(tmp_detail, field_id=int(fld["id"]), operator=op_new)
+        if err:
+            return dash.no_update, dash.no_update, [toast_error(err)]
+        params = auto_layout_studio_params(list(added_detail.get("params") or []))
+        editing_code = str(params[-1]["code"])
+    elif kind == "rs-pm-del":
+        if not any(del_clicks or []):
+            raise PreventUpdate
+        del_code = str(trig.get("code") or "")
+        params = [p for p in params if str(p.get("code") or "") != del_code]
+        if editing_code == del_code:
+            editing_code = str(params[0]["code"]) if params else None
+    elif kind == "rs-pm-autolayout-btn":
+        if not any(autolayout_clicks or []):
+            raise PreventUpdate
+        params = auto_layout_studio_params(params)
+        notifs = [toast_success("Đã tự động xếp lại các tham số vào lưới 12 cột.")]
+    elif kind == "rs-pm-apply-lov-btn":
+        if not any(apply_lov_clicks or []):
+            raise PreventUpdate
+        if not editing_code:
+            raise PreventUpdate
+        ltype = next((v for v in (lov_types or []) if v), "NONE")
+        s_val = next((v for v in (lov_shared_vals or []) if v not in (None, "")), None)
+        ds_val = next((v for v in (lov_ds_vals or []) if v not in (None, "")), None)
+        sql_val = next((v for v in (lov_sql_vals or []) if v is not None), None)
+        lk_val = next((v for v in (lov_lk_vals or []) if v not in (None, "")), None)
+        st_val = next((v for v in (lov_static_vals or []) if v is not None), None)
+        c_val = next((int(v) for v in (lov_cache_vals or []) if v is not None), 300)
+        m_val = next((int(v) for v in (lov_maxrow_vals or []) if v is not None), 5000)
+
+        shared_meta: dict[str, Any] | None = None
+        if str(ltype).upper() == "SHARED" and s_val and ctx is not None:
+            from app.services.shared_lov import get_shared_lov
+
+            s_res = get_shared_lov(ctx, int(s_val))
+            if s_res.ok and s_res.data:
+                shared_meta = {
+                    "id": int(s_res.data["id"]),
+                    "code": str(s_res.data["code"]),
+                    "name": str(s_res.data["name"]),
+                    "lov_type": str(s_res.data["lov_type"]),
+                }
+        updated_params, err_lov = apply_lov_to_studio_param(
+            params,
+            target_code=str(editing_code),
+            lov_type=ltype,
+            shared_lov_id=s_val,
+            ds_id=ds_val,
+            sql_text=sql_val,
+            lookup_type=lk_val,
+            static_text=st_val,
+            cache_seconds=c_val,
+            max_rows=m_val,
+            shared_lov_meta=shared_meta,
+        )
+        if err_lov:
+            return dash.no_update, dash.no_update, [toast_error(err_lov)]
+        params = updated_params
+        notifs = [toast_success(f"Đã áp dụng cấu hình LOV cho {editing_code}. Bấm Lưu Tham số & Layout để ghi DB.")]
+    elif kind == "rs-pmodal-drag":
+        if not isinstance(pmodal_drag_data, dict):
+            raise PreventUpdate
+        from_code = str(pmodal_drag_data.get("from_code") or "")
+        to_code = str(pmodal_drag_data.get("to_code") or "") or None
+        raw_row = pmodal_drag_data.get("to_row")
+        to_row = int(raw_row) if raw_row not in (None, "") else None
+        if not from_code or (not to_code and to_row is None):
+            raise PreventUpdate
+        params = reorder_studio_param_card(
+            params,
+            from_code=from_code,
+            to_code=to_code,
+            to_row=to_row,
+        )
+    elif kind in ("rs-pm-row", "rs-pm-span"):
+        # Tránh vẽ lại khi mount lần đầu chưa đổi giá trị so với modal_state
+        old_pairs = [
+            (int(p.get("display_row") or 1), int(p.get("grid_span") or 6))
+            for p in (modal_state.get("params") or [])
+        ]
+        new_pairs = [
+            (int(p.get("display_row") or 1), int(p.get("grid_span") or 6))
+            for p in params
+        ]
+        if old_pairs == new_pairs:
+            raise PreventUpdate
+    else:
+        raise PreventUpdate
+
+    new_state = {"editing_code": editing_code, "params": params}
+    body = render_studio_params_modal_body(
+        detail,
+        params,
+        editing_code=editing_code,
+        ctx=ctx,
+        is_editable=_is_detail_editable(detail),
+    )
+    return new_state, body, notifs
+
+
+@callback(
+    Output("rs-params-modal", "opened", allow_duplicate=True),
+    Output("rs-draft-store", "data", allow_duplicate=True),
+    Output("rs-settings-body", "children", allow_duplicate=True),
+    Output("rs-status-wrap", "children", allow_duplicate=True),
+    Output("rs-preview-filter-wrap", "children", allow_duplicate=True),
+    Output("rs-studio-notif", "sendNotifications", allow_duplicate=True),
+    Input("rs-pmodal-save-btn", "n_clicks"),
+    State("rs-params-modal-store", "data"),
+    State("rs-draft-store", "data"),
+    State("rs-selection-store", "data"),
+    State("rs-preview-store", "data"),
+    State("rs-dirty-store", "data"),
+    State({"type": "rs-pm-label", "code": ALL}, "id"),
+    State({"type": "rs-pm-label", "code": ALL}, "value"),
+    State({"type": "rs-pm-fcol", "code": ALL}, "value"),
+    State({"type": "rs-pm-op", "code": ALL}, "value"),
+    State({"type": "rs-pm-dtype", "code": ALL}, "value"),
+    State({"type": "rs-pm-ctype", "code": ALL}, "value"),
+    State({"type": "rs-pm-vis", "code": ALL}, "checked"),
+    State({"type": "rs-pm-req", "code": ALL}, "checked"),
+    State({"type": "rs-pm-deftype", "code": ALL}, "value"),
+    State({"type": "rs-pm-defval", "code": ALL}, "value"),
+    State({"type": "rs-pm-order", "code": ALL}, "value"),
+    State({"type": "rs-pm-row", "code": ALL}, "id"),
+    State({"type": "rs-pm-row", "code": ALL}, "value"),
+    State({"type": "rs-pm-span", "code": ALL}, "value"),
+    prevent_initial_call=True,
+)
+def handle_pm_save_all(
+    save_clicks: int | None,
+    modal_state: dict[str, Any] | None,
+    detail: dict[str, Any] | None,
+    selection: dict[str, Any] | None,
+    is_preview: bool | None,
+    dirty: bool | None,
+    label_ids: list[dict[str, Any]] | None,
+    labels: list[str | None] | None,
+    fcols: list[str | None] | None,
+    ops: list[str | None] | None,
+    dtypes: list[str | None] | None,
+    ctypes: list[str | None] | None,
+    vis_list: list[bool | None] | None,
+    req_list: list[bool | None] | None,
+    deftypes: list[str | None] | None,
+    defvals: list[str | None] | None,
+    orders: list[int | float | None] | None,
+    row_ids: list[dict[str, Any]] | None,
+    row_vals: list[int | float | None] | None,
+    span_vals: list[int | float | None] | None,
+) -> tuple[Any, Any, Any, Any, Any, list[Any]]:
+    """Lưu toàn bộ cấu hình Tham số, LOV & Layout 12 cột từ Modal xuống DB."""
+    if not save_clicks or not detail or not modal_state or not _is_detail_editable(detail):
+        raise PreventUpdate
+    params = sync_studio_params_from_inputs(
+        list(modal_state.get("params") or []),
+        label_ids=label_ids,
+        labels=labels,
+        fcols=fcols,
+        ops=ops,
+        dtypes=dtypes,
+        ctypes=ctypes,
+        vis_list=vis_list,
+        req_list=req_list,
+        deftypes=deftypes,
+        defvals=defvals,
+        orders=orders,
+        row_ids=row_ids,
+        rows=row_vals,
+        spans=span_vals,
+    )
+    violations = compute_param_layout_violations(params)
+    if violations:
+        rows_txt = ", ".join(f"hàng {v['row']} ({v['total']}/12)" for v in violations)
+        return (
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+            [toast_error(f"Layout vượt 12 cột ở {rows_txt}. Hãy bấm Tự xếp 12 cột trước khi lưu.")],
+        )
+
+    ctx = get_current_ctx()
+    new_detail = copy.deepcopy(detail)
+    new_detail["params"] = params
+    if ctx is not None:
+        version_id = int(new_detail["version"]["id"])
+        row_version = int(new_detail["version"]["row_version"])
+        res = save_studio_params(
+            ctx,
+            version_id,
+            {
+                "row_version": row_version,
+                "params": [_param_payload_from_store(p) for p in params],
+            },
+        )
+        if not res.ok:
+            return (
+                dash.no_update,
+                dash.no_update,
+                dash.no_update,
+                dash.no_update,
+                dash.no_update,
+                [toast_error(res.message or "Không lưu được cấu hình tham số.")],
+            )
+        data = res.data or {}
+        new_detail["version"]["status"] = str(data.get("status") or "DRAFT")
+        new_detail["version"]["row_version"] = int(data.get("row_version") or row_version + 1)
+        if data.get("params") is not None:
+            new_detail["params"] = list(data["params"])
+
+    preview_wrap = render_preview_filter_bar(new_detail) if bool(is_preview) else dash.no_update
+    return (
+        False,
+        new_detail,
+        render_settings_panel(new_detail, selection, active_tab="report"),
+        render_status_bar(new_detail, dirty=bool(dirty)),
+        preview_wrap,
+        [toast_success(f"Đã lưu {len(new_detail['params'])} tham số báo cáo, LOV & bố cục 12 cột.")],
     )

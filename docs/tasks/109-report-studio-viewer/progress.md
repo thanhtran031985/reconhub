@@ -49,3 +49,4 @@ Trạng thái: ✅
 - Mục 4 — Nút ẩn/hiện 2 panel bên: Store `rs-panels-store` + nút toggle từng bên, thu gọn thành dải hẹp 36px (CSS `.rs-panel-collapsed`, panel vẫn mount), canvas tự giãn — test layout/callback/CSS xanh.
 - Live check 109f2 bắt thêm lỗi trùng id DOM ở modal SQL (DMC tự sinh `-body`/`-title`): đổi id nội bộ thành `rs-sql-modal-title-text`/`rs-sql-modal-content` + test hồi quy.
 - Ảnh live check mục 4 bắt thêm lỗi tiêu đề panel trái rò ra dải hẹp khi thu gọn (inline display:flex thắng CSS): chuyển hàng tiêu đề sang class `.rs-panel-title` trong custom.css + test hồi quy.
+- 2026-12-02: Đóng task chính thức — chạy kiểm chứng lại trên `fcf92e7`: `typecheck` (196 file), `lint`, `security-check` 6/6, `schema-introspect --check` sạch; 131 unit test (109+110) passed; `tests/e2e/test_report_studio_e2e.py` 1 passed (121.23s). Cập nhật `README.md` sang ✅.

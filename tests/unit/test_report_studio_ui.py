@@ -1719,8 +1719,7 @@ def test_report_param_placeholder_filters(rs_ui_env) -> None:
 
 
 def test_preview_canvas_no_alert_before_fetch(rs_ui_env) -> None:
-    """Follow-up 109f2 mục 3a: chế độ Xem trước lúc CHƯA nạp dữ liệu không
-    còn alert "Đang xem cấu trúc bảng..."; lúc đã nạp thì giữ alert."""
+    """Chế độ Xem trước không hiện alert 'Chế độ xem trước' và 'Kết quả đã bị cắt ngắn'."""
     import app.ui.pages.report_studio as studio
 
     _, _, _, bundle, created = rs_ui_env
@@ -1737,10 +1736,26 @@ def test_preview_canvas_no_alert_before_fetch(rs_ui_env) -> None:
 
     after = _dump(
         studio.render_canvas_panel(
-            detail, preview_mode=True, previews={"fetched": True, "results": {}}
+            detail,
+            preview_mode=True,
+            previews={
+                "fetched": True,
+                "results": {
+                    "V_001": {
+                        "state": "data",
+                        "data": {
+                            "columns": [{"field": "CUSTOMER_NAME", "label": "Khách hàng", "data_type": "STRING"}],
+                            "rows": [{"CUSTOMER_NAME": "A"}],
+                            "row_count": 1,
+                            "truncated": True,
+                        },
+                    }
+                },
+            },
         )
     )
-    assert "Đang xem dữ liệu thử" in after
+    assert "Chế độ xem trước" not in after
+    assert "Kết quả đã bị cắt ngắn" not in after
 
 
 def test_preview_progress_bar_hidden_by_default(rs_ui_env) -> None:

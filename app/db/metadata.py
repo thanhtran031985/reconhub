@@ -969,6 +969,37 @@ recon_rpt_tpl_ver = Table(
     ),
 )
 
+recon_rpt_shared_lov = Table(
+    "RECON_RPT_SHARED_LOV",
+    metadata,
+    pk_id_column(),
+    Column("CODE", String(60), nullable=False),
+    Column("NAME", String(200), nullable=False),
+    Column("DESCRIPTION", String(1000), nullable=True),
+    Column("LOV_TYPE", String(20), nullable=False, default="STATIC"),
+    Column(
+        "DATA_SOURCE_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_DATA_SOURCE.ID", name="fk_recon_rpt_shared_lov_ds"),
+        nullable=True,
+    ),
+    Column("SQL_TEXT", Text, nullable=True),
+    Column("LOOKUP_TYPE", String(60), nullable=True),
+    Column("STATIC_JSON", JsonText, nullable=True),
+    Column("CACHE_SECONDS", Integer, nullable=False, default=300),
+    Column("MAX_ROWS", Integer, nullable=False, default=5000),
+    Column("IS_ACTIVE", String(1), nullable=False, default="Y"),
+    *_audit_columns(),
+    UniqueConstraint("CODE", name="uq_recon_rpt_shared_lov_code"),
+    CheckConstraint(
+        "LOV_TYPE IN ('STATIC', 'SQL', 'LOOKUP')",
+        name="ck_recon_rpt_shared_lov_type",
+    ),
+    CheckConstraint("CACHE_SECONDS BETWEEN 0 AND 3600", name="ck_recon_rpt_shared_lov_cache"),
+    CheckConstraint("MAX_ROWS > 0", name="ck_recon_rpt_shared_lov_max_rows"),
+    CheckConstraint("IS_ACTIVE IN ('Y', 'N')", name="ck_recon_rpt_shared_lov_active"),
+)
+
 recon_rpt_param = Table(
     "RECON_RPT_PARAM",
     metadata,
@@ -1022,8 +1053,14 @@ recon_rpt_param_lov = Table(
     Column("STATIC_JSON", JsonText, nullable=True),
     Column("CACHE_SECONDS", Integer, nullable=False, default=300),
     Column("MAX_ROWS", Integer, nullable=False, default=5000),
+    Column(
+        "SHARED_LOV_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_RPT_SHARED_LOV.ID", name="fk_recon_rpt_param_lov_shared"),
+        nullable=True,
+    ),
     CheckConstraint(
-        "LOV_TYPE IN ('NONE', 'STATIC', 'SQL', 'LOOKUP')",
+        "LOV_TYPE IN ('NONE', 'STATIC', 'SQL', 'LOOKUP', 'SHARED')",
         name="ck_recon_rpt_param_lov_type",
     ),
     CheckConstraint("CACHE_SECONDS BETWEEN 0 AND 3600", name="ck_recon_rpt_param_lov_cache"),

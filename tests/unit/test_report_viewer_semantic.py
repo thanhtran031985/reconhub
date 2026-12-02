@@ -393,6 +393,41 @@ def _run_visual(ctx, report_id, visual_id, values=None, query_spec=None):
     return executed.data
 
 
+def _ensure_app_sqlite_ds(engine) -> int:
+    """Data source SQLite trỏ về chính RECON_APP DB (FILE_PATH=None) cho bài test Classic SQL."""
+    from sqlalchemy import select
+
+    from app.core.crypto import encrypt_secret
+    from app.db.metadata import recon_data_source
+
+    with engine.begin() as conn:
+        existing = conn.execute(
+            select(recon_data_source.c.ID).where(recon_data_source.c.NAME == "APP_SQLITE_RO")
+        ).scalar_one_or_none()
+        if existing is not None:
+            return int(existing)
+        now = _now()
+        res = conn.execute(
+            recon_data_source.insert().values(
+                NAME="APP_SQLITE_RO",
+                ENV="DEV",
+                PURPOSE="SOURCE",
+                DB_TYPE="SQLITE",
+                FILE_PATH=None,
+                USERNAME="ro_user",
+                PASSWORD_ENC=encrypt_secret("top_secret_pw"),
+                CALL_TIMEOUT_S=30,
+                MAX_ROWS=1000000,
+                IS_ACTIVE="Y",
+                IS_CURRENT_METADATA="N",
+                CREATED_BY="admin",
+                CREATED_AT=now,
+                UPDATED_AT=now,
+            )
+        )
+        return int(res.inserted_primary_key[0])
+
+
 def _make_classic_report(admin_ctx, ds_id, engine):
     """Báo cáo CUSTOM_SQL cổ điển trên cùng source SQLite + ACTIVE."""
     from sqlalchemy import select
@@ -403,6 +438,7 @@ def _make_classic_report(admin_ctx, ds_id, engine):
     from app.services.report_run import dry_run_version
     from app.services.report_template import activate_version, create_template
 
+    app_ds_id = _ensure_app_sqlite_ds(engine)
     res = create_report(
         admin_ctx,
         {"code": "RPT_CLASSIC", "name": "Báo cáo cổ điển", "category_code": "FIN", "owner": "admin"},
@@ -419,7 +455,7 @@ def _make_classic_report(admin_ctx, ds_id, engine):
             "timeout_sec": 300,
             "preview_max_rows": 100,
             "export_max_rows": 1000000,
-            "data_source_id": ds_id,
+            "data_source_id": app_ds_id,
             "source_type": "CUSTOM_SQL",
             # Lưu ý: classic + SQLITE chạy trên chính RECON_APP DB
             # (open_checked_connection trả raw_connection của app engine),
@@ -925,6 +961,7 @@ def test_viewer_switch_tab_updates_export_controls_visibility(viewer_sem_env, mo
         ctxs["owner"], ver_id, bundle, [_table_visual(bundle)]
     )
     # Thêm template Classic thứ 2 vào cùng report để test chuyển tab.
+    app_ds_id = _ensure_app_sqlite_ds(engine)
     classic_tpl = create_template(
         ctxs["admin"],
         report_id,
@@ -932,7 +969,7 @@ def test_viewer_switch_tab_updates_export_controls_visibility(viewer_sem_env, mo
             "code": "SQL_SECOND",
             "name": "Bảng cổ điển",
             "display_order": 20,
-            "data_source_id": ds_id,
+            "data_source_id": app_ds_id,
             "source_type": "CUSTOM_SQL",
             "sql_text": "SELECT CODE, NAME FROM RECON_REPORT ORDER BY CODE",
         },

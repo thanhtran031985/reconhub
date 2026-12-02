@@ -1,6 +1,6 @@
 # Tiến độ — Task 110
 
-Trạng thái: 🔄 (đang làm, user đã duyệt plan 01/12/2026)
+Trạng thái: ✅
 
 - 01/12/2026: user duyệt hướng đổi sang Tabulator giống /templates (cách A).
   Khảo sát mẫu /templates + /batches, viết task.md + plan.md, tạo nhánh
@@ -42,3 +42,4 @@ Trạng thái: 🔄 (đang làm, user đã duyệt plan 01/12/2026)
   file) + lint + security-check 6/6 + schema-introspect --check sạch, full
   suite 20 failed/2520 passed trùng hệt baseline (diff rỗng), live check
   check-110.py ALL PASS.
+- 02/12/2026: Đóng task chính thức — kiểm chứng lại `typecheck` (196 file), `lint`, `security-check` 6/6, `schema-introspect --check` sạch; 131 unit test (109+110) passed; `tests/e2e/test_report_studio_e2e.py` 1 passed. Cập nhật `README.md` và `progress.md` sang ✅.

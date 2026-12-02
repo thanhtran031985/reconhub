@@ -497,6 +497,7 @@ def _clone_params(conn: Connection, src_version_id: int, dst_version_id: int) ->
                     STATIC_JSON=lov["STATIC_JSON"],
                     CACHE_SECONDS=lov["CACHE_SECONDS"],
                     MAX_ROWS=lov["MAX_ROWS"],
+                    SHARED_LOV_ID=lov["SHARED_LOV_ID"],
                 )
             )
 

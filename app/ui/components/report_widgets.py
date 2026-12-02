@@ -14,7 +14,7 @@ import dash_mantine_components as dmc
 from dash import html
 
 from app.core.context import Ctx
-from app.services.report_param import resolve_lov
+from app.services.report_param import resolve_lov, resolve_lov_payload
 from app.ui.components.data_grid import data_grid
 from app.ui.components.empty_state import empty_state
 
@@ -78,13 +78,19 @@ def _lov_options(ctx: Ctx, version_id: int, param: dict[str, Any]) -> list[dict[
             else:
                 opts.append({"label": str(item[1]), "value": str(item[0])})
         return opts
-    if lov_type in ("SQL", "LOOKUP"):
+    if lov_type in ("SQL", "LOOKUP", "SHARED"):
         try:
             res = resolve_lov(ctx, version_id, int(param["id"]))
         except Exception:
-            return []
-        if res.ok and isinstance(res.data, list):
+            res = None
+        if res is not None and res.ok and isinstance(res.data, list):
             return [{"label": str(o.get("label", o.get("value"))), "value": str(o.get("value"))} for o in res.data]
+        try:
+            res_fb = resolve_lov_payload(ctx, lov)
+        except Exception:
+            return []
+        if res_fb.ok and isinstance(res_fb.data, list):
+            return [{"label": str(o.get("label", o.get("value"))), "value": str(o.get("value"))} for o in res_fb.data]
         return []
     return []
 
@@ -103,8 +109,10 @@ def values_from_param_inputs(
             if val is not None and val != "":
                 values.setdefault(base, {})[slot] = val
             continue
-        if isinstance(val, list) and len(val) == 2:
-            values[code] = {"from": val[0], "to": val[1]}
+        if isinstance(val, list):
+            cleaned_list = [item for item in val if item is not None and item != ""]
+            if cleaned_list:
+                values[code] = cleaned_list
         elif val is not None and val != "":
             values[code] = val
     return values

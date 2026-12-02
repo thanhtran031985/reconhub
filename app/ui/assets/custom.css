@@ -1903,3 +1903,278 @@ main > div > div,
   white-space: pre-wrap;
   margin-top: 4px;
 }
+
+/* Task 111: Thư viện Shared LOV (/report-lovs) & Modal Tham số Report Studio */
+.rlov-page {
+  height: calc(100vh - 56px);
+  max-height: calc(100vh - 56px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: 8px 12px;
+}
+
+.rlov-header-actions .mantine-Button-root {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11px;
+}
+
+.rlov-workspace {
+  display: flex;
+  flex-direction: row;
+  flex: 1;
+  min-height: 0;
+  gap: 12px;
+  overflow: hidden;
+}
+
+.rlov-master {
+  width: 35%;
+  min-width: 300px;
+  max-width: 440px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.rlov-detail {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.rlov-detail .mantine-Grid-root {
+  overflow-x: clip;
+}
+
+.rlov-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 4px;
+  overscroll-behavior: contain;
+}
+
+.rlov-sql-preview {
+  max-height: 280px;
+  overflow-y: auto;
+  overflow-x: auto;
+}
+
+.rlov-card {
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.rlov-card-selected {
+  background-color: var(--primary-soft);
+  border-color: var(--primary) !important;
+  border-width: 2px !important;
+}
+
+.rlov-item-btn {
+  flex: 1;
+  min-width: 0;
+  height: auto !important;
+  text-align: left;
+  padding: 0 !important;
+  background-color: transparent !important;
+}
+
+/* Modal Tham số & Layout 12 cột trong Report Studio */
+.rs-pmodal-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 235px;
+  gap: 10px;
+  align-items: start;
+}
+
+@media (max-width: 1024px) {
+  .rs-pmodal-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.rs-pmodal-detail {
+  font-size: 11px;
+}
+
+.rs-pmodal-detail .mantine-InputWrapper-label,
+.rs-pmodal-detail .mantine-Text-root,
+.rs-pmodal-detail .mantine-Alert-message {
+  font-size: 11px;
+}
+
+.rs-pmodal-detail .mantine-Input-input,
+.rs-pmodal-detail .mantine-Select-input {
+  min-height: 26px;
+  height: 26px;
+  font-size: 11px;
+}
+
+.rs-pmodal-detail .mantine-Textarea-input {
+  font-size: 11px;
+}
+
+.rs-pmodal-table th {
+  font-size: 11px;
+  padding: 5px 4px !important;
+  white-space: nowrap;
+}
+
+.rs-pmodal-table td {
+  padding: 3px 4px !important;
+  vertical-align: middle;
+}
+
+.rs-pmodal-table .mantine-Button-root {
+  height: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+}
+
+.rs-pmodal-table .mantine-Input-input,
+.rs-pmodal-table .mantine-Select-input,
+.rs-pmodal-table .mantine-NumberInput-input,
+.rs-pmodal-table .mantine-TextInput-input {
+  min-height: 24px;
+  height: 24px;
+  font-size: 11px;
+  padding-left: 6px;
+  padding-right: 18px;
+}
+
+.rs-pmodal-table .mantine-NumberInput-controls {
+  width: 16px;
+}
+
+.rs-pmodal-row-selected {
+  background-color: var(--primary-soft);
+  box-shadow: inset 3px 0 0 var(--primary);
+}
+
+.rs-pmodal-row {
+  background-color: transparent;
+}
+
+.rs-pmodal-canvas-grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.rs-pmodal-canvas-row {
+  border-style: dashed !important;
+  margin-bottom: 8px;
+}
+
+.rs-pmodal-canvas-row-over {
+  border-style: dashed !important;
+  border-color: var(--crit) !important;
+  background-color: var(--crit-soft, transparent) !important;
+  margin-bottom: 8px;
+}
+
+.rs-pmodal-canvas-row.rs-drag-over,
+.rs-pmodal-canvas-row-over.rs-drag-over {
+  border-color: var(--primary) !important;
+  background-color: var(--primary-soft) !important;
+}
+
+.rs-pmodal-canvas-card {
+  min-width: 0;
+  background-color: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  padding: 5px 6px;
+  transition: border-color 120ms ease, opacity 120ms ease, box-shadow 120ms ease;
+}
+
+.rs-pmodal-canvas-card.rs-dragging {
+  opacity: 0.45;
+  border-style: dashed;
+}
+
+.rs-pmodal-canvas-card.rs-drag-over {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-soft);
+}
+
+.rs-pmodal-drag-handle {
+  cursor: grab;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--ink-soft);
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.rs-pmodal-drag-handle:active {
+  cursor: grabbing;
+}
+
+.rs-pmodal-card-controls {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin-top: 5px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.rs-pmodal-ctrl-lbl {
+  font-size: 10px !important;
+  white-space: nowrap;
+}
+
+.rs-pmodal-card-controls .mantine-NumberInput-input {
+  min-height: 22px;
+  height: 22px;
+  font-size: 11px;
+  padding-left: 4px;
+  padding-right: 16px;
+  text-align: center;
+}
+
+.rs-pmodal-card-controls .mantine-NumberInput-controls {
+  width: 14px;
+}
+
+.rs-pmodal-placeholder {
+  height: 22px;
+  line-height: 22px;
+  background-color: var(--surface-2);
+  border-radius: 4px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--ink-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 900px) {
+  .rlov-page {
+    height: auto;
+    overflow: visible;
+  }
+
+  .rlov-workspace {
+    flex-direction: column;
+    overflow: visible;
+  }
+
+  .rlov-master {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+  }
+}

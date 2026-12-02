@@ -264,6 +264,7 @@ def _select_dmc_option(page: Page, input_selector: str, option_text: str) -> Non
     opt = page.locator(".mantine-Select-option:visible").filter(has_text=option_text).first
     opt.wait_for(state="visible", timeout=5000)
     opt.click()
+    page.wait_for_timeout(150)
 
 
 def _verify_active_viewer_param(app_db: Path) -> int:
@@ -577,7 +578,7 @@ def test_report_studio_playwright_e2e(live_report_studio_server: dict[str, Any])
         add_param_btn = page.locator("button[aria-label='Thêm tham số báo cáo']:visible")
         add_param_btn.wait_for(state="visible", timeout=5000)
         _select_dmc_option(page, "input[placeholder='Tìm & chọn trường lọc...']:visible", "CUSTOMER_NAME")
-        _select_dmc_option(page, ".rs-settings-panel .mantine-Tabs-panel:visible input.mantine-Select-input >> nth=1", "Bắt đầu bằng")
+        _select_dmc_option(page, ".rs-settings-panel .mantine-Tabs-panel:visible input.mantine-Select-input >> nth=1", "LIKE (Bắt đầu)")
         page.locator("input[placeholder='Nhãn hiển thị ở Viewer...']:visible").fill("Khách hàng")
         add_param_btn.click()
         page.wait_for_function(

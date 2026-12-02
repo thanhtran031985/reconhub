@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-11-27T05:46:32.592796+00:00",
+  "generated_at": "2026-12-02T02:28:53.928219+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -6643,6 +6643,15 @@
           "primary_key": false,
           "type": "INTEGER",
           "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_RPT_SHARED_LOV.ID",
+          "name": "SHARED_LOV_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
         }
       ],
       "description": "Danh sách giá trị tham số",
@@ -6662,6 +6671,13 @@
           "on_delete": "CASCADE",
           "references_column": "ID",
           "references_table": "RECON_RPT_PARAM"
+        },
+        {
+          "column": "SHARED_LOV_ID",
+          "constraint_name": "fk_recon_rpt_param_lov_shared",
+          "on_delete": null,
+          "references_column": "ID",
+          "references_table": "RECON_RPT_SHARED_LOV"
         }
       ],
       "indexes": [],
@@ -6822,6 +6838,192 @@
         "model": "app/db/metadata.py"
       },
       "unique_constraints": []
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": true
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "NAME",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(200)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "DESCRIPTION",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(1000)",
+          "unique": false
+        },
+        {
+          "default": "STATIC",
+          "foreign_key": null,
+          "name": "LOV_TYPE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_DATA_SOURCE.ID",
+          "name": "DATA_SOURCE_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SQL_TEXT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "LOOKUP_TYPE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "STATIC_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "300",
+          "foreign_key": null,
+          "name": "CACHE_SECONDS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "5000",
+          "foreign_key": null,
+          "name": "MAX_ROWS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "Y",
+          "foreign_key": null,
+          "name": "IS_ACTIVE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_BY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_BY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "ROW_VERSION",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        }
+      ],
+      "description": "Thư viện danh sách giá trị (Shared LOV)",
+      "domain": "report",
+      "domain_label": "Báo cáo",
+      "foreign_keys": [
+        {
+          "column": "DATA_SOURCE_ID",
+          "constraint_name": "fk_recon_rpt_shared_lov_ds",
+          "on_delete": null,
+          "references_column": "ID",
+          "references_table": "RECON_DATA_SOURCE"
+        }
+      ],
+      "indexes": [],
+      "name": "RECON_RPT_SHARED_LOV",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0020_shared_lov",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": [
+        {
+          "columns": [
+            "CODE"
+          ],
+          "name": "uq_recon_rpt_shared_lov_code"
+        }
+      ]
     },
     {
       "columns": [
@@ -8864,6 +9066,6 @@
       "unique_constraints": []
     }
   ],
-  "version": "0019_report_studio",
+  "version": "0020_shared_lov",
   "warnings": []
 }

@@ -109,6 +109,7 @@ class TestEffectiveMenus:
             "report_history",
             "report_model",
             "report_studio",
+            "report_lov",
             "queue_health",
             "notifications",
         }

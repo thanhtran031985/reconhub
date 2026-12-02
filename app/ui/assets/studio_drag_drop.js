@@ -16,9 +16,10 @@
   var draggedField = null; // {kind, id}
   var draggedVisual = null; // code
   var draggedChip = null; // {visualCode, fieldIdx, wellGroup}
+  var draggedParamCode = null; // code trong modal tham số 12 cột
   var lastSentTs = 0;
 
-  function sendDndEvent(payload) {
+  function sendDndEvent(payload, storeId) {
     if (!payload) return;
     var now = Date.now();
     if (now - lastSentTs < 250) return; // Debounce
@@ -27,7 +28,7 @@
 
     if (window.dash_clientside && typeof window.dash_clientside.set_props === 'function') {
       try {
-        window.dash_clientside.set_props('rs-dnd-store', { data: payload });
+        window.dash_clientside.set_props(storeId || 'rs-dnd-store', { data: payload });
       } catch (err) {
         console.error('studio_drag_drop set_props error:', err);
       }
@@ -61,6 +62,7 @@
     draggedField = null;
     draggedVisual = null;
     draggedChip = null;
+    draggedParamCode = null;
     document.querySelectorAll('.rs-dragging').forEach(function (el) {
       el.classList.remove('rs-dragging');
     });
@@ -78,6 +80,14 @@
   function enableDraggable(e) {
     if (!isDesignerEditable()) return;
     if (!e.target || typeof e.target.closest !== 'function') return;
+    var paramHandle = e.target.closest('.rs-pmodal-drag-handle');
+    if (paramHandle) {
+      var paramCard = paramHandle.closest('.rs-pmodal-canvas-card');
+      if (paramCard && paramCard.getAttribute('draggable') !== 'true') {
+        paramCard.setAttribute('draggable', 'true');
+      }
+      return;
+    }
     var chip = e.target.closest('.rs-field-chip');
     if (chip && !e.target.closest('button')) {
       if (chip.getAttribute('draggable') !== 'true') {
@@ -103,6 +113,18 @@
   document.addEventListener('dragstart', function (e) {
     if (!isDesignerEditable()) return;
     if (!e.target || typeof e.target.closest !== 'function') return;
+    var paramCard = e.target.closest('.rs-pmodal-canvas-card');
+    if (paramCard) {
+      if (e.target.closest('input, button, select, textarea')) return;
+      e.stopPropagation();
+      draggedParamCode = paramCard.getAttribute('data-param-code') || '';
+      if (e.dataTransfer) {
+        e.dataTransfer.setData('text/plain', 'pmodal:' + draggedParamCode);
+        e.dataTransfer.effectAllowed = 'move';
+      }
+      paramCard.classList.add('rs-dragging');
+      return;
+    }
     var chip = e.target.closest('.rs-field-chip');
     if (chip && !e.target.closest('button')) {
       e.stopPropagation();
@@ -144,6 +166,24 @@
 
   document.addEventListener('dragover', function (e) {
     if (!e.target || typeof e.target.closest !== 'function') return;
+    if (draggedParamCode) {
+      var targetParamCard = e.target.closest('.rs-pmodal-canvas-card');
+      if (targetParamCard && targetParamCard.getAttribute('data-param-code') !== draggedParamCode) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+        targetParamCard.classList.add('rs-drag-over');
+        return;
+      }
+      var targetParamRow = e.target.closest('.rs-pmodal-canvas-row, .rs-pmodal-canvas-row-over');
+      if (targetParamRow) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+        targetParamRow.classList.add('rs-drag-over');
+        return;
+      }
+    }
     var targetChip = e.target.closest('.rs-field-chip');
     if (draggedChip && targetChip && targetChip.getAttribute('data-visual-code') === draggedChip.visualCode) {
       var targetIdx = Number(targetChip.getAttribute('data-field-idx') || '-1');
@@ -172,6 +212,10 @@
 
   document.addEventListener('dragleave', function (e) {
     if (!e.target || typeof e.target.closest !== 'function') return;
+    var pCard = e.target.closest('.rs-pmodal-canvas-card');
+    if (pCard) pCard.classList.remove('rs-drag-over');
+    var pRow = e.target.closest('.rs-pmodal-canvas-row, .rs-pmodal-canvas-row-over');
+    if (pRow) pRow.classList.remove('rs-drag-over');
     var chip = e.target.closest('.rs-field-chip');
     if (chip) chip.classList.remove('rs-drag-over');
     var well = e.target.closest('.rs-well-drop');
@@ -182,6 +226,40 @@
 
   document.addEventListener('drop', function (e) {
     if (!e.target || typeof e.target.closest !== 'function') return;
+    if (draggedParamCode) {
+      var targetParamCard = e.target.closest('.rs-pmodal-canvas-card');
+      var targetParamRow = e.target.closest('.rs-pmodal-canvas-row, .rs-pmodal-canvas-row-over');
+      if (targetParamCard && targetParamCard.getAttribute('data-param-code') !== draggedParamCode) {
+        e.preventDefault();
+        e.stopPropagation();
+        sendDndEvent(
+          {
+            kind: 'studio-param-reorder',
+            from_code: draggedParamCode,
+            to_code: targetParamCard.getAttribute('data-param-code') || '',
+            to_row: Number(targetParamCard.getAttribute('data-row') || '1'),
+          },
+          'rs-pmodal-drag-store'
+        );
+        cleanup();
+        return;
+      }
+      if (targetParamRow) {
+        e.preventDefault();
+        e.stopPropagation();
+        sendDndEvent(
+          {
+            kind: 'studio-param-reorder',
+            from_code: draggedParamCode,
+            to_code: '',
+            to_row: Number(targetParamRow.getAttribute('data-canvas-row') || '1'),
+          },
+          'rs-pmodal-drag-store'
+        );
+        cleanup();
+        return;
+      }
+    }
     var targetChip = e.target.closest('.rs-field-chip');
     if (draggedChip && targetChip && targetChip.getAttribute('data-visual-code') === draggedChip.visualCode) {
       var toIdx = Number(targetChip.getAttribute('data-field-idx') || '-1');

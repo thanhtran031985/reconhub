@@ -396,6 +396,7 @@ def render_semantic_visual(
     state: str = "data",
     error_message: str | None = None,
     dark_mode: bool = False,
+    show_truncation_banner: bool = True,
 ) -> Any:
     """Render một visual semantic theo loại + trạng thái.
 
@@ -425,24 +426,29 @@ def render_semantic_visual(
             title="Chưa có dữ liệu",
             description="Visual chưa trả về dòng nào với bộ lọc hiện tại.",
         )
-    rows = list(preview.get("rows") or [])
+    render_preview = (
+        {**preview, "truncated": False}
+        if not show_truncation_banner and preview.get("truncated")
+        else preview
+    )
+    rows = list(render_preview.get("rows") or [])
     if vtype == "MATRIX":
-        pivot = preview.get("pivot") or {}
+        pivot = render_preview.get("pivot") or {}
         if not rows and not (pivot.get("row_headers") or []):
             return empty_state(
                 title="Chưa có dữ liệu",
                 description="Visual chưa trả về dòng nào với bộ lọc hiện tại.",
             )
-        return _render_matrix(visual, preview)
+        return _render_matrix(visual, render_preview)
     if not rows:
         return empty_state(
             title="Chưa có dữ liệu",
             description="Visual chưa trả về dòng nào với bộ lọc hiện tại.",
         )
     if vtype == "KPI":
-        return _render_kpi(visual, preview)
+        return _render_kpi(visual, render_preview)
     if vtype == "BAR":
-        return _render_chart(visual, preview, kind="BAR", dark_mode=dark_mode)
+        return _render_chart(visual, render_preview, kind="BAR", dark_mode=dark_mode)
     if vtype == "LINE":
-        return _render_chart(visual, preview, kind="LINE", dark_mode=dark_mode)
-    return _render_table(visual, preview)
+        return _render_chart(visual, render_preview, kind="LINE", dark_mode=dark_mode)
+    return _render_table(visual, render_preview)
