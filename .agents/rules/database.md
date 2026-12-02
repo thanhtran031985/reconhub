@@ -12,7 +12,7 @@ description: Quy tắc RECON_APP trên SQLite (mặc định) và Oracle, hàng 
 - Ghi trên SQLite: transaction ngắn; `BEGIN IMMEDIATE` cho đọc-rồi-ghi. Không giữ transaction ghi khi đang gọi Oracle hay xử lý Polars.
 - Lấy job (`dialect.claim_job`): SQLite `UPDATE … WHERE RUN_ID=(SELECT … WHERE STATUS='READY' ORDER BY ENQUEUED_AT LIMIT 1) RETURNING RUN_ID` trong `BEGIN IMMEDIATE`; Oracle `SELECT … FOR UPDATE SKIP LOCKED`.
 - Ghi kết quả: lô 5.000 dòng; dòng kết quả chỉ đọc khi run DONE; run FAILED xóa dòng dở.
-- Alembic: SQLite `render_as_batch=True`. Revision chạy `upgrade head` 2 lần và `downgrade base` → `upgrade head` trên SQLite; trên Oracle chạy khi có biến ORACLE_TEST_APP_*.
+- Alembic: SQLite `render_as_batch=True`. Revision chạy `upgrade head` 2 lần và `downgrade base` → `upgrade head` trên SQLite; trên Oracle chạy khi có biến ORACLE_TEST_APP_*. Trước khi chạy dev server hoặc integration test sau khi đổi model/nhánh, đảm bảo DB ở migration head (`uv run poe db-migrate`; tham khảo `CAND-DB-001` trong `docs/ai-memory/`).
 - Xóa dữ liệu tạm (spec 04 mục 12): chỉ khi người dùng yêu cầu; xóa theo lô; SQLite `PRAGMA incremental_vacuum` sau khi xóa; ghi audit.
 - Sao lưu SQLite bằng `VACUUM INTO` hoặc backup API, không copy file khi đang chạy.
 - Không bao giờ tạo/xóa đối tượng trên Oracle thật ngoài schema đích của chức năng chuyển metadata do Admin chọn.

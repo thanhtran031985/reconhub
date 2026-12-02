@@ -7,13 +7,24 @@ description: Làm một task trong docs/tasks theo quy trình từng bước (pl
 
 Đầu vào: `NN-slug` (nếu chỉ nói "tiếp tục", lấy task đang 🔄 trong `docs/tasks/README.md`).
 
-## Đọc
+## Đọc & Tra cứu bài học (`/bai-hoc tra-cuu`)
 1. `docs/tasks/README.md` → `docs/tasks/NN-slug/task.md` → `progress.md` → `decisions.md`.
 2. Chỉ các spec và thiết kế mà task.md liệt kê. Task có giao diện: đọc trang DMC của component sẽ dùng.
-3. Bước đã ✅ không làm lại.
+3. Đọc `docs/ai-memory/README.md`, liệt kê file/module dự kiến sửa, công nghệ và vùng rủi ro; chạy tra cứu `/bai-hoc tra-cuu` (`uv run python .agents/skills/bai-hoc/scripts/search_lessons.py --path ... --tech ...`), chỉ mở các lesson `active` liên quan. Nếu lesson xung đột với code hoặc yêu cầu hiện tại, DỪNG và nêu rõ xung đột, không âm thầm bỏ qua.
+4. Bước đã ✅ không làm lại.
 
 ## Lập kế hoạch (khi chưa có plan.md)
-Implementation Plan: mỗi bước ghi file tạo/sửa, test viết trước, lệnh kiểm tra, rủi ro; chỗ tự suy ra; câu hỏi; package cần cài thêm (phải hỏi). DỪNG chờ duyệt.
+Implementation Plan:
+- Ghi rõ khối tra cứu bài học đầu kế hoạch (nếu không có bài học phù hợp, ghi rõ `Không tìm thấy lesson đã xác minh phù hợp với scope hiện tại.`):
+  ```text
+  Applicable lessons:
+  - <ID>: <tóm tắt>
+  Pre-implementation checks:
+  - ...
+  Planned regression guards:
+  - ...
+  ```
+- Mỗi bước ghi file tạo/sửa, test viết trước (kèm regression test từ bài học liên quan), lệnh kiểm tra, rủi ro; chỗ tự suy ra; câu hỏi; package cần cài thêm (phải hỏi). DỪNG chờ duyệt.
 
 ## Bắt đầu (sau khi duyệt)
 - Chép nguyên văn kế hoạch vào `plan.md`; `git checkout -b feat/NN-slug`; đổi trạng thái 🔄 trong README và progress.

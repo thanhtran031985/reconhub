@@ -90,11 +90,23 @@ KHÔNG đọc `.env` (biến nằm trong `.env.example`; cần biến mới thì
 
 ## Lệnh (`uv run poe <tên>`)
 - `install` (`uv sync`), `dev` (Dash cổng 8050 + worker), `worker`, `test`, `test-engine` (không cần Oracle), `test-oracle` (cần VPN + biến ORACLE_TEST_*), `typecheck`, `lint`, `format`, `security-check`.
-- `db-migrate` (Alembic trên `RECON_DB_URL`), `db-seed` (user mẫu, template DTP, Data Source test), `theme` (sinh theme DMC), `design-system` (sinh DESIGN_SYSTEM.md + tokens.css), `e2e`, `tasks-dashboard`.
+- `db-migrate` (Alembic trên `RECON_DB_URL`), `db-seed` (user mẫu, template DTP, Data Source test), `theme` (sinh theme DMC), `design-system` (sinh DESIGN_SYSTEM.md + tokens.css), `e2e`, `tasks-dashboard`, `memory-check`, `memory-reindex`.
 - Quản trị: `uv run python -m app.cli create-admin`, `reset-password`, `purge-temp`, `migrate-metadata` (thêm dần theo task).
 
+## Project learning memory (chi tiết: skill `bai-hoc`)
+Trước khi sửa code:
+1. Đọc `docs/ai-memory/README.md` (progressive loading — không nạp toàn bộ `lessons/`).
+2. Xác định các bài học `active` khớp với file dự kiến sửa (`docs/ai-memory/by-source/`), công nghệ và error signature (`search_lessons.py`).
+3. Chỉ đọc các file bài học liên quan; áp dụng `Prevention checklist` trước khi code và ghi rõ ID bài học trong `plan.md`.
+
+Sau khi xử lý một lỗi không tầm thường:
+1. Xác minh nguyên nhân gốc và permanent fix bằng test hoặc bằng chứng tương đương.
+2. Chạy workflow `/bai-hoc ghi` (`.agents/skills/bai-hoc/SKILL.md`), ưu tiên cập nhật bài học hiện hữu thay vì tạo trùng lặp (`detect_duplicates.py`).
+3. Ưu tiên bổ sung automated regression guard hơn quy tắc tài liệu thuần túy; chạy `uv run poe memory-check`.
+4. Tuyệt đối không lưu secret, thông tin xác thực hoặc dữ liệu production nhạy cảm.
+
 ## Skill bổ sung & thứ tự ưu tiên
-- **Ưu tiên quy trình dự án:** Khi làm hoặc đóng task trong `docs/tasks/`, luôn ưu tiên [`AGENTS.md`](AGENTS.md) và các skill nội bộ (`.agents/skills/lam-task`, `dong-task`, `ra-soat-ui`, `tao-task`) cao hơn skill plugin ngoài (giữ đúng luồng `plan.md`, test trước, dừng chờ `"continue"`, chỉ commit khi được đồng ý, không tự tách worktree nếu không được yêu cầu).
+- **Ưu tiên quy trình dự án:** Khi làm hoặc đóng task trong `docs/tasks/`, luôn ưu tiên [`AGENTS.md`](AGENTS.md) và các skill nội bộ (`.agents/skills/lam-task`, `dong-task`, `bai-hoc`, `ra-soat-ui`, `tao-task`) cao hơn skill plugin ngoài (giữ đúng luồng `plan.md`, test trước, dừng chờ `"continue"`, chỉ commit khi được đồng ý, không tự tách worktree nếu không được yêu cầu).
 - **Từ `obra/superpowers`** (cài qua Marketplace plugin `antigravity-plugins-partners/plugin/superpowers`):
   - Dùng bổ trợ trực tiếp: `systematic-debugging` (truy nguyên nhân gốc khi debug), `brainstorming` (chốt thiết kế trước `/tao-task` cho tính năng mới), `requesting-code-review` và `receiving-code-review` (rà soát diff/phản hồi review), `dispatching-parallel-agents` (chạy song song tác vụ độc lập).
   - Các skill trùng vòng đời với `lam-task`/`dong-task` (`using-superpowers`, `writing-plans`, `executing-plans`, `subagent-driven-development`, `test-driven-development`, `using-git-worktrees`, `finishing-a-development-branch`, `verification-before-completion`): chỉ tham khảo kỹ thuật bổ sung, không ghi đè quy trình `docs/tasks/`.
