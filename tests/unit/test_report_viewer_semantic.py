@@ -1418,3 +1418,26 @@ def test_viewer_full_matrix_and_chart_no_truncation_with_per_chart_excel(viewer_
         1, co_store, chart_only_id, str(co_tpl_id), [], [], 1, run_bg=True
     )
     assert co_exp.get("export_id") is not None
+
+
+def test_viewer_recognizes_extended_chart_visual_types(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Task 114 Bước 4: Report Viewer nhận diện PIE/DONUT/TREEMAP/AREA/COMBO là chart."""
+    import app.ui.pages.report_viewer as viewer
+
+    for vt in ("PIE", "DONUT", "TREEMAP", "AREA", "COMBO"):
+        assert vt in viewer._CHART_VISUAL_TYPES
+
+    monkeypatch.setattr(
+        viewer,
+        "_list_visuals_safe",
+        lambda _ctx, _vd: [
+            {"visual_type": "TABLE"},
+            {"visual_type": "PIE"},
+            {"visual_type": "DONUT"},
+            {"visual_type": "TREEMAP"},
+            {"visual_type": "AREA"},
+            {"visual_type": "COMBO"},
+        ],
+    )
+    assert viewer._count_chart_visuals(None, {"source_type": "SEMANTIC_MODEL"}) == 5
+

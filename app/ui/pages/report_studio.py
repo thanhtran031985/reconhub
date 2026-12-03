@@ -79,7 +79,18 @@ MENU_CODE = "report_studio"
 _EDITABLE_STATUSES = ("DRAFT", "DRY_RUN_OK")
 _DATE_TYPES = ("DATE", "DATETIME")
 
-_VISUAL_TYPE_ORDER: tuple[str, ...] = ("TABLE", "MATRIX", "KPI", "BAR", "LINE")
+_VISUAL_TYPE_ORDER: tuple[str, ...] = (
+    "TABLE",
+    "MATRIX",
+    "KPI",
+    "BAR",
+    "LINE",
+    "PIE",
+    "DONUT",
+    "TREEMAP",
+    "AREA",
+    "COMBO",
+)
 _VISUAL_TYPE_META: dict[str, dict[str, str]] = {
     "TABLE": {
         "label": "Bảng",
@@ -116,6 +127,41 @@ _VISUAL_TYPE_META: dict[str, dict[str, str]] = {
         "default_title": "Biểu đồ đường",
         "guide": "Biểu đồ đường: đặt cột Thời gian/Nhóm ở Trục X và số liệu ở Giá trị Y.",
     },
+    "PIE": {
+        "label": "Biểu đồ tròn",
+        "option_label": "Biểu đồ tròn (PIE)",
+        "icon": "lucide:pie-chart",
+        "default_title": "Biểu đồ tròn",
+        "guide": "Biểu đồ tròn: đặt cột Phân nhóm ở Trục X và đúng 1 Measure ở Giá trị Y.",
+    },
+    "DONUT": {
+        "label": "Biểu đồ vòng",
+        "option_label": "Biểu đồ vòng (DONUT)",
+        "icon": "lucide:circle-dot",
+        "default_title": "Biểu đồ vòng",
+        "guide": "Biểu đồ vòng: đặt cột Phân nhóm ở Trục X và đúng 1 Measure ở Giá trị Y.",
+    },
+    "TREEMAP": {
+        "label": "Treemap",
+        "option_label": "Biểu đồ phân cấp (TREEMAP)",
+        "icon": "lucide:layout-grid",
+        "default_title": "Biểu đồ phân cấp Treemap",
+        "guide": "Treemap: đặt 1–2 cột Phân cấp ở Trục X và đúng 1 Measure ở Giá trị Y.",
+    },
+    "AREA": {
+        "label": "Biểu đồ vùng",
+        "option_label": "Biểu đồ vùng (AREA)",
+        "icon": "lucide:area-chart",
+        "default_title": "Biểu đồ vùng",
+        "guide": "Biểu đồ vùng: đặt Thời gian/Nhóm ở Trục X và số liệu ở Giá trị Y (thêm Chuỗi nếu cần).",
+    },
+    "COMBO": {
+        "label": "Cột + Đường",
+        "option_label": "Biểu đồ kết hợp (COMBO)",
+        "icon": "lucide:combine",
+        "default_title": "Biểu đồ kết hợp Cột & Đường",
+        "guide": "Combo: cần Trục X, Giá trị Y (cột, trục trái) và Giá trị Y2 (đường, trục phải).",
+    },
 }
 
 # Well cho phép theo loại visual (đồng bộ _VISUAL_WELLS ở service report_studio).
@@ -125,13 +171,19 @@ _VISUAL_WELLS_UI: dict[str, tuple[str, ...]] = {
     "KPI": ("VALUE",),
     "BAR": ("X", "Y", "SERIES"),
     "LINE": ("X", "Y", "SERIES"),
+    "PIE": ("X", "Y"),
+    "DONUT": ("X", "Y"),
+    "TREEMAP": ("X", "Y"),
+    "AREA": ("X", "Y", "SERIES"),
+    "COMBO": ("X", "Y", "Y2"),
 }
 _DIMENSION_WELLS_UI = ("X", "ROWS", "COLUMNS", "SERIES")
-_MEASURE_WELLS_UI = ("Y", "VALUES", "VALUE")
+_MEASURE_WELLS_UI = ("Y", "Y2", "VALUES", "VALUE")
 _SINGLE_SLOT_WELLS = ("ROWS", "COLUMNS", "VALUES", "VALUE")
 _WELL_LABELS: dict[str, str] = {
     "X": "Trục X / Cột nhóm — Dimension",
     "Y": "Giá trị Y — Measure",
+    "Y2": "Giá trị Y2 (Đường) — Measure",
     "ROWS": "Hàng — Dimension",
     "COLUMNS": "Cột — Dimension",
     "VALUES": "Giá trị — Measure",
@@ -142,22 +194,44 @@ _WELL_LABELS: dict[str, str] = {
 _REMAP_WELL: dict[tuple[str, str], str] = {
     ("X", "MATRIX"): "ROWS",
     ("Y", "MATRIX"): "VALUES",
+    ("Y2", "MATRIX"): "VALUES",
     ("SERIES", "MATRIX"): "COLUMNS",
     ("VALUE", "MATRIX"): "VALUES",
     ("Y", "KPI"): "VALUE",
+    ("Y2", "KPI"): "VALUE",
     ("VALUES", "KPI"): "VALUE",
     ("ROWS", "TABLE"): "X",
     ("COLUMNS", "TABLE"): "X",
     ("VALUES", "TABLE"): "Y",
     ("VALUE", "TABLE"): "Y",
+    ("Y2", "TABLE"): "Y",
     ("ROWS", "BAR"): "X",
     ("COLUMNS", "BAR"): "SERIES",
     ("VALUES", "BAR"): "Y",
     ("VALUE", "BAR"): "Y",
+    ("Y2", "BAR"): "Y",
     ("ROWS", "LINE"): "X",
     ("COLUMNS", "LINE"): "SERIES",
     ("VALUES", "LINE"): "Y",
     ("VALUE", "LINE"): "Y",
+    ("Y2", "LINE"): "Y",
+    ("ROWS", "AREA"): "X",
+    ("COLUMNS", "AREA"): "SERIES",
+    ("VALUES", "AREA"): "Y",
+    ("VALUE", "AREA"): "Y",
+    ("Y2", "AREA"): "Y",
+    ("ROWS", "PIE"): "X",
+    ("VALUES", "PIE"): "Y",
+    ("VALUE", "PIE"): "Y",
+    ("ROWS", "DONUT"): "X",
+    ("VALUES", "DONUT"): "Y",
+    ("VALUE", "DONUT"): "Y",
+    ("ROWS", "TREEMAP"): "X",
+    ("VALUES", "TREEMAP"): "Y",
+    ("VALUE", "TREEMAP"): "Y",
+    ("ROWS", "COMBO"): "X",
+    ("VALUES", "COMBO"): "Y",
+    ("VALUE", "COMBO"): "Y",
 }
 _FILTER_OPERATORS = ("=", ">=", "<=", "LIKE_PREFIX")
 _FILTER_OPERATOR_LABELS: dict[str, str] = {
@@ -1458,6 +1532,66 @@ def _preview_visual_node(
     )
 
 
+def _render_chart_config_controls(visual: dict[str, Any], *, editable: bool) -> list[Any]:
+    """Hiển thị tùy chọn cấu hình nhanh theo từng loại biểu đồ mở rộng."""
+    vtype = str(visual.get("visual_type") or "").upper()
+    code = str(visual.get("code") or "")
+    cfg = dict(visual.get("config") or {})
+    if vtype == "BAR":
+        return [
+            dmc.Group(
+                [
+                    dmc.Select(
+                        id={"type": "rs-cfg-bar-mode", "code": code},
+                        label="Kiểu cột",
+                        data=[
+                            {"label": "Nhóm", "value": "group"},
+                            {"label": "Xếp chồng", "value": "stack"},
+                        ],
+                        value=str(cfg.get("bar_mode") or "group"),
+                        size="xs",
+                        disabled=not editable,
+                        style={"flex": 1},
+                    ),
+                    dmc.Select(
+                        id={"type": "rs-cfg-bar-orient", "code": code},
+                        label="Hướng",
+                        data=[
+                            {"label": "Cột dọc", "value": "v"},
+                            {"label": "Cột ngang", "value": "h"},
+                        ],
+                        value=str(cfg.get("orientation") or "v"),
+                        size="xs",
+                        disabled=not editable,
+                        style={"flex": 1},
+                    ),
+                ],
+                gap="xs",
+            )
+        ]
+    if vtype == "AREA":
+        return [
+            dmc.Checkbox(
+                id={"type": "rs-cfg-area-stacked", "code": code},
+                label="Xếp chồng các vùng",
+                checked=bool(cfg.get("stacked")),
+                size="xs",
+                disabled=not editable,
+            )
+        ]
+    if vtype in ("PIE", "DONUT"):
+        return [
+            dmc.Checkbox(
+                id={"type": "rs-cfg-pie-percent", "code": code},
+                label="Hiển thị phần trăm (%)",
+                checked=bool(cfg.get("show_percent", True)),
+                size="xs",
+                disabled=not editable,
+            )
+        ]
+    return []
+
+
 def _well_field_row(
     visual: dict[str, Any],
     f: dict[str, Any],
@@ -1883,6 +2017,7 @@ def render_settings_panel(
                     disabled=not editable,
                     style={"flex": 1},
                 ),
+                *_render_chart_config_controls(selected, editable=editable),
                 dmc.Divider(),
             ]
         )
@@ -2651,11 +2786,15 @@ def add_field_to_draft(
         label = str(field_meta.get("field_code") or field_meta.get("source_column"))
 
     sel_type = str(selected.get("visual_type") or "").upper() if selected is not None else ""
-    if selected is not None and sel_type in ("TABLE", "BAR", "LINE"):
+    if selected is not None and sel_type in ("TABLE", "BAR", "LINE", "AREA", "PIE", "DONUT", "TREEMAP", "COMBO"):
         fields = list(selected.get("fields") or [])
         if kind == "measure":
-            if any(int(f.get("measure_id") or 0) == int(field_id) for f in fields if f.get("well_role") == "Y"):
+            target_role = "Y"
+            if sel_type == "COMBO" and any(f.get("well_role") == "Y" for f in fields):
+                target_role = "Y2"
+            if any(int(f.get("measure_id") or 0) == int(field_id) for f in fields if f.get("well_role") == target_role):
                 return cur, "Measure này đã có trong visual."
+            entry["well_role"] = target_role
         elif any(int(f.get("field_id") or 0) == int(field_id) for f in fields if f.get("well_role") == "X"):
             return cur, "Trường này đã có trong visual."
         entry["display_order"] = max([int(f.get("display_order") or 0) for f in fields], default=0) + 10
@@ -2697,9 +2836,9 @@ def add_field_to_draft(
         if kind != "measure":
             if any(int(f.get("field_id") or 0) == int(field_id) for f in fields):
                 return cur, "Trường này đã có trong visual."
-            target_role = "ROWS" if "ROWS" not in roles else ("COLUMNS" if "COLUMNS" not in roles else None)
-            if target_role is not None:
-                entry["well_role"] = target_role
+            matrix_role = "ROWS" if "ROWS" not in roles else ("COLUMNS" if "COLUMNS" not in roles else None)
+            if matrix_role is not None:
+                entry["well_role"] = matrix_role
                 entry["display_order"] = max([int(f.get("display_order") or 0) for f in fields], default=0) + 10
                 fields.append(entry)
                 selected["fields"] = fields
@@ -3855,6 +3994,7 @@ def handle_visual_select(
     Output("rs-draft-store", "data", allow_duplicate=True),
     Output("rs-status-wrap", "children", allow_duplicate=True),
     Output("rs-dirty-store", "data", allow_duplicate=True),
+    Output("rs-studio-notif", "sendNotifications", allow_duplicate=True),
     Input("rs-validate-btn", "n_clicks"),
     State("rs-draft-store", "data"),
     State("rs-dirty-store", "data"),
@@ -3864,8 +4004,8 @@ def handle_validate(
     n_clicks: int | None,
     detail: dict[str, Any] | None,
     dirty: bool | None = None,
-) -> tuple[bool, Any, Any, Any, Any]:
-    """Kiểm tra: tự lưu thay đổi chưa lưu (nếu có) rồi gọi validate_studio_report."""
+) -> tuple[bool, Any, Any, Any, Any, Any]:
+    """Kiểm tra: tự lưu thay đổi chưa lưu (nếu có) rồi gọi validate_studio_report; chỉ báo notification."""
     if not n_clicks or not detail:
         raise PreventUpdate
     ctx = get_current_ctx()
@@ -3884,62 +4024,37 @@ def handle_validate(
             save_payload["params"] = [_param_payload_from_store(p) for p in working["params"]]
         sres = save_studio_draft(ctx, version_id, save_payload)
         if not sres.ok:
-            body = error_state(
-                title="Chưa thể lưu bản nháp để kiểm tra",
-                message=sres.message or "Vui lòng kiểm tra lại cấu hình các visual rồi bấm Lưu nháp.",
-            )
-            return True, body, dash.no_update, dash.no_update, dash.no_update
+            msg = sres.message or "Vui lòng kiểm tra lại cấu hình các visual rồi bấm Lưu nháp."
+            return False, dash.no_update, dash.no_update, dash.no_update, dash.no_update, [toast_error(msg)]
         working["version"] = dict(working["version"])
         working["version"]["row_version"] = int((sres.data or {}).get("row_version") or rv + 1)
         saved_dirty = False
     res = validate_studio_report(ctx, version_id)
     if not res.ok or not res.data:
-        body = error_state(title="Không kiểm tra được báo cáo", message=res.message or "Vui lòng thử lại.")
-        return True, body, dash.no_update, dash.no_update, saved_dirty
+        msg = res.message or "Không kiểm tra được báo cáo. Vui lòng thử lại."
+        return False, dash.no_update, dash.no_update, dash.no_update, saved_dirty, [toast_error(msg)]
     data = res.data
     errors = list(data.get("errors") or [])
     warnings = list(data.get("warnings") or [])
     if not errors:
-        body = alert_box(
-            title="Báo cáo hợp lệ",
-            message=f"Đã kiểm tra {len(working.get('visuals') or [])} visual, không có lỗi. Trạng thái: {data.get('status')}.",
-            tone="ok",
-        )
+        warn_suffix = f" ({len(warnings)} cảnh báo)" if warnings else ""
+        notif = [
+            toast_success(
+                f"Báo cáo hợp lệ — đã kiểm tra {len(working.get('visuals') or [])} visual"
+                f"{warn_suffix}. Trạng thái: {data.get('status')}."
+            )
+        ]
     else:
-        body = dmc.Stack(
-            [
-                alert_box(
-                    title=f"Phát hiện {len(errors)} lỗi",
-                    message="Bấm vào từng lỗi để nhảy tới visual liên quan.",
-                    tone="warn",
-                ),
-                dmc.Stack(
-                    [
-                        html.Button(
-                            dmc.Stack(
-                                [
-                                    dmc.Text(str(e.get("visual_title") or e.get("visual_code")), fw=600, size="xs"),
-                                    dmc.Text(str(e.get("message") or ""), size="xs", c="dimmed"),
-                                ],
-                                gap=2,
-                            ),
-                            id={"type": "rs-val-issue", "code": str(e.get("visual_code") or "")},
-                            className="rms-val-issue-btn",
-                        )
-                        for e in errors
-                    ],
-                    gap="xs",
-                ),
-            ],
-            gap="sm",
+        summary = "; ".join(
+            f"{e.get('visual_title') or e.get('visual_code')}: {e.get('message') or ''}" for e in errors[:3]
         )
-    if warnings:
-        body = dmc.Stack([body, dmc.Text(f"Có {len(warnings)} cảnh báo.", size="xs", c="dimmed")], gap="sm")
+        more = f" (+{len(errors) - 3} lỗi khác)" if len(errors) > 3 else ""
+        notif = [toast_error(f"Phát hiện {len(errors)} lỗi: {summary}{more}")]
     new_detail = dict(working)
     new_detail["version"] = dict(working["version"])
     new_detail["version"]["status"] = str(data.get("status") or working["version"]["status"])
     new_detail["version"]["row_version"] = int(data.get("row_version") or working["version"]["row_version"])
-    return True, body, new_detail, render_status_bar(new_detail, dirty=False), False
+    return False, dash.no_update, new_detail, render_status_bar(new_detail, dirty=False), False, notif
 
 
 clientside_callback(
@@ -4494,6 +4609,69 @@ def handle_settings_change(
         dash.no_update,
         dash.no_update,
     )
+
+
+@callback(
+    Output("rs-draft-store", "data", allow_duplicate=True),
+    Output("rs-canvas-body", "children", allow_duplicate=True),
+    Output("rs-status-wrap", "children", allow_duplicate=True),
+    Output("rs-dirty-store", "data", allow_duplicate=True),
+    Input({"type": "rs-cfg-bar-mode", "code": ALL}, "value"),
+    Input({"type": "rs-cfg-bar-orient", "code": ALL}, "value"),
+    Input({"type": "rs-cfg-area-stacked", "code": ALL}, "checked"),
+    Input({"type": "rs-cfg-pie-percent", "code": ALL}, "checked"),
+    State("rs-draft-store", "data"),
+    State("rs-selection-store", "data"),
+    prevent_initial_call=True,
+)
+def handle_chart_config_change(
+    bar_modes: list[str | None],
+    bar_orients: list[str | None],
+    area_stacked: list[bool | None],
+    pie_percent: list[bool | None],
+    detail: dict[str, Any] | None,
+    selection: dict[str, Any] | None,
+) -> tuple[Any, Any, Any, Any]:
+    """Cập nhật tùy chọn nhanh của biểu đồ (bar_mode, orientation, stacked, show_percent)."""
+    if not detail or not _is_detail_editable(detail):
+        raise PreventUpdate
+    trig = dash.ctx.triggered_id
+    if not isinstance(trig, dict):
+        raise PreventUpdate
+    code = str(trig.get("code") or "")
+    visual = next(
+        (v for v in (detail.get("visuals") or []) if str(v.get("code")) == code),
+        None,
+    )
+    if visual is None:
+        raise PreventUpdate
+    cfg = dict(visual.get("config") or {})
+    t_type = str(trig.get("type") or "")
+    changed = False
+    if t_type == "rs-cfg-bar-mode" and bar_modes:
+        val = str(bar_modes[0] or "group")
+        if val != str(cfg.get("bar_mode") or "group"):
+            cfg["bar_mode"] = val
+            changed = True
+    elif t_type == "rs-cfg-bar-orient" and bar_orients:
+        val = str(bar_orients[0] or "v")
+        if val != str(cfg.get("orientation") or "v"):
+            cfg["orientation"] = val
+            changed = True
+    elif t_type == "rs-cfg-area-stacked" and area_stacked:
+        val_b = bool(area_stacked[0])
+        if val_b != bool(cfg.get("stacked")):
+            cfg["stacked"] = val_b
+            changed = True
+    elif t_type == "rs-cfg-pie-percent" and pie_percent:
+        val_b = bool(pie_percent[0])
+        if val_b != bool(cfg.get("show_percent", True)):
+            cfg["show_percent"] = val_b
+            changed = True
+    if not changed:
+        raise PreventUpdate
+    visual["config"] = cfg
+    return detail, render_canvas_panel(detail, selection=selection), render_status_bar(detail, dirty=True), True
 
 
 @callback(

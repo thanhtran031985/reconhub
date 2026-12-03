@@ -1577,7 +1577,7 @@ recon_rpt_visual = Table(
     Column("ROW_VERSION", Integer, nullable=False, default=1),
     UniqueConstraint("VERSION_ID", "CODE", name="uq_recon_rpt_visual_ver_code"),
     CheckConstraint(
-        "VISUAL_TYPE IN ('TABLE', 'MATRIX', 'KPI', 'BAR', 'LINE')",
+        "VISUAL_TYPE IN ('TABLE', 'MATRIX', 'KPI', 'BAR', 'LINE', 'PIE', 'DONUT', 'TREEMAP', 'AREA', 'COMBO')",
         name="ck_recon_rpt_visual_type",
     ),
     CheckConstraint("GRID_SPAN IN (3, 4, 6, 8, 12)", name="ck_recon_rpt_visual_grid_span"),

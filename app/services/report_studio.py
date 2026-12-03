@@ -75,13 +75,18 @@ _MATRIX_MAX_ROWS = 50
 _MATRIX_MAX_COLS = 20
 
 _DIMENSION_WELLS = ("X", "ROWS", "COLUMNS", "SERIES")
-_MEASURE_WELLS = ("Y", "VALUES", "VALUE")
+_MEASURE_WELLS = ("Y", "Y2", "VALUES", "VALUE")
 _VISUAL_WELLS: dict[str, tuple[str, ...]] = {
     "TABLE": ("X", "Y"),
     "MATRIX": ("ROWS", "COLUMNS", "VALUES"),
     "KPI": ("VALUE",),
     "BAR": ("X", "Y", "SERIES"),
     "LINE": ("X", "Y", "SERIES"),
+    "PIE": ("X", "Y"),
+    "DONUT": ("X", "Y"),
+    "TREEMAP": ("X", "Y"),
+    "AREA": ("X", "Y", "SERIES"),
+    "COMBO": ("X", "Y", "Y2"),
 }
 _EDITABLE_STATUSES = ("DRAFT", "DRY_RUN_OK")
 
@@ -301,11 +306,29 @@ def _validate_visuals_against_bundle(
                 raise ServiceError(
                     ErrorCode.VALIDATION_ERROR, "Visual KPI cần đúng một measure ở well VALUE."
                 )
-        elif vis.visual_type in ("BAR", "LINE"):
+        elif vis.visual_type in ("BAR", "LINE", "AREA"):
             if not by_role.get("X") or not by_role.get("Y"):
                 raise ServiceError(
                     ErrorCode.VALIDATION_ERROR,
                     f"Visual {vis.visual_type} cần ít nhất một trường X và một measure Y.",
+                )
+        elif vis.visual_type in ("PIE", "DONUT"):
+            if len(by_role.get("X", [])) < 1 or len(by_role.get("Y", [])) != 1:
+                raise ServiceError(
+                    ErrorCode.VALIDATION_ERROR,
+                    f"Visual {vis.visual_type} cần ít nhất một trường X và đúng một measure Y.",
+                )
+        elif vis.visual_type == "TREEMAP":
+            if not (1 <= len(by_role.get("X", [])) <= 2) or len(by_role.get("Y", [])) != 1:
+                raise ServiceError(
+                    ErrorCode.VALIDATION_ERROR,
+                    "Visual TREEMAP cần 1–2 trường X (cấp phân nhóm) và đúng một measure Y.",
+                )
+        elif vis.visual_type == "COMBO":
+            if not by_role.get("X") or not by_role.get("Y") or not by_role.get("Y2"):
+                raise ServiceError(
+                    ErrorCode.VALIDATION_ERROR,
+                    "Visual COMBO cần ít nhất một trường X, một measure Y (cột) và một measure Y2 (đường).",
                 )
         for f in vis.fields:
             if f.field_id is not None:
@@ -593,8 +616,12 @@ def _ordered_visual_fields(visual: dict[str, Any]) -> list[dict[str, Any]]:
     priority: dict[str, int]
     if vtype == "MATRIX":
         priority = {"ROWS": 0, "COLUMNS": 1, "VALUES": 2}
-    elif vtype in ("BAR", "LINE"):
+    elif vtype in ("BAR", "LINE", "AREA"):
         priority = {"X": 0, "SERIES": 1, "Y": 2}
+    elif vtype in ("PIE", "DONUT", "TREEMAP"):
+        priority = {"X": 0, "Y": 1}
+    elif vtype == "COMBO":
+        priority = {"X": 0, "Y": 1, "Y2": 2}
     else:
         priority = {}
     fields = list(visual.get("fields") or [])

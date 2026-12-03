@@ -2056,3 +2056,192 @@ def test_handle_save_draft_shows_notification_never_opens_modal_even_on_stale(
     assert out_stale[3][0]["color"] == "red"
     assert out_stale[4] is False
     assert out_stale[7] is False
+
+
+def test_render_semantic_visual_extended_charts_light_and_dark() -> None:
+    """Task 114 Bước 3: render PIE, DONUT, TREEMAP, AREA, COMBO và BAR (stack/horizontal)."""
+    from dash import dcc
+
+    from app.ui.components.semantic_visuals import render_semantic_visual
+
+    def _find_graph(node):
+        if isinstance(node, dcc.Graph):
+            return node
+        children = getattr(node, "children", None)
+        if isinstance(children, (list, tuple)):
+            for c in children:
+                g = _find_graph(c)
+                if g is not None:
+                    return g
+        elif children is not None:
+            return _find_graph(children)
+        return None
+
+    preview_xy = {
+        "columns": [
+            {"name": "CAT", "label": "Danh mục", "well_role": "X"},
+            {"name": "AMT", "label": "Doanh thu", "well_role": "Y"},
+        ],
+        "rows": [{"CAT": "A", "AMT": 100}, {"CAT": "B", "AMT": 200}],
+        "row_count": 2,
+    }
+
+    # PIE & DONUT
+    g_pie = _find_graph(
+        render_semantic_visual({"code": "V_PIE", "visual_type": "PIE", "config": {"show_percent": True}}, preview_xy)
+    )
+    assert g_pie is not None
+    assert g_pie.figure["data"][0]["type"] == "pie"
+    assert g_pie.figure["data"][0]["hole"] == 0
+
+    g_donut = _find_graph(
+        render_semantic_visual({"code": "V_DON", "visual_type": "DONUT", "config": {}}, preview_xy, dark_mode=True)
+    )
+    assert g_donut is not None
+    assert g_donut.figure["data"][0]["type"] == "pie"
+    assert g_donut.figure["data"][0]["hole"] > 0
+    assert g_donut.figure["layout"]["paper_bgcolor"] == "#1A1B1E"
+
+    # TREEMAP (2 cấp X)
+    preview_tree = {
+        "columns": [
+            {"name": "GRP", "label": "Nhóm", "well_role": "X"},
+            {"name": "CAT", "label": "Danh mục", "well_role": "X"},
+            {"name": "AMT", "label": "Doanh thu", "well_role": "Y"},
+        ],
+        "rows": [
+            {"GRP": "G1", "CAT": "A", "AMT": 100},
+            {"GRP": "G1", "CAT": "B", "AMT": 200},
+        ],
+        "row_count": 2,
+    }
+    g_tree = _find_graph(render_semantic_visual({"code": "V_TREE", "visual_type": "TREEMAP"}, preview_tree))
+    assert g_tree is not None
+    assert g_tree.figure["data"][0]["type"] == "treemap"
+    assert len(g_tree.figure["data"][0]["labels"]) >= 2
+
+    # AREA (stacked)
+    g_area = _find_graph(
+        render_semantic_visual({"code": "V_AREA", "visual_type": "AREA", "config": {"stacked": True}}, preview_xy)
+    )
+    assert g_area is not None
+    assert g_area.figure["data"][0]["type"] == "scatter"
+    assert g_area.figure["data"][0]["stackgroup"] == "one"
+
+    # COMBO (BAR Y + LINE Y2)
+    preview_combo = {
+        "columns": [
+            {"name": "CAT", "label": "Danh mục", "well_role": "X"},
+            {"name": "AMT", "label": "Doanh thu", "well_role": "Y"},
+            {"name": "CNT", "label": "Số lượng", "well_role": "Y2"},
+        ],
+        "rows": [{"CAT": "A", "AMT": 100, "CNT": 5}, {"CAT": "B", "AMT": 200, "CNT": 8}],
+        "row_count": 2,
+    }
+    g_combo = _find_graph(render_semantic_visual({"code": "V_COMBO", "visual_type": "COMBO"}, preview_combo))
+    assert g_combo is not None
+    assert g_combo.figure["data"][0]["type"] == "bar"
+    assert g_combo.figure["data"][1]["type"] == "scatter"
+    assert g_combo.figure["data"][1]["yaxis"] == "y2"
+    assert g_combo.figure["layout"]["yaxis2"]["overlaying"] == "y"
+
+    # BAR stacked + horizontal
+    g_bar_h = _find_graph(
+        render_semantic_visual(
+            {"code": "V_BAR", "visual_type": "BAR", "config": {"bar_mode": "stack", "orientation": "h"}},
+            preview_xy,
+        )
+    )
+    assert g_bar_h is not None
+    assert g_bar_h.figure["data"][0]["orientation"] == "h"
+    assert g_bar_h.figure["layout"]["barmode"] == "stack"
+
+    # Schema preview state cho các loại mới
+    for vt in ("PIE", "DONUT", "TREEMAP", "AREA", "COMBO"):
+        cols = preview_combo["columns"] if vt == "COMBO" else preview_xy["columns"]
+        schema_node = render_semantic_visual({"code": f"S_{vt}", "visual_type": vt}, {"columns": cols, "rows": []}, state="schema")
+        assert _find_graph(schema_node) is not None
+
+
+def test_designer_extended_chart_types_wells_and_config(rs_ui_env) -> None:
+    """Task 114 Bước 4: Designer hỗ trợ PIE/DONUT/TREEMAP/AREA/COMBO, well Y2 và config nhanh."""
+    import app.ui.pages.report_studio as studio
+    from app.services.report_studio import open_or_create_studio_draft
+
+    _, _, _, bundle, created = rs_ui_env
+    for vt in ("PIE", "DONUT", "TREEMAP", "AREA", "COMBO"):
+        assert vt in studio._VISUAL_TYPE_ORDER
+        assert vt in studio._VISUAL_TYPE_META
+        assert vt in studio._VISUAL_WELLS_UI
+
+    opened = open_or_create_studio_draft(_owner(), int(created["report"]["id"]))
+    assert opened.ok
+    detail = opened.data
+
+    # Thêm visual COMBO và gắn X, Y, Y2
+    detail, combo_code = studio.add_empty_visual_to_draft(detail, "COMBO")
+    vis_dims = [
+        int(f["id"])
+        for t in bundle["tables"]
+        for f in t["fields"]
+        if f.get("is_visible") and str(f.get("data_type") or "").upper() == "STRING"
+    ]
+    meas_id = int(bundle["measures"][0]["id"])
+    num_fields = [
+        int(f["id"])
+        for t in bundle["tables"]
+        for f in t["fields"]
+        if f.get("is_visible") and str(f.get("data_type") or "").upper() == "NUMBER"
+    ]
+    detail, err1 = studio.apply_field_drop(
+        detail, kind="field", field_id=vis_dims[0], visual_code=combo_code, well_role="X"
+    )
+    assert err1 is None
+    detail, err2 = studio.apply_field_drop(
+        detail, kind="measure", field_id=meas_id, visual_code=combo_code, well_role="Y"
+    )
+    assert err2 is None
+    detail, err3 = studio.apply_field_drop(
+        detail, kind="field", field_id=num_fields[0], visual_code=combo_code, well_role="Y2"
+    )
+    assert err3 is None
+
+    # Remap từ BAR -> PIE giữ X và Y
+    bar_vis = {
+        "code": "V_B",
+        "title": "Bar",
+        "visual_type": "BAR",
+        "fields": [
+            {"well_role": "X", "field_id": vis_dims[0], "aggregation": "NONE"},
+            {"well_role": "Y", "measure_id": meas_id, "aggregation": "NONE"},
+        ],
+    }
+    kept, dropped = studio.remap_visual_fields(bar_vis, "PIE", bundle)
+    assert len(kept) == 2 and dropped == []
+
+    # Settings panel hiển thị control cấu hình cho BAR / AREA / PIE
+    detail, bar_code = studio.add_empty_visual_to_draft(detail, "BAR")
+    panel_bar = studio.render_settings_panel(detail, {"visual_code": bar_code})
+    assert "rs-cfg-bar-mode" in str(panel_bar)
+    assert "rs-cfg-bar-orient" in str(panel_bar)
+
+
+def test_handle_validate_shows_notification_never_opens_drawer(
+    rs_ui_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bấm Kiểm tra chỉ hiện notification, không mở drawer/modal."""
+    import app.ui.pages.report_studio as studio
+    from app.services.report_studio import open_or_create_studio_draft
+
+    _, _, _, _, created = rs_ui_env
+    opened = open_or_create_studio_draft(_owner(), int(created["report"]["id"]))
+    assert opened.ok
+    detail = opened.data
+    monkeypatch.setattr(studio, "get_current_ctx", _owner)
+
+    drawer_open, _body, _nd, _sts, _dirty, notif = studio.handle_validate(1, detail, False)
+    assert drawer_open is False
+    assert isinstance(notif, list) and len(notif) == 1
+    assert notif[0]["color"] in ("teal", "red")
+
+

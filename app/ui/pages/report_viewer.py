@@ -78,7 +78,7 @@ PAGE_SIZE_OPTIONS = [
 
 # ─── Hàm thuần (test được) ──────────────────────────────────────────────────
 
-_CHART_VISUAL_TYPES = ("BAR", "LINE")
+_CHART_VISUAL_TYPES = ("BAR", "LINE", "PIE", "DONUT", "TREEMAP", "AREA", "COMBO")
 _TABULAR_VISUAL_TYPES = ("TABLE", "MATRIX", "KPI")
 
 

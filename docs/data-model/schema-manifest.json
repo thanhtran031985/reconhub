@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-03T04:58:07.997676+00:00",
+  "generated_at": "2026-12-03T10:25:54.637820+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -9075,6 +9075,6 @@
       "unique_constraints": []
     }
   ],
-  "version": "0021_visual_field_alignment",
+  "version": "0022_report_studio_extended_charts",
   "warnings": []
 }

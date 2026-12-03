@@ -16,7 +16,7 @@ from app.schemas.semantic_model import FIELD_CODE_RE
 FILTER_OPERATORS = ("=", ">=", "<=", "BETWEEN", "IN", "LIKE_PREFIX", "IS_NULL", "RELATIVE_DATE")
 DATE_PARTS = ("DAY", "MONTH", "QUARTER", "YEAR")
 AGGREGATIONS = ("SUM", "AVG", "MIN", "MAX", "COUNT", "COUNT_DISTINCT")
-VISUAL_TYPES = ("TABLE", "BAR", "LINE", "KPI")
+VISUAL_TYPES = ("TABLE", "BAR", "LINE", "KPI", "PIE", "DONUT", "TREEMAP", "AREA", "COMBO")
 RELATIVE_DATE_VALUES = ("TODAY", "YESTERDAY", "LAST_7_DAYS", "THIS_MONTH", "LAST_MONTH", "THIS_YEAR")
 
 
@@ -99,7 +99,7 @@ class SemanticQueryIntent(BaseModel):
     measures: list[QueryMeasureSelection] = Field(default_factory=list)
     filters: list[QueryFilter] = Field(default_factory=list)
     sorts: list[QuerySort] = Field(default_factory=list)
-    visual_type: Literal["TABLE", "BAR", "LINE", "KPI"] = "TABLE"
+    visual_type: Literal["TABLE", "BAR", "LINE", "KPI", "PIE", "DONUT", "TREEMAP", "AREA", "COMBO"] = "TABLE"
     limit: int = Field(default=500, ge=1, le=10000)
     offset: int = Field(default=0, ge=0)
     request_seq: int | None = Field(default=None, ge=0)

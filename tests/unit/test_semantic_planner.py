@@ -914,3 +914,29 @@ def test_resolve_sort_by_adhoc_measure_and_case_insensitive_alias():
             _star_bundle(),
         )
     assert exc.value.code == str(ErrorCode.VALIDATION_ERROR)
+
+
+def test_extended_chart_visual_types_use_chart_max_points():
+    from app.engine.semantic_sql import compile_semantic_query
+    from app.schemas.semantic_query import SemanticQueryIntent
+
+    bundle = _star_bundle()
+    for vtype in ("PIE", "DONUT", "TREEMAP", "AREA", "COMBO"):
+        payload = _intent(
+            dimensions=[{"field_id": 202}],
+            measures=[{"measure_id": 21}],
+            visual_type=vtype,
+            limit=500,
+        )
+        intent = SemanticQueryIntent(**payload)
+        resolved = _resolve(payload, bundle)
+        plan = compile_semantic_query(
+            resolved,
+            intent,
+            username="tester",
+            dialect="SQLITE",
+            chart_max_points=50,
+        )
+        assert plan.fetch_extra_row is True
+        assert plan.row_limit == 51
+

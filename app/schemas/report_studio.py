@@ -12,8 +12,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-VISUAL_TYPES = ("TABLE", "MATRIX", "KPI", "BAR", "LINE")
-WELL_ROLES = ("X", "Y", "ROWS", "COLUMNS", "VALUES", "VALUE", "SERIES")
+VISUAL_TYPES = ("TABLE", "MATRIX", "KPI", "BAR", "LINE", "PIE", "DONUT", "TREEMAP", "AREA", "COMBO")
+WELL_ROLES = ("X", "Y", "Y2", "ROWS", "COLUMNS", "VALUES", "VALUE", "SERIES")
 GRID_SPANS = (3, 4, 6, 8, 12)
 HEIGHT_SIZES = ("S", "M", "L")
 AGGREGATIONS = ("NONE", "SUM", "AVG", "MIN", "MAX", "COUNT", "COUNT_DISTINCT")
@@ -21,8 +21,8 @@ DATE_PARTS = ("DAY", "MONTH", "QUARTER", "YEAR")
 
 _CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,59}$")
 
-VisualType = Literal["TABLE", "MATRIX", "KPI", "BAR", "LINE"]
-WellRole = Literal["X", "Y", "ROWS", "COLUMNS", "VALUES", "VALUE", "SERIES"]
+VisualType = Literal["TABLE", "MATRIX", "KPI", "BAR", "LINE", "PIE", "DONUT", "TREEMAP", "AREA", "COMBO"]
+WellRole = Literal["X", "Y", "Y2", "ROWS", "COLUMNS", "VALUES", "VALUE", "SERIES"]
 Aggregation = Literal["NONE", "SUM", "AVG", "MIN", "MAX", "COUNT", "COUNT_DISTINCT"]
 DatePart = Literal["DAY", "MONTH", "QUARTER", "YEAR"]
 Alignment = Literal["LEFT", "CENTER", "RIGHT"]

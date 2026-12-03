@@ -645,14 +645,9 @@ def test_report_studio_playwright_e2e(live_report_studio_server: dict[str, Any])
             timeout=5000,
         )
         page.locator("#rs-validate-btn").click()
-        # DMC Drawer cũng không render id gốc (như Modal): body bên trong mới
-        # là dấu hiệu drawer đang mở.
-        page.wait_for_selector("#rs-validate-drawer-body", timeout=10000)
-        page.wait_for_timeout(500)
-        page.keyboard.press("Escape")
         page.wait_for_function(
-            "() => [...document.querySelectorAll('.mantine-Drawer-overlay')].every(e => getComputedStyle(e).display === 'none')",
-            timeout=5000,
+            "() => document.body.innerText.includes('Báo cáo hợp lệ')",
+            timeout=10000,
         )
         page.locator("#rs-publish-btn").click()
         page.wait_for_selector("#rs-publish-note", timeout=10000)

@@ -256,9 +256,34 @@ def _build_trace(
     y_vals: list[Any],
     name: str,
     color: str,
+    *,
+    orientation: str = "v",
+    area_stacked: bool = False,
 ) -> dict[str, Any]:
     if kind == "BAR":
+        if orientation == "h":
+            return {
+                "type": "bar",
+                "x": y_vals,
+                "y": x_vals,
+                "orientation": "h",
+                "name": name,
+                "marker": {"color": color},
+            }
         return {"type": "bar", "x": x_vals, "y": y_vals, "name": name, "marker": {"color": color}}
+    if kind == "AREA":
+        trace: dict[str, Any] = {
+            "type": "scatter",
+            "mode": "lines",
+            "x": x_vals,
+            "y": y_vals,
+            "name": name,
+            "fill": "tozeroy",
+            "line": {"color": color},
+        }
+        if area_stacked:
+            trace["stackgroup"] = "one"
+        return trace
     return {
         "type": "scatter",
         "mode": "lines+markers",
@@ -268,6 +293,236 @@ def _build_trace(
         "line": {"color": color},
         "marker": {"color": color},
     }
+
+
+def _wrap_chart_node(
+    preview: dict[str, Any],
+    figure: dict[str, Any],
+    height: int,
+    *,
+    x_count: int = 0,
+    wide_scroll: bool = False,
+) -> Any:
+    use_hscroll = bool(wide_scroll and x_count > 16)
+    graph_style: dict[str, Any] = {"height": height}
+    if use_hscroll:
+        graph_style["minWidth"] = f"{max(900, x_count * 56)}px"
+    graph_node: Any = dcc.Graph(
+        figure=figure,
+        config={"displayModeBar": False, "responsive": True},
+        style=graph_style,
+    )
+    if use_hscroll:
+        graph_node = html.Div(
+            graph_node,
+            style={"width": "100%", "overflowX": "auto", "overflowY": "hidden"},
+        )
+    return dmc.Stack(
+        [
+            _truncated_banner(preview),
+            _warning_banner(preview),
+            graph_node,
+        ],
+        gap="xs",
+    )
+
+
+def _render_pie(
+    visual: dict[str, Any],
+    preview: dict[str, Any],
+    *,
+    donut: bool,
+    dark_mode: bool,
+) -> Any:
+    rows = list(preview.get("rows") or [])
+    columns = _columns_of(preview)
+    if not columns:
+        return empty_state(
+            title="Chưa có dữ liệu",
+            description="Visual chưa trả về cột nào với bộ lọc hiện tại.",
+        )
+    palette = _CHART_DARK if dark_mode else _CHART_LIGHT
+    series_colors = _CHART_SERIES_DARK if dark_mode else _CHART_SERIES
+    height = _height_px(visual)
+    cfg = dict(visual.get("config") or {})
+
+    x_cols = [c for c in columns if str(c.get("well_role") or "") == "X"] or [columns[0]]
+    y_col = next(
+        (c for c in columns if str(c.get("well_role") or "") in ("Y", "VALUES", "VALUE")),
+        columns[-1] if len(columns) > 1 else columns[0],
+    )
+    y_name = str(y_col.get("name"))
+    labels = [
+        " · ".join(str(r.get(str(xc.get("name"))) if r.get(str(xc.get("name"))) is not None else "—") for xc in x_cols)
+        for r in rows
+    ]
+    values = [r.get(y_name) for r in rows]
+    show_percent = bool(cfg.get("show_percent", True))
+    trace: dict[str, Any] = {
+        "type": "pie",
+        "labels": labels,
+        "values": values,
+        "hole": 0.55 if donut else 0,
+        "textinfo": "label+percent" if show_percent else "label",
+        "marker": {"colors": list(series_colors)},
+    }
+    layout_cfg: dict[str, Any] = {
+        "height": height,
+        "margin": {"l": 16, "r": 16, "t": 16, "b": 36},
+        "paper_bgcolor": palette["paper"],
+        "font": {"color": palette["font"], "size": 12},
+        "showlegend": True,
+        "legend": {"orientation": "h", "y": -0.12},
+    }
+    return _wrap_chart_node(preview, {"data": [trace], "layout": layout_cfg}, height)
+
+
+def _render_treemap(
+    visual: dict[str, Any],
+    preview: dict[str, Any],
+    *,
+    dark_mode: bool,
+) -> Any:
+    rows = list(preview.get("rows") or [])
+    columns = _columns_of(preview)
+    if not columns:
+        return empty_state(
+            title="Chưa có dữ liệu",
+            description="Visual chưa trả về cột nào với bộ lọc hiện tại.",
+        )
+    palette = _CHART_DARK if dark_mode else _CHART_LIGHT
+    series_colors = _CHART_SERIES_DARK if dark_mode else _CHART_SERIES
+    height = _height_px(visual)
+
+    x_cols = [c for c in columns if str(c.get("well_role") or "") == "X"]
+    if not x_cols:
+        x_cols = columns[:-1] or [columns[0]]
+    y_col = next(
+        (c for c in columns if str(c.get("well_role") or "") in ("Y", "VALUES", "VALUE")),
+        columns[-1],
+    )
+    y_name = str(y_col.get("name"))
+
+    ids: list[str] = []
+    labels: list[str] = []
+    parents: list[str] = []
+    values: list[float] = []
+
+    if len(x_cols) >= 2:
+        p_name = str(x_cols[0].get("name"))
+        c_name = str(x_cols[1].get("name"))
+        parent_totals: dict[str, float] = {}
+        child_totals: dict[tuple[str, str], float] = {}
+        for r in rows:
+            p_val = str(r.get(p_name) if r.get(p_name) is not None else "—")
+            c_val = str(r.get(c_name) if r.get(c_name) is not None else "—")
+            try:
+                num = float(r.get(y_name) or 0)
+            except (TypeError, ValueError):
+                num = 0.0
+            parent_totals[p_val] = parent_totals.get(p_val, 0.0) + num
+            child_totals[(p_val, c_val)] = child_totals.get((p_val, c_val), 0.0) + num
+        for p_val, total in parent_totals.items():
+            ids.append(f"p::{p_val}")
+            labels.append(p_val)
+            parents.append("")
+            values.append(total)
+        for (p_val, c_val), val in child_totals.items():
+            ids.append(f"c::{p_val}::{c_val}")
+            labels.append(c_val)
+            parents.append(f"p::{p_val}")
+            values.append(val)
+    else:
+        x_name = str(x_cols[0].get("name"))
+        for idx, r in enumerate(rows):
+            lbl = str(r.get(x_name) if r.get(x_name) is not None else "—")
+            try:
+                num = float(r.get(y_name) or 0)
+            except (TypeError, ValueError):
+                num = 0.0
+            ids.append(f"n::{idx}::{lbl}")
+            labels.append(lbl)
+            parents.append("")
+            values.append(num)
+
+    trace: dict[str, Any] = {
+        "type": "treemap",
+        "ids": ids,
+        "labels": labels,
+        "parents": parents,
+        "values": values,
+        "branchvalues": "total",
+        "textinfo": "label+value+percent parent",
+        "marker": {"colors": list(series_colors)},
+    }
+    layout_cfg: dict[str, Any] = {
+        "height": height,
+        "margin": {"l": 8, "r": 8, "t": 12, "b": 8},
+        "paper_bgcolor": palette["paper"],
+        "font": {"color": palette["font"], "size": 12},
+    }
+    return _wrap_chart_node(preview, {"data": [trace], "layout": layout_cfg}, height)
+
+
+def _render_combo(
+    visual: dict[str, Any],
+    preview: dict[str, Any],
+    *,
+    dark_mode: bool,
+    wide_scroll: bool = False,
+) -> Any:
+    rows = list(preview.get("rows") or [])
+    columns = _columns_of(preview)
+    if not columns:
+        return empty_state(
+            title="Chưa có dữ liệu",
+            description="Visual chưa trả về cột nào với bộ lọc hiện tại.",
+        )
+    palette = _CHART_DARK if dark_mode else _CHART_LIGHT
+    series_colors = _CHART_SERIES_DARK if dark_mode else _CHART_SERIES
+    height = _height_px(visual)
+
+    x_col = next((c for c in columns if str(c.get("well_role") or "") == "X"), columns[0])
+    y_cols = [c for c in columns if str(c.get("well_role") or "") == "Y"]
+    y2_cols = [c for c in columns if str(c.get("well_role") or "") == "Y2"]
+    if not y_cols and len(columns) >= 2:
+        y_cols = [columns[1]]
+    if not y2_cols and len(columns) >= 3:
+        y2_cols = columns[2:]
+
+    x_name = str(x_col.get("name"))
+    x_vals = [r.get(x_name) for r in rows]
+    traces: list[dict[str, Any]] = []
+    t_idx = 0
+    for col in y_cols:
+        cname = str(col.get("name"))
+        color = series_colors[t_idx % len(series_colors)]
+        traces.append(_build_trace("BAR", x_vals, [r.get(cname) for r in rows], str(col.get("label") or cname), color))
+        t_idx += 1
+    for col in y2_cols:
+        cname = str(col.get("name"))
+        color = series_colors[t_idx % len(series_colors)]
+        trace = _build_trace("LINE", x_vals, [r.get(cname) for r in rows], str(col.get("label") or cname), color)
+        trace["yaxis"] = "y2"
+        traces.append(trace)
+        t_idx += 1
+
+    y1_title = str(y_cols[0].get("label") or y_cols[0].get("name")) if y_cols else ""
+    y2_title = str(y2_cols[0].get("label") or y2_cols[0].get("name")) if y2_cols else ""
+    layout_cfg: dict[str, Any] = {
+        "height": height,
+        "margin": {"l": 52, "r": 52, "t": 16, "b": 48},
+        "paper_bgcolor": palette["paper"],
+        "plot_bgcolor": palette["paper"],
+        "font": {"color": palette["font"], "size": 12},
+        "xaxis": {"gridcolor": palette["grid"], "title": str(x_col.get("label") or x_name)},
+        "yaxis": {"gridcolor": palette["grid"], "title": y1_title},
+        "yaxis2": {"overlaying": "y", "side": "right", "showgrid": False, "title": y2_title},
+        "barmode": "group",
+        "showlegend": True,
+        "legend": {"orientation": "h", "y": -0.18},
+    }
+    return _wrap_chart_node(preview, {"data": traces, "layout": layout_cfg}, height, x_count=len(x_vals), wide_scroll=wide_scroll)
 
 
 def _render_chart(
@@ -283,6 +538,10 @@ def _render_chart(
     palette = _CHART_DARK if dark_mode else _CHART_LIGHT
     series_colors = _CHART_SERIES_DARK if dark_mode else _CHART_SERIES
     height = _height_px(visual)
+    cfg = dict(visual.get("config") or {})
+    orientation = "h" if (kind == "BAR" and str(cfg.get("orientation") or "v").lower() == "h") else "v"
+    bar_mode = "stack" if (kind == "BAR" and str(cfg.get("bar_mode") or "group").lower() == "stack") else "group"
+    area_stacked = bool(kind == "AREA" and cfg.get("stacked"))
     if not columns:
         return empty_state(
             title="Chưa có dữ liệu",
@@ -307,7 +566,15 @@ def _render_chart(
                 trace_label = str(sv) if len(y_cols) == 1 else f"{sv} · {y_label}"
                 color = series_colors[t_idx % len(series_colors)]
                 traces.append(
-                    _build_trace(kind, x_vals, [lookup.get((xv, sv)) for xv in x_vals], trace_label, color)
+                    _build_trace(
+                        kind,
+                        x_vals,
+                        [lookup.get((xv, sv)) for xv in x_vals],
+                        trace_label,
+                        color,
+                        orientation=orientation,
+                        area_stacked=area_stacked,
+                    )
                 )
                 t_idx += 1
     else:
@@ -316,43 +583,36 @@ def _render_chart(
             name = str(col.get("name"))
             color = series_colors[idx % len(series_colors)]
             traces.append(
-                _build_trace(kind, x_vals, [r.get(name) for r in rows], str(col.get("label") or name), color)
+                _build_trace(
+                    kind,
+                    x_vals,
+                    [r.get(name) for r in rows],
+                    str(col.get("label") or name),
+                    color,
+                    orientation=orientation,
+                    area_stacked=area_stacked,
+                )
             )
+    x_title = str(x_col.get("label") or x_name)
     layout_cfg: dict[str, Any] = {
         "height": height,
-        "margin": {"l": 48, "r": 16, "t": 16, "b": 48},
+        "margin": {"l": 72 if orientation == "h" else 48, "r": 16, "t": 16, "b": 48},
         "paper_bgcolor": palette["paper"],
         "plot_bgcolor": palette["paper"],
         "font": {"color": palette["font"], "size": 12},
-        "xaxis": {"gridcolor": palette["grid"], "title": str(x_col.get("label") or x_name)},
-        "yaxis": {"gridcolor": palette["grid"]},
+        "xaxis": {"gridcolor": palette["grid"], **({"title": x_title} if orientation == "v" else {})},
+        "yaxis": {"gridcolor": palette["grid"], **({"title": x_title} if orientation == "h" else {})},
         "showlegend": len(traces) > 1 or series_col is not None,
         "legend": {"orientation": "h", "y": -0.18},
     }
-    if kind == "BAR" and len(traces) > 1:
-        layout_cfg["barmode"] = "group"
-    figure = {"data": traces, "layout": layout_cfg}
-    use_hscroll = bool(wide_scroll and len(x_vals) > 16)
-    graph_style: dict[str, Any] = {"height": height}
-    if use_hscroll:
-        graph_style["minWidth"] = f"{max(900, len(x_vals) * 56)}px"
-    graph_node: Any = dcc.Graph(
-        figure=figure,
-        config={"displayModeBar": False, "responsive": True},
-        style=graph_style,
-    )
-    if use_hscroll:
-        graph_node = html.Div(
-            graph_node,
-            style={"width": "100%", "overflowX": "auto", "overflowY": "hidden"},
-        )
-    return dmc.Stack(
-        [
-            _truncated_banner(preview),
-            _warning_banner(preview),
-            graph_node,
-        ],
-        gap="xs",
+    if kind == "BAR" and (len(traces) > 1 or bar_mode == "stack"):
+        layout_cfg["barmode"] = bar_mode
+    return _wrap_chart_node(
+        preview,
+        {"data": traces, "layout": layout_cfg},
+        height,
+        x_count=len(x_vals),
+        wide_scroll=wide_scroll and orientation == "v",
     )
 
 
@@ -392,7 +652,16 @@ def _render_schema(
             meta=f"{meas_label} · Chưa nạp dữ liệu",
             icon="lucide:gauge",
         )
-    if vtype in ("BAR", "LINE"):
+    if vtype in ("BAR", "LINE", "AREA", "PIE", "DONUT", "TREEMAP", "COMBO"):
+        empty_preview = {"columns": cols, "rows": []}
+        if vtype in ("PIE", "DONUT"):
+            chart = _render_pie(visual, empty_preview, donut=(vtype == "DONUT"), dark_mode=dark_mode)
+        elif vtype == "TREEMAP":
+            chart = _render_treemap(visual, empty_preview, dark_mode=dark_mode)
+        elif vtype == "COMBO":
+            chart = _render_combo(visual, empty_preview, dark_mode=dark_mode)
+        else:
+            chart = _render_chart(visual, empty_preview, kind=vtype, dark_mode=dark_mode)
         return dmc.Stack(
             [
                 dmc.Text(
@@ -400,7 +669,7 @@ def _render_schema(
                     size="xs",
                     c="dimmed",
                 ),
-                _render_chart(visual, {"columns": cols, "rows": []}, kind=vtype, dark_mode=dark_mode),
+                chart,
             ],
             gap=4,
         )
@@ -466,8 +735,12 @@ def render_semantic_visual(
         )
     if vtype == "KPI":
         return _render_kpi(visual, render_preview)
-    if vtype == "BAR":
-        return _render_chart(visual, render_preview, kind="BAR", dark_mode=dark_mode, wide_scroll=wide_scroll)
-    if vtype == "LINE":
-        return _render_chart(visual, render_preview, kind="LINE", dark_mode=dark_mode, wide_scroll=wide_scroll)
+    if vtype in ("PIE", "DONUT"):
+        return _render_pie(visual, render_preview, donut=(vtype == "DONUT"), dark_mode=dark_mode)
+    if vtype == "TREEMAP":
+        return _render_treemap(visual, render_preview, dark_mode=dark_mode)
+    if vtype == "COMBO":
+        return _render_combo(visual, render_preview, dark_mode=dark_mode, wide_scroll=wide_scroll)
+    if vtype in ("BAR", "LINE", "AREA"):
+        return _render_chart(visual, render_preview, kind=vtype, dark_mode=dark_mode, wide_scroll=wide_scroll)
     return _render_table(visual, render_preview)

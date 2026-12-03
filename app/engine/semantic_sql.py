@@ -429,7 +429,15 @@ class _Compiler:
             row_limit = max(1, int(self.export_max_rows))
             sql = top_limit_sql(" ".join(sql_parts), row_limit, self.dialect)
         else:
-            if str(self.intent.visual_type).upper() in ("BAR", "LINE"):
+            if str(self.intent.visual_type).upper() in (
+                "BAR",
+                "LINE",
+                "PIE",
+                "DONUT",
+                "TREEMAP",
+                "AREA",
+                "COMBO",
+            ):
                 row_limit = min(int(self.intent.limit), int(self.chart_max_points) + 1)
                 fetch_extra_row = row_limit == int(self.chart_max_points) + 1
             else:

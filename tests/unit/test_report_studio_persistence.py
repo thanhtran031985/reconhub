@@ -295,7 +295,7 @@ def test_visual_check_constraints(schema_engine) -> None:
         old_vid = _version_id(conn, _template_id(conn, _report_id(conn, "OLD_RPT")), source_type="CUSTOM_SQL")
         assert old_vid
         with pytest.raises(IntegrityError):
-            _visual_id(conn, vid, code="V_BAD_TYPE", visual_type="PIE")
+            _visual_id(conn, vid, code="V_BAD_TYPE", visual_type="RADAR")
         with pytest.raises(IntegrityError):
             conn.execute(
                 recon_rpt_visual.insert().values(
@@ -1376,3 +1376,193 @@ def test_save_studio_params_persists_independently_and_bumps_row_version(studio_
     reloaded = open_or_create_studio_draft(ctxs["owner"], created["report"]["id"])
     assert reloaded.ok
     assert [p["code"] for p in reloaded.data["params"]] == ["P_CUSTOMER_NAME"]
+
+
+def test_alembic_0022_extended_visual_types_constraint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Task 114 Bước 1: migration 0022 mở rộng ck_recon_rpt_visual_type cho PIE/DONUT/TREEMAP/AREA/COMBO."""
+    db_file = tmp_path / "mig0022.db"
+    db_url = f"sqlite:///{db_file.as_posix()}"
+    monkeypatch.setenv("RECON_DB_URL", db_url)
+    monkeypatch.setenv("RECON_SECRET_KEY", "test-secret-key-1234567890")
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+    cfg = _alembic_cfg(db_url)
+    command.upgrade(cfg, "0022_report_studio_extended_charts")
+
+    engine = create_engine(db_url)
+    try:
+        with engine.begin() as conn:
+            rid = _report_id(conn, "EXT_CHART_RPT")
+            tid = _template_id(conn, rid)
+            vid = _version_id(conn, tid, source_type="SEMANTIC_MODEL")
+            for idx, vtype in enumerate(("PIE", "DONUT", "TREEMAP", "AREA", "COMBO")):
+                _visual_id(conn, vid, code=f"V_{vtype}_{idx}", visual_type=vtype)
+
+        with pytest.raises(IntegrityError):
+            with engine.begin() as conn:
+                _visual_id(conn, vid, code="V_BAD", visual_type="RADAR")
+
+        # Xóa các visual mới trước khi downgrade để test downgrade về 0021.
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM RECON_RPT_VISUAL"))
+
+        command.downgrade(cfg, "0021_visual_field_alignment")
+        with pytest.raises(IntegrityError):
+            with engine.begin() as conn:
+                _visual_id(conn, vid, code="V_PIE_AFTER_DOWNGRADE", visual_type="PIE")
+    finally:
+        engine.dispose()
+
+
+def test_save_draft_validates_extended_chart_wells(studio_svc_env) -> None:
+    """Task 114 Bước 2: kiểm tra validation well cho PIE, DONUT, TREEMAP, AREA, COMBO."""
+    from app.services.report_studio import open_or_create_studio_draft, save_studio_draft
+
+    _, ds_id, ctxs = studio_svc_env
+    ver_id, bundle = _build_published_model(ctxs["owner"], ds_id)
+    created = _create_studio_report(ctxs["owner"], ver_id, code="EXT_WELLS_RPT")
+    opened = open_or_create_studio_draft(ctxs["owner"], created["report"]["id"])
+    assert opened.ok
+    vid = int(opened.data["version"]["id"])
+    rv = int(opened.data["version"]["row_version"])
+
+    vis_dims = [
+        int(f["id"])
+        for t in bundle["tables"]
+        for f in t["fields"]
+        if f.get("is_visible") and str(f.get("data_type") or "").upper() == "STRING"
+    ]
+    dim_id = vis_dims[0]
+    dim2_id = vis_dims[1]
+    meas_id = _measure_id(bundle, "REV_SUM")
+    meas2_id = _measure_id(bundle, "QTY_SUM")
+
+    # COMBO thiếu Y2 phải bị từ chối.
+    bad_combo = save_studio_draft(
+        ctxs["owner"],
+        vid,
+        {
+            "row_version": rv,
+            "visuals": [
+                {
+                    "code": "V_COMBO",
+                    "title": "Combo thiếu Y2",
+                    "visual_type": "COMBO",
+                    "display_order": 10,
+                    "grid_span": 12,
+                    "height_size": "M",
+                    "fields": [
+                        {"well_role": "X", "field_id": dim_id},
+                        {"well_role": "Y", "measure_id": meas_id},
+                    ],
+                }
+            ],
+        },
+    )
+    assert not bad_combo.ok and bad_combo.code == ErrorCode.VALIDATION_ERROR
+
+    # PIE có hơn 1 measure Y phải bị từ chối.
+    bad_pie = save_studio_draft(
+        ctxs["owner"],
+        vid,
+        {
+            "row_version": rv,
+            "visuals": [
+                {
+                    "code": "V_PIE",
+                    "title": "Pie thừa Y",
+                    "visual_type": "PIE",
+                    "display_order": 10,
+                    "grid_span": 6,
+                    "height_size": "M",
+                    "fields": [
+                        {"well_role": "X", "field_id": dim_id},
+                        {"well_role": "Y", "measure_id": meas_id},
+                        {"well_role": "Y", "measure_id": meas2_id},
+                    ],
+                }
+            ],
+        },
+    )
+    assert not bad_pie.ok and bad_pie.code == ErrorCode.VALIDATION_ERROR
+
+    # Lưu hợp lệ đủ 5 loại mới.
+    ok_save = save_studio_draft(
+        ctxs["owner"],
+        vid,
+        {
+            "row_version": rv,
+            "visuals": [
+                {
+                    "code": "V_PIE",
+                    "title": "Tỷ trọng",
+                    "visual_type": "PIE",
+                    "display_order": 10,
+                    "grid_span": 6,
+                    "height_size": "M",
+                    "fields": [
+                        {"well_role": "X", "field_id": dim_id},
+                        {"well_role": "Y", "measure_id": meas_id},
+                    ],
+                },
+                {
+                    "code": "V_DONUT",
+                    "title": "Vòng",
+                    "visual_type": "DONUT",
+                    "display_order": 20,
+                    "grid_span": 6,
+                    "height_size": "M",
+                    "fields": [
+                        {"well_role": "X", "field_id": dim_id},
+                        {"well_role": "Y", "measure_id": meas_id},
+                    ],
+                },
+                {
+                    "code": "V_TREE",
+                    "title": "Phân cấp",
+                    "visual_type": "TREEMAP",
+                    "display_order": 30,
+                    "grid_span": 6,
+                    "height_size": "M",
+                    "fields": [
+                        {"well_role": "X", "field_id": dim2_id},
+                        {"well_role": "X", "field_id": dim_id},
+                        {"well_role": "Y", "measure_id": meas_id},
+                    ],
+                },
+                {
+                    "code": "V_AREA",
+                    "title": "Vùng",
+                    "visual_type": "AREA",
+                    "display_order": 40,
+                    "grid_span": 6,
+                    "height_size": "M",
+                    "fields": [
+                        {"well_role": "X", "field_id": dim_id},
+                        {"well_role": "SERIES", "field_id": dim2_id},
+                        {"well_role": "Y", "measure_id": meas_id},
+                    ],
+                },
+                {
+                    "code": "V_COMBO",
+                    "title": "Kết hợp",
+                    "visual_type": "COMBO",
+                    "display_order": 50,
+                    "grid_span": 12,
+                    "height_size": "M",
+                    "fields": [
+                        {"well_role": "X", "field_id": dim_id},
+                        {"well_role": "Y", "measure_id": meas_id},
+                        {"well_role": "Y2", "measure_id": meas2_id},
+                    ],
+                },
+            ],
+        },
+    )
+    assert ok_save.ok, ok_save.message
+    reloaded = open_or_create_studio_draft(ctxs["owner"], created["report"]["id"])
+    assert reloaded.ok
+    assert [v["visual_type"] for v in reloaded.data["visuals"]] == ["PIE", "DONUT", "TREEMAP", "AREA", "COMBO"]
+
+

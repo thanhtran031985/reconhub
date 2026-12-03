@@ -58,6 +58,7 @@ Bảng tổng các task, chia theo giai đoạn GĐ0–GĐ3 (docs/PRD.md Phần 
 | 111 | [111-shared-lov-and-studio-params](111-shared-lov-and-studio-params/task.md) — Thư viện Shared LOV (kiểu APEX) và đồng bộ Tham số/LOV ở Report Studio | ✅ | 109, 110 | feat/111-shared-lov-and-studio-params |
 | 112 | [112-ai-project-learning-memory](112-ai-project-learning-memory/task.md) — Hệ thống Project Learning Memory V2 & Skill `/bai-hoc` | ✅ | 00 | feat/112-ai-project-learning-memory |
 | 113 | [113-semantic-viewer-sql-chart-layout](113-semantic-viewer-sql-chart-layout/task.md) — Sửa SQL thực hiện 500 dòng, hiển thị Chart bị che khuất và đồng bộ layout Report Viewer | ✅ | 109, 111 | feat/113-semantic-viewer-sql-chart-layout |
+| 114 | [114-report-studio-extended-charts](114-report-studio-extended-charts/task.md) — Bổ sung 2 nhóm biểu đồ mở rộng cho Report Studio (Tỷ trọng/Phân cấp & Xu hướng/So sánh) | ✅ | 109, 113 | feat/114-report-studio-extended-charts |
 
 Thiết kế: 11 màn (designs/components/Screen01–Screen11), 13 thành phần, Gallery. Giao diện dựng bằng Dash Mantine Components.
 
