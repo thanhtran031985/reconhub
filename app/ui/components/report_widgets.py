@@ -14,7 +14,7 @@ import dash_mantine_components as dmc
 from dash import html
 
 from app.core.context import Ctx
-from app.services.report_param import resolve_lov
+from app.services.report_param import resolve_lov, resolve_lov_payload
 from app.ui.components.data_grid import data_grid
 from app.ui.components.empty_state import empty_state
 
@@ -78,23 +78,57 @@ def _lov_options(ctx: Ctx, version_id: int, param: dict[str, Any]) -> list[dict[
             else:
                 opts.append({"label": str(item[1]), "value": str(item[0])})
         return opts
-    if lov_type in ("SQL", "LOOKUP"):
+    if lov_type in ("SQL", "LOOKUP", "SHARED"):
         try:
             res = resolve_lov(ctx, version_id, int(param["id"]))
         except Exception:
-            return []
-        if res.ok and isinstance(res.data, list):
+            res = None
+        if res is not None and res.ok and isinstance(res.data, list):
             return [{"label": str(o.get("label", o.get("value"))), "value": str(o.get("value"))} for o in res.data]
+        try:
+            res_fb = resolve_lov_payload(ctx, lov)
+        except Exception:
+            return []
+        if res_fb.ok and isinstance(res_fb.data, list):
+            return [{"label": str(o.get("label", o.get("value"))), "value": str(o.get("value"))} for o in res_fb.data]
         return []
     return []
 
 
-def render_param_control(param: dict[str, Any], options: list[dict[str, str]] | None) -> Any:
+def values_from_param_inputs(
+    param_values: list[Any] | None,
+    param_ids: list[dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Gom danh sách giá trị và pattern-matching id thành dict {code: value}."""
+    values: dict[str, Any] = {}
+    for val, pid in zip(param_values or [], param_ids or [], strict=False):
+        code = str((pid or {}).get("index", ""))
+        if code.endswith("__from") or code.endswith("__to"):
+            base = code.rsplit("__", 1)[0]
+            slot = "from" if code.endswith("__from") else "to"
+            if val is not None and val != "":
+                values.setdefault(base, {})[slot] = val
+            continue
+        if isinstance(val, list):
+            cleaned_list = [item for item in val if item is not None and item != ""]
+            if cleaned_list:
+                values[code] = cleaned_list
+        elif val is not None and val != "":
+            values[code] = val
+    return values
+
+
+def render_param_control(
+    param: dict[str, Any],
+    options: list[dict[str, str]] | None,
+    *,
+    id_type: str = "viewer-param",
+) -> Any:
     """Một control tham số theo DATA_TYPE/CONTROL_TYPE + LOV."""
     code = str(param["code"])
     label = f"{param['label']}{' *' if param.get('required') else ''}"
     value = param.get("value")
-    pid = {"type": "viewer-param", "index": code}
+    pid = {"type": id_type, "index": code}
     ctype = param.get("control_type")
     dtype = param.get("data_type")
     if ctype == "DATE_RANGE":
@@ -107,7 +141,7 @@ def render_param_control(param: dict[str, Any], options: list[dict[str, str]] | 
                 dmc.Group(
                     [
                         dmc.DateInput(
-                            id={"type": "viewer-param", "index": code + "__from"},
+                            id={"type": id_type, "index": code + "__from"},
                             # Task 45: value "" thay vì None — None gây cảnh
                             # báo React "value should not be null" +
                             # uncontrolled -> controlled khi chọn ngày.
@@ -117,7 +151,7 @@ def render_param_control(param: dict[str, Any], options: list[dict[str, str]] | 
                             **{"aria-label": f"{label} từ ngày"},
                         ),
                         dmc.DateInput(
-                            id={"type": "viewer-param", "index": code + "__to"},
+                            id={"type": id_type, "index": code + "__to"},
                             value=str(raw.get("to")) if raw.get("to") else "",
                             valueFormat="YYYY-MM-DD",
                             placeholder="Đến ngày…",
@@ -200,6 +234,8 @@ def render_param_form(
     layout_detail: dict[str, Any],
     options_by_code: dict[str, list[dict[str, str]]],
     action: Any = None,
+    *,
+    id_type: str = "viewer-param",
 ) -> Any:
     """Form tham số theo grid 12 cột (build_param_layout).
 
@@ -220,7 +256,9 @@ def render_param_form(
             total_span += span
             cells.append(
                 html.Div(
-                    render_param_control(entry, options_by_code.get(str(entry["code"]))),
+                    render_param_control(
+                        entry, options_by_code.get(str(entry["code"])), id_type=id_type
+                    ),
                     style={"gridColumn": f"span {span}"},
                 )
             )

@@ -134,6 +134,7 @@ CONTROL_TYPE_OPTIONS = [
 ]
 LOV_TYPE_OPTIONS = [
     {"label": "NONE", "value": "NONE"},
+    {"label": "SHARED", "value": "SHARED"},
     {"label": "STATIC", "value": "STATIC"},
     {"label": "SQL", "value": "SQL"},
     {"label": "LOOKUP", "value": "LOOKUP"},
@@ -241,8 +242,10 @@ def _param_values_from_inputs(param_values: list[Any] | None, param_ids: list[di
             if val is not None and val != "":
                 values.setdefault(base, {})[slot] = val
             continue
-        if isinstance(val, list) and len(val) == 2:
-            values[code] = {"from": val[0], "to": val[1]}
+        if isinstance(val, list):
+            cleaned_list = [item for item in val if item is not None and item != ""]
+            if cleaned_list:
+                values[code] = cleaned_list
         elif val is not None and val != "":
             values[code] = val
     return values
@@ -276,6 +279,7 @@ def _lov_payload(
     lov_lookup_type: str | None,
     lov_static_text: str | None,
     data_source_id: int | None = None,
+    lov_shared_id: str | int | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {"lov_type": lov_type or "NONE"}
     if lov_type == "STATIC":
@@ -285,6 +289,8 @@ def _lov_payload(
         payload["data_source_id"] = data_source_id
     elif lov_type == "LOOKUP":
         payload["lookup_type"] = (lov_lookup_type or "").strip() or None
+    elif lov_type == "SHARED":
+        payload["shared_lov_id"] = int(lov_shared_id) if lov_shared_id not in (None, "") else None
     return payload
 
 
@@ -967,6 +973,20 @@ def _ds_options(ctx: Ctx) -> list[dict[str, Any]]:
     return [{"label": f"{ds.name} ({ds.env})", "value": str(ds.id)} for ds in sorted_items if hasattr(ds, "id")]
 
 
+def _shared_lov_options(ctx: Ctx | None, include_id: int | None = None) -> list[dict[str, str]]:
+    if ctx is None:
+        return []
+    try:
+        from app.services.shared_lov import options_shared_lovs
+
+        res = options_shared_lovs(ctx, include_id=include_id)
+    except Exception:
+        return []
+    if not res.ok or not isinstance(res.data, list):
+        return []
+    return [{"label": str(o["label"]), "value": str(o["value"])} for o in res.data if isinstance(o, dict)]
+
+
 def _lookup_options(ctx: Ctx) -> list[dict[str, str]]:
     try:
         res = list_lookup_types(ctx)
@@ -1445,7 +1465,7 @@ def _render_param_canvas(params: list[dict[str, Any]], violations: list[dict[str
             ctype = str(p.get("control_type") or "TEXT")
             if dtype == "DATE":
                 ph = "Chọn ngày…"
-            elif ctype == "SELECT" or p.get("lov_type") in ("STATIC", "SQL", "LOOKUP"):
+            elif ctype == "SELECT" or p.get("lov_type") in ("STATIC", "SQL", "LOOKUP", "SHARED"):
                 ph = "Tất cả ▾"
             else:
                 ph = f"Nhập {str(p.get('label') or p.get('code')).lower()}…"
@@ -1590,14 +1610,20 @@ def _render_param_canvas(params: list[dict[str, Any]], violations: list[dict[str
     return html.Div(row_sections, id="param-canvas")
 
 
-def _render_lov_fields(lov_type: str, lov: dict[str, Any], lookup_opts: list[dict[str, Any]]) -> Any:
-    """Render 4 khối cấu hình LOV và toggle display theo loại LOV (chuẩn Screen16 preview.html).
+def _render_lov_fields(
+    lov_type: str,
+    lov: dict[str, Any],
+    lookup_opts: list[dict[str, Any]],
+    shared_opts: list[dict[str, Any]] | None = None,
+) -> Any:
+    """Render 5 khối cấu hình LOV và toggle display theo loại LOV (chuẩn Screen16 + Shared LOV Task 111).
 
     Tất cả component IDs luôn tồn tại trong layout để tránh lỗi callback Dash
     khi chuyển loại LOV.
     """
     t = (lov_type or "NONE").upper()
     static_txt = _static_text_from_lov(lov)
+    shared_val = str(lov["shared_lov_id"]) if lov.get("shared_lov_id") is not None else None
 
     none_box = html.Div(
         dmc.Alert(
@@ -1708,7 +1734,34 @@ def _render_lov_fields(lov_type: str, lov: dict[str, Any], lookup_opts: list[dic
         style={"display": "block" if t == "LOOKUP" else "none"},
     )
 
-    return html.Div([none_box, static_box, sql_box, lookup_box])
+    shared_box = html.Div(
+        dmc.Stack(
+            [
+                dmc.Select(
+                    id="admin-p-lov-shared",
+                    label="Shared LOV (Thư viện dùng chung) *",
+                    data=shared_opts or [],
+                    value=shared_val,
+                    placeholder="Chọn Shared LOV đã đăng ký…",
+                    searchable=True,
+                    clearable=True,
+                    size="xs",
+                ),
+                dmc.Group(
+                    [
+                        dmc.Text("Tham chiếu động kiểu Oracle APEX.", size="xs", c="dimmed"),
+                        dmc.Anchor("Mở Thư viện LOV", href="/report-lovs", target="_blank", size="xs"),
+                    ],
+                    justify="space-between",
+                ),
+            ],
+            gap="xs",
+        ),
+        id="admin-p-lov-shared-box",
+        style={"display": "block" if t == "SHARED" else "none"},
+    )
+
+    return html.Div([none_box, static_box, sql_box, lookup_box, shared_box])
 
 
 def _param_row_style(is_selected: bool) -> dict[str, str]:
@@ -1739,6 +1792,7 @@ def render_step3(state: dict[str, Any]) -> Any:
     lov = (editing or {}).get("lov") or {}
     lov_type = str(lov.get("lov_type") or "NONE")
     lookup_opts = _lookup_options(ctx) if ctx else []
+    shared_opts = _shared_lov_options(ctx, include_id=lov.get("shared_lov_id")) if ctx else []
 
     table_rows = []
     for p in params:
@@ -1940,7 +1994,7 @@ def render_step3(state: dict[str, Any]) -> Any:
                     size="xs",
                 ),
                 html.Div(
-                    _render_lov_fields(lov_type, lov, lookup_opts),
+                    _render_lov_fields(lov_type, lov, lookup_opts, shared_opts),
                     id="admin-p-lov-body",
                 ),
                 dmc.Button(
@@ -5733,8 +5787,9 @@ def handle_p_select_click(
     lov = target.get("lov") or {}
     lov_type = str(lov.get("lov_type") or "NONE")
     lookup_opts = _lookup_options(ctx)
+    shared_opts = _shared_lov_options(ctx, include_id=lov.get("shared_lov_id"))
     title = f"Setup LOV: {target['code']}"
-    body = _render_lov_fields(lov_type, lov, lookup_opts)
+    body = _render_lov_fields(lov_type, lov, lookup_opts, shared_opts)
 
     new_state = dict(state)
     new_state["editing_param_id"] = param_id
@@ -5747,10 +5802,13 @@ def handle_p_select_click(
     Output("admin-p-lov-static-box", "style"),
     Output("admin-p-lov-sql-box", "style"),
     Output("admin-p-lov-lookup-box", "style"),
+    Output("admin-p-lov-shared-box", "style"),
     Input("admin-p-lov-type", "value"),
     prevent_initial_call=True,
 )
-def handle_p_lov_type_switch(lov_type: str | None) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
+def handle_p_lov_type_switch(
+    lov_type: str | None,
+) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
     """Đổi loại LOV hiển thị ngay khối tương ứng mà không re-render cây DOM."""
     t = (lov_type or "NONE").upper()
     return (
@@ -5758,6 +5816,7 @@ def handle_p_lov_type_switch(lov_type: str | None) -> tuple[dict[str, str], dict
         {"display": "block" if t == "STATIC" else "none"},
         {"display": "block" if t == "SQL" else "none"},
         {"display": "block" if t == "LOOKUP" else "none"},
+        {"display": "block" if t == "SHARED" else "none"},
     )
 
 
@@ -5799,6 +5858,7 @@ def handle_p_lov_sql_test(n_clicks: int | None, sql: str | None, state: dict[str
     State("admin-p-lov-lookup", "value"),
     State("admin-p-lov-static", "value"),
     State("admin-p-lov-cache", "value"),
+    State("admin-p-lov-shared", "value"),
     prevent_initial_call=True,
 )
 def handle_p_save_lov(
@@ -5809,6 +5869,7 @@ def handle_p_save_lov(
     lov_lookup: str | None,
     lov_static: str | None,
     lov_cache: int | None,
+    lov_shared: str | None = None,
 ) -> tuple[dict[str, Any], Any]:
     """Bấm nút Lưu cấu hình LOV cho tham số đang chọn."""
     if not n_clicks or not state or not state.get("version_id"):
@@ -5835,11 +5896,20 @@ def handle_p_save_lov(
         lov_lookup,
         lov_static,
         data_source_id=ds_id,
+        lov_shared_id=lov_shared,
     )
     if lov_cache is not None:
         lov_payload["cache_ttl_sec"] = int(lov_cache)
+        lov_payload["cache_seconds"] = int(lov_cache)
 
-    ctl = "SELECT" if lov_type in ("STATIC", "SQL", "LOOKUP") else target_param.get("control_type", "TEXT")
+    cur_ctl = str(target_param.get("control_type") or "TEXT")
+    if lov_type in ("STATIC", "SQL", "LOOKUP", "SHARED"):
+        if cur_ctl not in ("SELECT", "MULTI_SELECT"):
+            ctl = "MULTI_SELECT" if target_param.get("filter_operator") == "IN" else "SELECT"
+        else:
+            ctl = cur_ctl
+    else:
+        ctl = "TEXT" if cur_ctl in ("SELECT", "MULTI_SELECT") else cur_ctl
     update_res = update_param(
         ctx,
         version_id,

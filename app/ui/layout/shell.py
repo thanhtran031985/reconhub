@@ -144,6 +144,28 @@ def build_breadcrumbs(pathname: str | None) -> list[dict[str, str]]:
                 {"label": "Model Studio"},
             ]
         )
+    elif pathname == "/report-studio":
+        items.extend(
+            [
+                {"label": "Cấu hình"},
+                {"label": "Report Studio"},
+            ]
+        )
+    elif pathname == "/report-lovs":
+        items.extend(
+            [
+                {"label": "Cấu hình"},
+                {"label": "Thư viện LOV"},
+            ]
+        )
+    elif pathname.startswith("/report-studio/"):
+        items.extend(
+            [
+                {"label": "Cấu hình"},
+                {"label": "Report Studio", "href": "/report-studio"},
+                {"label": "Thiết kế báo cáo"},
+            ]
+        )
     elif pathname == "/data-sources":
         items.extend(
             [
@@ -211,6 +233,7 @@ def get_nav_items_for_roles(roles: set[Role] | set[str]) -> list[dict[str, Any]]
         config_items.append({"label": "Templates", "href": "/templates", "icon": "lucide:file-spreadsheet"})
     if is_admin or is_to:
         config_items.append({"label": "Đăng ký template", "href": "/templates/new", "icon": "lucide:file-plus"})
+        config_items.append({"label": "Thư viện LOV", "href": "/report-lovs", "icon": "lucide:list-filter"})
     if is_admin or is_to or is_op:
         config_items.append({"label": "Bộ đối soát", "href": "/batches", "icon": "lucide:layers"})
     if is_admin:

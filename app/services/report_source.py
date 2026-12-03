@@ -308,14 +308,19 @@ def open_checked_connection(data_source_id: int, timeout_sec: int) -> Iterator[A
 
     Dùng chung cho report_source và report_param (task 23).
     """
+    import sqlite3
+
     engine = get_recon_engine()
     with engine.connect() as conn:
         ds_row = conn.execute(
-            select(recon_data_source.c.DB_TYPE).where(recon_data_source.c.ID == data_source_id)
+            select(recon_data_source.c.DB_TYPE, recon_data_source.c.FILE_PATH).where(
+                recon_data_source.c.ID == data_source_id
+            )
         ).mappings().first()
 
     if ds_row and str(ds_row.get("DB_TYPE")).upper() == "SQLITE":
-        raw_conn = engine.raw_connection()
+        file_path = ds_row.get("FILE_PATH")
+        raw_conn: Any = sqlite3.connect(str(file_path)) if file_path else engine.raw_connection()
         try:
             yield raw_conn
         finally:
@@ -339,6 +344,8 @@ def describe_report_sql(data_source_id: int, sql_text: str, timeout_sec: int) ->
     và LOV SQL (task 23).
     Lỗi SQL → SQL_NOT_ALLOWED; describe thất bại → SQL_DESCRIBE_FAILED.
     """
+    import sqlite3
+
     ok, reason, binds = check_report_sql(sql_text)
     if not ok:
         raise ServiceError(ErrorCode.SQL_NOT_ALLOWED, reason or "Câu lệnh SQL không hợp lệ.")
@@ -346,33 +353,46 @@ def describe_report_sql(data_source_id: int, sql_text: str, timeout_sec: int) ->
     engine = get_recon_engine()
     with engine.connect() as conn:
         ds_row = conn.execute(
-            select(recon_data_source.c.DB_TYPE).where(recon_data_source.c.ID == data_source_id)
+            select(recon_data_source.c.DB_TYPE, recon_data_source.c.FILE_PATH).where(
+                recon_data_source.c.ID == data_source_id
+            )
         ).mappings().first()
 
     if ds_row and str(ds_row.get("DB_TYPE")).upper() == "SQLITE":
-        with engine.connect() as conn:
-            try:
-                desc_sql = re.sub(r":[a-zA-Z0-9_]+", "NULL", sql_text)
-                cur = conn.connection.cursor()
-                cur.execute(f"SELECT * FROM ({desc_sql}) AS _subq LIMIT 0")
-                columns = [
-                    {
-                        "name": str(col[0]).upper(),
-                        "data_type": "STRING",
-                        "oracle_data_type": "TEXT",
-                        "nullable": True,
-                        "length": None,
-                        "precision": None,
-                        "scale": None,
-                    }
-                    for col in (cur.description or [])
-                ]
-                return {"binds": binds, "columns": columns}
-            except Exception as exc:
-                raise ServiceError(
-                    ErrorCode.SQL_DESCRIBE_FAILED,
-                    f"Không thể phân tích câu lệnh SQL: {exc}",
-                ) from exc
+        file_path = ds_row.get("FILE_PATH")
+        try:
+            desc_sql = re.sub(r":[a-zA-Z0-9_]+", "NULL", sql_text)
+            if file_path:
+                sq_conn = sqlite3.connect(str(file_path))
+                try:
+                    sq_cur = sq_conn.cursor()
+                    sq_cur.execute(f"SELECT * FROM ({desc_sql}) AS _subq LIMIT 0")
+                    desc_cols = list(sq_cur.description or [])
+                finally:
+                    sq_conn.close()
+            else:
+                with engine.connect() as conn:
+                    raw_cur = conn.connection.cursor()
+                    raw_cur.execute(f"SELECT * FROM ({desc_sql}) AS _subq LIMIT 0")
+                    desc_cols = list(raw_cur.description or [])
+            columns = [
+                {
+                    "name": str(col[0]).upper(),
+                    "data_type": "STRING",
+                    "oracle_data_type": "TEXT",
+                    "nullable": True,
+                    "length": None,
+                    "precision": None,
+                    "scale": None,
+                }
+                for col in desc_cols
+            ]
+            return {"binds": binds, "columns": columns}
+        except Exception as exc:
+            raise ServiceError(
+                ErrorCode.SQL_DESCRIBE_FAILED,
+                f"Không thể phân tích câu lệnh SQL: {exc}",
+            ) from exc
 
     with open_checked_connection(data_source_id, timeout_sec) as conn:
         try:

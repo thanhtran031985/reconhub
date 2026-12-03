@@ -1,0 +1,709 @@
+/**
+ * ReconHub - Tabulator Controller cho Model Center (/report-models)
+ * Phong cách Fluent Compact + Oracle APEX Interactive Grid (task 110).
+ * Theo đúng mẫu app/ui/assets/templates_tabulator.js (ids prefix "rm-").
+ */
+
+window.reportModelsTabulator = {
+    table: null,
+    storageKey: "reconhub_report_models_views",
+    baseColumnDefs: null,
+    activeViewId: null,
+    resizeObserver: null,
+    isAdmin: false,
+    _container: null,
+    _docClickBound: false,
+
+    escapeHtml: function(str) {
+        return String(str == null ? "" : str)
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+    },
+
+    getDefaultLayout: function() {
+        return [
+            { field: "actions", width: 110 },
+            { field: "code", width: 155 },
+            { field: "name", width: null },
+            { field: "counts_label", width: 140 },
+            { field: "active_version_label", width: 150 },
+            { field: "status", width: 130 },
+            { field: "updated_label", width: 130 }
+        ];
+    },
+
+    closeFloatingMenu: function() {
+        var existing = document.getElementById("rm-floating-action-menu");
+        if (existing && existing.parentNode) {
+            existing.parentNode.removeChild(existing);
+        }
+    },
+
+    triggerRowAction: function(action, rowId) {
+        this.closeFloatingMenu();
+        if (!action || rowId === undefined || rowId === null || rowId === "") return;
+        if (window.dash_clientside && typeof window.dash_clientside.set_props === "function") {
+            try {
+                window.dash_clientside.set_props("rm-row-action-trigger", {
+                    data: {
+                        action: String(action),
+                        id: rowId,
+                        ts: Date.now()
+                    }
+                });
+            } catch (err) {
+                console.warn("[reportModelsTabulator] Lỗi triggerRowAction:", err);
+            }
+        }
+    },
+
+    openFloatingMenu: function(btnEl, rowId, rowData) {
+        var self = this;
+        var existing = document.getElementById("rm-floating-action-menu");
+        if (existing && existing.getAttribute("data-row-id") === String(rowId)) {
+            this.closeFloatingMenu();
+            return;
+        }
+        this.closeFloatingMenu();
+
+        var isArchived = !!(rowData && rowData.is_archived);
+        var items = [
+            {
+                action: "clone",
+                label: "Nhân bản",
+                icon: '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>'
+            },
+            {
+                action: "impact",
+                label: "Ảnh hưởng",
+                icon: '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><path d="M11 18H8a2 2 0 0 1-2-2V9"/></svg>'
+            }
+        ];
+        if (!isArchived) {
+            items.push({ divider: true });
+            items.push({
+                action: "archive",
+                label: "Lưu trữ",
+                tone: "warn",
+                icon: '<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>'
+            });
+        }
+
+        var menu = document.createElement("div");
+        menu.id = "rm-floating-action-menu";
+        menu.className = "tab-floating-menu";
+        menu.setAttribute("data-row-id", String(rowId));
+
+        items.forEach(function(item) {
+            if (item.divider) {
+                var div = document.createElement("div");
+                div.className = "tab-floating-menu-divider";
+                menu.appendChild(div);
+                return;
+            }
+            var btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "tab-floating-menu-item" + (item.tone ? " is-" + item.tone : "");
+            btn.innerHTML = item.icon + "<span>" + self.escapeHtml(item.label) + "</span>";
+            btn.addEventListener("click", function(e) {
+                e.stopPropagation();
+                self.triggerRowAction(item.action, rowId);
+            });
+            menu.appendChild(btn);
+        });
+
+        document.body.appendChild(menu);
+
+        var rect = btnEl.getBoundingClientRect();
+        var menuRect = menu.getBoundingClientRect();
+        var top = rect.bottom + 4;
+        var left = rect.left;
+
+        if (top + menuRect.height > window.innerHeight - 8) {
+            top = Math.max(8, rect.top - menuRect.height - 4);
+        }
+        if (left + menuRect.width > window.innerWidth - 8) {
+            left = Math.max(8, window.innerWidth - menuRect.width - 8);
+        }
+
+        menu.style.top = top + "px";
+        menu.style.left = left + "px";
+    },
+
+    /**
+     * Khởi tạo bảng Tabulator cho /report-models
+     */
+    init: function(containerId, rowData, isAdmin) {
+        var container = document.getElementById(containerId);
+        if (!container) return;
+
+        if (typeof Tabulator === "undefined") {
+            console.error("[reportModelsTabulator] Thư viện Tabulator chưa sẵn sàng.");
+            return;
+        }
+
+        var self = this;
+        this.isAdmin = !!isAdmin;
+        this._container = container;
+        this.closeFloatingMenu();
+
+        if (!this._docClickBound) {
+            this._docClickBound = true;
+            document.addEventListener("click", function(e) {
+                var menu = document.getElementById("rm-floating-action-menu");
+                if (!menu) return;
+                if (menu.contains(e.target)) return;
+                if (e.target && e.target.closest && e.target.closest("[data-rm-menu-btn]")) return;
+                self.closeFloatingMenu();
+            });
+            document.addEventListener("keydown", function(e) {
+                if (e.key === "Escape") {
+                    self.closeFloatingMenu();
+                }
+            });
+        }
+
+        function createHeaderInputFilter(placeholder) {
+            return function(cell, onRendered, success, cancel, editorParams) {
+                var input = document.createElement("input");
+                input.type = "text";
+                input.placeholder = placeholder || "Tìm...";
+                input.className = "tab-fluent-filter-input";
+
+                input.addEventListener("mousedown", function(e) { e.stopPropagation(); });
+                input.addEventListener("click", function(e) { e.stopPropagation(); });
+                input.addEventListener("keydown", function(e) { e.stopPropagation(); });
+
+                input.addEventListener("input", function() {
+                    success(input.value);
+                });
+                return input;
+            };
+        }
+
+        this.baseColumnDefs = [
+            {
+                title: "Thao tác",
+                field: "actions",
+                width: 110,
+                minWidth: 85,
+                hozAlign: "center",
+                headerHozAlign: "center",
+                headerSort: false,
+                resizable: false,
+                formatter: function(cell) {
+                    var data = cell.getData() || {};
+                    var id = data.id || "";
+                    var openHref = "/report-models/" + encodeURIComponent(String(id));
+
+                    var html = '<div class="tab-actions-group">';
+                    html += '<a href="' + openHref + '" class="tab-icon-btn" title="Mở Studio" aria-label="Mở Studio">' +
+                        '<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+                        '<path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"></path>' +
+                        '<path d="m3.3 7 8.7 5 8.7-5"></path><path d="M12 22V12"></path>' +
+                        '</svg></a>';
+                    html += '<button type="button" class="tab-icon-btn" data-rm-menu-btn="1" data-rm-id="' +
+                        self.escapeHtml(id) + '" title="Thao tác khác" aria-label="Thao tác khác">' +
+                        '<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+                        '<circle cx="12" cy="12" r="1"></circle><circle cx="12" cy="5" r="1"></circle><circle cx="12" cy="19" r="1"></circle>' +
+                        '</svg></button>';
+                    html += '</div>';
+                    return html;
+                }
+            },
+            {
+                title: "Mã mô hình",
+                field: "code",
+                width: 155,
+                minWidth: 80,
+                headerHozAlign: "center",
+                headerFilter: createHeaderInputFilter("Lọc mã..."),
+                headerSort: true,
+                formatter: function(cell) {
+                    var data = cell.getData() || {};
+                    var val = cell.getValue() || "";
+                    var openHref = "/report-models/" + encodeURIComponent(String(data.id || ""));
+                    return '<a href="' + openHref + '" class="rh-code tab-cell-code">' + self.escapeHtml(val) + '</a>';
+                }
+            },
+            {
+                title: "Tên mô hình",
+                field: "name",
+                minWidth: 80,
+                widthGrow: 3,
+                headerHozAlign: "center",
+                headerFilter: createHeaderInputFilter("Lọc tên / mô tả..."),
+                headerFilterFunc: function(headerValue, rowValue, rowData) {
+                    if (!headerValue) return true;
+                    var term = String(headerValue).trim().toLowerCase();
+                    if (!term) return true;
+                    var name = String((rowData && rowData.name) || rowValue || "").toLowerCase();
+                    var desc = String((rowData && rowData.description) || "").toLowerCase();
+                    return name.indexOf(term) !== -1 || desc.indexOf(term) !== -1;
+                },
+                headerSort: true,
+                formatter: function(cell) {
+                    var data = cell.getData() || {};
+                    var val = cell.getValue() || "";
+                    var desc = data.description || "";
+                    var html = '<div class="tab-cell-name-box">' +
+                        '<div class="tab-cell-name">' + self.escapeHtml(val) + '</div>';
+                    if (desc) {
+                        html += '<div class="tab-cell-desc">' + self.escapeHtml(desc) + '</div>';
+                    }
+                    html += '</div>';
+                    return html;
+                }
+            },
+            {
+                title: "Fact / Dim / Rel",
+                field: "counts_label",
+                width: 140,
+                minWidth: 90,
+                hozAlign: "center",
+                headerHozAlign: "center",
+                headerFilter: createHeaderInputFilter("Số..."),
+                headerSort: true,
+                formatter: function(cell) {
+                    return '<span class="tab-cell-code">' + self.escapeHtml(cell.getValue() || "—") + '</span>';
+                }
+            },
+            {
+                title: "Phiên bản",
+                field: "active_version_label",
+                width: 150,
+                minWidth: 90,
+                headerHozAlign: "center",
+                headerFilter: createHeaderInputFilter("Lọc phiên bản..."),
+                headerSort: true,
+                formatter: function(cell) {
+                    var val = String(cell.getValue() || "—");
+                    if (!val || val === "—") return '<span class="tab-cell-muted">—</span>';
+                    var parts = val.split(" · ");
+                    return '<div class="tab-pills-wrap">' + parts.map(function(p) {
+                        return '<span class="tab-pill tab-pill-outline">' + self.escapeHtml(p) + '</span>';
+                    }).join("") + '</div>';
+                }
+            },
+            {
+                title: "Trạng thái",
+                field: "status",
+                width: 130,
+                minWidth: 85,
+                hozAlign: "center",
+                headerHozAlign: "center",
+                headerFilter: function(cell, onRendered, success, cancel, editorParams) {
+                    var select = document.createElement("select");
+                    select.className = "tab-fluent-filter-select";
+                    select.innerHTML = '<option value="">Tất cả</option>' +
+                        '<option value="DRAFT">Bản nháp</option>' +
+                        '<option value="VALIDATED">Đã kiểm tra</option>' +
+                        '<option value="ACTIVE">Đang phát hành</option>' +
+                        '<option value="ARCHIVED">Đã lưu trữ</option>';
+
+                    select.addEventListener("mousedown", function(e) { e.stopPropagation(); });
+                    select.addEventListener("click", function(e) { e.stopPropagation(); });
+                    select.addEventListener("change", function() {
+                        success(select.value);
+                    });
+                    return select;
+                },
+                headerFilterFunc: function(headerValue, rowValue) {
+                    if (!headerValue) return true;
+                    return String(rowValue).toUpperCase() === String(headerValue).toUpperCase();
+                },
+                headerSort: true,
+                formatter: function(cell) {
+                    var data = cell.getData() || {};
+                    var val = String(cell.getValue() || "DRAFT").toUpperCase();
+                    var label = data.status_label || val;
+                    var cls = "tab-status-draft";
+                    if (val === "ACTIVE") cls = "tab-status-active";
+                    else if (val === "VALIDATED") cls = "tab-status-validated";
+                    else if (val === "ARCHIVED") cls = "tab-status-archived";
+                    return '<span class="tab-status-chip ' + cls + '">● ' + self.escapeHtml(label) + '</span>';
+                }
+            },
+            {
+                title: "Cập nhật",
+                field: "updated_label",
+                width: 130,
+                minWidth: 90,
+                headerHozAlign: "center",
+                headerFilter: createHeaderInputFilter("Lọc ngày..."),
+                headerSort: true,
+                formatter: function(cell) {
+                    return '<span class="tab-cell-muted">' + self.escapeHtml(cell.getValue() || "—") + '</span>';
+                }
+            }
+        ];
+
+        if (this.table) {
+            try {
+                this.table.destroy();
+            } catch (e) {}
+            this.table = null;
+        }
+        container.innerHTML = "";
+
+        if (!container._rh_actions_bound) {
+            container._rh_actions_bound = true;
+            container.addEventListener("click", function(e) {
+                var menuBtn = e.target && e.target.closest ? e.target.closest("[data-rm-menu-btn]") : null;
+                if (menuBtn) {
+                    e.stopPropagation();
+                    var id = menuBtn.getAttribute("data-rm-id");
+                    var row = null;
+                    if (self.table) {
+                        try {
+                            row = self.table.getRow(id);
+                            row = row ? row.getData() : null;
+                        } catch (err) {}
+                    }
+                    self.openFloatingMenu(menuBtn, id, row);
+                }
+            });
+        }
+
+        var initialColumns = this.baseColumnDefs.slice();
+
+        this.table = new Tabulator("#" + containerId, {
+            data: rowData || [],
+            columns: initialColumns,
+            height: "100%",
+            layout: "fitColumns",
+            movableColumns: true,
+            resizableColumnFit: true,
+            resizableColumnGuide: true,
+            headerFilterLiveFilter: true,
+            placeholder: "Không có dữ liệu phù hợp",
+            pagination: true,
+            paginationSize: 20,
+            paginationSizeSelector: [10, 20, 50, 100],
+            persistence: false
+        });
+
+        this.table.on("tableBuilt", function() {
+            try {
+                var views = self.getViews();
+                var targetView = null;
+                if (self.activeViewId) {
+                    targetView = views.find(function(v) { return v.id === self.activeViewId; });
+                }
+                if (!targetView) {
+                    targetView = views.find(function(v) { return v.isDefault; }) || views[0];
+                }
+                if (targetView && targetView.layout) {
+                    self.activeViewId = targetView.id;
+                    self.applyLayoutDirectly(targetView.layout);
+                }
+                self.refreshToolbarUI(self.activeViewId);
+
+                if (window.ResizeObserver) {
+                    if (self.resizeObserver) {
+                        self.resizeObserver.disconnect();
+                    }
+                    self.resizeObserver = new ResizeObserver(function() {
+                        if (self.table) {
+                            self.table.redraw(true);
+                        }
+                    });
+                    self.resizeObserver.observe(container);
+                }
+
+                var toggleBtn = document.getElementById("app-sidebar-toggle-btn");
+                if (toggleBtn && !toggleBtn._rh_rm_tab_bound) {
+                    toggleBtn._rh_rm_tab_bound = true;
+                    toggleBtn.addEventListener("click", function() {
+                        setTimeout(function() { if (self.table) self.table.redraw(true); }, 50);
+                        setTimeout(function() { if (self.table) self.table.redraw(true); }, 150);
+                        setTimeout(function() { if (self.table) self.table.redraw(true); }, 350);
+                    });
+                }
+
+                setTimeout(function() {
+                    if (self.table) self.table.redraw(true);
+                }, 100);
+            } catch (err) {
+                console.warn("[reportModelsTabulator] Lỗi tableBuilt:", err);
+            }
+        });
+
+        this.table.on("dataFiltered", function(filters) {
+            if (!window.dash_clientside || typeof window.dash_clientside.set_props !== "function") return;
+            try {
+                var searchVal = "";
+                var statusVal = "";
+                (filters || []).forEach(function(f) {
+                    if (f.field === "status" && f.value) {
+                        statusVal = String(f.value);
+                    } else if ((f.field === "name" || f.field === "code") && f.value && !searchVal) {
+                        searchVal = String(f.value);
+                    }
+                });
+                window.dash_clientside.set_props("rm-filter-search", { value: searchVal });
+                window.dash_clientside.set_props("rm-filter-status", { value: statusVal });
+            } catch (e) {}
+        });
+
+        this.table.on("columnMoved", function(col, allColumns) {
+            try {
+                self.closeFloatingMenu();
+                self.showStatusNotification("Đã đổi vị trí cột. Bấm 'Lưu vị trí cột' để cập nhật template.");
+            } catch (err) {
+                console.warn("[reportModelsTabulator] Lỗi columnMoved:", err);
+            }
+        });
+
+        this.table.on("columnResized", function(col) {
+            try {
+                self.closeFloatingMenu();
+                self.showStatusNotification("Đã chỉnh độ rộng cột. Bấm 'Lưu vị trí cột' để lưu.");
+            } catch (err) {
+                console.warn("[reportModelsTabulator] Lỗi columnResized:", err);
+            }
+        });
+    },
+
+    getCurrentColumnLayout: function() {
+        if (!this.table) return null;
+        try {
+            var cols = this.table.getColumns();
+            return cols.map(function(c) {
+                return {
+                    field: c.getField(),
+                    width: Math.round(c.getWidth())
+                };
+            }).filter(function(item) {
+                return !!item.field;
+            });
+        } catch (err) {
+            return null;
+        }
+    },
+
+    applyLayoutDirectly: function(layout) {
+        if (!this.table || !layout || !this.baseColumnDefs) return;
+        var self = this;
+
+        try {
+            var items = [];
+            if (Array.isArray(layout)) {
+                items = layout.map(function(item) {
+                    if (typeof item === "string") {
+                        return { field: item, width: null };
+                    }
+                    return item;
+                }).filter(function(it) {
+                    return it && it.field;
+                });
+            }
+
+            if (items.length > 0) {
+                var colMap = {};
+                this.baseColumnDefs.forEach(function(c) {
+                    if (c.field) {
+                        colMap[c.field] = Object.assign({}, c);
+                    }
+                });
+
+                var reordered = [];
+                items.forEach(function(it) {
+                    var f = it.field;
+                    if (colMap[f]) {
+                        var col = colMap[f];
+                        if (f === "name") {
+                            col.minWidth = 80;
+                            delete col.width;
+                            col.widthGrow = 3;
+                        } else if (f !== "actions") {
+                            if (it.width && it.width > 30) {
+                                col.width = it.width;
+                            }
+                        }
+                        reordered.push(col);
+                        delete colMap[f];
+                    }
+                });
+
+                for (var k in colMap) {
+                    var remCol = colMap[k];
+                    if (k === "name") {
+                        remCol.minWidth = 80;
+                        delete remCol.width;
+                        remCol.widthGrow = 3;
+                    }
+                    reordered.push(remCol);
+                }
+
+                this.table.setColumns(reordered);
+                setTimeout(function() {
+                    if (self.table) self.table.redraw(true);
+                }, 50);
+                setTimeout(function() {
+                    if (self.table) self.table.redraw(true);
+                }, 150);
+            }
+        } catch (err) {
+            console.warn("[reportModelsTabulator] Layout setColumns error:", err);
+        }
+    },
+
+    getViews: function() {
+        try {
+            var raw = localStorage.getItem(this.storageKey);
+            if (raw) {
+                var parsed = JSON.parse(raw);
+                if (Array.isArray(parsed) && parsed.length > 0) {
+                    return parsed;
+                }
+            }
+        } catch (e) {}
+
+        var initViews = [
+            {
+                id: "default",
+                name: "Mặc định hệ thống",
+                isDefault: true,
+                layout: this.getDefaultLayout()
+            }
+        ];
+        this.saveViews(initViews);
+        return initViews;
+    },
+
+    saveViews: function(views) {
+        try {
+            localStorage.setItem(this.storageKey, JSON.stringify(views));
+        } catch (e) {}
+    },
+
+    saveCurrentView: function() {
+        if (!this.table) return;
+        var layout = this.getCurrentColumnLayout();
+        if (!layout || layout.length === 0) return;
+
+        var views = this.getViews();
+        var activeId = this.activeViewId || "default";
+
+        var target = views.find(function(v) { return v.id === activeId; });
+        if (target) {
+            target.layout = layout;
+            this.saveViews(views);
+            this.showStatusNotification("Đã lưu vị trí và độ rộng cột vào View: '" + target.name + "'");
+        } else {
+            this.saveNewView("View cá nhân", true);
+        }
+    },
+
+    saveNewView: function(viewName, setAsDefault) {
+        if (!this.table) return;
+        var name = (viewName || "").trim();
+        if (!name) return;
+
+        var layout = this.getCurrentColumnLayout();
+        var views = this.getViews();
+        var newId = "view_" + Date.now();
+
+        if (setAsDefault) {
+            views.forEach(function(v) { v.isDefault = false; });
+        }
+
+        views.push({
+            id: newId,
+            name: name,
+            isDefault: !!setAsDefault,
+            layout: layout || this.getDefaultLayout()
+        });
+
+        this.saveViews(views);
+        this.activeViewId = newId;
+        this.refreshToolbarUI(newId);
+        this.showStatusNotification("Đã tạo Template mới: '" + name + "'");
+    },
+
+    applyView: function(viewId) {
+        if (!this.table || !viewId) return;
+        if (viewId === this.activeViewId) return;
+
+        this.activeViewId = viewId;
+        var views = this.getViews();
+        var target = views.find(function(v) { return v.id === viewId; });
+
+        if (target && target.layout) {
+            this.applyLayoutDirectly(target.layout);
+            this.showStatusNotification("Đã chuyển sang View: '" + target.name + "'");
+        }
+    },
+
+    setDefaultView: function(viewId) {
+        var targetId = viewId || this.activeViewId || "default";
+        var views = this.getViews();
+        views.forEach(function(v) {
+            v.isDefault = (v.id === targetId);
+        });
+        this.saveViews(views);
+        this.refreshToolbarUI(targetId);
+        this.showStatusNotification("Đã đặt View làm mặc định khi mở trang.");
+    },
+
+    deleteView: function(viewId) {
+        if (!viewId || viewId === "default") {
+            this.showStatusNotification("Không thể xóa View mặc định hệ thống.");
+            return;
+        }
+
+        var views = this.getViews().filter(function(v) { return v.id !== viewId; });
+        this.saveViews(views);
+        this.activeViewId = "default";
+        var defaultView = views.find(function(v) { return v.id === "default"; }) || views[0];
+        if (defaultView && defaultView.layout) {
+            this.activeViewId = defaultView.id;
+            this.applyLayoutDirectly(defaultView.layout);
+        }
+        this.refreshToolbarUI(this.activeViewId);
+        this.showStatusNotification("Đã xóa Template thành công.");
+    },
+
+    resetToDefault: function() {
+        if (this.table && this.baseColumnDefs) {
+            this.applyLayoutDirectly(this.getDefaultLayout());
+            this.showStatusNotification("Đã khôi phục vị trí cột mặc định.");
+        }
+    },
+
+    refreshToolbarUI: function(selectValue) {
+        var views = this.getViews();
+        var selectData = views.map(function(v) {
+            return {
+                label: v.name + (v.isDefault ? " (Mặc định)" : ""),
+                value: v.id
+            };
+        });
+
+        if (window.dash_clientside && typeof window.dash_clientside.set_props === "function") {
+            try {
+                var props = { data: selectData };
+                if (selectValue) {
+                    props.value = selectValue;
+                }
+                window.dash_clientside.set_props("rm-view-select", props);
+            } catch (e) {}
+        }
+    },
+
+    showStatusNotification: function(msg) {
+        var notifyEl = document.getElementById("rm-grid-notification");
+        if (!notifyEl) return;
+        notifyEl.textContent = msg;
+        notifyEl.style.opacity = "1";
+        setTimeout(function() {
+            if (notifyEl) {
+                notifyEl.style.opacity = "0";
+            }
+        }, 3000);
+    }
+};

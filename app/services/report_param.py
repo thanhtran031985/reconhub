@@ -27,19 +27,20 @@ from app.db.metadata import (
     recon_rpt_lov_cache,
     recon_rpt_param,
     recon_rpt_param_lov,
+    recon_rpt_shared_lov,
     recon_rpt_tpl_ver,
 )
 from app.engine.sql_guard import check_report_sql
 from app.schemas.errors import ErrorCode, ServiceError
 from app.services import service
-from app.services.perm import is_admin, requires_menu
+from app.services.perm import effective_menus, is_admin, requires_menu
 from app.services.report_source import describe_report_sql, open_checked_connection
 
 _CODE_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,59}$")
 _DATA_TYPES = ("STRING", "NUMBER", "DATE", "DATETIME", "BOOLEAN")
 _CONTROL_TYPES = ("TEXT", "NUMBER", "DATE", "SELECT", "MULTI_SELECT", "DATE_RANGE")
 _DEFAULT_TYPES = ("NONE", "STATIC", "TODAY", "FIRST_LOV")
-_LOV_TYPES = ("NONE", "STATIC", "SQL", "LOOKUP")
+_LOV_TYPES = ("NONE", "STATIC", "SQL", "LOOKUP", "SHARED")
 _FILTER_OPERATORS = ("=", ">=", "<=", "BETWEEN", "IN", "LIKE_PREFIX", "IS_NULL")
 
 
@@ -57,6 +58,7 @@ class LovPayload(BaseModel):
     static_json: list[dict[str, Any]] | None = None
     cache_seconds: int = Field(default=300, ge=0, le=3600)
     max_rows: int = Field(default=5000, ge=1, le=5000)
+    shared_lov_id: int | None = None
 
 
 class ParamCreate(BaseModel):
@@ -218,6 +220,31 @@ def _validate_lov(lov: LovPayload, conn: Connection) -> None:
                 ErrorCode.VALIDATION_ERROR,
                 f"Lookup type {lov.lookup_type!r} đã ngừng dùng.",
             )
+    elif lov.lov_type == "SHARED":
+        if lov.shared_lov_id is None:
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR,
+                "LOV dùng chung (SHARED) cần chọn một Shared LOV.",
+            )
+        s_row = (
+            conn.execute(
+                select(recon_rpt_shared_lov.c.CODE, recon_rpt_shared_lov.c.IS_ACTIVE).where(
+                    recon_rpt_shared_lov.c.ID == lov.shared_lov_id
+                )
+            )
+            .mappings()
+            .first()
+        )
+        if s_row is None:
+            raise ServiceError(
+                ErrorCode.NOT_FOUND,
+                f"Shared LOV ID={lov.shared_lov_id} không tồn tại.",
+            )
+        if s_row["IS_ACTIVE"] != "Y":
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Shared LOV {s_row['CODE']!r} đang ngừng hoạt động.",
+            )
 
 
 def _validate_param(dto: ParamCreate, conn: Connection) -> None:
@@ -314,9 +341,32 @@ def _load_version_for_resolve(conn: Connection, version_id: int, admin: bool) ->
     return row
 
 
-def _lov_dict(lov_row: Any) -> dict[str, Any] | None:
+def _lov_dict(lov_row: Any, conn: Connection | None = None) -> dict[str, Any] | None:
     if lov_row is None:
         return None
+    shared_id = lov_row["SHARED_LOV_ID"] if "SHARED_LOV_ID" in lov_row else None
+    shared_meta: dict[str, Any] | None = None
+    if shared_id is not None and conn is not None:
+        srow = (
+            conn.execute(
+                select(recon_rpt_shared_lov).where(
+                    recon_rpt_shared_lov.c.ID == int(shared_id)
+                )
+            )
+            .mappings()
+            .first()
+        )
+        if srow is not None:
+            shared_meta = {
+                "id": int(srow["ID"]),
+                "code": str(srow["CODE"]),
+                "name": str(srow["NAME"]),
+                "lov_type": str(srow["LOV_TYPE"]),
+                "data_source_id": int(srow["DATA_SOURCE_ID"]) if srow["DATA_SOURCE_ID"] is not None else None,
+                "lookup_type": srow["LOOKUP_TYPE"],
+                "cache_seconds": int(srow["CACHE_SECONDS"]),
+                "is_active": srow["IS_ACTIVE"] == "Y",
+            }
     return {
         "lov_type": str(lov_row["LOV_TYPE"]),
         "data_source_id": lov_row["DATA_SOURCE_ID"],
@@ -325,6 +375,8 @@ def _lov_dict(lov_row: Any) -> dict[str, Any] | None:
         "static_json": lov_row["STATIC_JSON"],
         "cache_seconds": int(lov_row["CACHE_SECONDS"]),
         "max_rows": int(lov_row["MAX_ROWS"]),
+        "shared_lov_id": int(shared_id) if shared_id is not None else None,
+        "shared_lov": shared_meta,
     }
 
 
@@ -354,7 +406,7 @@ def _param_dict(conn: Connection, param_row: Any) -> dict[str, Any]:
         "filter_column": param_row["FILTER_COLUMN"],
         "filter_operator": param_row["FILTER_OPERATOR"],
         "is_visible": param_row["IS_VISIBLE"] == "Y",
-        "lov": _lov_dict(lov_row),
+        "lov": _lov_dict(lov_row, conn=conn),
     }
 
 
@@ -396,6 +448,7 @@ def _insert_lov(conn: Connection, param_id: int, lov: LovPayload) -> None:
             STATIC_JSON=lov.static_json,
             CACHE_SECONDS=lov.cache_seconds,
             MAX_ROWS=lov.max_rows,
+            SHARED_LOV_ID=lov.shared_lov_id if lov.lov_type == "SHARED" else None,
         )
     )
 
@@ -532,6 +585,7 @@ def update_param(
                     static_json=lov_row["STATIC_JSON"],
                     cache_seconds=int(lov_row["CACHE_SECONDS"]),
                     max_rows=int(lov_row["MAX_ROWS"]),
+                    shared_lov_id=lov_row["SHARED_LOV_ID"],
                 )
         _validate_param(merged, conn)
         conn.execute(
@@ -742,7 +796,13 @@ def resolve_param_values(
                     )
                     options = resolver(version_id, int(param["id"]))
                     if options:
-                        raw = options[0]["value"]
+                        first_val = options[0]["value"]
+                        raw = (
+                            [first_val]
+                            if param["control_type"] == "MULTI_SELECT"
+                            or param.get("filter_operator") == "IN"
+                            else first_val
+                        )
                         has_value = True
             if not has_value:
                 if param["required"]:
@@ -886,6 +946,45 @@ def _resolve_lov_options(
     lov_type = str(lov.get("lov_type") or "NONE")
     if lov_type == "NONE":
         return []
+    if lov_type == "SHARED":
+        shared_id = lov.get("shared_lov_id")
+        if shared_id is None:
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR, "LOV dùng chung (SHARED) chưa chọn Shared LOV."
+            )
+        with engine.connect() as conn:
+            srow = (
+                conn.execute(
+                    select(recon_rpt_shared_lov).where(
+                        recon_rpt_shared_lov.c.ID == int(shared_id)
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        if srow is None:
+            raise ServiceError(
+                ErrorCode.NOT_FOUND,
+                f"Shared LOV ID={shared_id} không tồn tại.",
+            )
+        if srow["IS_ACTIVE"] != "Y":
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Shared LOV {srow['CODE']!r} đang ngừng hoạt động.",
+            )
+        delegated_param = {
+            **param,
+            "lov": {
+                "lov_type": str(srow["LOV_TYPE"]),
+                "data_source_id": srow["DATA_SOURCE_ID"],
+                "sql_text": srow["SQL_TEXT"],
+                "lookup_type": srow["LOOKUP_TYPE"],
+                "static_json": srow["STATIC_JSON"],
+                "cache_seconds": int(srow["CACHE_SECONDS"]),
+                "max_rows": int(srow["MAX_ROWS"]),
+            },
+        }
+        return _resolve_lov_options(engine, version_row, delegated_param, dep_values)
     if lov_type == "STATIC":
         items = lov.get("static_json") or []
         return [{"value": i["value"], "label": i["label"]} for i in items]
@@ -918,7 +1017,7 @@ def _resolve_lov_options(
             )
         cache_seconds = int(lov.get("cache_seconds") or 0)
         max_rows = int(lov.get("max_rows") or 5000)
-        timeout = int(version_row["TIMEOUT_SEC"] or 300)
+        timeout = int((version_row or {}).get("TIMEOUT_SEC") or 300)
         cache_key = _lov_cache_key(ds_id, sql_text, dep_values)
         if cache_seconds > 0:
             with engine.connect() as conn:
@@ -956,7 +1055,7 @@ def _resolve_lov_options(
 
 
 @service
-@requires_menu("report_center")
+@requires_menu("report_center", "report_studio", "report_admin", "report_lov", any_of=True)
 def resolve_lov(
     ctx: Ctx,
     version_id: int,
@@ -966,17 +1065,34 @@ def resolve_lov(
     """Lấy options LOV của một param (T23-02, T23-03, T23-04).
 
     NONE → []; STATIC → từ STATIC_JSON; SQL → cache rồi execute read-only
-    với binds (dataflow D); LOOKUP → chỉ mã active.
+    với binds (dataflow D); LOOKUP → chỉ mã active; SHARED → đọc động từ RECON_RPT_SHARED_LOV.
     """
     engine = get_recon_engine()
-    admin = is_admin(ctx, engine)
+    can_preview_all = is_admin(ctx, engine) or "report_studio" in effective_menus(ctx, engine)
     with engine.connect() as conn:
-        ver = _load_version_for_resolve(conn, version_id, admin)
+        ver = _load_version_for_resolve(conn, version_id, can_preview_all)
         params = _load_params_with_lov(conn, version_id)
         param = next((p for p in params if int(p["id"]) == param_id), None)
         if param is None:
             raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy tham số.")
     return _resolve_lov_options(engine, ver, param, dep_values or {})
+
+
+@service
+@requires_menu("report_center", "report_studio", "report_admin", "report_lov", any_of=True)
+def resolve_lov_payload(
+    ctx: Ctx,
+    lov_payload: dict[str, Any],
+    dep_values: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Resolve options LOV trực tiếp từ payload (phục vụ Xem trước bản nháp chưa lưu DB)."""
+    engine = get_recon_engine()
+    return _resolve_lov_options(
+        engine,
+        {"TIMEOUT_SEC": 60},
+        {"lov": dict(lov_payload or {})},
+        dep_values or {},
+    )
 
 
 # ─── Layout 12 cột (bước 3) ──────────────────────────────────────────────────
@@ -1307,12 +1423,17 @@ def _preview_default(
         return today if param["data_type"] == "DATE" else f"{today}T00:00:00"
     if default_type == "FIRST_LOV":
         options = _resolve_lov_options(engine, version_row, param, {})
-        return options[0]["value"] if options else None
+        if not options:
+            return None
+        first_val = options[0]["value"]
+        if param.get("control_type") == "MULTI_SELECT" or param.get("filter_operator") == "IN":
+            return [first_val]
+        return first_val
     return None
 
 
 @service
-@requires_menu("report_center")
+@requires_menu("report_center", "report_studio", "report_admin", "report_lov", any_of=True)
 def preview_layout(
     ctx: Ctx, version_id: int, columns: int = 12
 ) -> dict[str, Any]:
@@ -1326,9 +1447,9 @@ def preview_layout(
             ErrorCode.VALIDATION_ERROR, "Số cột hiển thị chỉ nhận 1 hoặc 12."
         )
     engine = get_recon_engine()
-    admin = is_admin(ctx, engine)
+    can_preview_all = is_admin(ctx, engine) or "report_studio" in effective_menus(ctx, engine)
     with engine.connect() as conn:
-        ver = _load_version_for_resolve(conn, version_id, admin)
+        ver = _load_version_for_resolve(conn, version_id, can_preview_all)
         params = _load_params_with_lov(conn, version_id)
     layout = build_param_layout({"params": params}, columns=columns)
     by_id = {int(p["id"]): p for p in params}

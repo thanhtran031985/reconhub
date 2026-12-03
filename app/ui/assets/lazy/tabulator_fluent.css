@@ -345,6 +345,11 @@
     color: #475569;
     border: 1px solid #E2E8F0;
 }
+.tab-status-validated {
+    background-color: #DBEAFE;
+    color: #1E40AF;
+    border: 1px solid #BFDBFE;
+}
 .tab-status-archived {
     background-color: #FFEDD5;
     color: #9A3412;

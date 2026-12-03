@@ -46,6 +46,9 @@ jobs:
       - name: Check schema manifest freshness
         run: uv run poe schema-introspect --check
 
+      - name: Check AI project learning memory
+        run: uv run poe memory-check
+
       - name: Run tests (không Oracle)
         run: uv run poe test-engine
 

@@ -7,7 +7,7 @@ from typing import Any
 
 import dash
 import dash_mantine_components as dmc
-from dash import ALL, Input, Output, State, callback, dcc, html
+from dash import ALL, Input, Output, State, callback, clientside_callback, dcc, html
 from dash.exceptions import PreventUpdate
 from dash_iconify import DashIconify
 
@@ -17,6 +17,12 @@ from app.schemas.errors import ServiceError
 from app.schemas.semantic_model import ModelCloneDTO, ModelCreateDTO
 from app.services.data_source import options_data_sources
 from app.services.perm import page_gate
+from app.services.report_center_export import (
+    export_models_list_docx,
+    export_models_list_excel,
+    export_models_list_pdf,
+    send_models_list_email,
+)
 from app.services.semantic_model import (
     archive_model,
     clone_model,
@@ -27,14 +33,13 @@ from app.services.semantic_model import (
 )
 from app.ui.components.alert_box import alert_box
 from app.ui.components.button import button_primary, button_subtle
-from app.ui.components.command_bar import command_bar
-from app.ui.components.data_grid import data_grid
 from app.ui.components.drawer import drawer_right
 from app.ui.components.empty_state import empty_state
 from app.ui.components.error_state import error_state
 from app.ui.components.modal_confirm import modal_confirm
-from app.ui.components.notification import toast_error, toast_success
+from app.ui.components.notification import notify_success, toast_error, toast_success
 from app.ui.components.page_header import page_header
+from app.ui.components.saved_view_toolbar import saved_view_toolbar
 from app.ui.components.skeleton_grid import skeleton_grid
 from app.ui.components.status_chip import status_chip
 
@@ -55,14 +60,6 @@ STATUS_LABELS: dict[str, str] = {
     "ACTIVE": "Đang phát hành",
     "ARCHIVED": "Đã lưu trữ",
 }
-
-STATUS_OPTIONS: list[dict[str, str]] = [
-    {"label": "Tất cả trạng thái", "value": "ALL"},
-    {"label": "Bản nháp", "value": "DRAFT"},
-    {"label": "Đã kiểm tra", "value": "VALIDATED"},
-    {"label": "Đang phát hành", "value": "ACTIVE"},
-    {"label": "Đã lưu trữ", "value": "ARCHIVED"},
-]
 
 
 def _fmt_dt(val: Any) -> str:
@@ -109,7 +106,7 @@ def filter_models(
 
 
 def models_to_grid_rows(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Chuẩn hóa danh sách model sang dữ liệu dòng cho AgGrid."""
+    """Chuẩn hóa danh sách model sang dữ liệu dòng cho Tabulator."""
     rows: list[dict[str, Any]] = []
     for m in models:
         ds = m.get("data_source") or {}
@@ -151,64 +148,42 @@ def models_to_grid_rows(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return rows
 
 
-def _grid_column_defs() -> list[dict[str, Any]]:
-    return [
-        {
-            "field": "code",
-            "headerName": "Mã mô hình",
-            "width": 165,
-            "pinned": "left",
-            "cellClass": "rh-code",
-        },
-        {
-            "field": "name",
-            "headerName": "Tên mô hình",
-            "minWidth": 210,
+def _render_tabulator_content(rows: list[dict[str, Any]]) -> Any:
+    """Nội dung lưới Tabulator (thanh Saved Views + bảng + Store dữ liệu)."""
+    return dmc.Box(
+        [
+            saved_view_toolbar("rm", mb="xs"),
+            html.Div(
+                id="rm-tabulator-table",
+                style={
+                    "flex": 1,
+                    "minHeight": "360px",
+                    "width": "100%",
+                },
+            ),
+            dcc.Store(
+                id="rm-tabulator-ready-data",
+                data={"items": rows},
+            ),
+            html.Div(id="rm-tabulator-dummy-output", style={"display": "none"}),
+        ],
+        style={
             "flex": 1,
+            "minHeight": 0,
+            "display": "flex",
+            "flexDirection": "column",
+            "overflow": "hidden",
         },
-        {
-            "field": "counts_label",
-            "headerName": "Fact / Dim / Rel",
-            "width": 140,
-            "cellClass": "rh-code",
-        },
-        {
-            "field": "active_version_label",
-            "headerName": "Phiên bản",
-            "width": 150,
-        },
-        {
-            "field": "status_label",
-            "headerName": "Trạng thái",
-            "width": 140,
-            "cellRenderer": "rmModelStatusCell",
-        },
-        {
-            "field": "updated_label",
-            "headerName": "Cập nhật",
-            "width": 130,
-        },
-        {
-            "colId": "actions",
-            "headerName": "Thao tác",
-            "width": 360,
-            "minWidth": 350,
-            "sortable": False,
-            "filter": False,
-            "resizable": False,
-            "cellRenderer": "rmModelActionsCell",
-        },
-    ]
+    )
 
 
 def render_models_body(
     rows: list[dict[str, Any]],
     *,
     loading: bool = False,
-    has_filter: bool = False,
     error_msg: str | None = None,
 ) -> Any:
-    """Dựng vùng hiển thị chính theo đúng 4 trạng thái Fluent Compact."""
+    """Dựng vùng hiển thị chính theo đúng 4 trạng thái Fluent Compact (Tabulator)."""
     if loading:
         return skeleton_grid(rows=8, cols=7, id="rm-center-skeleton")
 
@@ -243,16 +218,6 @@ def render_models_body(
         )
 
     if not rows:
-        if has_filter:
-            return empty_state(
-                title="Không có mô hình khớp bộ lọc",
-                description="Hãy đổi từ khóa tìm kiếm hoặc xóa bộ lọc để xem toàn bộ mô hình.",
-                action=button_subtle(
-                    "Xóa bộ lọc",
-                    id={"type": "rm-center-clear-filter-btn", "k": "empty"},
-                    icon="lucide:x",
-                ),
-            )
         return empty_state(
             title="Chưa có mô hình báo cáo",
             description="Tạo mô hình ngữ nghĩa đầu tiên từ Data Source Oracle hoặc SQLite.",
@@ -263,19 +228,9 @@ def render_models_body(
             ),
         )
 
-    grid_node = data_grid(
-        id={"type": "rm-center-grid", "k": "main"},
-        columnDefs=_grid_column_defs(),
-        rowData=rows,
-        rowModelType="clientSide",
-        getRowId="params.data.id.toString()",
-        dashGridOptions={
-            "suppressRowClickSelection": True,
-        },
-    )
-    parts.append(grid_node)
+    parts.append(_render_tabulator_content(rows))
     if len(parts) == 1:
-        return grid_node
+        return parts[0]
     return dmc.Stack(parts, gap="xs", style={"flex": 1, "minHeight": 0})
 
 
@@ -655,16 +610,259 @@ def layout() -> Any:
         opened=False,
     )
 
+    export_menu = dmc.Menu(
+        [
+            dmc.MenuTarget(
+                button_subtle(
+                    "Xuất danh sách",
+                    id="rm-export-menu-btn",
+                    icon="lucide:download",
+                    rightSection=DashIconify(icon="lucide:chevron-down", width=12),
+                    size="xs",
+                )
+            ),
+            dmc.MenuDropdown(
+                [
+                    dmc.MenuItem(
+                        "Xuất Excel (.xlsx)",
+                        id="rm-export-excel-btn",
+                        leftSection=DashIconify(icon="lucide:file-spreadsheet", width=14, color="#1D6F42"),
+                    ),
+                    dmc.MenuItem(
+                        "Xuất Word (.docx)",
+                        id="rm-export-word-btn",
+                        leftSection=DashIconify(icon="lucide:file-text", width=14, color="#185ABD"),
+                    ),
+                    dmc.MenuItem(
+                        "Xuất PDF (.pdf)",
+                        id="rm-export-pdf-btn",
+                        leftSection=DashIconify(icon="lucide:file-type-2", width=14, color="#E02424"),
+                    ),
+                    dmc.MenuDivider(),
+                    dmc.MenuItem(
+                        "Gửi qua Email...",
+                        id="rm-export-email-btn",
+                        leftSection=DashIconify(icon="lucide:mail", width=14, color="#0C8599"),
+                    ),
+                ]
+            ),
+        ],
+        position="bottom-end",
+        withArrow=True,
+    )
+
+    save_view_modal = dmc.Modal(
+        id="rm-save-view-modal",
+        title=dmc.Group(
+            [
+                DashIconify(icon="lucide:layout-grid", width=18, color="var(--primary, #2563EB)"),
+                dmc.Text("Lưu View mới", fw=600, size="sm"),
+            ],
+            gap="xs",
+        ),
+        children=dmc.Stack(
+            [
+                dmc.TextInput(
+                    id="rm-new-view-name",
+                    label="Tên View",
+                    placeholder="Nhập tên view (vd: Xem nhanh, Báo cáo cá nhân...)",
+                    withAsterisk=True,
+                    size="sm",
+                ),
+                dmc.Checkbox(
+                    id="rm-new-view-default",
+                    label="Đặt làm giao diện mặc định khi mở trang",
+                    size="sm",
+                ),
+                dmc.Group(
+                    [
+                        dmc.Button(
+                            "Hủy",
+                            id="rm-cancel-save-view-btn",
+                            variant="subtle",
+                            color="gray",
+                            size="xs",
+                        ),
+                        dmc.Button(
+                            "Lưu View",
+                            id="rm-confirm-save-view-btn",
+                            color="primary",
+                            size="xs",
+                        ),
+                    ],
+                    justify="flex-end",
+                    gap="xs",
+                    mt="sm",
+                ),
+            ],
+            gap="md",
+        ),
+        opened=False,
+        size="sm",
+        centered=True,
+    )
+
+    delete_view_modal = dmc.Modal(
+        id="rm-delete-view-modal",
+        title=dmc.Group(
+            [
+                DashIconify(icon="lucide:trash-2", width=18, color="#DC2626"),
+                dmc.Text("Xóa View", fw=600, size="sm", c="#DC2626"),
+            ],
+            gap="xs",
+        ),
+        children=dmc.Stack(
+            [
+                dmc.Text(
+                    "Bạn có chắc chắn muốn xóa View này? Thao tác này không thể hoàn tác.",
+                    size="sm",
+                    c="dimmed",
+                ),
+                dmc.Group(
+                    [
+                        dmc.Button(
+                            "Hủy",
+                            id="rm-cancel-delete-view-btn",
+                            variant="subtle",
+                            color="gray",
+                            size="xs",
+                        ),
+                        dmc.Button(
+                            "Xóa View",
+                            id="rm-confirm-delete-view-btn",
+                            color="red",
+                            size="xs",
+                        ),
+                    ],
+                    justify="flex-end",
+                    gap="xs",
+                    mt="sm",
+                ),
+            ],
+            gap="md",
+        ),
+        opened=False,
+        size="sm",
+        centered=True,
+    )
+
+    email_modal = dmc.Modal(
+        id="rm-email-modal",
+        title=dmc.Text("Gửi danh sách Mô hình báo cáo qua Email", fw=700, size="md"),
+        opened=False,
+        size="md",
+        children=dmc.Stack(
+            [
+                dmc.Text(
+                    "Chọn định dạng tệp đính kèm và nhập danh sách địa chỉ email nhận thư. "
+                    "Hệ thống sẽ kết xuất theo đúng bộ lọc hiện tại và gửi thư qua máy chủ SMTP đã cấu hình.",
+                    size="sm",
+                    c="dimmed",
+                ),
+                dmc.CheckboxGroup(
+                    id="rm-email-formats",
+                    label="Định dạng tệp đính kèm",
+                    description="Chọn ít nhất 1 định dạng",
+                    children=dmc.Group(
+                        [
+                            dmc.Checkbox(label="Excel (.xlsx)", value="XLSX"),
+                            dmc.Checkbox(label="Word (.docx)", value="DOCX"),
+                            dmc.Checkbox(label="PDF (.pdf)", value="PDF"),
+                        ],
+                        gap="md",
+                    ),
+                    value=["XLSX"],
+                ),
+                dmc.TextInput(
+                    id="rm-email-recipients",
+                    label="Người nhận (To)",
+                    placeholder="vd: nguoinhan@company.com, ketoan@company.com",
+                    description="Nhiều email cách nhau bằng dấu phẩy",
+                    required=True,
+                ),
+                dmc.TextInput(
+                    id="rm-email-subject",
+                    label="Tiêu đề email",
+                    placeholder="vd: [ReconHub] Danh sách Mô hình báo cáo",
+                    required=True,
+                ),
+                dmc.Textarea(
+                    id="rm-email-notes",
+                    label="Lời nhắn kèm theo (tùy chọn)",
+                    placeholder="Nhập nội dung ghi chú cho người nhận...",
+                    minRows=3,
+                ),
+                html.Div(
+                    [
+                        dmc.Group(
+                            [
+                                DashIconify(icon="lucide:loader-2", width=14, color="#228be6"),
+                                dmc.Text(
+                                    "Đang kết xuất tệp và gửi email qua SMTP...",
+                                    size="xs",
+                                    c="blue",
+                                    fw=500,
+                                ),
+                            ],
+                            gap=6,
+                            mb=4,
+                        ),
+                        dmc.Progress(
+                            value=100,
+                            animated=True,
+                            striped=True,
+                            color="blue",
+                            size="sm",
+                            radius="xs",
+                        ),
+                    ],
+                    id="rm-email-progress-container",
+                    style={"display": "none"},
+                ),
+                html.Div(id="rm-email-alert"),
+                dmc.Group(
+                    [
+                        button_subtle("Hủy", id="rm-email-cancel-btn"),
+                        button_primary("Gửi email", id="rm-email-submit-btn", icon="lucide:send"),
+                    ],
+                    justify="flex-end",
+                    gap="sm",
+                    mt="sm",
+                ),
+            ],
+            gap="sm",
+        ),
+    )
+
     return dmc.Box(
         [
             dcc.Location(id="rm-center-redirect", refresh=True),
             dcc.Store(id="rm-center-models-store", data=initial_models),
             dcc.Store(id="rm-center-selected-id", data=None),
+            dcc.Store(id="rm-row-action-trigger"),
+            dcc.Download(id="rm-list-download"),
             dmc.NotificationContainer(id="rm-center-notif", position="top-right", **{"aria-live": "polite"}),
+            # Input ẩn giữ bộ lọc hiện tại từ header filter Tabulator để phục vụ Export / Gửi Email
+            html.Div(
+                [
+                    dcc.Input(id="rm-filter-search", value="", type="hidden"),
+                    dcc.Input(id="rm-filter-status", value="", type="hidden"),
+                ],
+                style={"display": "none"},
+            ),
             page_header(
                 title="Mô hình báo cáo",
                 subtitle="Thiết kế Semantic Model (Fact, Dimension, Relationship, Measure).",
                 actions=[
+                    dmc.ActionIcon(
+                        DashIconify(icon="lucide:refresh-cw", width=14),
+                        id="rm-center-refresh-btn",
+                        variant="subtle",
+                        color="gray",
+                        size="sm",
+                        **{"aria-label": "Làm mới danh sách"},
+                    ),
+                    export_menu,
                     button_primary(
                         "Tạo mô hình",
                         id="rm-center-create-btn",
@@ -672,34 +870,7 @@ def layout() -> Any:
                         size="xs",
                         radius="xl",
                         **{"aria-label": "Tạo mô hình báo cáo mới"},  # type: ignore[arg-type]
-                    )
-                ],
-                mb=0,
-            ),
-            command_bar(
-                search_id="rm-center-search",
-                search_placeholder="Tìm mã hoặc tên mô hình...",
-                search_debounce=250,
-                filters=[
-                    dmc.Select(
-                        id="rm-center-status-filter",
-                        data=STATUS_OPTIONS,
-                        value="ALL",
-                        size="xs",
-                        w=175,
-                        **{"aria-label": "Lọc theo trạng thái"},
                     ),
-                ],
-                actions=[
-                    dmc.ActionIcon(
-                        DashIconify(icon="lucide:refresh-cw", width=15),
-                        id="rm-center-refresh-btn",
-                        variant="subtle",
-                        color="gray",
-                        size="sm",
-                        radius="xl",
-                        **{"aria-label": "Làm mới danh sách mô hình"},
-                    )
                 ],
                 mb=0,
             ),
@@ -707,17 +878,20 @@ def layout() -> Any:
                 render_models_body(
                     initial_rows,
                     loading=False,
-                    has_filter=False,
                     error_msg=initial_err,
                 ),
                 id="rm-center-body",
                 className="rm-center-body",
                 **{"aria-live": "polite"},  # type: ignore[arg-type]
             ),
+            html.Div(id="rm-email-toast"),
             create_modal,
             clone_modal,
             impact_drawer,
             archive_modal,
+            save_view_modal,
+            delete_view_modal,
+            email_modal,
         ],
         id="rm-center-page",
         className="rm-center-page",
@@ -727,25 +901,17 @@ def layout() -> Any:
 @callback(
     Output("rm-center-models-store", "data"),
     Output("rm-center-body", "children"),
-    Output("rm-center-search", "value"),
-    Output("rm-center-status-filter", "value"),
-    Input("rm-center-search", "value"),
-    Input("rm-center-status-filter", "value"),
     Input("rm-center-refresh-btn", "n_clicks"),
     Input({"type": "rm-center-retry-btn", "k": ALL}, "n_clicks"),
-    Input({"type": "rm-center-clear-filter-btn", "k": ALL}, "n_clicks"),
     State("rm-center-models-store", "data"),
     prevent_initial_call=True,
 )
-def handle_center_filter_or_refresh(
-    query: str | None,
-    status: str | None,
+def handle_center_refresh_or_retry(
     refresh_clicks: int | None,
     retry_clicks: list[int | None] | None,
-    clear_clicks: list[int | None] | None,
     cached_models: list[dict[str, Any]] | None,
-) -> tuple[Any, Any, Any, Any]:
-    """Lọc client-side hoặc nạp lại danh sách từ service khi bấm Làm mới/Thử lại."""
+) -> tuple[Any, Any]:
+    """Nạp lại danh sách từ service khi bấm Làm mới/Thử lại (lọc ở Tabulator)."""
     ctx = get_current_ctx()
     if ctx is None:
         raise PreventUpdate
@@ -753,43 +919,22 @@ def handle_center_filter_or_refresh(
     trig = dash.callback_context.triggered_id
     if trig is None:
         raise PreventUpdate
-    is_clear = isinstance(trig, dict) and trig.get("type") == "rm-center-clear-filter-btn"
-    if is_clear:
-        if not any(clear_clicks or []):
-            raise PreventUpdate
-        filtered = filter_models(cached_models, query="", data_source_id="ALL", status="ALL")
-        return (
-            dash.no_update,
-            render_models_body(models_to_grid_rows(filtered), has_filter=False),
-            "",
-            "ALL",
-        )
-
     is_retry = isinstance(trig, dict) and trig.get("type") == "rm-center-retry-btn"
     if is_retry and not any(retry_clicks or []):
         raise PreventUpdate
     if trig == "rm-center-refresh-btn" and not refresh_clicks:
         raise PreventUpdate
-
-    is_refresh_req = (trig == "rm-center-refresh-btn") or is_retry
-    if not is_refresh_req and trig not in ("rm-center-search", "rm-center-status-filter"):
+    if not is_retry and trig != "rm-center-refresh-btn":
         raise PreventUpdate
-    models = list(cached_models or [])
-    err_msg: str | None = None
-    if is_refresh_req:
-        res = list_models(ctx, include_archived=True)
-        if res.ok:
-            models = list(res.data or [])
-        else:
-            err_msg = res.message or "Không tải được danh sách mô hình."
 
-    has_filter = bool((query or "").strip() or (status not in (None, "", "ALL")))
-    filtered = filter_models(models, query=query, data_source_id="ALL", status=status)
+    res = list_models(ctx, include_archived=True)
+    if res.ok:
+        models = list(res.data or [])
+        return models, render_models_body(models_to_grid_rows(models))
+    err_msg = res.message or "Không tải được danh sách mô hình."
     return (
-        models if is_refresh_req and err_msg is None else dash.no_update,
-        render_models_body(models_to_grid_rows(filtered), has_filter=has_filter, error_msg=err_msg),
         dash.no_update,
-        dash.no_update,
+        render_models_body(models_to_grid_rows(list(cached_models or [])), error_msg=err_msg),
     )
 
 
@@ -860,23 +1005,19 @@ def handle_create_submit(
     Output("rm-center-impact-content", "children"),
     Output("rm-center-archive-modal", "opened", allow_duplicate=True),
     Output("rm-center-archive-desc", "children"),
-    Input({"type": "rm-center-grid", "k": ALL}, "cellRendererData"),
+    Input("rm-row-action-trigger", "data"),
     State("rm-center-models-store", "data"),
     prevent_initial_call=True,
 )
 def handle_grid_action(
-    cell_data_list: list[dict[str, Any] | None] | None,
+    trigger_data: dict[str, Any] | None,
     models: list[dict[str, Any]] | None,
 ) -> tuple[Any, ...]:
-    cell_data = next((c for c in (cell_data_list or []) if isinstance(c, dict)), None)
-    if not isinstance(cell_data, dict):
+    if not isinstance(trigger_data, dict):
         raise PreventUpdate
-    payload = cell_data.get("value")
-    if not isinstance(payload, dict):
-        raise PreventUpdate
-    action = str(payload.get("action") or "")
-    model_id = payload.get("id")
-    if not model_id:
+    action = str(trigger_data.get("action") or "")
+    model_id = trigger_data.get("id")
+    if not action or not model_id:
         raise PreventUpdate
     ctx = get_current_ctx()
     if ctx is None:
@@ -930,9 +1071,6 @@ def handle_grid_action(
     State("rm-center-clone-code", "value"),
     State("rm-center-clone-name", "value"),
     State("rm-center-clone-desc", "value"),
-    State("rm-center-search", "value"),
-    State("rm-center-ds-filter", "value"),
-    State("rm-center-status-filter", "value"),
     prevent_initial_call=True,
 )
 def handle_clone_submit(
@@ -942,9 +1080,6 @@ def handle_clone_submit(
     code: str | None,
     name: str | None,
     desc: str | None,
-    query: str | None,
-    ds_filter: str | None,
-    st_filter: str | None,
 ) -> tuple[bool, Any, Any, Any, Any]:
     trig = dash.callback_context.triggered_id
     if trig == "rm-center-clone-cancel":
@@ -956,9 +1091,7 @@ def handle_clone_submit(
     if err or ctx is None:
         return True, alert_box(message=err or "Không thể nhân bản.", tone="crit"), dash.no_update, dash.no_update, dash.no_update
     models = list_models(ctx, include_archived=True).data or []
-    has_filter = bool((query or "").strip() or (ds_filter not in (None, "", "ALL")) or (st_filter not in (None, "", "ALL")))
-    filtered = filter_models(models, query=query, data_source_id=ds_filter, status=st_filter)
-    return False, None, models, render_models_body(models_to_grid_rows(filtered), has_filter=has_filter), [toast] if toast else dash.no_update
+    return False, None, models, render_models_body(models_to_grid_rows(models)), [toast] if toast else dash.no_update
 
 
 @callback(
@@ -969,18 +1102,12 @@ def handle_clone_submit(
     Input("rm-center-archive-modal-confirm", "n_clicks"),
     Input("rm-center-archive-modal-cancel", "n_clicks"),
     State("rm-center-selected-id", "data"),
-    State("rm-center-search", "value"),
-    State("rm-center-ds-filter", "value"),
-    State("rm-center-status-filter", "value"),
     prevent_initial_call=True,
 )
 def handle_archive_confirm(
     conf_clicks: int | None,
     cancel_clicks: int | None,
     model_id: int | None,
-    query: str | None,
-    ds_filter: str | None,
-    st_filter: str | None,
 ) -> tuple[bool, Any, Any, Any]:
     trig = dash.callback_context.triggered_id
     if trig == "rm-center-archive-modal-cancel":
@@ -992,6 +1119,395 @@ def handle_archive_confirm(
     if err or ctx is None:
         return False, dash.no_update, dash.no_update, [toast_error(err or "Không thể lưu trữ mô hình.")]
     models = list_models(ctx, include_archived=True).data or []
-    has_filter = bool((query or "").strip() or (ds_filter not in (None, "", "ALL")) or (st_filter not in (None, "", "ALL")))
-    filtered = filter_models(models, query=query, data_source_id=ds_filter, status=st_filter)
-    return False, models, render_models_body(models_to_grid_rows(filtered), has_filter=has_filter), [toast] if toast else dash.no_update
+    return False, models, render_models_body(models_to_grid_rows(models)), [toast] if toast else dash.no_update
+
+
+# Clientside callbacks cho Tabulator Interactive Grid & Saved Views
+clientside_callback(
+    """
+    function(data) {
+        if (!data || !Array.isArray(data.items)) return "";
+        function mountTabulator() {
+            var container = document.getElementById("rm-tabulator-table");
+            if (container && window.reportModelsTabulator && window.reportModelsTabulator.init) {
+                var initFn = function() {
+                    window.reportModelsTabulator.init("rm-tabulator-table", data.items, false);
+                };
+                if (window.reconLazy && typeof window.reconLazy.ensureTabulator === "function") {
+                    window.reconLazy.ensureTabulator().then(initFn).catch(function(err) {
+                        console.error("[report-models] Không tải được Tabulator:", err);
+                    });
+                } else {
+                    initFn();
+                }
+            } else {
+                setTimeout(mountTabulator, 100);
+            }
+        }
+        setTimeout(mountTabulator, 50);
+        return "";
+    }
+    """,
+    Output("rm-tabulator-dummy-output", "children"),
+    Input("rm-tabulator-ready-data", "data"),
+)
+
+clientside_callback(
+    """
+    function(n_clicks) {
+        if (n_clicks && window.reportModelsTabulator) {
+            window.reportModelsTabulator.saveCurrentView();
+        }
+        return "";
+    }
+    """,
+    Output("rm-grid-notification", "children", allow_duplicate=True),
+    Input("rm-btn-save-view", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    """
+    function(n_clicks) {
+        if (!n_clicks) {
+            return [
+                window.dash_clientside.no_update,
+                window.dash_clientside.no_update,
+                window.dash_clientside.no_update,
+                window.dash_clientside.no_update
+            ];
+        }
+        return [true, "", null, false];
+    }
+    """,
+    Output("rm-save-view-modal", "opened"),
+    Output("rm-new-view-name", "value"),
+    Output("rm-new-view-name", "error"),
+    Output("rm-new-view-default", "checked"),
+    Input("rm-btn-save-as-view", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    """
+    function(n_clicks) {
+        if (!n_clicks) return window.dash_clientside.no_update;
+        return false;
+    }
+    """,
+    Output("rm-save-view-modal", "opened", allow_duplicate=True),
+    Input("rm-cancel-save-view-btn", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    """
+    function(n_clicks, name, isDefault) {
+        if (!n_clicks) {
+            return [window.dash_clientside.no_update, window.dash_clientside.no_update];
+        }
+        var vName = (name || "").trim();
+        if (!vName) {
+            return [true, "Vui lòng nhập tên cho View."];
+        }
+        if (window.reportModelsTabulator && window.reportModelsTabulator.saveNewView) {
+            window.reportModelsTabulator.saveNewView(vName, !!isDefault);
+        }
+        return [false, null];
+    }
+    """,
+    Output("rm-save-view-modal", "opened", allow_duplicate=True),
+    Output("rm-new-view-name", "error", allow_duplicate=True),
+    Input("rm-confirm-save-view-btn", "n_clicks"),
+    State("rm-new-view-name", "value"),
+    State("rm-new-view-default", "checked"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    """
+    function(n_clicks, viewId) {
+        if (n_clicks && window.reportModelsTabulator) {
+            window.reportModelsTabulator.setDefaultView(viewId || "default");
+        }
+        return "";
+    }
+    """,
+    Output("rm-grid-notification", "children", allow_duplicate=True),
+    Input("rm-btn-set-default", "n_clicks"),
+    State("rm-view-select", "value"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    """
+    function(n_clicks) {
+        if (n_clicks && window.reportModelsTabulator) {
+            window.reportModelsTabulator.resetToDefault();
+        }
+        return "";
+    }
+    """,
+    Output("rm-grid-notification", "children", allow_duplicate=True),
+    Input("rm-btn-reset-default", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    """
+    function(n_clicks, viewId) {
+        if (!n_clicks) return window.dash_clientside.no_update;
+        var activeId = (window.reportModelsTabulator && window.reportModelsTabulator.activeViewId)
+            ? window.reportModelsTabulator.activeViewId
+            : viewId;
+        if (!activeId || activeId === "default") {
+            if (window.reportModelsTabulator && window.reportModelsTabulator.showStatusNotification) {
+                window.reportModelsTabulator.showStatusNotification("Không thể xóa View mặc định hệ thống.");
+            }
+            return false;
+        }
+        return true;
+    }
+    """,
+    Output("rm-delete-view-modal", "opened"),
+    Input("rm-btn-delete-view", "n_clicks"),
+    State("rm-view-select", "value"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    """
+    function(n_clicks) {
+        if (!n_clicks) return window.dash_clientside.no_update;
+        return false;
+    }
+    """,
+    Output("rm-delete-view-modal", "opened", allow_duplicate=True),
+    Input("rm-cancel-delete-view-btn", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    """
+    function(n_clicks, viewId) {
+        if (!n_clicks) return window.dash_clientside.no_update;
+        var activeId = (window.reportModelsTabulator && window.reportModelsTabulator.activeViewId)
+            ? window.reportModelsTabulator.activeViewId
+            : viewId;
+        if (window.reportModelsTabulator && window.reportModelsTabulator.deleteView) {
+            window.reportModelsTabulator.deleteView(activeId);
+        }
+        return false;
+    }
+    """,
+    Output("rm-delete-view-modal", "opened", allow_duplicate=True),
+    Input("rm-confirm-delete-view-btn", "n_clicks"),
+    State("rm-view-select", "value"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    """
+    function(viewId) {
+        if (viewId && window.reportModelsTabulator) {
+            window.reportModelsTabulator.applyView(viewId);
+        }
+        return "";
+    }
+    """,
+    Output("rm-grid-notification", "children", allow_duplicate=True),
+    Input("rm-view-select", "value"),
+    prevent_initial_call=True,
+)
+
+
+# Callback xuất danh sách mô hình (Excel / Word / PDF)
+@callback(
+    Output("rm-list-download", "data"),
+    Input("rm-export-excel-btn", "n_clicks"),
+    Input("rm-export-word-btn", "n_clicks"),
+    Input("rm-export-pdf-btn", "n_clicks"),
+    State("rm-filter-search", "value"),
+    State("rm-filter-status", "value"),
+    prevent_initial_call=True,
+)
+def handle_export_models_list(
+    excel_clicks: Any,
+    word_clicks: Any,
+    pdf_clicks: Any,
+    search_val: str | None,
+    status_val: str | None,
+) -> Any:
+    ctx_dash = dash.callback_context
+    if not ctx_dash.triggered:
+        return None
+
+    trigger_id = ctx_dash.triggered[0]["prop_id"].split(".")[0]
+    ctx = get_current_ctx()
+    if ctx is None:
+        return None
+
+    q = search_val or ""
+    st = status_val or ""
+
+    if trigger_id == "rm-export-excel-btn":
+        res = export_models_list_excel(ctx, search_term=q, status_filter=st)
+        if res.ok and res.data:
+            return dcc.send_bytes(  # type: ignore[attr-defined, no-untyped-call]
+                res.data["content"],
+                filename=str(res.data.get("filename") or "danh_sach_model.xlsx"),
+            )
+    elif trigger_id == "rm-export-word-btn":
+        res = export_models_list_docx(ctx, search_term=q, status_filter=st)
+        if res.ok and res.data:
+            return dcc.send_bytes(  # type: ignore[attr-defined, no-untyped-call]
+                res.data["content"],
+                filename=str(res.data.get("filename") or "danh_sach_model.docx"),
+            )
+    elif trigger_id == "rm-export-pdf-btn":
+        res = export_models_list_pdf(ctx, search_term=q, status_filter=st)
+        if res.ok and res.data:
+            return dcc.send_bytes(  # type: ignore[attr-defined, no-untyped-call]
+                res.data["content"],
+                filename=str(res.data.get("filename") or "danh_sach_model.pdf"),
+            )
+
+    return None
+
+
+# Clientside callback kích hoạt thanh Progress bar và vô hiệu hóa nút Gửi ngay khi click
+clientside_callback(
+    """
+    function(n_clicks) {
+        if (!n_clicks) return [window.dash_clientside.no_update, window.dash_clientside.no_update];
+        return [{"display": "block", "marginTop": "8px", "marginBottom": "8px"}, true];
+    }
+    """,
+    Output("rm-email-progress-container", "style", allow_duplicate=True),
+    Output("rm-email-submit-btn", "disabled", allow_duplicate=True),
+    Input("rm-email-submit-btn", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+
+# Callback hợp nhất điều khiển mở/đóng và gửi email danh sách mô hình
+@callback(
+    Output("rm-email-modal", "opened"),
+    Output("rm-email-subject", "value"),
+    Output("rm-email-recipients", "value"),
+    Output("rm-email-alert", "children"),
+    Output("rm-email-toast", "children"),
+    Output("rm-email-progress-container", "style", allow_duplicate=True),
+    Output("rm-email-submit-btn", "disabled", allow_duplicate=True),
+    Input("rm-export-email-btn", "n_clicks"),
+    Input("rm-email-cancel-btn", "n_clicks"),
+    Input("rm-email-submit-btn", "n_clicks"),
+    State("rm-email-modal", "opened"),
+    State("rm-email-recipients", "value"),
+    State("rm-email-formats", "value"),
+    State("rm-email-subject", "value"),
+    State("rm-email-notes", "value"),
+    State("rm-filter-search", "value"),
+    State("rm-filter-status", "value"),
+    prevent_initial_call=True,
+)
+def handle_email_modal_actions(
+    export_clicks: Any,
+    cancel_clicks: Any,
+    submit_clicks: Any,
+    is_opened: bool,
+    recipients_val: str | None,
+    formats_val: list[str] | None,
+    subject_val: str | None,
+    notes_val: str | None,
+    search_val: str | None,
+    status_val: str | None,
+) -> tuple[Any, Any, Any, Any, Any, dict[str, str], bool]:
+    ctx_dash = dash.callback_context
+    if not ctx_dash.triggered:
+        raise PreventUpdate
+
+    trigger_id = ctx_dash.triggered[0]["prop_id"].split(".")[0]
+
+    # 1. Bấm mở Modal từ menu "Gửi qua Email..."
+    if trigger_id == "rm-export-email-btn":
+        today_str = datetime.now().strftime("%d/%m/%Y")
+        default_subject = f"[ReconHub] Danh sách Mô hình báo cáo — {today_str}"
+        return True, default_subject, "", None, dash.no_update, {"display": "none"}, False
+
+    # 2. Bấm nút Hủy
+    if trigger_id == "rm-email-cancel-btn":
+        return False, dash.no_update, dash.no_update, None, dash.no_update, {"display": "none"}, False
+
+    # 3. Bấm nút Gửi email
+    if trigger_id == "rm-email-submit-btn":
+        ctx = get_current_ctx()
+        if ctx is None:
+            return (
+                True,
+                dash.no_update,
+                dash.no_update,
+                alert_box("Lỗi xác thực", "Chưa đăng nhập.", tone="crit"),
+                dash.no_update,
+                {"display": "none"},
+                False,
+            )
+
+        recipients_raw = (recipients_val or "").strip()
+        if not recipients_raw:
+            return (
+                True,
+                dash.no_update,
+                dash.no_update,
+                alert_box("Thiếu thông tin", "Vui lòng nhập ít nhất một địa chỉ email người nhận.", tone="crit"),
+                dash.no_update,
+                {"display": "none"},
+                False,
+            )
+
+        recipients = [r.strip() for r in recipients_raw.split(",") if r.strip()]
+        formats = formats_val or []
+        if not formats:
+            return (
+                True,
+                dash.no_update,
+                dash.no_update,
+                alert_box("Thiếu thông tin", "Vui lòng chọn ít nhất một định dạng tệp đính kèm.", tone="crit"),
+                dash.no_update,
+                {"display": "none"},
+                False,
+            )
+
+        res = send_models_list_email(
+            ctx=ctx,
+            to_emails=recipients,
+            format_types=formats,
+            search_term=search_val or "",
+            status_filter=status_val or "",
+            custom_subject=(subject_val or "").strip(),
+            notes=(notes_val or "").strip(),
+        )
+
+        if not res.ok:
+            return (
+                True,
+                dash.no_update,
+                dash.no_update,
+                alert_box("Gửi email thất bại", res.message or "Lỗi không xác định khi gửi email.", tone="crit"),
+                dash.no_update,
+                {"display": "none"},
+                False,
+            )
+
+        recipients_str = ", ".join(res.data.get("to_emails", [])) if res.data else recipients_raw
+        return (
+            False,
+            dash.no_update,
+            dash.no_update,
+            None,
+            notify_success(f"Đã gửi email danh sách mô hình thành công tới: {recipients_str}"),
+            {"display": "none"},
+            False,
+        )
+
+    raise PreventUpdate

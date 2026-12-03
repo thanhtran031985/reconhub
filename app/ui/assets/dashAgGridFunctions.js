@@ -164,66 +164,41 @@ dagcomp.reconRunsActionsCell = function (props) {
   );
 };
 
-/* Task 107 Bước 1: Model Center (/report-models) status & actions renderers. */
-dagcomp.rmModelStatusCell = function (props) {
-  var colors = {
-    ACTIVE: 'var(--ok)',
-    VALIDATED: 'var(--info)',
-    DRAFT: 'var(--warn)',
-    ARCHIVED: 'var(--ink-soft)',
-  };
-  var code = (props.data && props.data.status) || 'DRAFT';
-  var color = colors[code] || 'var(--ink-soft)';
-  return React.createElement(
-    'span',
-    { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', color: color, fontWeight: 600 } },
-    React.createElement('span', {
-      style: {
-        width: '7px',
-        height: '7px',
-        borderRadius: '50%',
-        backgroundColor: color,
-        display: 'inline-block',
-        flexShrink: 0,
-      },
-    }),
-    props.value || code
-  );
-};
+/* Task 109: Định dạng ô theo format_mask cho Table/Matrix semantic (giữ rowData dạng số để filter/sort đúng). */
+dagfuncs.reconSemanticFormat = function (params) {
+  if (!params || params.value == null || params.value === '') return '—';
+  var ctx = (params.colDef && params.colDef.context) || {};
+  var mask = ctx.formatMask || '';
+  var dtype = String(ctx.dataType || '').toUpperCase();
+  var val = params.value;
+  if (!mask) return String(val);
 
-dagcomp.rmModelActionsCell = function (props) {
-  var Button = window.dash_mantine_components.Button;
-  var Icon = window.dash_iconify.DashIconify;
-  var row = props.data || {};
-  var modelId = row.id;
-  var isArchived = !!row.is_archived;
-
-  function mk(action, label, icon, color, disabled) {
-    return React.createElement(
-      Button,
-      {
-        key: action,
-        size: 'xs',
-        variant: 'subtle',
-        color: color || undefined,
-        disabled: !!disabled,
-        'aria-label': label + ' ' + (row.code || ''),
-        leftSection: React.createElement(Icon, { icon: icon, width: 13 }),
-        style: { paddingInline: '6px', height: '24px' },
-        onClick: function () {
-          props.setData({ action: action, id: modelId, ts: Date.now() });
-        },
-      },
-      label
-    );
+  if (dtype === 'NUMBER' || typeof val === 'number') {
+    var num = typeof val === 'number' ? val : parseFloat(String(val).replace(/,/g, ''));
+    if (isNaN(num)) return String(val);
+    var fmtNum = function (n, dec) {
+      var fixed = n.toFixed(dec);
+      var parts = fixed.split('.');
+      parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+      return dec > 0 ? parts[0] + ',' + parts[1] : parts[0];
+    };
+    if (mask === '#,##0%') return fmtNum(num * 100, 2) + '%';
+    if (mask === '#,##0.00') return fmtNum(num, 2);
+    if (mask === '#,##0') return fmtNum(num, 0);
+    return fmtNum(num, 0);
   }
 
-  return React.createElement(
-    'div',
-    { style: { display: 'flex', gap: '2px', alignItems: 'center' } },
-    mk('open', 'Mở Studio', 'lucide:boxes', undefined, false),
-    mk('clone', 'Clone', 'lucide:copy', undefined, false),
-    mk('impact', 'Ảnh hưởng', 'lucide:git-branch', undefined, false),
-    mk('archive', 'Lưu trữ', 'lucide:archive', 'red', isArchived)
-  );
+  if (dtype === 'DATE' || dtype === 'DATETIME') {
+    var d = new Date(val);
+    if (isNaN(d.getTime())) return String(val);
+    var pad = function (x) { return x < 10 ? '0' + x : String(x); };
+    var dd = pad(d.getDate()), mm = pad(d.getMonth() + 1), yyyy = d.getFullYear();
+    var hh = pad(d.getHours()), mi = pad(d.getMinutes()), ss = pad(d.getSeconds());
+    if (mask === 'DD/MM/YYYY HH:mm') return dd + '/' + mm + '/' + yyyy + ' ' + hh + ':' + mi;
+    if (mask === 'DD/MM/YYYY HH:mm:ss') return dd + '/' + mm + '/' + yyyy + ' ' + hh + ':' + mi + ':' + ss;
+    if (mask === 'MM/YYYY') return mm + '/' + yyyy;
+    if (mask === 'YYYY-MM-DD') return yyyy + '-' + mm + '-' + dd;
+    if (mask === 'DD/MM/YYYY') return dd + '/' + mm + '/' + yyyy;
+  }
+  return String(val);
 };

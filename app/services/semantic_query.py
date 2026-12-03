@@ -234,6 +234,7 @@ def _load_plan(
     preview_max_rows: int,
     chart_max_points: int,
     check_prod: bool,
+    export_max_rows: int | None = None,
 ) -> tuple[dict[str, Any], SemanticQueryPlan, str, str | None, bool]:
     """Nạp bundle + kiểm quyền PROD + trạng thái Data Source + resolve + compile."""
     engine = get_recon_engine()
@@ -285,6 +286,7 @@ def _load_plan(
         dialect=db_type,  # type: ignore[arg-type]
         preview_max_rows=preview_max_rows,
         chart_max_points=chart_max_points,
+        export_max_rows=export_max_rows,
     )
     return bundle, plan, db_type, file_path, admin
 
@@ -420,6 +422,97 @@ def execute_semantic_query_for_run(
     data["page"] = int(page)
     data["page_size"] = int(page_size)
     return data
+
+
+# ─── Stream cho Export (Task 109 Bước 5) ───────────────────────────────────
+
+
+def open_semantic_export_stream(
+    ctx: Ctx,
+    model_version_id: int,
+    intent_payload: dict[str, Any] | SemanticQueryIntent,
+    *,
+    batch_size: int = 5000,
+    max_rows: int = 1_000_000,
+    timeout_sec: int = 300,
+    org_scopes: dict[str, str | None] | None = None,
+) -> tuple[list[dict[str, Any]], Iterator[list[dict[str, Any]]]]:
+    """Biên dịch intent 1 lần cho export; trả (output_columns, iterator lô).
+
+    output_columns: [{name, label, data_type}] để caller dựng writer trước
+    khi stream. Iterator mở 1 kết nối và 1 cursor duy nhất, stream qua
+    ``fetchmany`` theo ``batch_size`` tới khi hết dữ liệu hoặc đủ
+    ``max_rows`` (tránh lặp OFFSET/mở connection nhiều lần). SQL qua
+    ``check_report_sql`` (fail-closed); RLS ép theo Ctx chủ export.
+    """
+    if int(batch_size) < 1:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, "batch_size phải >= 1.")
+    if int(max_rows) < 1:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, "max_rows phải >= 1.")
+    payload = dict(intent_payload) if isinstance(intent_payload, dict) else intent_payload.model_dump()
+    if "model_version_id" in payload and int(payload["model_version_id"]) != int(model_version_id):
+        raise ServiceError(
+            ErrorCode.VALIDATION_ERROR,
+            "model_version_id trong intent không khớp với model_version_id của run.",
+        )
+    payload["model_version_id"] = int(model_version_id)
+    base_intent = _intent_from_payload(payload)
+    base_intent = base_intent.model_copy(update={"visual_type": "TABLE", "offset": 0})
+    settings = get_settings()
+    bundle, plan, db_type, file_path, _admin = _load_plan(
+        ctx,
+        base_intent,
+        org_scopes=org_scopes,
+        preview_max_rows=settings.PREVIEW_MAX_ROWS,
+        chart_max_points=settings.CHART_MAX_POINTS,
+        check_prod=True,
+        export_max_rows=int(max_rows),
+    )
+    ok, reason, _discovered = check_report_sql(plan.sql)
+    if not ok:
+        raise ServiceError(ErrorCode.SQL_NOT_ALLOWED, reason or "SQL export không được phép.")
+    ds_id = int(bundle["model"]["data_source_id"])
+    columns = [
+        {
+            "name": str(c["name"]),
+            "label": str(c.get("label") or c["name"]),
+            "data_type": str(c.get("data_type") or "STRING"),
+        }
+        for c in plan.output_columns
+    ]
+
+    def _batches() -> Iterator[list[dict[str, Any]]]:
+        fetched = 0
+        with _open_semantic_source(ds_id, db_type, file_path, int(timeout_sec)) as raw_conn:
+            prepared = _prepare_binds(db_type, plan.binds, plan.bind_types)
+            cursor = raw_conn.cursor()
+            try:
+                cursor.execute(plan.sql, prepared)
+                col_names = [str(d[0]) for d in (cursor.description or [])]
+                while fetched < int(max_rows):
+                    to_fetch = min(int(batch_size), int(max_rows) - fetched)
+                    batch = cursor.fetchmany(to_fetch)
+                    if not batch:
+                        break
+                    rows = [dict(zip(col_names, tuple(r), strict=False)) for r in batch]
+                    fetched += len(rows)
+                    yield rows
+            except ServiceError:
+                raise
+            except Exception as exc:
+                if db_type == "ORACLE":
+                    raise map_oracle_error(exc, int(timeout_sec)) from exc
+                raise ServiceError(
+                    ErrorCode.SOURCE_QUERY_FAILED,
+                    f"Lỗi thực thi truy vấn nguồn SQLite: {exc}",
+                ) from exc
+            finally:
+                try:
+                    cursor.close()
+                except Exception:
+                    pass
+
+    return columns, _batches()
 
 
 # ─── SQL Debug (ADMIN) ──────────────────────────────────────────────────────
