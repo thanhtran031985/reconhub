@@ -63,21 +63,33 @@ def fd_client(tmp_path, monkeypatch):
     engine.dispose()
 
 
-def test_form_designer_route_and_attach_save_flow(fd_client) -> None:
+def test_form_designer_route_and_attach_save_flow(fd_client, monkeypatch) -> None:
     client, engine, user_id = fd_client
     resp = client.get("/form-designer")
     assert resp.status_code == 200
 
-    # Seed default LOV entity giống trang /form-designer và publish
-    from app.ui.pages.form_designer import _ensure_default_entity
+    # Kiểm tra render trực tiếp layout() + palette + canvas + prop panel
+    import app.ui.pages.form_designer as fd_page
 
-    entities = _ensure_default_entity("admin")
+    ctx = Ctx(user_id=user_id, username="admin", full_name="Admin", roles={Role.ADMIN})
+    monkeypatch.setattr(fd_page, "get_current_ctx", lambda: ctx)
+    layout_tree = fd_page.layout()
+    assert "Form Designer" in str(layout_tree)
+
+    # Seed default LOV entity giống trang /form-designer và publish
+    entities = fd_page._ensure_default_entity("admin")
     assert any(e.entity_code == "LOV" for e in entities)
+    fields, draft_layout = repo.get_draft("LOV")
+    raw_fields = fd_page._fields_to_state(fields)
+    pal, can, bar = fd_page._render_designer_views(raw_fields, draft_layout.layout_json, 0, "CODE", "", "LOV")
+    assert pal is not None and can is not None and bar is not None
+    prop = fd_page._render_prop_panel("CODE", raw_fields, draft_layout.layout_json, "LOV")
+    assert prop is not None
+
     ver = repo.publish("LOV", note="E2E v1", actor="admin")
     assert ver == 1
 
     # Kiểm tra attach form bằng build_form + save_record
-    ctx = Ctx(user_id=user_id, username="admin", full_name="Admin", roles={Role.ADMIN})
     comp = build_form("LOV", "new", None, ctx, form_key="DF_ATTACH_TEST")
     assert "df-input" in str(comp)
 

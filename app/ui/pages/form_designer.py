@@ -621,11 +621,11 @@ def layout(**_kwargs: Any) -> Any:
                 "Thiết kế biểu mẫu động theo lưới 12 cột, rule ẩn/hiện và publish theo phiên bản.",
                 actions=[
                     dmc.Badge(f"Đang dùng v{pub_ver}" if pub_ver else "Chưa publish", id="fd-pub-badge", variant="light"),
-                    button_subtle("Phiên bản", id="fd-versions-btn", left_icon="lucide:history"),
-                    button_subtle("Metadata JSON", id="fd-json-btn", left_icon="lucide:braces"),
-                    button_subtle("Xem trước (Dry-run)", id="fd-preview-btn", left_icon="lucide:eye"),
-                    button_subtle("Kiểm tra Attach Form", id="fd-attach-test-btn", left_icon="lucide:plug-zap"),
-                    button_primary("Publish", id="fd-publish-btn", left_icon="lucide:rocket"),
+                    button_subtle("Phiên bản", id="fd-versions-btn", leftSection=DashIconify(icon="lucide:history", width=15)),
+                    button_subtle("Metadata JSON", id="fd-json-btn", leftSection=DashIconify(icon="lucide:braces", width=15)),
+                    button_subtle("Xem trước (Dry-run)", id="fd-preview-btn", leftSection=DashIconify(icon="lucide:eye", width=15)),
+                    button_subtle("Kiểm tra Attach Form", id="fd-attach-test-btn", leftSection=DashIconify(icon="lucide:plug-zap", width=15)),
+                    button_primary("Publish", id="fd-publish-btn", leftSection=DashIconify(icon="lucide:rocket", width=15)),
                 ],
             ),
             dmc.Grid(
