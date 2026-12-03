@@ -123,6 +123,7 @@ def render_param_control(
     options: list[dict[str, str]] | None,
     *,
     id_type: str = "viewer-param",
+    size: str = "xs",
 ) -> Any:
     """Một control tham số theo DATA_TYPE/CONTROL_TYPE + LOV."""
     code = str(param["code"])
@@ -137,7 +138,7 @@ def render_param_control(
         raw = value if isinstance(value, dict) else {}
         return dmc.Stack(
             [
-                dmc.Text(label, size="sm", fw=500),
+                dmc.Text(label, size=size, fw=500),
                 dmc.Group(
                     [
                         dmc.DateInput(
@@ -148,6 +149,7 @@ def render_param_control(
                             value=str(raw.get("from")) if raw.get("from") else "",
                             valueFormat="YYYY-MM-DD",
                             placeholder="Từ ngày…",
+                            size=size,
                             **{"aria-label": f"{label} từ ngày"},
                         ),
                         dmc.DateInput(
@@ -155,6 +157,7 @@ def render_param_control(
                             value=str(raw.get("to")) if raw.get("to") else "",
                             valueFormat="YYYY-MM-DD",
                             placeholder="Đến ngày…",
+                            size=size,
                             **{"aria-label": f"{label} đến ngày"},
                         ),
                     ],
@@ -194,6 +197,7 @@ def render_param_control(
                 placeholder="Chọn giá trị…",
                 searchable=True,
                 clearable=True,
+                size=size,
             )
         return dmc.Select(
             id=pid,
@@ -203,6 +207,7 @@ def render_param_control(
             placeholder="Chọn giá trị…",
             searchable=True,
             clearable=not param.get("required"),
+            size=size,
         )
     if ctype == "DATE" or dtype in ("DATE", "DATETIME"):
         return dmc.DateInput(
@@ -211,6 +216,7 @@ def render_param_control(
             value=str(value) if value is not None else "",
             valueFormat="YYYY-MM-DD",
             placeholder="Chọn ngày…",
+            size=size,
             **{"aria-label": label},
         )
     if ctype == "NUMBER" or dtype == "NUMBER":
@@ -219,6 +225,7 @@ def render_param_control(
             label=label,
             value=value if value is not None else "",
             placeholder="Nhập số…",
+            size=size,
             **{"aria-label": label},
         )
     return dmc.TextInput(
@@ -226,6 +233,7 @@ def render_param_control(
         label=label,
         value=str(value) if value is not None else "",
         placeholder=f"Nhập {str(param['label']).lower()}…",
+        size=size,
         **{"aria-label": label},
     )
 
@@ -236,6 +244,7 @@ def render_param_form(
     action: Any = None,
     *,
     id_type: str = "viewer-param",
+    control_size: str = "xs",
 ) -> Any:
     """Form tham số theo grid 12 cột (build_param_layout).
 
@@ -257,7 +266,10 @@ def render_param_form(
             cells.append(
                 html.Div(
                     render_param_control(
-                        entry, options_by_code.get(str(entry["code"])), id_type=id_type
+                        entry,
+                        options_by_code.get(str(entry["code"])),
+                        id_type=id_type,
+                        size=control_size,
                     ),
                     style={"gridColumn": f"span {span}"},
                 )
@@ -269,8 +281,8 @@ def render_param_form(
                 style={
                     "display": "grid",
                     "gridTemplateColumns": "repeat(12, minmax(0, 1fr))",
-                    "gap": 10,
-                    "marginBottom": 12,
+                    "gap": 8,
+                    "marginBottom": 6,
                 },
             )
         )

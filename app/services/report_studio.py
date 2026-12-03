@@ -49,6 +49,7 @@ from app.schemas.report_studio import (
 )
 from app.schemas.semantic_query import SemanticQueryIntent
 from app.services import service
+from app.services.lookup import get_db_column_mappings
 from app.services.perm import is_admin, requires_menu
 from app.services.report import load_report_row
 from app.services.report_param import (
@@ -60,6 +61,7 @@ from app.services.report_param import (
     _validate_param,
     invalidate_lov_cache_for_version,
 )
+from app.services.report_source import prettify_column_label
 from app.services.report_template import (
     _acquire_activate_lock,
     _release_activate_lock,
@@ -148,6 +150,7 @@ def _field_dict(row: Any) -> dict[str, Any]:
         "alias": row["ALIAS"],
         "label_override": row["LABEL_OVERRIDE"],
         "format_mask": row["FORMAT_MASK"],
+        "alignment": row["ALIGNMENT"],
         "sort_direction": row["SORT_DIRECTION"],
         "display_order": int(row["DISPLAY_ORDER"]),
     }
@@ -387,6 +390,7 @@ def _insert_visuals(
                     ALIAS=f.alias,
                     LABEL_OVERRIDE=f.label_override,
                     FORMAT_MASK=f.format_mask,
+                    ALIGNMENT=f.alignment,
                     SORT_DIRECTION=f.sort_direction,
                     DISPLAY_ORDER=f.display_order,
                 )
@@ -441,6 +445,7 @@ def _clone_visuals(conn: Connection, src_version_id: int, dst_version_id: int, n
                     ALIAS=f["alias"],
                     LABEL_OVERRIDE=f["label_override"],
                     FORMAT_MASK=f["format_mask"],
+                    ALIGNMENT=f.get("alignment"),
                     SORT_DIRECTION=f["sort_direction"],
                     DISPLAY_ORDER=f["display_order"],
                 )
@@ -657,41 +662,155 @@ def build_visual_intent(
     }
 
 
+_NUMERIC_TYPES = {"NUMBER", "INTEGER", "INT", "DECIMAL", "FLOAT", "DOUBLE", "MONEY", "CURRENCY", "NUMERIC"}
+_NUMERIC_AGGS = {"SUM", "AVG", "MIN", "MAX", "COUNT", "COUNT_DISTINCT"}
+_MONEY_EXACT = {
+    "AMOUNT",
+    "TOTAL",
+    "PRICE",
+    "UNIT_PRICE",
+    "EXCHANGE_RATE",
+    "TAX_RATE",
+    "VAT_RATE",
+    "DISCOUNT_RATE",
+    "QTY",
+    "QUANTITY",
+    "BOX",
+    "TEU",
+    "FEE",
+    "COST",
+}
+_MONEY_SUFFIXES = (
+    "_AMOUNT",
+    "_AMOUNT_VND",
+    "_AMOUNT_USD",
+    "_PRICE",
+    "_FEE",
+    "_COST",
+    "_TOTAL",
+    "_RATE",
+    "_QTY",
+    "_QUANTITY",
+)
+
+
+def is_money_or_numeric_column(
+    field_name: str,
+    *,
+    data_type: str = "STRING",
+    format_mask: str | None = None,
+    well_role: str | None = None,
+    aggregation: str | None = None,
+) -> bool:
+    """True nếu cột là số/tiền/measure cần mặc định canh phải."""
+    dtype = str(data_type or "").strip().upper()
+    if dtype in _NUMERIC_TYPES:
+        return True
+    if str(aggregation or "").strip().upper() in _NUMERIC_AGGS:
+        return True
+    if str(well_role or "").strip().upper() in ("Y", "VALUES", "VALUE"):
+        return True
+    if format_mask and any(tok in str(format_mask) for tok in ("#,##0", "0.00", "%", "VND", "USD")):
+        return True
+    upper_name = str(field_name or "").strip().upper()
+    return upper_name in _MONEY_EXACT or upper_name.endswith(_MONEY_SUFFIXES)
+
+
+def effective_column_alignment(
+    field_name: str,
+    configured_alignment: str | None = None,
+    *,
+    data_type: str = "STRING",
+    format_mask: str | None = None,
+    well_role: str | None = None,
+    aggregation: str | None = None,
+) -> str:
+    """Ưu tiên canh lề cấu hình trong Studio; nếu trống thì mặc định RIGHT cho cột tiền/số."""
+    cfg = str(configured_alignment or "").strip().upper()
+    if cfg in ("LEFT", "CENTER", "RIGHT"):
+        return cfg
+    if is_money_or_numeric_column(
+        field_name,
+        data_type=data_type,
+        format_mask=format_mask,
+        well_role=well_role,
+        aggregation=aggregation,
+    ):
+        return "RIGHT"
+    if str(data_type or "").strip().upper() in ("DATE", "DATETIME"):
+        return "CENTER"
+    return "LEFT"
+
+
 def enrich_columns_with_visual_fields(
     columns: list[dict[str, Any]],
     visual: dict[str, Any],
     bundle: dict[str, Any],
 ) -> list[dict[str, Any]]:
-    """Bổ sung ``well_role`` và ``format_mask`` từ metadata visual vào columns output."""
+    """Bổ sung ``well_role``, ``format_mask``, ``alignment`` và nhãn hiển thị từ metadata visual/model/lookup."""
     fields_by_id = {
         int(f["id"]): f for t in (bundle.get("tables") or []) for f in (t.get("fields") or [])
     }
     measures_by_id = {int(m["id"]): m for m in (bundle.get("measures") or [])}
+    lookup_map: dict[str, str] | None = None
     meta_by_name: dict[str, dict[str, Any]] = {}
     for f in _ordered_visual_fields(visual):
+        default_label: str | None = None
         if f.get("measure_id"):
             meas = measures_by_id.get(int(f["measure_id"]))
             out_name = str(f.get("alias") or (meas["code"] if meas else ""))
         else:
             fld = fields_by_id.get(int(f.get("field_id") or 0))
             out_name = str(f.get("alias") or (fld["field_code"] if fld else ""))
+            if fld:
+                field_code = str(fld.get("field_code") or out_name)
+                stored = str(fld.get("display_name") or "").strip()
+                pretty = prettify_column_label(field_code)
+                if stored and stored.upper() != field_code.upper() and stored != pretty:
+                    default_label = stored
+                else:
+                    if lookup_map is None:
+                        try:
+                            lookup_map = get_db_column_mappings()
+                        except Exception:
+                            lookup_map = {}
+                    mapped = lookup_map.get(field_code.upper())
+                    if mapped:
+                        default_label = mapped
         if not out_name:
             continue
         meta_by_name[out_name.upper()] = {
             "well_role": str(f.get("well_role") or ""),
             "format_mask": f.get("format_mask"),
             "label_override": f.get("label_override"),
+            "default_label": default_label,
+            "alignment": f.get("alignment"),
+            "aggregation": f.get("aggregation"),
         }
     out: list[dict[str, Any]] = []
     for col in columns:
         name = str(col.get("name") or "")
         meta = meta_by_name.get(name.upper()) or {}
+        label_override = str(meta.get("label_override") or "").strip()
+        default_label = str(meta.get("default_label") or "").strip()
+        dtype = str(col.get("data_type") or "STRING")
+        wrole = meta.get("well_role") or col.get("well_role")
+        fmt_mask = meta.get("format_mask") if meta.get("format_mask") is not None else col.get("format_mask")
+        align = effective_column_alignment(
+            name,
+            meta.get("alignment") or col.get("alignment"),
+            data_type=dtype,
+            format_mask=fmt_mask,
+            well_role=wrole,
+            aggregation=meta.get("aggregation"),
+        )
         entry = {
             "name": name,
-            "label": str(meta.get("label_override") or col.get("label") or name),
-            "data_type": str(col.get("data_type") or "STRING"),
-            "well_role": meta.get("well_role") or col.get("well_role"),
-            "format_mask": meta.get("format_mask") if meta.get("format_mask") is not None else col.get("format_mask"),
+            "label": label_override or default_label or str(col.get("label") or name),
+            "data_type": dtype,
+            "well_role": wrole,
+            "format_mask": fmt_mask,
+            "alignment": align,
         }
         out.append(entry)
     return out
@@ -701,6 +820,8 @@ def pivot_visual_rows(
     visual: dict[str, Any],
     columns: list[dict[str, Any]],
     rows: list[dict[str, Any]],
+    *,
+    unbounded: bool = False,
 ) -> dict[str, Any]:
     """Dựng bảng pivot server-side cho visual MATRIX theo well ROWS/COLUMNS/VALUES."""
     by_role: dict[str, str] = {}
@@ -714,7 +835,7 @@ def pivot_visual_rows(
     row_field = by_role.get("ROWS") or col_names[0]
     col_field = by_role.get("COLUMNS") or (col_names[1] if len(col_names) > 1 else col_names[0])
     value_field = by_role.get("VALUES") or col_names[-1]
-    return _pivot_matrix(rows, row_field, col_field, value_field)
+    return _pivot_matrix(rows, row_field, col_field, value_field, unbounded=unbounded)
 
 
 _QUERY_FILTER_OPERATORS = ("=", ">=", "<=", "BETWEEN", "IN", "LIKE_PREFIX", "IS_NULL", "RELATIVE_DATE")
@@ -920,8 +1041,10 @@ def _pivot_matrix(
     row_field: str,
     col_field: str,
     value_field: str,
+    *,
+    unbounded: bool = False,
 ) -> dict[str, Any]:
-    """Pivot kết quả preview thành ma trận; cắt theo giới hạn an toàn."""
+    """Pivot kết quả ma trận; Studio dùng giới hạn an toàn (50x20), Viewer truyền unbounded=True để lấy đủ."""
     row_headers: list[Any] = []
     col_headers: list[Any] = []
     seen_rows: set[Any] = set()
@@ -936,9 +1059,12 @@ def _pivot_matrix(
             seen_cols.add(ck)
             col_headers.append(ck)
         cells_map[(rk, ck)] = r.get(value_field)
-    truncated = len(row_headers) > _MATRIX_MAX_ROWS or len(col_headers) > _MATRIX_MAX_COLS
-    row_headers = row_headers[:_MATRIX_MAX_ROWS]
-    col_headers = col_headers[:_MATRIX_MAX_COLS]
+    if unbounded:
+        truncated = False
+    else:
+        truncated = len(row_headers) > _MATRIX_MAX_ROWS or len(col_headers) > _MATRIX_MAX_COLS
+        row_headers = row_headers[:_MATRIX_MAX_ROWS]
+        col_headers = col_headers[:_MATRIX_MAX_COLS]
     cells = [
         [cells_map.get((rk, ck)) for ck in col_headers] for rk in row_headers
     ]

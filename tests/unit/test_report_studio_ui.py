@@ -1990,3 +1990,69 @@ def test_sql_modal_component() -> None:
     # được dùng lại "rs-sql-modal-body" (trùng id DOM, check live 109f2 bắt).
     assert "rs-sql-modal-body" not in dump
     assert "rs-sql-modal-title-text" in dump
+
+
+def test_well_chip_exposes_label_and_alignment_and_roundtrips(rs_ui_env) -> None:
+    """Bước 5 task 113: chip trong Data Well của Studio có Tiêu đề cột (rs-well-label) và Canh lề (rs-well-align) và lưu tròn qua DB."""
+    import app.ui.pages.report_studio as studio
+    from app.services.report_studio import get_studio_draft, open_or_create_studio_draft, save_studio_draft
+
+    _, _, _, bundle, created = rs_ui_env
+    report_id = int(created["report"]["id"])
+    cust = _ui_field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    rev = _ui_measure_id(bundle, "REV_SUM")
+    vis = _ui_visual(
+        "V_001",
+        "TABLE",
+        [
+            _ui_well("X", cust, label_override="Khách hàng A", alignment="CENTER"),
+            _ui_well("Y", None, rev, label_override="Tổng DT", alignment="LEFT"),
+        ],
+    )
+    detail = _ui_detail(bundle, created, [vis])
+    panel_selected = studio.render_settings_panel(detail, {"visual_code": "V_001"})
+    dump = _dump(panel_selected)
+    assert "rs-well-label" in dump
+    assert "rs-well-align" in dump
+
+    opened = open_or_create_studio_draft(_owner(), report_id)
+    assert opened.ok, opened.message
+    vid = int(opened.data["version"]["id"])
+    rv = int(opened.data["version"]["row_version"])
+    saved = save_studio_draft(_owner(), vid, {"row_version": rv, "visuals": [vis]})
+    assert saved.ok, saved.message
+    reloaded = get_studio_draft(_owner(), vid)
+    assert reloaded.ok, reloaded.message
+    f_x, f_y = reloaded.data["visuals"][0]["fields"]
+    assert f_x["label_override"] == "Khách hàng A"
+    assert f_x["alignment"] == "CENTER"
+    assert f_y["label_override"] == "Tổng DT"
+    assert f_y["alignment"] == "LEFT"
+
+
+def test_handle_save_draft_shows_notification_never_opens_modal_even_on_stale(
+    rs_ui_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bấm Lưu nháp chỉ hiện notification (kể cả khi STALE_DATA), không mở modal."""
+    import app.ui.pages.report_studio as studio
+    from app.services.report_studio import open_or_create_studio_draft
+
+    _, _, _, bundle, created = rs_ui_env
+    report_id = int(created["report"]["id"])
+    opened = open_or_create_studio_draft(_owner(), report_id)
+    assert opened.ok, opened.message
+    detail = opened.data
+    monkeypatch.setattr(studio, "get_current_ctx", _owner)
+
+    # 1. Lưu hợp lệ -> notification thành công, không mở modal, tắt loading
+    out_ok = studio.handle_save_draft(1, detail, None, [], [], [])
+    assert out_ok[3][0]["color"] == "teal"
+    assert "Đã lưu bản nháp" in out_ok[3][0]["message"]
+    assert out_ok[4] is False
+    assert out_ok[7] is False
+
+    # 2. Gọi lại với row_version cũ (STALE_DATA) -> vẫn chỉ notification lỗi, KHÔNG mở rs-stale-modal
+    out_stale = studio.handle_save_draft(2, detail, None, [], [], [])
+    assert out_stale[3][0]["color"] == "red"
+    assert out_stale[4] is False
+    assert out_stale[7] is False

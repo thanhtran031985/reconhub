@@ -127,6 +127,7 @@ def viewer_sem_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "app.services.semantic_model_validate",
         "app.services.semantic_query",
         "app.services.report_source",
+        "app.services.lookup",
         "app.services.report_studio",
         "app.services.report_template",
         "app.services.report",
@@ -697,6 +698,45 @@ def test_get_run_sql_semantic_admin_only_and_no_bind_values(viewer_sem_env) -> N
     assert "800000" not in dump
 
 
+def test_get_run_sql_semantic_uses_run_paging_not_preview_500(viewer_sem_env) -> None:
+    """Bước 1 task 113: get_run_sql cho SEMANTIC_MODEL phải dùng page/page_size thật
+    của run kèm count_sql & paged_sql, không dùng câu preview 500 dòng."""
+    from app.services.report_run import get_run_sql
+
+    _, ds_id, ctxs = viewer_sem_env
+    ver_id, bundle = _build_published_model(ctxs["owner"], ds_id)
+    report_id, _vid, vis_ids = _publish_studio_report(
+        ctxs["owner"], ver_id, bundle, [_table_visual(bundle), _bar_visual(bundle)]
+    )
+    tbl_run = _run_visual(ctxs["viewer"], report_id, vis_ids["V_TABLE"])
+    bar_run = _run_visual(ctxs["viewer"], report_id, vis_ids["V_BAR"])
+
+    # TABLE với page=1, page_size=50 -> không có LIMIT 500 / FETCH FIRST 500, có count_sql + paged_sql
+    tbl_sql_res = get_run_sql(ctxs["admin"], int(tbl_run["run"]["id"]), page=1, page_size=50)
+    assert tbl_sql_res.ok, tbl_sql_res.message
+    tbl_sql = tbl_sql_res.data
+    assert "500" not in str(tbl_sql["sql_text"])
+    assert "500" not in str(tbl_sql["paged_sql"])
+    assert "COUNT(*)" in str(tbl_sql["count_sql"]).upper()
+    assert "LIMIT 50" in str(tbl_sql["paged_sql"]).upper() or "FETCH FIRST 50" in str(tbl_sql["paged_sql"]).upper()
+
+    # Đổi sang page=2, page_size=100 -> paged_sql phản ánh đúng trang 2, 100 dòng
+    tbl_p2_res = get_run_sql(ctxs["admin"], int(tbl_run["run"]["id"]), page=2, page_size=100)
+    assert tbl_p2_res.ok, tbl_p2_res.message
+    paged_p2 = str(tbl_p2_res.data["paged_sql"]).upper()
+    assert "100" in paged_p2
+    assert "OFFSET 100" in paged_p2
+
+    # BAR dùng SQL đầy đủ theo điều kiện filter (không còn LIMIT 200 hay LIMIT 500)
+    bar_sql_res = get_run_sql(ctxs["admin"], int(bar_run["run"]["id"]))
+    assert bar_sql_res.ok, bar_sql_res.message
+    bar_paged = str(bar_sql_res.data["paged_sql"]).upper()
+    assert "500" not in bar_paged
+    assert "LIMIT 200" not in bar_paged
+    assert "FETCH FIRST 200" not in bar_paged
+    assert "COUNT(*)" in str(bar_sql_res.data["count_sql"]).upper()
+
+
 # ---------------------------------------------------------------------------
 # Hồi quy report cổ điển
 # ---------------------------------------------------------------------------
@@ -791,20 +831,46 @@ def _find_by_id(component, target_id):
     return None
 
 
-def test_viewer_layout_semantic_hides_classic_export(viewer_sem_env, monkeypatch) -> None:
+def test_viewer_layout_semantic_shows_export_and_chart_badge(viewer_sem_env, monkeypatch) -> None:
+    """Bước 4 task 113: SEMANTIC_MODEL có TABLE + BAR phải:
+    - Hiển thị Chạy ngầm + Xuất Excel (`viewer-export-controls`) giống /reports/15.
+    - Có nút/badge `viewer-chart-open-btn` để mở Modal Chart riêng.
+    - Có toolbar Lưu Template/View giống /batches (`viewer-saved-view-bar`) + Modal lưu/xóa.
+    - Khi version chỉ có Chart (không có TABLE/MATRIX) thì ẩn `viewer-export-controls` & `viewer-page-size-wrap`.
+    """
     import app.ui.pages.report_viewer as page
 
     _, ds_id, ctxs = viewer_sem_env
     ver_id, bundle = _build_published_model(ctxs["owner"], ds_id)
-    report_id, _vid, _vis = _publish_studio_report(ctxs["owner"], ver_id, bundle, [_table_visual(bundle)])
+    report_id, _vid, _vis = _publish_studio_report(
+        ctxs["owner"], ver_id, bundle, [_table_visual(bundle), _bar_visual(bundle)]
+    )
     monkeypatch.setattr(page, "get_current_ctx", lambda: ctxs["viewer"])
     comp = page.layout(report_id=report_id)
     controls = _find_by_id(comp, "viewer-export-controls")
     assert controls is not None
-    assert (controls.style or {}).get("display") == "none"
+    assert (controls.style or {}).get("display") != "none"
+    chart_btn_wrap = _find_by_id(comp, "viewer-chart-btn-wrap")
+    assert chart_btn_wrap is not None
+    assert (chart_btn_wrap.style or {}).get("display") != "none"
+    assert _find_by_id(comp, "viewer-chart-modal") is not None
+    assert _find_by_id(comp, "viewer-save-view-modal") is not None
+    assert _find_by_id(comp, "viewer-delete-view-modal") is not None
     text = _dump(comp)
     assert "Xem báo cáo" in text
-    assert "Nhập tham số và bấm Xem báo cáo." in text
+    assert "Biểu đồ" in text
+
+    # Báo cáo chỉ có BAR chart (không có TABLE/MATRIX) -> vẫn hiển thị nút Xuất Excel, chỉ ẩn page-size phân trang
+    chart_only_id, _vid2, _vis2 = _publish_studio_report(
+        ctxs["owner"], ver_id, bundle, [_bar_visual(bundle)], code="RPT_CHART_ONLY"
+    )
+    comp_chart = page.layout(report_id=chart_only_id)
+    controls_chart = _find_by_id(comp_chart, "viewer-export-controls")
+    assert controls_chart is not None
+    assert (controls_chart.style or {}).get("display") != "none"
+    psize_chart = _find_by_id(comp_chart, "viewer-page-size-wrap")
+    assert psize_chart is not None
+    assert (psize_chart.style or {}).get("display") == "none"
 
 
 def test_viewer_layout_semantic_sql_tab_admin_only(viewer_sem_env, monkeypatch) -> None:
@@ -891,35 +957,43 @@ def test_viewer_matrix_renders_populated_pivot_grid(viewer_sem_env, monkeypatch)
         ctxs["viewer"], report_id, tpl_id, vid, {}
     )
     body, _cnt = page._render_semantic_results(store, False)
-    grids = []
-    stack = [body]
-    while stack:
-        node = stack.pop()
-        if type(node).__name__ == "AgGrid":
-            grids.append(node)
-        children = getattr(node, "children", None)
-        if isinstance(children, (list, tuple)):
-            stack.extend(children)
-        elif children is not None:
-            stack.append(children)
-    assert len(grids) == 1
-    assert [c["field"] for c in grids[0].columnDefs] == ["__row_key", "VIP", "STD"]
-    assert len(grids[0].rowData) == 2
-    by_cust = {r["__row_key"]: r for r in grids[0].rowData}
-    assert by_cust["Cong ty A"]["VIP"] == 800000
-    assert by_cust["Cong ty B"]["STD"] == 200000
+    store_node = _find_by_id(body, "viewer-tabulator-ready-data")
+    assert store_node is not None, "MATRIX phải render bằng Tabulator"
+    payload = store_node.data
+    assert [c["field"] for c in payload["columns"]] == ["__row_key", "VIP", "STD"]
+    assert len(payload["rows"]) == 2
+    by_cust = {r["__row_key"]: r for r in payload["rows"]}
+    assert by_cust["Cong ty A"]["VIP"] == "800,000"
+    assert by_cust["Cong ty B"]["STD"] == "200,000"
 
 
 def test_viewer_semantic_cards_full_width(viewer_sem_env, monkeypatch) -> None:
-    """Mục 1 (follow-up 109f): mọi visual trên Viewer luôn full width 12/12,
-    kể cả khi GRID_SPAN lưu trong DB là 6."""
+    """Mục 1 (follow-up 109f) + Bước 6 task 113: khi không có TABLE, visual đầu tiên (KPI) nằm ở tab Kết quả,
+    còn Matrix và Chart phụ nằm trong Modal riêng full width."""
     import app.ui.pages.report_viewer as page
 
     _, ds_id, ctxs = viewer_sem_env
     ver_id, bundle = _build_published_model(ctxs["owner"], ds_id)
-    table = _table_visual(bundle, code="V_TABLE")
+    kpi = _table_visual(
+        bundle,
+        code="V_KPI",
+        visual_type="KPI",
+        title="Tổng doanh thu",
+        fields=[{"well_role": "VALUE", "measure_id": _measure_id(bundle, "REV_SUM")}],
+    )
+    matrix = _table_visual(
+        bundle,
+        code="V_MATRIX",
+        visual_type="MATRIX",
+        title="Ma trận doanh thu",
+        fields=[
+            {"well_role": "ROWS", "field_id": _field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")},
+            {"well_role": "COLUMNS", "field_id": _field_id(bundle, "DIM_CUSTOMER", "SEGMENT")},
+            {"well_role": "VALUES", "measure_id": _measure_id(bundle, "REV_SUM")},
+        ],
+    )
     bar = _bar_visual(bundle, code="V_BAR")  # grid_span=6 trong dữ liệu
-    report_id, vid, _vis = _publish_studio_report(ctxs["owner"], ver_id, bundle, [table, bar])
+    report_id, vid, _vis = _publish_studio_report(ctxs["owner"], ver_id, bundle, [kpi, matrix, bar])
     from app.services.report_template import list_templates
 
     tpl_id = int(list_templates(ctxs["viewer"], report_id).data[0]["id"])
@@ -928,18 +1002,15 @@ def test_viewer_semantic_cards_full_width(viewer_sem_env, monkeypatch) -> None:
         ctxs["viewer"], report_id, tpl_id, vid, {}
     )
     body, _cnt = page._render_semantic_results(store, False)
-    spans = []
-    stack = [body]
-    while stack:
-        node = stack.pop()
-        if type(node).__name__ == "GridCol":
-            spans.append(node.span)
-        children = getattr(node, "children", None)
-        if isinstance(children, (list, tuple)):
-            stack.extend(children)
-        elif children is not None:
-            stack.append(children)
-    assert sorted(spans) == [12, 12]
+    _opened_c, chart_body = page.handle_chart_modal_open(1, store, False)
+    _opened_m, matrix_body = page.handle_matrix_modal_open(1, store)
+
+    body_dump = _dump(body)
+    assert "Tổng doanh thu" in body_dump
+    assert "Ma trận doanh thu" not in body_dump
+    assert "Biểu đồ doanh thu" not in body_dump
+    assert type(chart_body).__name__ == "Stack"
+    assert "viewer-modal-tabulator-table" in _dump(matrix_body)
 
 
 def test_viewer_switch_tab_updates_export_controls_visibility(viewer_sem_env, monkeypatch) -> None:
@@ -1003,4 +1074,347 @@ def test_viewer_switch_tab_updates_export_controls_visibility(viewer_sem_env, mo
     assert out_classic[5] == {}
     sql_ver = out_classic[1]
     out_studio = page.handle_viewer_tab_switch_click(str(studio_tpl["id"]), sql_ver, templates, {})
-    assert out_studio[5] == {"display": "none"}
+    # Studio template có TABLE -> giữ hiển thị Chạy ngầm + Xuất Excel, ẩn nút Biểu đồ vì chỉ có 1 TABLE
+    assert out_studio[5] == {}
+    assert out_studio[8] == {"display": "none"}
+
+
+def test_viewer_semantic_tabulator_modal_chart_and_excel_export(viewer_sem_env, monkeypatch) -> None:
+    """Bước 4 task 113:
+    1. Bảng dữ liệu semantic dùng Tabulator + Saved Views (`viewer-tabulator-table`), không ghép chung Chart và không có nút Xuất CSV.
+    2. Bấm nút `viewer-chart-open-btn` mở Modal riêng hiển thị Chart, không có nút xuất Excel/CSV.
+    3. Bấm `Xuất Excel` (và `Chạy ngầm`) trên header xuất XLSX cho visual bảng chính.
+    4. Header cột dùng đúng `display_name` của model field (không hiện mã cột thô nếu có tên hiển thị).
+    """
+    import app.ui.pages.report_viewer as page
+    from app.services.report_studio import enrich_columns_with_visual_fields
+    from app.services.report_template import list_templates
+
+    _, ds_id, ctxs = viewer_sem_env
+    ver_id, bundle = _build_published_model(ctxs["owner"], ds_id)
+    # Đặt display_name tiếng Việt cho field CUSTOMER_NAME để kiểm tra header
+    for t in bundle["tables"]:
+        for f in t["fields"]:
+            if f["field_code"] == "CUSTOMER_NAME":
+                f["display_name"] = "Tên khách hàng"
+    enriched = enrich_columns_with_visual_fields(
+        [{"name": "CUSTOMER_NAME", "label": "CUSTOMER_NAME", "data_type": "STRING"}],
+        _table_visual(bundle),
+        bundle,
+    )
+    assert enriched[0]["label"] == "Tên khách hàng"
+
+    report_id, vid, _vis = _publish_studio_report(
+        ctxs["owner"], ver_id, bundle, [_table_visual(bundle), _bar_visual(bundle)]
+    )
+    tpl_id = int(list_templates(ctxs["viewer"], report_id).data[0]["id"])
+    monkeypatch.setattr(page, "get_current_ctx", lambda: ctxs["viewer"])
+
+    store, _pg, _err, _loading = page._run_semantic_report(
+        ctxs["viewer"], report_id, tpl_id, vid, {}, page_size=1
+    )
+    total_pages, cur_page = page.handle_pagination_sync(store, "1", 1)
+    assert total_pages == 2
+    assert cur_page == 1
+    assert page.handle_page_change(2, store) == 2
+
+    # Kết quả chính: Tabulator Table, không lẫn Chart, không có nút CSV/XLSX trong card
+    body_p1, count_p1 = page.handle_result_render(store, 1, [], False, "1")
+    assert "2 dòng" in count_p1
+    dump_p1 = _dump(body_p1)
+    assert "viewer-tabulator-table" in dump_p1
+    assert "viewer-tabulator-ready-data" in dump_p1
+    assert "Xuất CSV" not in dump_p1
+    assert "Xuất XLSX" not in dump_p1
+    assert "Biểu đồ doanh thu" not in dump_p1
+    assert "Kết quả đã bị cắt ngắn" not in dump_p1
+
+    # Trang 2 tải đúng dòng thứ 2 qua Tabulator payload
+    body_p2, _ = page.handle_result_render(store, 2, [], False, "1")
+    assert "viewer-tabulator-table" in _dump(body_p2)
+
+    # Mở Modal Chart riêng -> hiện Biểu đồ doanh thu kèm nút Xuất Excel riêng cho chart (không có CSV)
+    opened, chart_body = page.handle_chart_modal_open(1, store, False)
+    assert opened is True
+    chart_dump = _dump(chart_body)
+    assert "Biểu đồ doanh thu" in chart_dump
+    assert "Graph" in chart_dump
+    assert "Xuất Excel" in chart_dump
+    assert "viewer-chart-export-btn" in chart_dump
+    assert "Xuất CSV" not in chart_dump
+
+    # Bấm Xuất Excel (chế độ chạy ngầm) trên header -> tạo export XLSX cho visual TABLE
+    exp_store, exp_status, _poll, _dl, _rstore, _pno, loading = page.handle_export_click(
+        1, store, report_id, str(tpl_id), [], [], 1, run_bg=True
+    )
+    assert loading is False
+    assert exp_store.get("export_id") is not None
+    assert "hàng đợi chạy ngầm" in _dump(exp_status)
+
+
+def test_enrich_columns_alignment_studio_priority_and_money_default(viewer_sem_env) -> None:
+    """Bước 5 task 113: ưu tiên alignment từ Studio; nếu Studio để trống thì cột tiền/số/measure mặc định RIGHT."""
+    from app.services.report_studio import enrich_columns_with_visual_fields
+
+    _, ds_id, ctxs = viewer_sem_env
+    _ver_id, bundle = _build_published_model(ctxs["owner"], ds_id)
+    cust_id = _field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    rev_id = _measure_id(bundle, "REV_SUM")
+    # Thêm field UNIT_PRICE kiểu STRING vào FACT_SALES để kiểm tra mặc định canh phải cột tiền dù lưu STRING
+    for t in bundle["tables"]:
+        if t["alias"] == "FACT_SALES":
+            t["fields"].append(
+                {
+                    "id": 999001,
+                    "field_code": "UNIT_PRICE",
+                    "source_column": "UNIT_PRICE",
+                    "display_name": "Đơn giá",
+                    "data_type": "STRING",
+                }
+            )
+    visual = {
+        "code": "V_ALIGN",
+        "visual_type": "TABLE",
+        "fields": [
+            {"well_role": "X", "field_id": cust_id, "alignment": None},
+            {"well_role": "X", "field_id": 999001, "alignment": None},
+            {"well_role": "Y", "measure_id": rev_id, "alignment": "LEFT"},
+        ],
+    }
+    cols_in = [
+        {"name": "CUSTOMER_NAME", "label": "CUSTOMER_NAME", "data_type": "STRING"},
+        {"name": "UNIT_PRICE", "label": "UNIT_PRICE", "data_type": "STRING"},
+        {"name": "REV_SUM", "label": "REV_SUM", "data_type": "NUMBER"},
+    ]
+    enriched = enrich_columns_with_visual_fields(cols_in, visual, bundle)
+    by_name = {c["name"]: c for c in enriched}
+    assert by_name["CUSTOMER_NAME"]["alignment"] == "LEFT"
+    assert by_name["UNIT_PRICE"]["alignment"] == "RIGHT"
+    assert by_name["REV_SUM"]["alignment"] == "LEFT"
+
+
+def test_chart_modal_no_inner_scroll_wrapper_for_single_chart(viewer_sem_env, monkeypatch) -> None:
+    """Bước 5 task 113: Modal Chart không dùng div maxHeight 72vh overflowY auto hay Grid margin âm gây thanh cuộn."""
+    import app.ui.pages.report_viewer as page
+    from app.services.report_template import list_templates
+
+    _, ds_id, ctxs = viewer_sem_env
+    ver_id, bundle = _build_published_model(ctxs["owner"], ds_id)
+    report_id, vid, _vis = _publish_studio_report(
+        ctxs["owner"], ver_id, bundle, [_table_visual(bundle), _bar_visual(bundle)]
+    )
+    tpl_id = int(list_templates(ctxs["viewer"], report_id).data[0]["id"])
+    monkeypatch.setattr(page, "get_current_ctx", lambda: ctxs["viewer"])
+
+    layout_comp = page.layout(report_id=report_id)
+    assert _find_by_id(layout_comp, "viewer-chart-modal-content") is not None
+    assert _find_by_id(layout_comp, "viewer-chart-modal-body") is None
+
+    store, _pg, _err, _loading = page._run_semantic_report(ctxs["viewer"], report_id, tpl_id, vid, {})
+    opened, chart_body = page.handle_chart_modal_open(1, store, False)
+    assert opened is True
+    assert type(chart_body).__name__ == "Stack"
+    dump = _dump(chart_body)
+    assert "overflowY" not in dump
+    assert "maxHeight" not in dump
+
+
+def test_viewer_secondary_visual_buttons_left_and_matrix_tabulator(viewer_sem_env, monkeypatch) -> None:
+    """Bước 6 task 113:
+    1. Template có TABLE + MATRIX + BAR: tab Kết quả chỉ hiện TABLE; nút Biểu đồ & Bảng xoay chiều nằm ở nhóm bên trái (#viewer-left-header-group); bấm nút Bảng xoay chiều mở #viewer-matrix-modal dùng Tabulator.
+    2. Template KHÔNG có TABLE (MATRIX + BAR): visual đầu tiên (MATRIX) hiện thẳng ở tab Kết quả bằng Tabulator; nút Biểu đồ hiện ở bên trái; ẩn page-size.
+    """
+    import app.ui.pages.report_viewer as page
+    from app.services.report_template import list_templates
+
+    _, ds_id, ctxs = viewer_sem_env
+    ver_id, bundle = _build_published_model(ctxs["owner"], ds_id)
+    matrix = _table_visual(
+        bundle,
+        code="V_MATRIX",
+        visual_type="MATRIX",
+        title="Ma trận doanh thu",
+        fields=[
+            {"well_role": "ROWS", "field_id": _field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")},
+            {"well_role": "COLUMNS", "field_id": _field_id(bundle, "DIM_CUSTOMER", "SEGMENT")},
+            {"well_role": "VALUES", "measure_id": _measure_id(bundle, "REV_SUM")},
+        ],
+    )
+    report_id, vid, _vis = _publish_studio_report(
+        ctxs["owner"], ver_id, bundle, [_table_visual(bundle), matrix, _bar_visual(bundle)]
+    )
+    monkeypatch.setattr(page, "get_current_ctx", lambda: ctxs["viewer"])
+
+    comp = page.layout(report_id=report_id)
+    left_group = _find_by_id(comp, "viewer-left-header-group")
+    assert left_group is not None
+    assert _find_by_id(left_group, "viewer-chart-btn-wrap") is not None
+    assert _find_by_id(left_group, "viewer-matrix-btn-wrap") is not None
+    assert (_find_by_id(left_group, "viewer-chart-btn-wrap").style or {}).get("display") != "none"
+    assert (_find_by_id(left_group, "viewer-matrix-btn-wrap").style or {}).get("display") != "none"
+    assert (_find_by_id(left_group, "viewer-kpi-btn-wrap").style or {}).get("display") == "none"
+
+    tpl_id = int(list_templates(ctxs["viewer"], report_id).data[0]["id"])
+    store, _pg, _err, _loading = page._run_semantic_report(ctxs["viewer"], report_id, tpl_id, vid, {})
+    body, _cnt = page._render_semantic_results(store, False)
+    body_dump = _dump(body)
+    assert "viewer-tabulator-table" in body_dump
+    assert "Ma trận doanh thu" not in body_dump
+    assert "Biểu đồ doanh thu" not in body_dump
+
+    opened_m, matrix_body = page.handle_matrix_modal_open(1, store)
+    assert opened_m is True
+    mat_dump = _dump(matrix_body)
+    assert "viewer-modal-tabulator-table" in mat_dump
+    assert "viewer-modal-tabulator-ready-data" in mat_dump
+    assert "Ma trận doanh thu" in mat_dump
+
+    # Template không có TABLE (MATRIX + BAR) -> MATRIX (đầu tiên) ở tab Kết quả bằng Tabulator, BAR thành nút bên trái
+    rpt_no_tbl, vid2, _vis2 = _publish_studio_report(
+        ctxs["owner"], ver_id, bundle, [matrix, _bar_visual(bundle)], code="RPT_MATRIX_FIRST"
+    )
+    comp2 = page.layout(report_id=rpt_no_tbl)
+    assert (_find_by_id(comp2, "viewer-matrix-btn-wrap").style or {}).get("display") == "none"
+    assert (_find_by_id(comp2, "viewer-chart-btn-wrap").style or {}).get("display") != "none"
+    assert (_find_by_id(comp2, "viewer-page-size-wrap").style or {}).get("display") == "none"
+    tpl2 = int(list_templates(ctxs["viewer"], rpt_no_tbl).data[0]["id"])
+    store2, _pg2, _err2, _loading2 = page._run_semantic_report(ctxs["viewer"], rpt_no_tbl, tpl2, vid2, {})
+    body2, _cnt2 = page._render_semantic_results(store2, False)
+    assert "viewer-tabulator-table" in _dump(body2)
+
+
+def test_viewer_full_matrix_and_chart_no_truncation_with_per_chart_excel(viewer_sem_env, monkeypatch) -> None:
+    """Bước 7 task 113:
+    1. Matrix & Bar (> 200 dòng, > 20 cột Matrix) tải ĐẦY ĐỦ theo filter, không cắt 200 dòng / 50x20, không hiện banner 'Kết quả đã bị cắt ngắn'.
+    2. Chart > 16 danh mục trục X có thanh cuộn ngang (overflowX auto, overflowY hidden).
+    3. Từng chart trong Modal có nút Xuất Excel riêng hoạt động qua handle_chart_export_click.
+    """
+    from sqlalchemy import create_engine, select, text
+
+    import app.ui.pages.report_viewer as page
+    from app.db.metadata import recon_data_source
+    from app.services.report_template import list_templates
+
+    engine, ds_id, ctxs = viewer_sem_env
+    # Chèn > 205 khách hàng và > 22 phân khúc (segment) vào SQLite nguồn để vượt cả 200 dòng lẫn 50x20 matrix.
+    with engine.connect() as conn:
+        src_path = conn.execute(select(recon_data_source.c.FILE_PATH).where(recon_data_source.c.ID == ds_id)).scalar_one()
+    src_engine = create_engine(f"sqlite:///{src_path}", future=True)
+    with src_engine.begin() as conn:
+        for i in range(10, 225):
+            seg = f"SEG_{i % 25:02d}"
+            cust_name = f"Khach_{i:03d}"
+            conn.execute(
+                text(
+                    "INSERT INTO DIM_CUSTOMER VALUES (:cid, :cname, :seg, 'HCM', 'admin', 'viewer')"
+                ),
+                {"cid": i, "cname": cust_name, "seg": seg},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO FACT_SALES "
+                    "(SALE_ID, CUSTOMER_ID, SERVICE_ID, SALE_DAY, SALE_DATE, REVENUE, COST, QTY, OWNER_COL, ORG_CODE) "
+                    "VALUES (:sid, :cid, 1, '2026-01-01', '2026-01-01 12:00:00', :rev, 1000, 1, 'admin', 'HCM')"
+                ),
+                {"sid": 100 + i, "cid": i, "rev": i * 1000},
+            )
+    src_engine.dispose()
+
+    ver_id, bundle = _build_published_model(ctxs["owner"], ds_id)
+    matrix = _table_visual(
+        bundle,
+        code="V_MATRIX_FULL",
+        visual_type="MATRIX",
+        title="Ma trận đầy đủ",
+        fields=[
+            {"well_role": "ROWS", "field_id": _field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")},
+            {"well_role": "COLUMNS", "field_id": _field_id(bundle, "DIM_CUSTOMER", "SEGMENT")},
+            {"well_role": "VALUES", "measure_id": _measure_id(bundle, "REV_SUM")},
+        ],
+    )
+    bar_extra = _bar_visual(bundle, code="V_BAR_EXTRA", title="Biểu đồ thứ hai")
+    report_id, vid, _vis = _publish_studio_report(
+        ctxs["owner"],
+        ver_id,
+        bundle,
+        [_table_visual(bundle), matrix, _bar_visual(bundle), bar_extra],
+        code="RPT_FULL_STEP7",
+    )
+    monkeypatch.setattr(page, "get_current_ctx", lambda: ctxs["viewer"])
+    tpl_id = int(list_templates(ctxs["viewer"], report_id).data[0]["id"])
+
+    store, _pg, err, _loading = page._run_semantic_report(ctxs["viewer"], report_id, tpl_id, vid, {}, page_size=50)
+    assert err == ""
+    by_code = {r["visual_code"]: r for r in store["runs"]}
+    assert by_code["V_MATRIX_FULL"]["total"] > 200
+    assert len(by_code["V_MATRIX_FULL"]["rows"]) > 200
+    assert by_code["V_BAR"]["total"] > 200
+    assert len(by_code["V_BAR"]["rows"]) > 200
+
+    # Matrix Modal: đủ >200 hàng và >20 cột, KHÔNG có banner cắt ngắn, CÓ nút Xuất Excel cho Matrix
+    opened_m, mat_body = page.handle_matrix_modal_open(1, store)
+    assert opened_m is True
+    mat_dump = _dump(mat_body)
+    assert "Kết quả đã bị cắt ngắn" not in mat_dump
+    assert "hiển thị" not in mat_dump
+    assert "200 dòng đầu" not in mat_dump
+    assert "Xuất Excel" in mat_dump
+    assert "viewer-chart-export-btn" in mat_dump
+    mat_entry = by_code["V_MATRIX_FULL"]
+    assert len(mat_entry["pivot"]["row_headers"]) > 200
+    assert len(mat_entry["pivot"]["col_headers"]) >= 25
+
+    # Xuất Excel trực tiếp cho Matrix từ nút trong Matrix Modal -> tạo export XLSX đúng visual Matrix
+    mat_exp_store, mat_exp_status, _mpoll, _mdl = page.handle_chart_export_click(
+        [1],
+        [{"type": "viewer-chart-export-btn", "visual_id": int(mat_entry["visual_id"])}],
+        store,
+        {"id": report_id},
+        str(tpl_id),
+        [],
+        [],
+        run_bg=True,
+    )
+    assert mat_exp_store.get("export_id") is not None
+    assert int(mat_exp_store["run_id"]) == int(mat_entry["run_id"])
+    assert "hàng đợi" in _dump(mat_exp_status)
+
+    # Chart Modal: không cắt ngắn, có thanh cuộn ngang cho chart >16 X-axis, và mỗi chart có nút Xuất Excel
+    opened_c, chart_body = page.handle_chart_modal_open(1, store, False)
+    assert opened_c is True
+    chart_dump = _dump(chart_body)
+    assert "Kết quả đã bị cắt ngắn" not in chart_dump
+    assert "200 dòng đầu" not in chart_dump
+    assert "overflowX" in chart_dump
+    assert "Biểu đồ doanh thu" in chart_dump
+    assert "Biểu đồ thứ hai" in chart_dump
+
+    # Bấm Xuất Excel riêng trên từng chart (chế độ chạy ngầm & trực tiếp) -> tạo export XLSX đúng visual_id
+    btn_ids = [
+        {"type": "viewer-chart-export-btn", "visual_id": int(by_code["V_BAR"]["visual_id"])},
+        {"type": "viewer-chart-export-btn", "visual_id": int(by_code["V_BAR_EXTRA"]["visual_id"])},
+    ]
+    exp_store, exp_status, _poll, _dl = page.handle_chart_export_click(
+        [None, 1],
+        btn_ids,
+        store,
+        {"id": report_id},
+        str(tpl_id),
+        [],
+        [],
+        run_bg=True,
+    )
+    assert exp_store.get("export_id") is not None
+    assert int(exp_store["run_id"]) == int(by_code["V_BAR_EXTRA"]["run_id"])
+    assert "hàng đợi" in _dump(exp_status) or "Biểu đồ thứ hai" in _dump(exp_status)
+
+    # Báo cáo chỉ có BAR chart: nút Xuất Excel chung ở header vẫn hoạt động
+    chart_only_id, cov_id, _ = _publish_studio_report(
+        ctxs["owner"], ver_id, bundle, [_bar_visual(bundle)], code="RPT_CHART_EXPORT_ALL"
+    )
+    co_tpl_id = int(list_templates(ctxs["viewer"], chart_only_id).data[0]["id"])
+    co_store, _cpg, _cerr, _cload = page._run_semantic_report(ctxs["viewer"], chart_only_id, co_tpl_id, cov_id, {})
+    co_exp, _csts, _cpoll, _cdl, _crstore, _cpno, _cldg = page.handle_export_click(
+        1, co_store, chart_only_id, str(co_tpl_id), [], [], 1, run_bg=True
+    )
+    assert co_exp.get("export_id") is not None

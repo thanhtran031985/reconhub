@@ -549,7 +549,7 @@ def _execute_semantic_page(
         pivot_visual_rows,
     )
     from app.services.semantic_model import load_version_bundle
-    from app.services.semantic_query import execute_semantic_query_for_run
+    from app.services.semantic_query import execute_semantic_query_for_run, open_semantic_export_stream
 
     visual_id = run["VISUAL_ID"]
     if visual_id is None:
@@ -575,6 +575,23 @@ def _execute_semantic_page(
             ErrorCode.VALIDATION_ERROR,
             "MODEL_VERSION_ID của run không khớp version đã snapshot.",
         )
+    vtype = str(visual.get("visual_type") or "TABLE").upper()
+    if vtype in ("MATRIX", "BAR", "LINE"):
+        cap = max(1, int(detail.get("export_max_rows") or 1_000_000))
+        timeout_sec = int(detail.get("timeout_sec") or 300)
+        raw_cols, batch_iter = open_semantic_export_stream(
+            ctx,
+            int(model_version_id),
+            intent,
+            batch_size=5000,
+            max_rows=cap,
+            timeout_sec=timeout_sec,
+        )
+        rows = [r for batch in batch_iter for r in batch]
+        columns = enrich_columns_with_visual_fields(list(raw_cols), visual, bundle)
+        pivot = pivot_visual_rows(visual, columns, rows, unbounded=True) if vtype == "MATRIX" else None
+        return len(rows), rows, columns, pivot
+
     result = execute_semantic_query_for_run(ctx, int(model_version_id), intent, page=page, page_size=page_size)
     if not result.ok or not isinstance(result.data, dict):
         raise ServiceError(
@@ -584,12 +601,7 @@ def _execute_semantic_page(
     data = result.data
     rows = list(data.get("rows") or [])
     columns = enrich_columns_with_visual_fields(list(data.get("columns") or []), visual, bundle)
-    pivot = (
-        pivot_visual_rows(visual, columns, rows)
-        if str(visual.get("visual_type") or "").upper() == "MATRIX"
-        else None
-    )
-    return int(data.get("total") or 0), rows, columns, pivot
+    return int(data.get("total") or 0), rows, columns, None
 
 
 @service
@@ -1025,14 +1037,18 @@ def _get_semantic_run_sql(
     run: Any,
     detail: dict[str, Any],
     resolved: dict[str, Any],
+    *,
+    page: int = 1,
+    page_size: int | None = None,
 ) -> dict[str, Any]:
     """SQL đã biên dịch của run Studio — chỉ ADMIN (get_run_sql đã chặn).
 
     Chỉ trả TÊN bind (không lộ giá trị, theo get_semantic_sql_debug task
-    108) + RLS/tables/output columns; không có câu COUNT/phân trang riêng
-    vì planner đã nhúng LIMIT/OFFSET vào câu đã biên dịch.
+    108) + RLS/tables/output columns; biên dịch theo ``for_run=True`` để
+    trả đúng ``count_sql`` và ``paged_sql`` thực thi theo ``page_size`` thật
+    của run (không dùng câu preview 500 dòng).
     """
-    from app.services.report_studio import build_visual_run_intent
+    from app.services.report_studio import build_visual_run_intent, load_visual_by_id
     from app.services.semantic_query import get_semantic_sql_debug
 
     visual_id = run["VISUAL_ID"]
@@ -1051,12 +1067,28 @@ def _get_semantic_run_sql(
             resolved,
             query_spec,
         )
+        visual = load_visual_by_id(conn, int(visual_id))
     if int(pinned_id) != int(model_version_id):
         raise ServiceError(
             ErrorCode.VALIDATION_ERROR,
             "MODEL_VERSION_ID của run không khớp version đã snapshot.",
         )
-    debug = get_semantic_sql_debug(ctx, intent)
+    vtype = str(visual.get("visual_type") or "TABLE").upper()
+    is_unpaged = vtype in ("MATRIX", "BAR", "LINE")
+    if is_unpaged:
+        eff_page = 1
+        eff_size = 0
+    else:
+        eff_page = int(page)
+        eff_size = int(page_size or 50)
+    debug = get_semantic_sql_debug(
+        ctx,
+        intent,
+        for_run=True,
+        page=eff_page,
+        page_size=eff_size or 50,
+        unpaged=is_unpaged,
+    )
     if not debug.ok or not isinstance(debug.data, dict):
         raise ServiceError(
             debug.code or ErrorCode.INTERNAL_ERROR,
@@ -1068,11 +1100,14 @@ def _get_semantic_run_sql(
         "run_id": int(run["ID"]),
         "version_id": int(run["VERSION_ID"]),
         "source_type": "SEMANTIC_MODEL",
-        "sql_text": str(data.get("sql") or ""),
+        "visual_type": vtype,
+        "page": eff_page,
+        "page_size": eff_size,
+        "sql_text": str(data.get("base_sql") or data.get("sql") or ""),
         "binds": {},
         "bind_names": list(data.get("binds") or []),
-        "count_sql": "",
-        "paged_sql": "",
+        "count_sql": str(data.get("count_sql") or ""),
+        "paged_sql": str(data.get("paged_sql") or data.get("sql") or ""),
         "null_guard_missing": [],
         "warning": "; ".join(str(w) for w in warnings),
         "rls_applied": bool(data.get("rls_applied")),
@@ -1091,7 +1126,12 @@ def _format_bind_value(value: Any) -> Any:
 
 @service
 @requires_menu("report_center")
-def get_run_sql(ctx: Ctx, run_id: int) -> dict[str, Any]:
+def get_run_sql(
+    ctx: Ctx,
+    run_id: int,
+    page: int = 1,
+    page_size: int | None = None,
+) -> dict[str, Any]:
     """SQL đã thực hiện của một run — task 40, CHỈ ADMIN.
 
     Trả SQL_TEXT gốc của version đã snapshot, binds đã resolve (tham số
@@ -1101,6 +1141,10 @@ def get_run_sql(ctx: Ctx, run_id: int) -> dict[str, Any]:
     không có điều kiện IS NULL/NVL/COALESCE: để trống tham số đó thì bind
     NULL và `cột = NULL` cho 0 dòng (đúng ca Org trống ở /reports/5).
     """
+    if int(page) < 1:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, "page phải ≥ 1.")
+    if page_size is not None and (int(page_size) < 1 or int(page_size) > 200):
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, "page_size phải trong khoảng 1..200.")
     engine = get_recon_engine()
     admin = is_admin(ctx, engine)
     if not admin:
@@ -1123,7 +1167,15 @@ def get_run_sql(ctx: Ctx, run_id: int) -> dict[str, Any]:
             if ds_row is not None:
                 db_type = str(ds_row.get("DB_TYPE") or "ORACLE").upper()
     if detail["source_type"] == "SEMANTIC_MODEL":
-        return _get_semantic_run_sql(ctx, run, detail, resolved)
+        return _get_semantic_run_sql(
+            ctx,
+            run,
+            detail,
+            resolved,
+            page=int(page),
+            page_size=int(page_size) if page_size is not None else None,
+        )
+    eff_size = int(page_size or 50)
     sql, raw_binds = build_run_query(detail, resolved)
     binds = {str(k): _format_bind_value(v) for k, v in _prepare_query_binds(detail, raw_binds).items()}
     order_by = stable_order_by(detail, [])
@@ -1158,10 +1210,12 @@ def get_run_sql(ctx: Ctx, run_id: int) -> dict[str, Any]:
         "run_id": int(run["ID"]),
         "version_id": int(run["VERSION_ID"]),
         "source_type": str(detail["source_type"]),
+        "page": int(page),
+        "page_size": eff_size,
         "sql_text": str(sql),
         "binds": binds,
         "count_sql": build_count_query(str(sql)),
-        "paged_sql": build_paged_query(str(sql), 1, 50, order_by, db_type=db_type),
+        "paged_sql": build_paged_query(str(sql), int(page), eff_size, order_by, db_type=db_type),
         "null_guard_missing": missing,
         "warning": warning,
     }

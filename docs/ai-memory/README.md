@@ -33,8 +33,10 @@ Kho tri thức kỹ thuật có kiểm soát của dự án ReconHub (Git-native
 |---|---|---|---|---|---|
 | [CAND-CSS-001](candidates/CAND-CSS-001-overflow-x-vertical-scrollbar.md) | `CSS-001` | `app/ui/assets/*.css`, `app/ui/**` | Tránh đặt overflow-x hidden gây phát sinh thanh cuộn dọc ngoài ý muốn (ưu tiên overflow-x clip) | `candidate` | 2027-03-02 |
 | [CAND-DB-001](candidates/CAND-DB-001-dev-database-migration-head.md) | `DB-001` | `app/db/**`, `migrations/**` | Đảm bảo database môi trường dev ở Alembic migration head trước khi chạy app hoặc integration test | `candidate` | 2027-03-02 |
+| [CAND-SQL-001](candidates/CAND-SQL-001-separate-preview-limit-and-dynamic-cap.md) | `SQL-001` | `app/services/semantic_query.py`, `app/services/report_run.py` | Tách nhánh biên dịch SQL thực thi (for_run / unpaged) khỏi trần PREVIEW_MAX_ROWS và không bind hằng số giới hạn vào tham số mặc định Python | `candidate` | 2027-03-03 |
 | [CAND-UI-002](candidates/CAND-UI-002-dash-match-output-mode.md) | `UI-002` | `app/ui/pages/**`, `app/ui/components/**` | Không trộn output pattern-matching MATCH với output đơn tĩnh trong cùng nhánh xử lý mơ hồ | `candidate` | 2027-03-02 |
 | [CAND-UI-003](candidates/CAND-UI-003-multiselect-discrete-vs-range.md) | `UI-003` | `app/services/report_param.py`, `app/ui/components/report_widgets.py` | Giữ hai giá trị chọn từ dmc.MultiSelect là tập rời rạc (IN), không ép nhầm thành khoảng từ–đến (BETWEEN) | `candidate` | 2027-03-02 |
+| [CAND-UI-004](candidates/CAND-UI-004-dmc-modal-body-id-collision.md) | `UI-004` | `app/ui/pages/**`, `app/ui/components/**` | Tránh đặt ID hậu tố -body cho container bên trong dmc.Modal để không trùng slot nội bộ Mantine | `candidate` | 2027-03-03 |
 <!-- CANDIDATE_INDEX_END -->
 
 ## 6. Superseded & archived

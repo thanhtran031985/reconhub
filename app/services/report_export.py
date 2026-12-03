@@ -781,7 +781,9 @@ def execute_export(
                     "label": str(c.get("label") or c["name"]),
                     "data_type": str(c.get("data_type") or "STRING"),
                     "format_mask": c.get("format_mask"),
-                    "alignment": "right" if str(c.get("data_type") or "").upper() == "NUMBER" else "",
+                    "alignment": str(
+                        c.get("alignment") or ("RIGHT" if str(c.get("data_type") or "").upper() == "NUMBER" else "")
+                    ).lower(),
                     "width": None,
                 }
                 for c in enriched_meta

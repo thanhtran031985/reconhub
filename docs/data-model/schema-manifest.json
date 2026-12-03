@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-02T02:28:53.928219+00:00",
+  "generated_at": "2026-12-03T04:58:07.997676+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -7507,6 +7507,15 @@
         {
           "default": null,
           "foreign_key": null,
+          "name": "ALIGNMENT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(10)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
           "name": "SORT_DIRECTION",
           "nullable": true,
           "primary_key": false,
@@ -9066,6 +9075,6 @@
       "unique_constraints": []
     }
   ],
-  "version": "0020_shared_lov",
+  "version": "0021_visual_field_alignment",
   "warnings": []
 }

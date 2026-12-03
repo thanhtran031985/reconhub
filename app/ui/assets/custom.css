@@ -1904,6 +1904,16 @@ main > div > div,
   margin-top: 4px;
 }
 
+/* Task 113: Vùng cuộn độc lập cho kết quả đa visual trên /reports/<id> */
+.viewer-semantic-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: clip;
+  padding-right: 4px;
+  overscroll-behavior: contain;
+}
+
 /* Task 111: Thư viện Shared LOV (/report-lovs) & Modal Tham số Report Studio */
 .rlov-page {
   height: calc(100vh - 56px);
@@ -2176,5 +2186,16 @@ main > div > div,
     width: 100%;
     min-width: 0;
     max-width: none;
+  }
+
+  .viewer-page-root,
+  .viewer-page-root .viewer-result-card {
+    height: auto !important;
+    overflow: visible !important;
+  }
+
+  .viewer-page-root .viewer-tabulator-host {
+    min-height: 260px;
+    height: 320px !important;
   }
 }

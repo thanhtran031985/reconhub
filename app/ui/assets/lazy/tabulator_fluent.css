@@ -458,3 +458,114 @@
     height: 24px;
     outline: none;
 }
+
+/* ==========================================================================
+   Report Viewer Tabulator Host: bảng nhiều cột cuộn ngang mượt + fill flex
+   ========================================================================== */
+.viewer-tabulator-host {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    width: 100%;
+    flex: 1;
+}
+
+.viewer-tabulator-host .tabulator {
+    display: flex;
+    flex-direction: column;
+    height: 100% !important;
+    min-height: 0;
+}
+
+.viewer-tabulator-host .tabulator .tabulator-header,
+.viewer-tabulator-host .tabulator .tabulator-header .tabulator-header-contents,
+.viewer-tabulator-host .tabulator .tabulator-tableholder .tabulator-table {
+    width: auto !important;
+    min-width: 100% !important;
+}
+
+.viewer-tabulator-host .tabulator .tabulator-tableholder {
+    flex: 1;
+    min-height: 0;
+    width: 100% !important;
+    overflow: auto !important;
+}
+
+.tabulator .tabulator-row .tabulator-cell.tab-cell-right,
+.tabulator .tabulator-row .tabulator-cell[tabulator-align="right"],
+.tabulator .tabulator-row .tabulator-cell[style*="text-align: right"],
+.tabulator .tabulator-row .tabulator-cell[style*="text-align:right"],
+.tabulator .tabulator-calcs-holder .tabulator-row .tabulator-cell.tab-cell-right {
+    display: inline-flex !important;
+    justify-content: flex-end !important;
+    align-items: center !important;
+    text-align: right !important;
+}
+
+.tab-cell-num {
+    font-variant-numeric: tabular-nums;
+}
+
+.tab-cell-total {
+    font-weight: 700;
+}
+
+.viewer-tabulator-host .tabulator .tabulator-calcs-holder {
+    background-color: var(--surface-2, #F8FAFC);
+    border-top: 1px solid var(--line, #E2E8F0);
+    font-weight: 600;
+}
+
+.viewer-tabulator-host .tabulator .tabulator-calcs-holder .tabulator-row {
+    background-color: var(--surface-2, #F8FAFC);
+}
+
+/* Dark mode overrides (bắt theo Mantine data-mantine-color-scheme="dark") */
+[data-mantine-color-scheme="dark"] .tabulator {
+    background-color: var(--surface, #1A1B1E);
+    border-color: var(--line, #2C2E33);
+    color: var(--ink, #E5E7EB);
+}
+
+[data-mantine-color-scheme="dark"] .tabulator .tabulator-header,
+[data-mantine-color-scheme="dark"] .tabulator .tabulator-header .tabulator-col {
+    background-color: var(--surface-2, #25262B);
+    border-color: var(--line, #2C2E33);
+    color: var(--ink, #E5E7EB);
+}
+
+[data-mantine-color-scheme="dark"] .tabulator .tabulator-header .tabulator-col:hover {
+    background-color: var(--primary-soft, #1E293B);
+}
+
+[data-mantine-color-scheme="dark"] .tabulator .tabulator-header .tabulator-col .tabulator-col-title {
+    color: var(--ink, #E5E7EB);
+}
+
+[data-mantine-color-scheme="dark"] .tab-fluent-filter-input,
+[data-mantine-color-scheme="dark"] .tab-fluent-filter-select {
+    background-color: var(--surface, #1A1B1E);
+    border-color: var(--line, #373A40);
+    color: var(--ink, #E5E7EB);
+}
+
+[data-mantine-color-scheme="dark"] .tabulator .tabulator-row,
+[data-mantine-color-scheme="dark"] .tabulator .tabulator-row.tabulator-row-even {
+    background-color: var(--surface, #1A1B1E);
+    border-bottom-color: var(--line, #2C2E33);
+}
+
+[data-mantine-color-scheme="dark"] .tabulator .tabulator-row:hover {
+    background-color: var(--primary-soft, #1E293B) !important;
+}
+
+[data-mantine-color-scheme="dark"] .tabulator .tabulator-row .tabulator-cell {
+    color: var(--ink, #E5E7EB);
+    border-right-color: var(--line, #2C2E33);
+}
+
+[data-mantine-color-scheme="dark"] .viewer-tabulator-host .tabulator .tabulator-calcs-holder,
+[data-mantine-color-scheme="dark"] .viewer-tabulator-host .tabulator .tabulator-calcs-holder .tabulator-row {
+    background-color: var(--surface-2, #25262B);
+    border-top-color: var(--line, #373A40);
+}

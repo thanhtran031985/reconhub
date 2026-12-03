@@ -524,21 +524,53 @@ def get_semantic_sql_debug(
     ctx: Ctx,
     intent_payload: dict[str, Any] | SemanticQueryIntent,
     org_scopes: dict[str, str | None] | None = None,
+    *,
+    for_run: bool = False,
+    page: int = 1,
+    page_size: int = 50,
+    unpaged: bool = False,
 ) -> dict[str, Any]:
     """Trả SQL read-only đã biên dịch + TÊN bind param (không lộ giá trị, không chạy SQL)."""
     require_role(ctx, Role.ADMIN)
     intent = _intent_from_payload(intent_payload)
     settings = get_settings()
+    preview_max = settings.PREVIEW_MAX_ROWS
+    export_max: int | None = None
+    if for_run and unpaged:
+        intent = intent.model_copy(update={"visual_type": "TABLE", "offset": 0})
+        export_max = 1_000_000
+    elif for_run:
+        if int(page) < 1:
+            raise ServiceError(ErrorCode.VALIDATION_ERROR, "page phải >= 1.")
+        if int(page_size) < 1 or int(page_size) > _MAX_FOR_RUN_PAGE_SIZE:
+            raise ServiceError(ErrorCode.VALIDATION_ERROR, f"page_size phải từ 1 đến {_MAX_FOR_RUN_PAGE_SIZE}.")
+        intent = intent.model_copy(
+            update={
+                "limit": int(page_size),
+                "offset": (int(page) - 1) * int(page_size),
+                "visual_type": "TABLE",
+            }
+        )
+        preview_max = max(int(page_size), int(settings.PREVIEW_MAX_ROWS))
     _bundle, plan, db_type, _file_path, _admin = _load_plan(
         ctx,
         intent,
         org_scopes=org_scopes,
-        preview_max_rows=settings.PREVIEW_MAX_ROWS,
+        preview_max_rows=preview_max,
         chart_max_points=settings.CHART_MAX_POINTS,
         check_prod=False,  # debug không chạm dữ liệu nên không cần rào PROD
+        export_max_rows=export_max,
     )
+    count_sql = f'SELECT COUNT(*) FROM ({plan.base_sql}) "t_count"'
+    if for_run:
+        ok, reason, _discovered = check_report_sql(count_sql)
+        if not ok:
+            raise ServiceError(ErrorCode.SQL_NOT_ALLOWED, reason or "SQL đếm total không được phép.")
     return {
         "sql": plan.sql,
+        "base_sql": plan.base_sql,
+        "count_sql": count_sql,
+        "paged_sql": plan.sql,
         "binds": sorted(plan.binds.keys()),
         "dialect": db_type,
         "primary_fact_table_id": plan.primary_fact_table_id,

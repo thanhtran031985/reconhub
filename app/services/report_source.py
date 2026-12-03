@@ -103,19 +103,21 @@ def effective_column_label(
     lookup_map: dict[str, str] | None = None,
 ) -> str:
     """Nhãn hiển thị của cột:
-    1. Giá trị user đã lưu thắng (nếu đã lưu và khác đúng tên cột).
-    2. Nếu chưa lưu (hoặc nhãn lưu bằng đúng tên cột):
+    1. Giá trị user đã lưu thắng (nếu khác tên cột gốc và không phải Title Case mặc định).
+    2. Nếu chưa lưu hoặc đang là nhãn mặc định (tên cột gốc / Title Case cũ):
        Ưu tiên tra cứu DB_COLUMN_MAPPING theo mã in hoa.
        Nếu không khớp thì dùng dạng Title Case mặc định (prettify_column_label).
     """
+    raw_name = str(field_name or "").strip()
     stored = str(stored_label or "").strip()
-    if stored and stored != str(field_name).strip():
+    pretty = prettify_column_label(raw_name)
+    if stored and stored.upper() != raw_name.upper() and stored != pretty:
         return stored
     if lookup_map:
-        name_upper = str(field_name or "").strip().upper()
+        name_upper = raw_name.upper()
         if name_upper in lookup_map:
             return lookup_map[name_upper]
-    return prettify_column_label(field_name)
+    return stored or pretty
 
 
 # Operator filter cho phép (khớp check constraint RECON_RPT_PARAM, task 21).

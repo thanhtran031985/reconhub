@@ -1613,6 +1613,7 @@ recon_rpt_visual_field = Table(
     Column("ALIAS", String(128), nullable=True),
     Column("LABEL_OVERRIDE", String(200), nullable=True),
     Column("FORMAT_MASK", String(100), nullable=True),
+    Column("ALIGNMENT", String(10), nullable=True),
     Column("SORT_DIRECTION", String(10), nullable=True),
     Column("DISPLAY_ORDER", Integer, nullable=False, default=10),
     CheckConstraint(
@@ -1622,6 +1623,10 @@ recon_rpt_visual_field = Table(
     CheckConstraint(
         "DATE_PART IS NULL OR DATE_PART IN ('DAY', 'MONTH', 'QUARTER', 'YEAR')",
         name="ck_recon_rpt_visual_field_date_part",
+    ),
+    CheckConstraint(
+        "ALIGNMENT IS NULL OR ALIGNMENT IN ('LEFT', 'CENTER', 'RIGHT')",
+        name="ck_recon_rpt_visual_field_align",
     ),
     CheckConstraint(
         "SORT_DIRECTION IS NULL OR SORT_DIRECTION IN ('ASC', 'DESC')",

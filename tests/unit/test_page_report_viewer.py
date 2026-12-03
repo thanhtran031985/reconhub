@@ -456,7 +456,7 @@ class TestViewerRun:
             )
             result_html, _count = page.handle_result_render(run_store, 1, [], False, 50)
         text = _dump(result_html)
-        assert "AgGrid" in text
+        assert "viewer-tabulator-table" in text
         assert "AMOUNT" in text
         assert "1.000" in text
         assert "HN" in text

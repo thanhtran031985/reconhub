@@ -686,22 +686,54 @@ def test_report_studio_playwright_e2e(live_report_studio_server: dict[str, Any])
         # 13. Lọc tham số P_CUST = "Cong ty A" rồi Xem báo cáo
         page.locator("input[placeholder*='Khách hàng'], input[aria-label*='Khách hàng']").first.fill("Cong ty A")
         page.locator("#viewer-run-btn").click()
+        page.wait_for_selector("#viewer-tabulator-table .tabulator-row", timeout=20000)
         page.wait_for_function(
             "() => document.querySelector('#viewer-result-container').innerText.includes('Cong ty A')",
             timeout=20000,
         )
-        page.wait_for_timeout(500)
+        page.wait_for_timeout(400)
         result_text = page.locator("#viewer-result-container").inner_text()
         assert "Cong ty B" not in result_text
         assert "150,000" in result_text
+        # Task 113 Bước 4:
+        # - Bảng dữ liệu dùng Tabulator + Saved View toolbar giống /batches, không ghép Chart, không có nút CSV.
+        # - Header có Chạy ngầm + Xuất Excel + nút Biểu đồ (kèm badge) mở Modal riêng.
+        assert page.locator("#viewer-page-size-wrap").is_visible()
+        assert page.locator("#viewer-saved-view-bar").is_visible()
+        assert page.locator("#viewer-export-controls").is_visible()
+        assert page.locator("#viewer-export-mode").is_visible()
+        assert page.locator("#viewer-export-btn").is_visible()
+        assert page.get_by_role("button", name="Xuất CSV").count() == 0
+        assert page.locator("#viewer-result-container .js-plotly-plot").count() == 0
+        assert page.locator("#viewer-chart-open-btn").is_visible()
+        assert "1" in page.locator("#viewer-chart-badge").inner_text()
+
+        # Bấm nút Biểu đồ -> mở Modal Chart riêng (không có nút xuất Excel/CSV bên trong)
+        page.locator("#viewer-chart-open-btn").click()
+        page.wait_for_selector("#viewer-chart-modal-content .js-plotly-plot", timeout=15000)
+        assert page.locator("#viewer-chart-modal-content .js-plotly-plot").first.is_visible()
+        assert page.locator("#viewer-chart-modal button:has-text('Xuất')").count() == 0
+        page.screenshot(path=str(shot_dir / "viewer_chart_modal_1440.png"))
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(300)
+
+        # Tab SQL thực hiện dùng page_size thật (không còn preview 500 dòng)
+        page.locator("#viewer-sql-tab").click()
+        page.wait_for_function(
+            "() => document.querySelector('#viewer-sql-container').innerText.includes('COUNT(*)')",
+            timeout=10000,
+        )
+        sql_text = page.locator("#viewer-sql-container").inner_text()
+        assert "LIMIT 50" in sql_text or "FETCH FIRST 50" in sql_text
+        assert "LIMIT 500" not in sql_text and "FETCH FIRST 500" not in sql_text
+        page.locator("#viewer-result-tabs button[role='tab']").first.click()
+        page.wait_for_timeout(250)
         page.screenshot(path=str(shot_dir / "viewer_filtered_1440.png"))
 
-        # 14. Xuất XLSX visual Bảng (V_002) + CSV visual Biểu đồ (V_001) (qua worker thật)
-        # Hook data-visual-code/data-export-format trên nút xuất (viewer): selector
-        # theo Paper + has_text mơ hồ vì Paper ngoài cùng chứa cả 3 nút Xuất.
+        # 14. Xuất XLSX bảng dữ liệu chính bằng nút Xuất Excel thống nhất trên header (qua worker thật)
         live_report_studio_server["start_worker"]()
         with page.expect_download(timeout=60000) as dl_info:
-            page.locator('button[data-visual-code="V_002"][data-export-format="XLSX"]').click()
+            page.locator("#viewer-export-btn").click()
         download = dl_info.value
         xlsx_path = shot_dir / "e2e_table_export.xlsx"
         download.save_as(str(xlsx_path))
@@ -716,16 +748,6 @@ def test_report_studio_playwright_e2e(live_report_studio_server: dict[str, Any])
         assert any("Cong ty A" in str(c) for r in rows for c in r if c is not None)
         assert any(c == 150000 for r in rows for c in r if isinstance(c, (int, float)))
         wb.close()
-
-        bar_card = page.locator('button[data-visual-code="V_001"][data-export-format="CSV"]')
-        with page.expect_download(timeout=60000) as dl_info2:
-            bar_card.click()
-        download2 = dl_info2.value
-        csv_path = shot_dir / "e2e_bar_export.csv"
-        download2.save_as(str(csv_path))
-        csv_text = csv_path.read_text(encoding="utf-8-sig")
-        assert "Cong ty A" in csv_text
-        assert "150000" in csv_text
 
         # 15. Kiểm tra không tràn ở 1440×900 Light + Dark + 1366×768
         ov = _overflow(page)
