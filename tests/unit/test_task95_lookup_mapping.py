@@ -295,3 +295,13 @@ class TestStep3PreserveUserInputOnEdit:
         cols_after = list_columns(admin_ctx, version_id)
         cont_after = next(c for c in cols_after.data if c["field_name"] == "CONT_NO")
         assert cont_after["label"] == "Số container"
+
+    def test_old_default_title_case_label_resolves_lookup_mapping(self):
+        """Task 113 Bước 4: cột lưu sẵn nhãn Title Case mặc định ('Invoice No') từ trước khi có
+        lookup vẫn tự tra DB_COLUMN_MAPPING ('Số hóa đơn'), còn nhãn tự sửa giữ nguyên."""
+        from app.services.report_source import effective_column_label
+
+        lookup_map = {"INVOICE_NO": "Số hóa đơn", "CONT_NO": "Số container"}
+        assert effective_column_label("INVOICE_NO", "Invoice No", lookup_map) == "Số hóa đơn"
+        assert effective_column_label("INVOICE_NO", "INVOICE_NO", lookup_map) == "Số hóa đơn"
+        assert effective_column_label("INVOICE_NO", "Số hóa đơn nội bộ", lookup_map) == "Số hóa đơn nội bộ"

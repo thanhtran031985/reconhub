@@ -15,7 +15,7 @@ from typing import Any
 
 import dash_ag_grid as dag
 import dash_mantine_components as dmc
-from dash import dcc
+from dash import dcc, html
 
 from app.ui.components.alert_box import alert_box
 from app.ui.components.empty_state import empty_state
@@ -130,6 +130,13 @@ def _table_grid(
             "headerName": str(c.get("label") or c.get("name")),
             "filter": "agNumberColumnFilter" if dtype == "NUMBER" else "agTextColumnFilter",
         }
+        align = str(c.get("alignment") or "").strip().lower()
+        if not align and idx < len(vis_fields):
+            align = str(vis_fields[idx].get("alignment") or "").strip().lower()
+        if not align:
+            align = "right" if dtype == "NUMBER" else ("center" if dtype in ("DATE", "DATETIME") else "left")
+        if align in ("left", "center", "right"):
+            cdef["cellStyle"] = {"textAlign": align}
         if mask:
             has_mask = True
             _attach_formatter(cdef, str(mask), dtype)
@@ -269,6 +276,7 @@ def _render_chart(
     *,
     kind: str,
     dark_mode: bool,
+    wide_scroll: bool = False,
 ) -> Any:
     rows = list(preview.get("rows") or [])
     columns = _columns_of(preview)
@@ -324,15 +332,25 @@ def _render_chart(
     if kind == "BAR" and len(traces) > 1:
         layout_cfg["barmode"] = "group"
     figure = {"data": traces, "layout": layout_cfg}
+    use_hscroll = bool(wide_scroll and len(x_vals) > 16)
+    graph_style: dict[str, Any] = {"height": height}
+    if use_hscroll:
+        graph_style["minWidth"] = f"{max(900, len(x_vals) * 56)}px"
+    graph_node: Any = dcc.Graph(
+        figure=figure,
+        config={"displayModeBar": False, "responsive": True},
+        style=graph_style,
+    )
+    if use_hscroll:
+        graph_node = html.Div(
+            graph_node,
+            style={"width": "100%", "overflowX": "auto", "overflowY": "hidden"},
+        )
     return dmc.Stack(
         [
             _truncated_banner(preview),
             _warning_banner(preview),
-            dcc.Graph(
-                figure=figure,
-                config={"displayModeBar": False, "responsive": True},
-                style={"height": height},
-            ),
+            graph_node,
         ],
         gap="xs",
     )
@@ -397,6 +415,7 @@ def render_semantic_visual(
     error_message: str | None = None,
     dark_mode: bool = False,
     show_truncation_banner: bool = True,
+    wide_scroll: bool = False,
 ) -> Any:
     """Render một visual semantic theo loại + trạng thái.
 
@@ -448,7 +467,7 @@ def render_semantic_visual(
     if vtype == "KPI":
         return _render_kpi(visual, render_preview)
     if vtype == "BAR":
-        return _render_chart(visual, render_preview, kind="BAR", dark_mode=dark_mode)
+        return _render_chart(visual, render_preview, kind="BAR", dark_mode=dark_mode, wide_scroll=wide_scroll)
     if vtype == "LINE":
-        return _render_chart(visual, render_preview, kind="LINE", dark_mode=dark_mode)
+        return _render_chart(visual, render_preview, kind="LINE", dark_mode=dark_mode, wide_scroll=wide_scroll)
     return _render_table(visual, render_preview)

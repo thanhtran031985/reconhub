@@ -826,5 +826,14 @@
     "migration_id": "0020_shared_lov",
     "task_id": null,
     "timestamp": "2026-12-02T02:28:53.987237+00:00"
+  },
+  {
+    "after": "VARCHAR(10), nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_RPT_VISUAL_FIELD.ALIGNMENT",
+    "migration_id": "0021_visual_field_alignment",
+    "task_id": null,
+    "timestamp": "2026-12-03T04:58:08.100085+00:00"
   }
 ]

@@ -25,6 +25,7 @@ VisualType = Literal["TABLE", "MATRIX", "KPI", "BAR", "LINE"]
 WellRole = Literal["X", "Y", "ROWS", "COLUMNS", "VALUES", "VALUE", "SERIES"]
 Aggregation = Literal["NONE", "SUM", "AVG", "MIN", "MAX", "COUNT", "COUNT_DISTINCT"]
 DatePart = Literal["DAY", "MONTH", "QUARTER", "YEAR"]
+Alignment = Literal["LEFT", "CENTER", "RIGHT"]
 
 
 class StudioVisualFieldDTO(BaseModel):
@@ -38,6 +39,7 @@ class StudioVisualFieldDTO(BaseModel):
     alias: str | None = Field(default=None, max_length=128)
     label_override: str | None = Field(default=None, max_length=200)
     format_mask: str | None = Field(default=None, max_length=64)
+    alignment: Alignment | None = None
     sort_direction: Literal["ASC", "DESC"] | None = None
     display_order: int = Field(default=0, ge=0)
 

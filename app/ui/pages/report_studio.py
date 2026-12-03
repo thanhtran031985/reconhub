@@ -30,6 +30,7 @@ from app.services.perm import page_gate
 from app.services.report_param import build_param_layout
 from app.services.report_studio import (
     build_param_filters,
+    effective_column_alignment,
     get_studio_draft,
     get_studio_visual_sql,
     list_studio_reports,
@@ -922,6 +923,14 @@ def _build_schema_preview(visual: dict[str, Any], bundle: dict[str, Any]) -> dic
                 "data_type": dtype,
                 "well_role": str(f.get("well_role") or ""),
                 "format_mask": f.get("format_mask"),
+                "alignment": effective_column_alignment(
+                    out_name,
+                    f.get("alignment"),
+                    data_type=dtype,
+                    format_mask=f.get("format_mask"),
+                    well_role=str(f.get("well_role") or ""),
+                    aggregation=f.get("aggregation"),
+                ),
             }
         )
     return {"columns": columns, "rows": []}
@@ -1482,13 +1491,18 @@ def _well_field_row(
         badges.append(dmc.Badge("↑" if sdir == "ASC" else "↓", size="xs", variant="outline"))
     if f.get("format_mask"):
         badges.append(dmc.Badge(str(f["format_mask"]), size="xs", variant="outline"))
+    align_val = str(f.get("alignment") or "").upper()
+    if align_val in ("LEFT", "CENTER", "RIGHT"):
+        align_lbl = {"LEFT": "Trái", "CENTER": "Giữa", "RIGHT": "Phải"}[align_val]
+        badges.append(dmc.Badge(align_lbl, size="xs", variant="outline"))
+    shown_title = str(f.get("label_override") or "").strip() or display_name
 
     summary_node = html.Summary(
         [
             dmc.Stack(
                 [
                     dmc.Text(
-                        display_name,
+                        shown_title,
                         size="xs",
                         fw=600,
                         style={"overflow": "hidden", "textOverflow": "ellipsis", "whiteSpace": "nowrap"},
@@ -1572,6 +1586,30 @@ def _well_field_row(
                 disabled=not is_editable,
                 style={"flex": 1, "minWidth": 72},
                 **{"aria-label": f"Định dạng của {label}"},
+            ),
+            dmc.TextInput(
+                id={"type": "rs-well-label", "code": code, "idx": idx},
+                value=str(f.get("label_override") or ""),
+                placeholder=f"Tiêu đề ({display_name})",
+                size="xs",
+                debounce=300,
+                disabled=not is_editable,
+                style={"flex": "1 1 130px", "minWidth": 110},
+                **{"aria-label": f"Tiêu đề cột của {label}"},
+            ),
+            dmc.Select(
+                id={"type": "rs-well-align", "code": code, "idx": idx},
+                data=[
+                    {"label": "Canh mặc định", "value": ""},
+                    {"label": "Canh trái", "value": "LEFT"},
+                    {"label": "Canh giữa", "value": "CENTER"},
+                    {"label": "Canh phải", "value": "RIGHT"},
+                ],
+                value=str(f.get("alignment") or ""),
+                size="xs",
+                w=116,
+                disabled=not is_editable,
+                **{"aria-label": f"Canh lề của {label}"},
             ),
         ]
     )
@@ -2191,6 +2229,7 @@ def _visual_payload_from_store(visual: dict[str, Any]) -> dict[str, Any]:
                 "alias": f.get("alias"),
                 "label_override": f.get("label_override"),
                 "format_mask": f.get("format_mask"),
+                "alignment": f.get("alignment"),
                 "sort_direction": f.get("sort_direction"),
                 "display_order": f.get("display_order", 0),
             }
@@ -2277,6 +2316,7 @@ def apply_field_drop(
             "alias": None,
             "label_override": None,
             "format_mask": None,
+            "alignment": None,
             "sort_direction": None,
             "display_order": (max([int(f.get("display_order") or 0) for f in fields], default=0) + 10),
         }
@@ -2309,6 +2349,7 @@ def apply_field_drop(
             "alias": None,
             "label_override": None,
             "format_mask": None,
+            "alignment": None,
             "sort_direction": None,
             "display_order": (max([int(f.get("display_order") or 0) for f in fields], default=0) + 10),
         }
@@ -2579,6 +2620,7 @@ def add_field_to_draft(
             "alias": None,
             "label_override": None,
             "format_mask": None,
+            "alignment": None,
             "sort_direction": None,
             "display_order": 0,
         }
@@ -2602,6 +2644,7 @@ def add_field_to_draft(
             "alias": None,
             "label_override": None,
             "format_mask": None,
+            "alignment": None,
             "sort_direction": None,
             "display_order": 0,
         }
@@ -3899,6 +3942,16 @@ def handle_validate(
     return True, body, new_detail, render_status_bar(new_detail, dirty=False), False
 
 
+clientside_callback(
+    """
+    function(n_clicks) { return true; }
+    """,
+    Output("rs-save-btn", "loading", allow_duplicate=True),
+    Input("rs-save-btn", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+
 @callback(
     Output("rs-draft-store", "data", allow_duplicate=True),
     Output("rs-status-wrap", "children", allow_duplicate=True),
@@ -3907,6 +3960,7 @@ def handle_validate(
     Output("rs-stale-modal", "opened"),
     Output("rs-stale-modal-body", "children"),
     Output("rs-settings-body", "children", allow_duplicate=True),
+    Output("rs-save-btn", "loading"),
     Input("rs-save-btn", "n_clicks"),
     State("rs-draft-store", "data"),
     State("rs-selection-store", "data"),
@@ -3922,8 +3976,8 @@ def handle_save_draft(
     param_field_vals: list[str | None] | None = None,
     param_op_vals: list[str | None] | None = None,
     param_label_vals: list[str | None] | None = None,
-) -> tuple[Any, Any, Any, Any, bool, Any, Any]:
-    """Lưu nháp: tự gộp bộ lọc đang chọn dở (nếu có) và ghi visuals + params xuống DB."""
+) -> tuple[Any, Any, Any, Any, bool, Any, Any, bool]:
+    """Lưu nháp: tự gộp bộ lọc đang chọn dở (nếu có), chỉ báo notification, không bật modal."""
     if not n_clicks or not detail:
         raise PreventUpdate
     ctx = get_current_ctx()
@@ -3948,27 +4002,20 @@ def handle_save_draft(
         save_payload["params"] = [_param_payload_from_store(p) for p in working["params"]]
     res = save_studio_draft(ctx, version_id, save_payload)
     if not res.ok:
-        if res.code == ErrorCode.STALE_DATA:
-            return (
-                dash.no_update,
-                dash.no_update,
-                dash.no_update,
-                dash.no_update,
-                True,
-                dmc.Text(
-                    "Bản nháp đã bị thay đổi bởi người khác. Bấm Tải lại bản mới để lấy phiên bản mới nhất (thay đổi chưa lưu sẽ mất).",
-                    size="sm",
-                ),
-                dash.no_update,
-            )
+        err_msg = (
+            "Bản nháp đã bị thay đổi ở phiên khác. Vui lòng tải lại trang trước khi lưu."
+            if res.code == ErrorCode.STALE_DATA
+            else (res.message or "Không lưu được bản nháp.")
+        )
         return (
             dash.no_update,
             dash.no_update,
             dash.no_update,
-            [toast_error(res.message or "Không lưu được bản nháp.")],
+            [toast_error(err_msg)],
             False,
             dash.no_update,
             dash.no_update,
+            False,
         )
     new_detail = dict(working)
     new_detail["version"] = dict(working["version"])
@@ -3992,6 +4039,7 @@ def handle_save_draft(
         False,
         dash.no_update,
         settings_out,
+        False,
     )
 
 
@@ -4517,6 +4565,8 @@ def handle_type_confirm(
     Input({"type": "rs-well-remove", "code": ALL, "idx": ALL}, "n_clicks"),
     Input({"type": "rs-well-format", "code": ALL, "idx": ALL}, "value"),
     Input({"type": "rs-well-datepart", "code": ALL, "idx": ALL}, "value"),
+    Input({"type": "rs-well-label", "code": ALL, "idx": ALL}, "value"),
+    Input({"type": "rs-well-align", "code": ALL, "idx": ALL}, "value"),
     State("rs-draft-store", "data"),
     State("rs-selection-store", "data"),
     prevent_initial_call=True,
@@ -4527,10 +4577,17 @@ def handle_well_change(
     remove_clicks: list[int | None] | None,
     format_vals: list[str | None] | None,
     datepart_vals: list[str | None] | None,
-    detail: dict[str, Any] | None,
-    selection: dict[str, Any] | None,
+    label_vals: list[str | None] | dict[str, Any] | None = None,
+    align_vals: list[str | None] | dict[str, Any] | None = None,
+    detail: dict[str, Any] | None = None,
+    selection: dict[str, Any] | None = None,
 ) -> tuple[Any, Any, Any, Any, Any]:
-    """Aggregation / DatePart / Sort / Format / Gỡ field trong Data Well (guard mount-firing)."""
+    """Aggregation / DatePart / Sort / Format / Label / Align / Gỡ field trong Data Well (guard mount-firing)."""
+    if detail is None and isinstance(label_vals, dict):
+        detail = label_vals
+        selection = align_vals if isinstance(align_vals, dict) else None
+        label_vals = None
+        align_vals = None
     if not detail or not _is_detail_editable(detail):
         raise PreventUpdate
     trig = dash.callback_context.triggered_id
@@ -4571,6 +4628,22 @@ def handle_well_change(
         if new_val is None or str(new_val) == str(field.get("date_part") or ""):
             raise PreventUpdate
         field["date_part"] = str(new_val) or None
+    elif kind == "rs-well-label":
+        new_val = _triggered_input_value(5, code, idx)
+        if new_val is None:
+            raise PreventUpdate
+        cleaned = str(new_val).strip() or None
+        if cleaned == (field.get("label_override") or None):
+            raise PreventUpdate
+        field["label_override"] = cleaned
+    elif kind == "rs-well-align":
+        new_val = _triggered_input_value(6, code, idx)
+        if new_val is None:
+            raise PreventUpdate
+        cleaned_align = str(new_val).strip().upper() or None
+        if cleaned_align == (field.get("alignment") or None):
+            raise PreventUpdate
+        field["alignment"] = cleaned_align
     else:
         raise PreventUpdate
     note = f"Đã gỡ trường khỏi visual {code}." if kind == "rs-well-remove" else None

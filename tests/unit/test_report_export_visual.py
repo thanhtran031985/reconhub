@@ -316,3 +316,29 @@ def test_export_visual_applies_format_mask_to_xlsx(viewer_sem_env) -> None:
     assert ws is not None
     assert ws["B2"].number_format == "#,##0.00"
     wb.close()
+
+
+def test_export_visual_applies_label_override_and_alignment_to_xlsx(viewer_sem_env) -> None:
+    """Bước 5 task 113: label_override và alignment cấu hình trên Studio được áp xuống header + alignment XLSX."""
+    engine, ds_id, ctxs = viewer_sem_env
+    ver_id, bundle = _build_published_model(ctxs["owner"], ds_id)
+    vis = _table_visual(
+        bundle,
+        fields=[
+            {"well_role": "X", "field_id": _field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")},
+            {
+                "well_role": "Y",
+                "measure_id": _measure_id(bundle, "REV_SUM"),
+                "label_override": "Doanh thu ròng",
+                "alignment": "CENTER",
+            },
+        ],
+    )
+    report_id, _vid, vis_ids = _publish_studio_report(ctxs["owner"], ver_id, bundle, [vis])
+    done = _run_and_export(ctxs["viewer"], report_id, vis_ids["V_TABLE"], "XLSX", engine)
+    wb = load_workbook(str(done["file_path"]), read_only=False, data_only=True)
+    ws = wb.active
+    assert ws is not None
+    assert ws["B1"].value == "Doanh thu ròng"
+    assert ws["B2"].alignment.horizontal == "center"
+    wb.close()

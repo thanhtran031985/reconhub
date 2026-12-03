@@ -52,9 +52,9 @@
         }
         if (tabulatorPromise) return tabulatorPromise;
         tabulatorPromise = Promise.all([
-            loadCss("/assets/lazy/tabulator.min.css?v=1"),
-            loadCss("/assets/lazy/tabulator_fluent.css?v=1"),
-            loadScript("/assets/lazy/tabulator.min.js?v=1")
+            loadCss("/assets/lazy/tabulator.min.css?v=2"),
+            loadCss("/assets/lazy/tabulator_fluent.css?v=2"),
+            loadScript("/assets/lazy/tabulator.min.js?v=2")
         ]).catch(function (err) {
             tabulatorPromise = null;
             throw err;

@@ -136,8 +136,8 @@ def test_get_data_model_returns_manifest_and_drift(dm_env):
     assert res.data["drift"]["drifts"] == []
     assert isinstance(res.data["history"], list)
     assert (
-        len(res.data["history"]) == 92
-    )  # task 78..111: +RECON_RPT_SHARED_LOV + SHARED_LOV_ID
+        len(res.data["history"]) == 93
+    )  # task 78..113: +RECON_RPT_VISUAL_FIELD.ALIGNMENT
 
 
 def test_get_data_model_forbidden_without_menu(dm_env):
@@ -849,8 +849,8 @@ def test_filter_history_by_type_table_query(dm_manifest):
 
     history = dm_manifest["history"]
     assert (
-        len(page.filter_history(history, "", "COLUMN_ADDED", None)) == 23
-    )  # task 63..111: +SHARED_LOV_ID
+        len(page.filter_history(history, "", "COLUMN_ADDED", None)) == 24
+    )  # task 63..113: +ALIGNMENT
     assert len(page.filter_history(history, "", "all", "RECON_RUN")) == 3
     assert len(page.filter_history(history, "0006", "all", None)) == 12
     assert len(page.filter_history(history, "menu_permission", "all", None)) == 9
