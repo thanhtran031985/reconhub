@@ -835,5 +835,32 @@
     "migration_id": "0021_visual_field_alignment",
     "task_id": null,
     "timestamp": "2026-12-03T04:58:08.100085+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_DF_ENTITY",
+    "migration_id": "0023_dynamic_form",
+    "task_id": null,
+    "timestamp": "2026-12-03T14:33:59.878446+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_DF_FIELD",
+    "migration_id": "0023_dynamic_form",
+    "task_id": null,
+    "timestamp": "2026-12-03T14:33:59.878446+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_DF_LAYOUT",
+    "migration_id": "0023_dynamic_form",
+    "task_id": null,
+    "timestamp": "2026-12-03T14:33:59.878446+00:00"
   }
 ]

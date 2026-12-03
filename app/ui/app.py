@@ -12,6 +12,7 @@ from flask import redirect, request, session
 from app.core.config import get_settings
 from app.core.session import get_user_session_state
 from app.db.engine import get_recon_engine
+from app.dynamic_form import callbacks as _df_callbacks  # noqa: F401
 from app.routes.auth_routes import auth_bp
 from app.routes.file_routes import file_bp
 from app.routes.health import health_bp

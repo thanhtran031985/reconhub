@@ -1,0 +1,72 @@
+[
+  {
+    "name": "eq_match",
+    "rule": {"field": "SOURCE_TYPE", "op": "eq", "value": "SQL"},
+    "values": {"SOURCE_TYPE": "SQL"},
+    "expected": true
+  },
+  {
+    "name": "eq_mismatch",
+    "rule": {"field": "SOURCE_TYPE", "op": "eq", "value": "SQL"},
+    "values": {"SOURCE_TYPE": "STATIC"},
+    "expected": false
+  },
+  {
+    "name": "neq_match",
+    "rule": {"field": "SOURCE_TYPE", "op": "neq", "value": "SQL"},
+    "values": {"SOURCE_TYPE": "STATIC"},
+    "expected": true
+  },
+  {
+    "name": "in_array",
+    "rule": {"field": "ENV", "op": "in", "value": ["UAT", "PROD"]},
+    "values": {"ENV": "UAT"},
+    "expected": true
+  },
+  {
+    "name": "in_csv_string",
+    "rule": {"field": "ENV", "op": "in", "value": "UAT, PROD"},
+    "values": {"ENV": "PROD"},
+    "expected": true
+  },
+  {
+    "name": "empty_null",
+    "rule": {"field": "NOTE", "op": "empty"},
+    "values": {"NOTE": null},
+    "expected": true
+  },
+  {
+    "name": "empty_list",
+    "rule": {"field": "TAGS", "op": "empty"},
+    "values": {"TAGS": []},
+    "expected": true
+  },
+  {
+    "name": "not_empty_bool_false_is_empty",
+    "rule": {"field": "IS_ACTIVE", "op": "not_empty"},
+    "values": {"IS_ACTIVE": false},
+    "expected": false
+  },
+  {
+    "name": "and_or_nested",
+    "rule": {
+      "and": [
+        {"field": "SOURCE_TYPE", "op": "eq", "value": "SQL"},
+        {
+          "or": [
+            {"field": "ENV", "op": "eq", "value": "PROD"},
+            {"field": "FORCE", "op": "eq", "value": true}
+          ]
+        }
+      ]
+    },
+    "values": {"SOURCE_TYPE": "SQL", "ENV": "DEV", "FORCE": true},
+    "expected": true
+  },
+  {
+    "name": "multi_lov_eq_joined",
+    "rule": {"field": "ROLES", "op": "eq", "value": "ADMIN,OPS"},
+    "values": {"ROLES": ["ADMIN", "OPS"]},
+    "expected": true
+  }
+]

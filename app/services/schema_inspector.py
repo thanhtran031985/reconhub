@@ -108,6 +108,9 @@ TABLE_DESCRIPTIONS: dict[str, str] = {
     "RECON_MAIL_TEMPLATE": "Mẫu email đa phiên bản Mail Template Studio",
     "RECON_MAIL_TPL_VERSION": "Phiên bản thiết kế email (Draft/Active/Archived)",
     "RECON_MAIL_RULE_BINDING": "Liên kết quy tắc thông báo với mẫu email",
+    "RECON_DF_ENTITY": "Đăng ký entity cho Dynamic Form Designer",
+    "RECON_DF_FIELD": "Cấu hình trường dữ liệu động (CORE/EXT, rule, validate, LOV)",
+    "RECON_DF_LAYOUT": "Bố cục 12 cột và phiên bản (Draft/Published/Archived) của Dynamic Form",
 }
 
 _SQLITE_DIALECT = sqlite_dialect.dialect()
@@ -122,6 +125,7 @@ def domain_for_table(name: str) -> tuple[str, str]:
     elif (
         name.startswith("RECON_LOOKUP_")
         or name.startswith("RECON_MAIL_")
+        or name.startswith("RECON_DF_")
         or name in ("RECON_DATA_SOURCE", "RECON_EMAIL_TEMPLATE")
     ):
         code = "admin"

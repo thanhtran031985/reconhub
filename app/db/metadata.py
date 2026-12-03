@@ -1634,3 +1634,96 @@ recon_rpt_visual_field = Table(
     ),
     Index("ix_recon_rpt_visual_field_vis", "VISUAL_ID"),
 )
+
+
+# ---------------------------------------------------------------------------
+# Task 115: Dynamic Form & Form Designer (Metadata + Layout + Versioning)
+# ---------------------------------------------------------------------------
+
+recon_df_entity = Table(
+    "RECON_DF_ENTITY",
+    metadata,
+    Column("ENTITY_CODE", String(60), primary_key=True),
+    Column("ENTITY_NAME", String(200), nullable=False),
+    Column("TABLE_NAME", String(128), nullable=False),
+    Column("PK_COLUMN", String(128), nullable=False),
+    Column("EXT_COLUMN", String(128), nullable=False, default="EXT_ATTRS"),
+    Column("LIST_TITLE_FIELD", String(60), nullable=True),
+    Column("LIST_SUBTITLE_FIELD", String(60), nullable=True),
+    Column("MENU_CODE", String(60), nullable=True),
+    Column("IS_ACTIVE", Integer, nullable=False, default=1),
+    Column("CREATED_BY", String(64), nullable=True),
+    Column("CREATED_AT", DateTime, nullable=True),
+    Column("UPDATED_BY", String(64), nullable=True),
+    Column("UPDATED_AT", DateTime, nullable=True),
+    CheckConstraint("IS_ACTIVE IN (0, 1)", name="ck_recon_df_entity_active"),
+)
+
+recon_df_field = Table(
+    "RECON_DF_FIELD",
+    metadata,
+    Column(
+        "ENTITY_CODE",
+        String(60),
+        ForeignKey("RECON_DF_ENTITY.ENTITY_CODE", name="fk_recon_df_field_entity", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    Column("FIELD_CODE", String(60), primary_key=True),
+    Column("LABEL", String(200), nullable=False),
+    Column("HELP_TEXT", String(500), nullable=True),
+    Column("DATA_TYPE", String(20), nullable=False),
+    Column("STORAGE", String(10), nullable=False, default="EXT"),
+    Column("COLUMN_NAME", String(128), nullable=True),
+    Column("REQUIRED", Integer, nullable=False, default=0),
+    Column("DEFAULT_VALUE", Text, nullable=True),
+    Column("LOV_CODE", String(60), nullable=True),
+    Column("LOV_BINDS_JSON", Text, nullable=True),
+    Column("FORMAT_JSON", Text, nullable=True),
+    Column("VALIDATION_JSON", Text, nullable=True),
+    Column("VISIBLE_WHEN", Text, nullable=True),
+    Column("READONLY_WHEN", Text, nullable=True),
+    Column("READONLY", Integer, nullable=False, default=0),
+    Column("IMMUTABLE_ON_EDIT", Integer, nullable=False, default=0),
+    Column("SEARCHABLE", Integer, nullable=False, default=0),
+    Column("SHOW_IN_LIST", Integer, nullable=False, default=0),
+    Column("ROLE_RULES_JSON", Text, nullable=True),
+    Column("STATUS", String(20), nullable=False, default="ACTIVE"),
+    Column("CREATED_BY", String(64), nullable=True),
+    Column("CREATED_AT", DateTime, nullable=True),
+    Column("UPDATED_BY", String(64), nullable=True),
+    Column("UPDATED_AT", DateTime, nullable=True),
+    CheckConstraint(
+        "DATA_TYPE IN ('TEXT', 'TEXTAREA', 'NUMBER', 'DATE', 'BOOL', 'LOV', 'MULTI_LOV', 'CODE_SQL')",
+        name="ck_recon_df_field_dtype",
+    ),
+    CheckConstraint("STORAGE IN ('CORE', 'EXT')", name="ck_recon_df_field_storage"),
+    CheckConstraint("REQUIRED IN (0, 1)", name="ck_recon_df_field_required"),
+    CheckConstraint("READONLY IN (0, 1)", name="ck_recon_df_field_readonly"),
+    CheckConstraint("IMMUTABLE_ON_EDIT IN (0, 1)", name="ck_recon_df_field_immutable"),
+    CheckConstraint("SEARCHABLE IN (0, 1)", name="ck_recon_df_field_searchable"),
+    CheckConstraint("SHOW_IN_LIST IN (0, 1)", name="ck_recon_df_field_show_list"),
+    CheckConstraint("STATUS IN ('ACTIVE', 'INACTIVE')", name="ck_recon_df_field_status"),
+)
+
+recon_df_layout = Table(
+    "RECON_DF_LAYOUT",
+    metadata,
+    Column(
+        "ENTITY_CODE",
+        String(60),
+        ForeignKey("RECON_DF_ENTITY.ENTITY_CODE", name="fk_recon_df_layout_entity", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    Column("VERSION", Integer, primary_key=True),
+    Column("STATUS", String(20), nullable=False),
+    Column("LAYOUT_JSON", Text, nullable=False),
+    Column("FIELDS_JSON", Text, nullable=True),
+    Column("NOTE", String(500), nullable=True),
+    Column("PUBLISHED_BY", String(64), nullable=True),
+    Column("PUBLISHED_AT", DateTime, nullable=True),
+    Column("UPDATED_BY", String(64), nullable=True),
+    Column("UPDATED_AT", DateTime, nullable=True),
+    CheckConstraint("STATUS IN ('DRAFT', 'PUBLISHED', 'ARCHIVED')", name="ck_recon_df_layout_status"),
+    Index("ix_recon_df_layout_ent_status", "ENTITY_CODE", "STATUS"),
+)
+
