@@ -68,6 +68,7 @@ MENUS: list[MenuDef] = [
     MenuDef("data_model", "Mô hình dữ liệu", "QUAN_TRI", "/data-model", 50, "lucide:network"),
     MenuDef("system_settings", "Cài đặt hệ thống", "QUAN_TRI", "/settings", 60, "lucide:settings-2", "N"),
     MenuDef("sso_flow", "Kiến trúc SSO", "QUAN_TRI", "/sso-flow", 80, "lucide:shield-check", "Y"),
+    MenuDef("form_designer", "Form Designer", "QUAN_TRI", "/form-designer", 90, "lucide:layout-template", "Y"),
 ]
 
 MENU_BY_CODE: dict[str, MenuDef] = {m.code: m for m in MENUS}
