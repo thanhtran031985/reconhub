@@ -256,6 +256,7 @@ def _render_master_entities(entities: list[EntityMeta], selected_entity: str | N
                                 id={"type": "fd-ent-edit", "code": e.entity_code},
                                 size="xs",
                                 variant="subtle",
+                                disabled=pub_ver is not None,
                             ),
                         ],
                         justify="space-between",
@@ -270,6 +271,7 @@ def _render_master_entities(entities: list[EntityMeta], selected_entity: str | N
                 style={
                     "borderColor": "var(--mantine-color-blue-6)" if is_sel else None,
                     "backgroundColor": "var(--mantine-color-blue-light)" if is_sel else None,
+                    "borderLeft": "3px solid var(--mantine-color-teal-6)" if pub_ver else None,
                 },
             )
         )
@@ -590,21 +592,8 @@ def _render_canvas(
             )
         )
 
-    lock_notice = (
-        dmc.Alert(
-            "Entity đã publish — đang ở chế độ chỉ đọc. Bấm \"Chuyển về Draft\" để chỉnh sửa.",
-            color="teal",
-            variant="light",
-            p="xs",
-            mb="xs",
-        )
-        if is_locked
-        else None
-    )
-
     return html.Div(
         [
-            lock_notice,
             *tab_btns,
             *sec_cards,
             dmc.Button("＋ Section", id={"type": "fd-canvas-action", "action": "add-sec"}, variant="light", size="xs", fullWidth=True, disabled=is_locked),
