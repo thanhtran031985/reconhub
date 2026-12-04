@@ -443,43 +443,46 @@ def _render_canvas(
                 if req and not is_sel:
                     card_style["borderLeft"] = "3px solid var(--mantine-color-red-5)"
 
-                card = html.Div(
-                    dmc.Paper(
-                        [
-                            dmc.Group(
-                                [
-                                    label_node,
-                                    dmc.Select(
-                                        id={"type": "fd-span-select", "field": fc},
-                                        data=[{"label": f"{i}/12", "value": str(i)} for i in range(1, 13)],
-                                        value=str(span),
-                                        size="xs",
-                                        w=76,
-                                        allowDeselect=False,
-                                    ),
-                                ],
-                                justify="space-between",
-                                wrap="nowrap",
-                                gap=4,
-                            ),
-                            dmc.Text(meta_txt, size="xs", c="dimmed", ff="monospace"),
-                        ],
-                        withBorder=True,
-                        p="xs",
-                        radius="xs",
-                        style=card_style,
-                    ),
-                    id={"type": "fd-canvas-card", "field": fc},
-                    n_clicks=0,
-                    draggable="true",
-                    **{
-                        "data-fd-field": fc,
-                        "data-fd-drop": "card",
-                        "data-fd-tab": str(safe_tab),
-                        "data-fd-sec": str(s_idx),
-                        "data-fd-row": str(r_idx),
-                        "data-fd-col": str(c_idx),
-                    },
+                card = dmc.Paper(
+                    [
+                        dmc.Group(
+                            [
+                                html.Div(
+                                    [
+                                        label_node,
+                                        dmc.Text(meta_txt, size="xs", c="dimmed", ff="monospace"),
+                                    ],
+                                    id={"type": "fd-canvas-card", "field": fc},
+                                    n_clicks=0,
+                                    draggable="true",
+                                    style={"flex": 1, "minWidth": 0, "cursor": "pointer"},
+                                    **{
+                                        "data-fd-field": fc,
+                                        "data-fd-drop": "card",
+                                        "data-fd-tab": str(safe_tab),
+                                        "data-fd-sec": str(s_idx),
+                                        "data-fd-row": str(r_idx),
+                                        "data-fd-col": str(c_idx),
+                                    },
+                                ),
+                                dmc.Select(
+                                    id={"type": "fd-span-select", "field": fc},
+                                    data=[{"label": f"{i}/12", "value": str(i)} for i in range(1, 13)],
+                                    value=str(span),
+                                    size="xs",
+                                    w=76,
+                                    allowDeselect=False,
+                                ),
+                            ],
+                            justify="space-between",
+                            wrap="nowrap",
+                            gap=4,
+                        ),
+                    ],
+                    withBorder=True,
+                    p="xs",
+                    radius="xs",
+                    style=card_style,
                 )
                 cols.append(dmc.GridCol(card, span=span))
 
@@ -1280,6 +1283,54 @@ def _render_prop_panel(
 
 
 @callback(
+    Output("fd-layout-store", "data", allow_duplicate=True),
+    Input({"type": "fd-span-select", "field": ALL}, "value"),
+    State({"type": "fd-span-select", "field": ALL}, "id"),
+    State("fd-fields-store", "data"),
+    State("fd-layout-store", "data"),
+    State("fd-entity-store", "data"),
+    prevent_initial_call=True,
+)
+def _handle_span_select_change(
+    span_vals: list[str | None] | None,
+    span_ids: list[dict[str, str]] | None,
+    raw_fields: list[dict[str, Any]] | None,
+    layout_json: dict[str, Any] | None,
+    entity_code: str | None,
+) -> Any:
+    ctx = get_current_ctx()
+    if ctx is None or not entity_code or not dash_ctx.triggered:
+        raise PreventUpdate
+    trig = dash_ctx.triggered_id
+    if not isinstance(trig, dict) or trig.get("type") != "fd-span-select":
+        raise PreventUpdate
+    fc = str(trig.get("field") or "")
+    new_val = None
+    for id_obj, val in zip(span_ids or [], span_vals or [], strict=False):
+        if id_obj and id_obj.get("field") == fc:
+            new_val = val
+            break
+    if not new_val:
+        raise PreventUpdate
+    new_span = int(new_val)
+    layout_data = layout_json or default_layout()
+    # Chỉ lưu nếu span thực sự thay đổi so với layout hiện tại (tránh trigger thừa khi mount)
+    cur_span = None
+    for tab in layout_data.get("tabs") or []:
+        for sec in tab.get("sections") or []:
+            for row in sec.get("rows") or []:
+                for cell in row:
+                    if cell.get("f") == fc:
+                        cur_span = int(cell.get("span") or 6)
+    if cur_span == new_span:
+        raise PreventUpdate
+    fields = _fields_from_state(raw_fields or [], entity_code)
+    updated_layout = set_span(layout_data, fc, new_span)
+    repo.save_draft(entity_code, fields, updated_layout, actor=ctx.username)
+    return updated_layout
+
+
+@callback(
     Output("fd-fields-store", "data", allow_duplicate=True),
     Output("fd-layout-store", "data", allow_duplicate=True),
     Output("fd-selected-target-store", "data", allow_duplicate=True),
@@ -1291,7 +1342,6 @@ def _render_prop_panel(
     Input({"type": "fd-canvas-card", "field": ALL}, "n_clicks"),
     Input({"type": "fd-tab-btn", "idx": ALL}, "n_clicks"),
     Input({"type": "fd-sec-header", "idx": ALL}, "n_clicks"),
-    Input({"type": "fd-span-select", "field": ALL}, "value"),
     Input({"type": "fd-sec-up", "idx": ALL}, "n_clicks"),
     Input({"type": "fd-sec-down", "idx": ALL}, "n_clicks"),
     Input({"type": "fd-sec-del", "idx": ALL}, "n_clicks"),
@@ -1311,7 +1361,6 @@ def _handle_canvas_and_layout_actions(
     _card_clicks: Any,
     _tab_clicks: Any,
     _sec_clicks: Any,
-    _span_selects: Any,
     _sec_up: Any,
     _sec_down: Any,
     _sec_del: Any,
@@ -1358,14 +1407,9 @@ def _handle_canvas_and_layout_actions(
     elif isinstance(trig, dict):
         t = trig.get("type")
         trig_val = dash_ctx.triggered[0].get("value") if dash_ctx.triggered else None
-        if t == "fd-span-select":
-            if not trig_val:
-                raise PreventUpdate
-            layout_data = set_span(layout_data, str(trig["field"]), int(trig_val))
-            changed_draft = True
-        elif not trig_val:
+        if not trig_val:
             raise PreventUpdate
-        elif t == "fd-canvas-action":
+        if t == "fd-canvas-action":
             act = trig.get("action")
             if act == "add-tab":
                 layout_data = add_tab(layout_data)
@@ -1467,6 +1511,8 @@ def _update_tab_properties(
         label=vmap.get("label"),
         visible=cmap.get("visible"),
     )
+    if layout_data == (layout_json or default_layout()):
+        raise PreventUpdate
     repo.save_draft(entity_code, fields, layout_data, actor=ctx.username)
     return layout_data
 
@@ -1512,6 +1558,8 @@ def _update_section_properties(
         bordered=cmap.get("bordered"),
         show_title=cmap.get("show_title"),
     )
+    if layout_data == (layout_json or default_layout()):
+        raise PreventUpdate
     repo.save_draft(entity_code, fields, layout_data, actor=ctx.username)
     return layout_data
 
@@ -1556,6 +1604,7 @@ def _update_field_properties(
     target = next((f for f in fields if f.field_code == selected_field), None)
     if target is None:
         raise PreventUpdate
+    before_snapshot = repo.field_to_dict(target)
 
     code_val = vmap.get("code")
     label_val = vmap.get("label")
@@ -1604,6 +1653,9 @@ def _update_field_properties(
         else:
             fields, layout_data = rename_field_code(fields, layout_data, selected_field, new_code)
             new_sel = new_code
+
+    if new_sel == selected_field and repo.field_to_dict(target) == before_snapshot:
+        raise PreventUpdate
 
     repo.save_draft(entity_code, fields, layout_data, actor=ctx.username)
     next_target: Any = {"kind": "field", "field": new_sel} if new_sel != selected_field else no_update
