@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import Page, expect, sync_playwright
 from sqlalchemy import create_engine, text
 
 from app.core.auth import hash_password
@@ -566,8 +566,7 @@ def test_shared_lov_and_studio_params_e2e(live_shared_lov_server: dict[str, Any]
 
         # 5. Kiểm tra & Phát hành báo cáo
         page.locator("#rs-validate-btn").click()
-        page.wait_for_selector("#rs-validate-drawer-body", timeout=10000)
-        page.keyboard.press("Escape")
+        page.get_by_text("Báo cáo hợp lệ").first.wait_for(state="visible", timeout=10000)
         page.locator("#rs-publish-btn").click()
         page.wait_for_selector("#rs-publish-note", timeout=10000)
         page.locator("#rs-publish-note").fill("Phát hành kèm Shared LOV")
@@ -612,6 +611,166 @@ def test_shared_lov_and_studio_params_e2e(live_shared_lov_server: dict[str, Any]
         page.goto(f"{base_url}/reports/{studio_id}", wait_until="networkidle")
         page.wait_for_selector("#viewer-run-btn", timeout=15000)
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+
+        browser.close()
+
+    assert console_errors == [], f"Console errors: {console_errors}"
+    assert page_errors == [], f"Page errors: {page_errors}"
+    assert http_errors == [], f"HTTP 5xx errors: {http_errors}"
+
+
+def test_report_lovs_dynamic_form_pilot_e2e(live_shared_lov_server: dict[str, Any]) -> None:
+    """E2E Pilot Task 116: Form Designer thêm field EXT & Publish -> /report-lovs dùng Dynamic Form -> Unpublish fallback."""
+    base_url = live_shared_lov_server["base_url"]
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    http_errors: list[str] = []
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = context.new_page()
+        page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" and not _is_noise(m.text) else None)
+        page.on("pageerror", lambda e: page_errors.append(str(e)))
+        page.on("response", lambda r: http_errors.append(f"{r.status} {r.url}") if r.status >= 500 else None)
+
+        # 1. Đăng nhập
+        page.goto(f"{base_url}/login", wait_until="networkidle")
+        page.locator("#login-username").fill("lov_e2e_admin")
+        page.locator("#login-password").fill("Admin@123456")
+        page.locator("#login-submit-btn").click()
+        page.wait_for_url(lambda url: "/login" not in url, timeout=15000)
+
+        # 2. Mở /form-designer:
+        #    2a. Khi LOV có 0 trường EXT -> Preview modal 2 tab DFF hiển thị cảnh báo chưa có EXT,
+        #        và Publish bản chỉ có CORE -> /report-lovs KHÔNG hiện tab Thông tin mở rộng
+        page.goto(f"{base_url}/form-designer", wait_until="networkidle")
+        page.wait_for_selector("#fd-add-field-btn", timeout=15000)
+        page.locator("#fd-preview-btn").click()
+        page.locator("#fd-preview-content").get_by_role("tab", name="Thông tin mở rộng (DFF)").wait_for(
+            state="visible", timeout=10000
+        )
+        page.locator("#fd-preview-content").get_by_role("tab", name="Ngữ cảnh Form chuẩn (CORE)").wait_for(
+            state="visible", timeout=10000
+        )
+        page.locator("#fd-preview-content").get_by_text("Chưa có trường mở rộng (EXT) nào được gắn lên form").wait_for(
+            state="visible", timeout=10000
+        )
+        page.keyboard.press("Escape")
+        page.locator("#fd-preview-content").wait_for(state="hidden", timeout=10000)
+
+        page.locator("#fd-publish-btn").click()
+        page.wait_for_function(
+            "() => { const b = document.querySelector('#fd-publish-btn'); return b && b.disabled; }",
+            timeout=10000,
+        )
+
+        page.goto(f"{base_url}/report-lovs", wait_until="networkidle")
+        page.wait_for_selector("#rlov-create-btn", timeout=15000)
+        page.locator("#rlov-create-btn").click()
+        page.wait_for_selector("#rlov-code-input", timeout=10000)
+        page.get_by_role("tab", name="Cấu hình LOV").wait_for(state="visible", timeout=10000)
+        assert page.locator("#rlov-desc-input").is_visible()
+        assert page.get_by_role("tab", name="Thông tin mở rộng").count() == 0
+
+        #    2b. Chuyển về Draft, thêm field EXT OWNER_DEPT, kiểm tra Preview 2 tab DFF & Publish
+        page.goto(f"{base_url}/form-designer", wait_until="networkidle")
+        page.wait_for_selector("#fd-unpublish-btn", timeout=15000)
+        page.locator("#fd-unpublish-btn").click()
+        page.wait_for_function(
+            "() => { const b = document.querySelector('#fd-unpublish-btn'); return b && b.disabled; }",
+            timeout=10000,
+        )
+        expect(page.locator("#fd-add-field-btn")).to_be_enabled(timeout=10000)
+        expect(page.locator("input[id*='\"prop\":\"label\"']").first).to_be_enabled(timeout=10000)
+
+        code_in = page.locator("input[id*='\"prop\":\"code\"']").first
+        code_in.wait_for(state="visible", timeout=10000)
+        page.locator("#fd-add-field-btn").click()
+        expect(code_in).not_to_have_value("CACHE_SECONDS", timeout=10000)
+
+        code_in.fill("OWNER_DEPT")
+        code_in.press("Enter")
+        page.locator("#fd-palette-wrap").get_by_text("OWNER_DEPT").first.wait_for(state="visible", timeout=10000)
+
+        lbl_in = page.locator("input[id*='\"prop\":\"label\"']").first
+        lbl_in.fill("Phòng ban phụ trách")
+        lbl_in.press("Enter")
+        page.locator("#fd-palette-wrap").get_by_text("Phòng ban phụ trách").first.wait_for(state="visible", timeout=10000)
+
+        place_btn = page.locator("button[id*='\"action\":\"toggle-place\"']").first
+        place_btn.click()
+        page.locator("#fd-canvas-wrap").get_by_text("Phòng ban phụ trách").first.wait_for(state="visible", timeout=10000)
+
+        page.locator("#fd-preview-btn").click()
+        page.locator("#fd-preview-content").get_by_role("tab", name="Thông tin mở rộng (DFF)").wait_for(
+            state="visible", timeout=10000
+        )
+        page.locator("#fd-preview-content").get_by_text("Phòng ban phụ trách").first.wait_for(
+            state="visible", timeout=10000
+        )
+        page.keyboard.press("Escape")
+        page.locator("#fd-preview-content").wait_for(state="hidden", timeout=10000)
+
+        page.locator("#fd-publish-btn").click()
+        page.wait_for_function(
+            "() => { const b = document.querySelector('#fd-publish-btn'); return b && b.disabled; }",
+            timeout=10000,
+        )
+
+        # 3. Mở /report-lovs -> bấm Tạo LOV -> Form chuẩn (Cấu hình LOV) giữ nguyên + Tab Thông tin mở rộng chỉ có EXT
+        page.goto(f"{base_url}/report-lovs", wait_until="networkidle")
+        page.wait_for_selector("#rlov-create-btn", timeout=15000)
+        page.locator("#rlov-create-btn").click()
+        page.wait_for_selector("#rlov-code-input", timeout=10000)
+        page.get_by_role("tab", name="Cấu hình LOV").wait_for(state="visible", timeout=10000)
+        assert page.locator("#rlov-desc-input").is_visible()
+        ext_tab = page.get_by_role("tab", name="Thông tin mở rộng")
+        ext_tab.wait_for(state="visible", timeout=10000)
+
+        # Nhập CORE trên tab Cấu hình LOV + Kiểm tra SQL
+        page.locator("#rlov-code-input").fill("LOV_DF_PILOT")
+        page.locator("#rlov-name-input").fill("LOV Dynamic Pilot")
+        page.locator("#rlov-desc-input").fill("Mô tả chuẩn trên Tab 1")
+        _select_dmc_option(page, "#rlov-type-input", "SQL")
+        _select_dmc_option(page, "#rlov-ds-input", "SRC_LOV_SQLITE")
+        page.locator("#rlov-sql-input").fill(
+            "SELECT REGION_CODE AS VALUE, REGION_NAME AS LABEL FROM DIM_REGION ORDER BY REGION_CODE"
+        )
+        page.locator("#rlov-test-sql-btn").click()
+        page.locator("#rlov-test-sql-result").get_by_text("Hà Nội").wait_for(state="visible", timeout=10000)
+
+        # Chuyển sang tab Thông tin mở rộng: chỉ có field EXT OWNER_DEPT, không rò rỉ DESCRIPTION/CORE
+        ext_tab.click()
+        df_ext = page.locator("input[id*='\"form\":\"RLOV_DF\"'][id*='\"field\":\"OWNER_DEPT\"'][id*='\"type\":\"df-input\"']").first
+        df_ext.wait_for(state="visible", timeout=10000)
+        assert page.locator("[id*='\"form\":\"RLOV_DF\"'][id*='\"field\":\"DESCRIPTION\"']").count() == 0
+        df_ext.fill("KHOI_CNTT")
+
+        page.locator("#rlov-save-btn").click()
+        page.get_by_text("LOV_DF_PILOT").first.wait_for(state="visible", timeout=10000)
+
+        page.reload(wait_until="networkidle")
+        page.locator("button[id*='rlov-select-item']").filter(has_text="LOV_DF_PILOT").first.wait_for(
+            state="visible", timeout=10000
+        )
+        page.get_by_role("tab", name="Thông tin mở rộng").click()
+        df_ext_reloaded = page.locator("input[id*='\"form\":\"RLOV_DF\"'][id*='\"field\":\"OWNER_DEPT\"'][id*='\"type\":\"df-input\"']").first
+        expect(df_ext_reloaded).to_have_value("KHOI_CNTT", timeout=10000)
+
+        # 4. Chuyển về Draft ở /form-designer -> Tab Thông tin mở rộng biến mất, form chuẩn vẫn hoạt động bình thường
+        page.goto(f"{base_url}/form-designer", wait_until="networkidle")
+        page.wait_for_selector("#fd-unpublish-btn", timeout=15000)
+        page.locator("#fd-unpublish-btn").click()
+        page.wait_for_function(
+            "() => { const b = document.querySelector('#fd-unpublish-btn'); return b && b.disabled; }",
+            timeout=10000,
+        )
+
+        page.goto(f"{base_url}/report-lovs", wait_until="networkidle")
+        page.wait_for_selector("#rlov-code-input", timeout=15000)
+        assert page.locator("#rlov-code-input").is_visible()
+        assert page.get_by_role("tab", name="Thông tin mở rộng").count() == 0
 
         browser.close()
 

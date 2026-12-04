@@ -8,33 +8,19 @@ import dash_mantine_components as dmc
 from dash_iconify import DashIconify
 
 from app.core.context import Ctx
-from app.services.shared_lov import test_shared_lov_sql
+from app.services.shared_lov import (
+    format_static_lov_text,
+    parse_static_lov_text,
+    test_shared_lov_sql,
+)
 from app.ui.components.alert_box import alert_box
 from app.ui.components.notification import toast_error, toast_success
 
-
-def parse_static_lov_text(text_val: str | None) -> list[dict[str, str]]:
-    """Chuyển văn bản nhiều dòng 'value|label' thành danh sách [{'value', 'label'}]."""
-    if not text_val:
-        return []
-    items: list[dict[str, str]] = []
-    for raw_line in text_val.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if "|" in line:
-            val, lbl = line.split("|", 1)
-        else:
-            val, lbl = line, line
-        items.append({"value": val.strip(), "label": lbl.strip() or val.strip()})
-    return items
-
-
-def format_static_lov_text(items: list[dict[str, Any]] | None) -> str:
-    """Chuyển danh sách [{'value', 'label'}] thành văn bản nhiều dòng."""
-    if not items:
-        return ""
-    return "\n".join(f"{i.get('value', '')}|{i.get('label', '')}" for i in items)
+__all__ = [
+    "format_static_lov_text",
+    "parse_static_lov_text",
+    "run_sql_test_helper",
+]
 
 
 def run_sql_test_helper(

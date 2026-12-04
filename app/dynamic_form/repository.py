@@ -15,9 +15,16 @@ from app.db.metadata import recon_df_entity, recon_df_field, recon_df_layout
 from app.dynamic_form.errors import DynamicFormError
 from app.dynamic_form.models import EntityMeta, FieldMeta, LayoutMeta
 
-# Cache trong bộ nhớ: entity_code -> (fields, layout) của bản PUBLISHED hiện tại
-_PUBLISHED_CACHE: dict[str, tuple[list[FieldMeta], LayoutMeta]] = {}
-_ENTITY_CACHE: dict[str, EntityMeta] = {}
+# Cache trong bộ nhớ: (db_key, entity_code) -> (fields, layout) của bản PUBLISHED hiện tại
+_PUBLISHED_CACHE: dict[tuple[str, str], tuple[list[FieldMeta], LayoutMeta]] = {}
+_ENTITY_CACHE: dict[tuple[str, str], EntityMeta] = {}
+
+
+def _db_key() -> str:
+    try:
+        return str(db_engine.get_recon_engine().url)
+    except Exception:
+        return "default"
 
 
 def _now() -> datetime:
@@ -30,8 +37,10 @@ def clear_cache(entity_code: str | None = None) -> None:
         _PUBLISHED_CACHE.clear()
         _ENTITY_CACHE.clear()
     else:
-        _PUBLISHED_CACHE.pop(entity_code, None)
-        _ENTITY_CACHE.pop(entity_code, None)
+        for k in [k for k in _PUBLISHED_CACHE if k[1] == entity_code]:
+            _PUBLISHED_CACHE.pop(k, None)
+        for k in [k for k in _ENTITY_CACHE if k[1] == entity_code]:
+            _ENTITY_CACHE.pop(k, None)
 
 
 def _json_loads_dict(raw: str | None) -> dict[str, Any]:
@@ -157,7 +166,7 @@ def _row_to_layout(row: Any) -> LayoutMeta:
 
 def list_entities(active_only: bool = True) -> list[EntityMeta]:
     """Liệt kê các entity đã đăng ký Dynamic Form."""
-    engine = db_engine.get_db_engine()
+    engine = db_engine.get_recon_engine()
     stmt = select(recon_df_entity).order_by(recon_df_entity.c.ENTITY_CODE)
     if active_only:
         stmt = stmt.where(recon_df_entity.c.IS_ACTIVE == 1)
@@ -167,21 +176,22 @@ def list_entities(active_only: bool = True) -> list[EntityMeta]:
 
 def get_entity(entity_code: str, *, use_cache: bool = True) -> EntityMeta | None:
     """Lấy thông tin một entity theo mã."""
-    if use_cache and entity_code in _ENTITY_CACHE:
-        return copy.deepcopy(_ENTITY_CACHE[entity_code])
-    engine = db_engine.get_db_engine()
+    key = (_db_key(), entity_code)
+    if use_cache and key in _ENTITY_CACHE:
+        return copy.deepcopy(_ENTITY_CACHE[key])
+    engine = db_engine.get_recon_engine()
     with engine.connect() as conn:
         row = conn.execute(select(recon_df_entity).where(recon_df_entity.c.ENTITY_CODE == entity_code)).first()
     if row is None:
         return None
     ent = _row_to_entity(row)
-    _ENTITY_CACHE[entity_code] = copy.deepcopy(ent)
+    _ENTITY_CACHE[key] = copy.deepcopy(ent)
     return ent
 
 
 def upsert_entity(entity: EntityMeta, actor: str) -> None:
     """Tạo hoặc cập nhật đăng ký entity."""
-    engine = db_engine.get_db_engine()
+    engine = db_engine.get_recon_engine()
     now = _now()
     with engine.begin() as conn:
         exists = conn.execute(
@@ -215,7 +225,7 @@ def upsert_entity(entity: EntityMeta, actor: str) -> None:
 
 def delete_entity(entity_code: str) -> None:
     """Xóa một entity cùng toàn bộ field và layout liên quan."""
-    engine = db_engine.get_db_engine()
+    engine = db_engine.get_recon_engine()
     with engine.begin() as conn:
         conn.execute(delete(recon_df_layout).where(recon_df_layout.c.ENTITY_CODE == entity_code))
         conn.execute(delete(recon_df_field).where(recon_df_field.c.ENTITY_CODE == entity_code))
@@ -291,7 +301,7 @@ def _save_draft_conn(
 
 def save_draft(entity_code: str, fields: list[FieldMeta], layout: dict[str, Any], actor: str) -> None:
     """Lưu bản nháp (version=0) của entity trong 1 transaction."""
-    engine = db_engine.get_db_engine()
+    engine = db_engine.get_recon_engine()
     with engine.begin() as conn:
         ent = conn.execute(
             select(recon_df_entity.c.ENTITY_CODE).where(recon_df_entity.c.ENTITY_CODE == entity_code)
@@ -303,7 +313,7 @@ def save_draft(entity_code: str, fields: list[FieldMeta], layout: dict[str, Any]
 
 def get_draft(entity_code: str) -> tuple[list[FieldMeta], LayoutMeta]:
     """Đọc bản nháp (fields + layout version=0). Nếu chưa có, trả nháp rỗng mặc định."""
-    engine = db_engine.get_db_engine()
+    engine = db_engine.get_recon_engine()
     with engine.connect() as conn:
         f_rows = conn.execute(
             select(recon_df_field)
@@ -331,11 +341,12 @@ def get_draft(entity_code: str) -> tuple[list[FieldMeta], LayoutMeta]:
 
 def get_published(entity_code: str) -> tuple[list[FieldMeta], LayoutMeta] | None:
     """Đọc bản PUBLISHED hiện tại (dùng cache in-memory)."""
-    if entity_code in _PUBLISHED_CACHE:
-        fields, layout = _PUBLISHED_CACHE[entity_code]
+    key = (_db_key(), entity_code)
+    if key in _PUBLISHED_CACHE:
+        fields, layout = _PUBLISHED_CACHE[key]
         return copy.deepcopy(fields), copy.deepcopy(layout)
 
-    engine = db_engine.get_db_engine()
+    engine = db_engine.get_recon_engine()
     with engine.connect() as conn:
         l_row = conn.execute(
             select(recon_df_layout).where(
@@ -347,13 +358,13 @@ def get_published(entity_code: str) -> tuple[list[FieldMeta], LayoutMeta] | None
         return None
     layout = _row_to_layout(l_row)
     fields = [dict_to_field(d) for d in (layout.fields_json or [])]
-    _PUBLISHED_CACHE[entity_code] = (copy.deepcopy(fields), copy.deepcopy(layout))
+    _PUBLISHED_CACHE[key] = (copy.deepcopy(fields), copy.deepcopy(layout))
     return fields, layout
 
 
 def list_versions(entity_code: str) -> list[LayoutMeta]:
     """Liệt kê tất cả các phiên bản (bao gồm DRAFT=0 và các version đã publish)."""
-    engine = db_engine.get_db_engine()
+    engine = db_engine.get_recon_engine()
     with engine.connect() as conn:
         rows = conn.execute(
             select(recon_df_layout)
@@ -363,9 +374,34 @@ def list_versions(entity_code: str) -> list[LayoutMeta]:
     return [_row_to_layout(r) for r in rows]
 
 
+def list_ever_published_field_codes(entity_code: str) -> set[str]:
+    """Trả về tập hợp tất cả field_code từng xuất hiện trong các phiên bản đã publish (VERSION > 0)."""
+    engine = db_engine.get_recon_engine()
+    with engine.connect() as conn:
+        rows = conn.execute(
+            select(recon_df_layout.c.FIELDS_JSON).where(
+                recon_df_layout.c.ENTITY_CODE == entity_code,
+                recon_df_layout.c.VERSION > 0,
+            )
+        ).all()
+    codes: set[str] = set()
+    for (raw_fields,) in rows:
+        if not raw_fields:
+            continue
+        try:
+            parsed = json.loads(raw_fields)
+        except Exception:
+            continue
+        if isinstance(parsed, list):
+            for item in parsed:
+                if isinstance(item, dict) and item.get("field_code"):
+                    codes.add(str(item["field_code"]))
+    return codes
+
+
 def publish(entity_code: str, note: str | None, actor: str) -> int:
     """Publish bản nháp thành phiên bản PUBLISHED mới trong 1 transaction."""
-    engine = db_engine.get_db_engine()
+    engine = db_engine.get_recon_engine()
     now = _now()
     with engine.begin() as conn:
         draft_row = conn.execute(
@@ -419,7 +455,7 @@ def publish(entity_code: str, note: str | None, actor: str) -> int:
 
 def restore_version_to_draft(entity_code: str, version: int, actor: str) -> None:
     """Khôi phục snapshot của một version cũ vào bản nháp (không tự publish)."""
-    engine = db_engine.get_db_engine()
+    engine = db_engine.get_recon_engine()
     with engine.begin() as conn:
         ver_row = conn.execute(
             select(recon_df_layout).where(
@@ -445,7 +481,7 @@ def discard_draft(entity_code: str, actor: str) -> None:
 
 def unpublish(entity_code: str, actor: str) -> int | None:
     """Chuyển bản PUBLISHED đang hoạt động về ARCHIVED (đưa entity về trạng thái Draft)."""
-    engine = db_engine.get_db_engine()
+    engine = db_engine.get_recon_engine()
     now = _now()
     with engine.begin() as conn:
         pub_row = conn.execute(

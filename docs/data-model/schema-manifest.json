@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-03T14:33:59.798608+00:00",
+  "generated_at": "2026-12-04T13:21:09.421560+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -7465,6 +7465,15 @@
         {
           "default": null,
           "foreign_key": null,
+          "name": "EXT_ATTRS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
           "name": "CREATED_BY",
           "nullable": false,
           "primary_key": false,
@@ -9588,6 +9597,6 @@
       "unique_constraints": []
     }
   ],
-  "version": "0023_dynamic_form",
+  "version": "0024_shared_lov_ext_attrs",
   "warnings": []
 }

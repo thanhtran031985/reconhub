@@ -989,6 +989,7 @@ recon_rpt_shared_lov = Table(
     Column("CACHE_SECONDS", Integer, nullable=False, default=300),
     Column("MAX_ROWS", Integer, nullable=False, default=5000),
     Column("IS_ACTIVE", String(1), nullable=False, default="Y"),
+    Column("EXT_ATTRS", Text, nullable=True),
     *_audit_columns(),
     UniqueConstraint("CODE", name="uq_recon_rpt_shared_lov_code"),
     CheckConstraint(

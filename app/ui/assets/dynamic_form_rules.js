@@ -111,7 +111,11 @@
           (inputIds || []).map(() => noUpdate),
         ];
       }
-      const values = {};
+      const fieldMetaByCode = {};
+      for (const f of metaStore.fields) {
+        if (f && f.field_code) fieldMetaByCode[f.field_code] = f;
+      }
+      const values = Object.assign({}, metaStore.context_values || {});
       (inputIds || []).forEach((idObj, idx) => {
         if (idObj && idObj.field) {
           values[idObj.field] = (inputValues || [])[idx];
@@ -119,7 +123,13 @@
       });
       (boolIds || []).forEach((idObj, idx) => {
         if (idObj && idObj.field) {
-          values[idObj.field] = Boolean((boolValues || [])[idx]);
+          const checked = Boolean((boolValues || [])[idx]);
+          const pair = (fieldMetaByCode[idObj.field] && fieldMetaByCode[idObj.field].bool_pair) || "true_false";
+          if (pair === "Y_N") values[idObj.field] = checked ? "Y" : "N";
+          else if (pair === "yes_no") values[idObj.field] = checked ? "yes" : "no";
+          else if (pair === "YES_NO") values[idObj.field] = checked ? "YES" : "NO";
+          else if (pair === "1_0") values[idObj.field] = checked ? 1 : 0;
+          else values[idObj.field] = checked;
         }
       });
       const visMap = evaluateVisibilityMap(metaStore.fields, values);

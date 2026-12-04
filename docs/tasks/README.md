@@ -60,6 +60,7 @@ Bảng tổng các task, chia theo giai đoạn GĐ0–GĐ3 (docs/PRD.md Phần 
 | 113 | [113-semantic-viewer-sql-chart-layout](113-semantic-viewer-sql-chart-layout/task.md) — Sửa SQL thực hiện 500 dòng, hiển thị Chart bị che khuất và đồng bộ layout Report Viewer | ✅ | 109, 111 | feat/113-semantic-viewer-sql-chart-layout |
 | 114 | [114-report-studio-extended-charts](114-report-studio-extended-charts/task.md) — Bổ sung 2 nhóm biểu đồ mở rộng cho Report Studio (Tỷ trọng/Phân cấp & Xu hướng/So sánh) | ✅ | 109, 113 | feat/114-report-studio-extended-charts |
 | 115 | [115-dynamic-form-designer](115-dynamic-form-designer/task.md) — Dynamic Form Designer, Rules Engine, GenericSaveService & cơ chế Attach Form/Modal dùng chung | ✅ | 109, 111 | feat/115-dynamic-form-designer |
+| 116 | [116-dynamic-form-report-lovs](116-dynamic-form-report-lovs/task.md) — Gắn Dynamic Form (Pilot) vào màn hình Thư viện LOV (`/report-lovs`) | ✅ | 111, 115 | feat/116-dynamic-form-report-lovs |
 
 Thiết kế: 11 màn (designs/components/Screen01–Screen11), 13 thành phần, Gallery. Giao diện dựng bằng Dash Mantine Components.
 

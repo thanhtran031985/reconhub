@@ -10,6 +10,7 @@ Task 111:
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from datetime import datetime, timezone
 from typing import Any, Literal
@@ -39,6 +40,21 @@ from app.services.report_source import describe_report_sql, open_checked_connect
 
 _CODE_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,59}$")
 _SHARED_LOV_TYPES = ("STATIC", "SQL", "LOOKUP")
+SHARED_LOV_CORE_COLUMNS: frozenset[str] = frozenset(
+    {
+        "CODE",
+        "NAME",
+        "IS_ACTIVE",
+        "DESCRIPTION",
+        "LOV_TYPE",
+        "STATIC_JSON",
+        "DATA_SOURCE_ID",
+        "CACHE_SECONDS",
+        "MAX_ROWS",
+        "SQL_TEXT",
+        "LOOKUP_TYPE",
+    }
+)
 
 
 def _now() -> datetime:
@@ -59,6 +75,7 @@ class SharedLovCreateDTO(BaseModel):
     cache_seconds: int = Field(default=300, ge=0, le=3600)
     max_rows: int = Field(default=5000, ge=1, le=5000)
     is_active: bool = True
+    ext_attrs: dict[str, Any] | None = None
 
 
 class SharedLovUpdateDTO(BaseModel):
@@ -75,6 +92,7 @@ class SharedLovUpdateDTO(BaseModel):
     max_rows: int = Field(default=5000, ge=1, le=5000)
     is_active: bool | None = None
     row_version: int = Field(ge=1)
+    ext_attrs: dict[str, Any] | None = None
 
 
 class SharedLovSqlTestDTO(BaseModel):
@@ -197,6 +215,42 @@ def validate_shared_lov_definition(
     return None, None, clean_lk, None
 
 
+def parse_static_lov_text(text_val: str | None) -> list[dict[str, str]]:
+    """Chuyển văn bản nhiều dòng 'value|label' thành danh sách [{'value', 'label'}]."""
+    if not text_val:
+        return []
+    items: list[dict[str, str]] = []
+    for raw_line in str(text_val).splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "|" in line:
+            val, lbl = line.split("|", 1)
+        else:
+            val, lbl = line, line
+        items.append({"value": val.strip(), "label": lbl.strip() or val.strip()})
+    return items
+
+
+def format_static_lov_text(items: list[dict[str, Any]] | None) -> str:
+    """Chuyển danh sách [{'value', 'label'}] thành văn bản nhiều dòng."""
+    if not items:
+        return ""
+    return "\n".join(f"{i.get('value', '')}|{i.get('label', '')}" for i in items)
+
+
+def _parse_ext_attrs(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(str(raw))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
 def shared_lov_summary_dict(row: Any, *, usage_count: int = 0, ds_name: str | None = None) -> dict[str, Any]:
     """Chuyển dòng DB RECON_RPT_SHARED_LOV thành dict trả cho UI/service."""
     return {
@@ -213,6 +267,7 @@ def shared_lov_summary_dict(row: Any, *, usage_count: int = 0, ds_name: str | No
         "cache_seconds": int(row["CACHE_SECONDS"]),
         "max_rows": int(row["MAX_ROWS"]),
         "is_active": row["IS_ACTIVE"] == "Y",
+        "ext_attrs": _parse_ext_attrs(row.get("EXT_ATTRS") if hasattr(row, "get") else None),
         "usage_count": usage_count,
         "created_by": str(row["CREATED_BY"]),
         "created_at": row["CREATED_AT"].isoformat() if row["CREATED_AT"] else None,
@@ -387,6 +442,7 @@ def create_shared_lov(ctx: Ctx, payload: dict[str, Any]) -> dict[str, Any]:
                 CACHE_SECONDS=dto.cache_seconds,
                 MAX_ROWS=dto.max_rows,
                 IS_ACTIVE="Y" if dto.is_active else "N",
+                EXT_ATTRS=json.dumps(dto.ext_attrs or {}, ensure_ascii=False),
                 CREATED_BY=ctx.username,
                 CREATED_AT=now,
                 UPDATED_BY=ctx.username,
@@ -462,24 +518,29 @@ def update_shared_lov(ctx: Ctx, lov_id: int, payload: dict[str, Any]) -> dict[st
         )
         new_rv = int(old_row["ROW_VERSION"]) + 1
         now = _now()
+        upd_values: dict[str, Any] = {
+            "NAME": dto.name.strip(),
+            "DESCRIPTION": (dto.description or "").strip() or None,
+            "LOV_TYPE": dto.lov_type,
+            "DATA_SOURCE_ID": ds_id,
+            "SQL_TEXT": clean_sql,
+            "LOOKUP_TYPE": clean_lk,
+            "STATIC_JSON": clean_static,
+            "CACHE_SECONDS": dto.cache_seconds,
+            "MAX_ROWS": dto.max_rows,
+            "IS_ACTIVE": new_active,
+            "UPDATED_BY": ctx.username,
+            "UPDATED_AT": now,
+            "ROW_VERSION": new_rv,
+        }
+        if dto.ext_attrs is not None:
+            merged_ext = _parse_ext_attrs(old_row.get("EXT_ATTRS"))
+            merged_ext.update(dto.ext_attrs)
+            upd_values["EXT_ATTRS"] = json.dumps(merged_ext, ensure_ascii=False)
         conn.execute(
             recon_rpt_shared_lov.update()
             .where(recon_rpt_shared_lov.c.ID == lov_id)
-            .values(
-                NAME=dto.name.strip(),
-                DESCRIPTION=(dto.description or "").strip() or None,
-                LOV_TYPE=dto.lov_type,
-                DATA_SOURCE_ID=ds_id,
-                SQL_TEXT=clean_sql,
-                LOOKUP_TYPE=clean_lk,
-                STATIC_JSON=clean_static,
-                CACHE_SECONDS=dto.cache_seconds,
-                MAX_ROWS=dto.max_rows,
-                IS_ACTIVE=new_active,
-                UPDATED_BY=ctx.username,
-                UPDATED_AT=now,
-                ROW_VERSION=new_rv,
-            )
+            .values(**upd_values)
         )
         write_audit_log(
             conn,
@@ -705,3 +766,537 @@ def test_shared_lov_sql(ctx: Ctx, payload: dict[str, Any]) -> dict[str, Any]:
         "rows": rows,
         "message": f"Hợp lệ (VALUE, LABEL) — nạp thử {len(rows)} dòng.",
     }
+
+
+@service
+@requires_menu("lookup", "report_lov", "report_studio", "report_admin", any_of=True)
+def options_lookup_types(ctx: Ctx) -> list[dict[str, str]]:
+    """Danh sách Lookup Type đang hoạt động cho màn hình LOV / Dynamic Form."""
+    from app.services.lookup import ensure_default_lookup_data
+
+    engine = db_engine.get_recon_engine()
+    with engine.begin() as conn:
+        ensure_default_lookup_data(conn)
+        rows = (
+            conn.execute(
+                select(recon_lookup_type.c.LOOKUP_TYPE, recon_lookup_type.c.TYPE_NAME)
+                .where(recon_lookup_type.c.IS_ACTIVE == "Y")
+                .order_by(recon_lookup_type.c.LOOKUP_TYPE)
+            )
+            .mappings()
+            .all()
+        )
+    return [
+        {
+            "label": f"{r['LOOKUP_TYPE']} — {r['TYPE_NAME'] or r['LOOKUP_TYPE']}",
+            "value": str(r["LOOKUP_TYPE"]),
+        }
+        for r in rows
+    ]
+
+
+def build_shared_lov_df_record(
+    detail: dict[str, Any] | None,
+    *,
+    fields: list[Any] | None = None,
+    default_ds_id: str | None = None,
+) -> dict[str, Any]:
+    """Chuyển bản ghi Shared LOV sang dict {FIELD_CODE: value} cho Dynamic Form Renderer."""
+    if detail is None:
+        return {"DATA_SOURCE_ID": default_ds_id} if default_ds_id else {}
+
+    field_types = {getattr(f, "field_code", ""): getattr(f, "data_type", "") for f in (fields or [])}
+    out: dict[str, Any] = dict(detail.get("ext_attrs") or {})
+    is_act_bool = bool(detail.get("is_active", True))
+    out["CODE"] = str(detail.get("code") or "")
+    out["NAME"] = str(detail.get("name") or "")
+    out["DESCRIPTION"] = str(detail.get("description") or "")
+    out["LOV_TYPE"] = str(detail.get("lov_type") or "STATIC").upper()
+    out["IS_ACTIVE"] = is_act_bool if field_types.get("IS_ACTIVE") == "BOOL" else ("Y" if is_act_bool else "N")
+    out["DATA_SOURCE_ID"] = (
+        str(detail["data_source_id"])
+        if detail.get("data_source_id") is not None
+        else default_ds_id
+    )
+    out["SQL_TEXT"] = str(detail.get("sql_text") or "SELECT CODE AS VALUE, NAME AS LABEL FROM ...")
+    out["LOOKUP_TYPE"] = str(detail.get("lookup_type") or "") or None
+    out["STATIC_JSON"] = format_static_lov_text(detail.get("static_json"))
+    raw_cache = detail.get("cache_seconds")
+    out["CACHE_SECONDS"] = int(raw_cache) if raw_cache is not None else 300
+    out["MAX_ROWS"] = int(detail.get("max_rows") or 5000)
+    return out
+
+
+def _placed_codes(layout_json: dict[str, Any]) -> set[str]:
+    placed: set[str] = set()
+    for tab in layout_json.get("tabs") or []:
+        for sec in tab.get("sections") or []:
+            for row in sec.get("rows") or []:
+                for cell in row:
+                    if cell.get("f"):
+                        placed.add(str(cell["f"]))
+    return placed
+
+
+def _coerce_is_active_flag(raw: Any) -> str:
+    if isinstance(raw, bool):
+        return "Y" if raw else "N"
+    s = str(raw or "Y").strip().upper()
+    return "N" if s in ("N", "FALSE", "0", "NO", "OFF") else "Y"
+
+
+@service
+@requires_menu("report_lov", "report_studio", "report_admin", any_of=True)
+def save_shared_lov_dynamic(
+    ctx: Ctx,
+    *,
+    mode: Literal["new", "edit"],
+    lov_id: int | None = None,
+    row_version: int = 1,
+    values: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Lưu Shared LOV từ Dynamic Form (kết hợp metadata PUBLISHED + validation nghiệp vụ)."""
+    from app.dynamic_form import repository as df_repo
+    from app.dynamic_form.coercion import CoercionError, coerce_value
+    from app.dynamic_form.lov_helper import resolve_lov_options_by_code
+    from app.dynamic_form.rules import evaluate_readonly_map, evaluate_visibility_map
+    from app.dynamic_form.validation import validate_field_value
+
+    pub = df_repo.get_published("LOV")
+    if pub is None:
+        raise ServiceError(
+            ErrorCode.VALIDATION_ERROR,
+            "Entity LOV chưa có phiên bản Dynamic Form được phát hành.",
+        )
+    fields, layout = pub
+    placed = _placed_codes(layout.layout_json)
+    active_fields = [f for f in fields if f.status == "ACTIVE" and f.field_code in placed]
+    by_code = {f.field_code: f for f in active_fields}
+
+    engine = db_engine.get_recon_engine()
+    submitted = dict(values or {})
+    role_codes = {r.value if hasattr(r, "value") else str(r) for r in ctx.roles}
+
+    with engine.begin() as conn:
+        old_row: Any = None
+        existing_ext: dict[str, Any] = {}
+        existing_values: dict[str, Any] = {}
+        if mode == "edit":
+            if lov_id is None:
+                raise ServiceError(ErrorCode.VALIDATION_ERROR, "Thiếu mã bản ghi Shared LOV khi cập nhật.")
+            old_row = (
+                conn.execute(
+                    select(recon_rpt_shared_lov).where(recon_rpt_shared_lov.c.ID == int(lov_id))
+                )
+                .mappings()
+                .first()
+            )
+            if old_row is None:
+                raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy Shared LOV.")
+            if int(old_row["ROW_VERSION"]) != int(row_version or 1):
+                raise ServiceError(
+                    ErrorCode.STALE_DATA,
+                    "Shared LOV đã được người khác cập nhật. Vui lòng tải lại trước khi lưu.",
+                )
+            existing_ext = _parse_ext_attrs(old_row.get("EXT_ATTRS"))
+            existing_values = build_shared_lov_df_record(
+                shared_lov_summary_dict(old_row),
+                fields=active_fields,
+            )
+
+        locked_codes: set[str] = {
+            f.field_code
+            for f in active_fields
+            if f.readonly
+            or (mode == "edit" and f.immutable_on_edit)
+            or any(f.role_rules.get(rc) in ("HIDDEN", "READONLY") for rc in role_codes)
+        }
+        merged_raw: dict[str, Any] = dict(existing_values)
+        if mode == "new":
+            for f in active_fields:
+                if f.field_code in locked_codes and f.field_code not in merged_raw and f.default_value not in (None, ""):
+                    try:
+                        merged_raw[f.field_code] = coerce_value(f.data_type, f.default_value, f.format_json)
+                    except CoercionError:
+                        merged_raw[f.field_code] = f.default_value
+        for k, v in submitted.items():
+            if k in by_code and k not in locked_codes:
+                merged_raw[k] = v
+
+        vis_map = evaluate_visibility_map(active_fields, merged_raw)
+        ro_map = evaluate_readonly_map(active_fields, merged_raw, mode=mode)
+
+        field_errors: dict[str, str] = {}
+        core_vals: dict[str, Any] = {}
+        ext_updates: dict[str, Any] = {}
+
+        for f in active_fields:
+            fc = f.field_code
+            is_vis = vis_map.get(fc, True)
+            is_ro = ro_map.get(fc, False)
+            role_hidden = any(f.role_rules.get(rc) == "HIDDEN" for rc in role_codes)
+            role_ro = any(f.role_rules.get(rc) == "READONLY" for rc in role_codes)
+            if not is_vis or is_ro or role_hidden or role_ro:
+                # Giữ nguyên giá trị hiện có / mặc định cho cột CORE nếu bị ẩn hoặc chỉ đọc
+                if f.storage == "CORE" and f.column_name:
+                    col_up = f.column_name.upper()
+                    if mode == "edit" and old_row is not None and col_up in old_row:
+                        core_vals[col_up] = old_row[col_up]
+                    elif f.default_value not in (None, ""):
+                        try:
+                            core_vals[col_up] = coerce_value(f.data_type, f.default_value, f.format_json)
+                        except CoercionError:
+                            pass
+                continue
+
+            raw_val = submitted.get(fc)
+            try:
+                coerced = coerce_value(f.data_type, raw_val, f.format_json)
+            except CoercionError as exc:
+                field_errors[fc] = str(exc)
+                continue
+
+            lov_vals: set[str] | None = None
+            if f.data_type in ("LOV", "MULTI_LOV") and f.lov_code:
+                opts = resolve_lov_options_by_code(ctx, f.lov_code)
+                lov_vals = {o["value"] for o in opts}
+            err_msg = validate_field_value(f, coerced, lov_values=lov_vals)
+            if err_msg:
+                field_errors[fc] = err_msg
+                continue
+
+            if f.storage == "CORE":
+                col_up = (f.column_name or fc).upper()
+                core_vals[col_up] = coerced
+            else:
+                ext_updates[fc] = coerced
+
+        if field_errors:
+            first_msg = next(iter(field_errors.values()))
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR,
+                first_msg,
+                details={"field_errors": field_errors},
+            )
+
+        code_val = str(core_vals.get("CODE") or submitted.get("CODE") or (old_row["CODE"] if old_row is not None else "")).strip().upper()
+        name_val = str(core_vals.get("NAME") or "").strip()
+        if mode == "new":
+            if not _CODE_RE.match(code_val):
+                raise ServiceError(
+                    ErrorCode.VALIDATION_ERROR,
+                    "Mã LOV chỉ gồm chữ cái, số, gạch dưới (tối đa 60 ký tự).",
+                    details={"field_errors": {"CODE": "Mã LOV không hợp lệ."}},
+                )
+            dup = conn.execute(
+                select(recon_rpt_shared_lov.c.ID).where(func.upper(recon_rpt_shared_lov.c.CODE) == code_val)
+            ).first()
+            if dup is not None:
+                raise ServiceError(
+                    ErrorCode.CONFLICT,
+                    f"Mã Shared LOV {code_val!r} đã tồn tại.",
+                    details={"field_errors": {"CODE": f"Mã Shared LOV {code_val!r} đã tồn tại."}},
+                )
+        if not name_val:
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR,
+                "Vui lòng nhập Tên hiển thị cho Shared LOV.",
+                details={"field_errors": {"NAME": "Tên hiển thị là bắt buộc."}},
+            )
+
+        lov_type_val = str(core_vals.get("LOV_TYPE") or "STATIC").strip().upper()
+        raw_ds = core_vals.get("DATA_SOURCE_ID")
+        ds_id_in = int(raw_ds) if raw_ds not in (None, "") else None
+        sql_in = core_vals.get("SQL_TEXT")
+        lk_in = core_vals.get("LOOKUP_TYPE")
+        raw_static = core_vals.get("STATIC_JSON")
+        static_in = (
+            raw_static
+            if isinstance(raw_static, list)
+            else parse_static_lov_text(str(raw_static) if raw_static is not None else None)
+        )
+
+        try:
+            ds_id, clean_sql, clean_lk, clean_static = validate_shared_lov_definition(
+                conn,
+                lov_type=lov_type_val,
+                data_source_id=ds_id_in,
+                sql_text=str(sql_in) if sql_in is not None else None,
+                lookup_type=str(lk_in) if lk_in is not None else None,
+                static_json=static_in,
+            )
+        except ServiceError as exc:
+            target_field = "LOV_TYPE"
+            if lov_type_val == "STATIC":
+                target_field = "STATIC_JSON"
+            elif lov_type_val == "SQL":
+                target_field = "DATA_SOURCE_ID" if ds_id_in is None else "SQL_TEXT"
+            elif lov_type_val == "LOOKUP":
+                target_field = "LOOKUP_TYPE"
+            raise ServiceError(
+                exc.code,
+                exc.message,
+                details={"field_errors": {target_field: exc.message}},
+            ) from exc
+
+        raw_cache_val = core_vals.get("CACHE_SECONDS")
+        raw_max_val = core_vals.get("MAX_ROWS")
+        cache_sec = int(float(raw_cache_val)) if raw_cache_val not in (None, "") else 300
+        max_rows_val = int(float(raw_max_val)) if raw_max_val not in (None, "") else 5000
+        if not (0 <= cache_sec <= 3600):
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR,
+                "Cache (giây) phải nằm trong khoảng 0–3600.",
+                details={"field_errors": {"CACHE_SECONDS": "Giá trị phải trong [0, 3600]."}},
+            )
+        if not (1 <= max_rows_val <= 5000):
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR,
+                "Số dòng tối đa phải nằm trong khoảng 1–5000.",
+                details={"field_errors": {"MAX_ROWS": "Giá trị phải trong [1, 5000]."}},
+            )
+
+        desc_val = str(core_vals.get("DESCRIPTION") or "").strip() or None
+        is_active_flag = _coerce_is_active_flag(core_vals.get("IS_ACTIVE"))
+        merged_ext = dict(existing_ext)
+        merged_ext.update(ext_updates)
+        ext_json_str = json.dumps(merged_ext, ensure_ascii=False)
+        now = _now()
+
+        if mode == "new":
+            res = conn.execute(
+                recon_rpt_shared_lov.insert().values(
+                    CODE=code_val,
+                    NAME=name_val[:200],
+                    DESCRIPTION=desc_val[:1000] if desc_val else None,
+                    LOV_TYPE=lov_type_val,
+                    DATA_SOURCE_ID=ds_id,
+                    SQL_TEXT=clean_sql,
+                    LOOKUP_TYPE=clean_lk,
+                    STATIC_JSON=clean_static,
+                    CACHE_SECONDS=cache_sec,
+                    MAX_ROWS=max_rows_val,
+                    IS_ACTIVE=is_active_flag,
+                    EXT_ATTRS=ext_json_str,
+                    CREATED_BY=ctx.username,
+                    CREATED_AT=now,
+                    UPDATED_BY=ctx.username,
+                    UPDATED_AT=now,
+                    ROW_VERSION=1,
+                )
+            )
+            pk = res.inserted_primary_key
+            if pk is None:
+                raise ServiceError(ErrorCode.INTERNAL_ERROR, "Không tạo được Shared LOV.")
+            saved_id = int(pk[0])
+            write_audit_log(
+                conn,
+                "RECON_RPT_SHARED_LOV",
+                saved_id,
+                "CREATE_SHARED_LOV",
+                ctx.username,
+                new_data={"code": code_val, "lov_type": lov_type_val, "df_version": layout.version, "ext_attrs": merged_ext},
+            )
+        else:
+            assert old_row is not None
+            saved_id = int(old_row["ID"])
+            invalidate_lov_sql_cache(conn, old_row["DATA_SOURCE_ID"], old_row["SQL_TEXT"])
+            invalidate_lov_sql_cache(conn, ds_id, clean_sql)
+            new_rv = int(old_row["ROW_VERSION"]) + 1
+            conn.execute(
+                recon_rpt_shared_lov.update()
+                .where(recon_rpt_shared_lov.c.ID == saved_id)
+                .values(
+                    NAME=name_val[:200],
+                    DESCRIPTION=desc_val[:1000] if desc_val else None,
+                    LOV_TYPE=lov_type_val,
+                    DATA_SOURCE_ID=ds_id,
+                    SQL_TEXT=clean_sql,
+                    LOOKUP_TYPE=clean_lk,
+                    STATIC_JSON=clean_static,
+                    CACHE_SECONDS=cache_sec,
+                    MAX_ROWS=max_rows_val,
+                    IS_ACTIVE=is_active_flag,
+                    EXT_ATTRS=ext_json_str,
+                    UPDATED_BY=ctx.username,
+                    UPDATED_AT=now,
+                    ROW_VERSION=new_rv,
+                )
+            )
+            write_audit_log(
+                conn,
+                "RECON_RPT_SHARED_LOV",
+                saved_id,
+                "UPDATE_SHARED_LOV",
+                ctx.username,
+                old_data={"lov_type": str(old_row["LOV_TYPE"]), "is_active": str(old_row["IS_ACTIVE"])},
+                new_data={"lov_type": lov_type_val, "is_active": is_active_flag, "row_version": new_rv, "df_version": layout.version, "ext_attrs": merged_ext},
+            )
+
+        saved_row = (
+            conn.execute(select(recon_rpt_shared_lov).where(recon_rpt_shared_lov.c.ID == saved_id))
+            .mappings()
+            .first()
+        )
+        assert saved_row is not None
+        usages = _query_usages(conn, saved_id)
+        ds_map = _ds_names_map(conn)
+        data = shared_lov_summary_dict(
+            saved_row,
+            usage_count=len(usages),
+            ds_name=ds_map.get(ds_id) if ds_id is not None else None,
+        )
+        data["usages"] = usages
+        return data
+
+
+def normalize_lov_core_context(context_values: dict[str, Any] | None) -> dict[str, Any]:
+    """Chuẩn hóa ngữ cảnh các trường CORE theo LOV_TYPE (ẩn cột không thuộc loại LOV hiện tại)."""
+    out = dict(context_values or {})
+    if "LOV_TYPE" not in out:
+        return out
+    ltype = str(out.get("LOV_TYPE") or "STATIC").strip().upper()
+    out["LOV_TYPE"] = ltype
+    if ltype != "STATIC":
+        out["STATIC_JSON"] = None
+    if ltype != "SQL":
+        out["DATA_SOURCE_ID"] = None
+        out["CACHE_SECONDS"] = None
+        out["MAX_ROWS"] = None
+        out["SQL_TEXT"] = None
+    if ltype != "LOOKUP":
+        out["LOOKUP_TYPE"] = None
+    return out
+
+
+def has_published_lov_ext_fields() -> bool:
+    """Kiểm tra entity LOV đã publish và có ít nhất 1 trường EXT đang hoạt động gắn trên layout hay chưa."""
+    from app.dynamic_form import repository as df_repo
+    from app.dynamic_form.renderer import extract_ext_form_spec
+
+    pub = df_repo.get_published("LOV")
+    if pub is None:
+        return False
+    fields, layout = pub
+    ext_fields, _ = extract_ext_form_spec(
+        fields,
+        layout.layout_json,
+        core_columns=set(SHARED_LOV_CORE_COLUMNS),
+    )
+    return len(ext_fields) > 0
+
+
+@service
+@requires_menu("report_lov", "report_studio", "report_admin", any_of=True)
+def validate_shared_lov_ext_fields(
+    ctx: Ctx,
+    *,
+    mode: Literal["new", "edit"],
+    lov_id: int | None = None,
+    raw_ext_values: dict[str, Any] | None = None,
+    context_values: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Kiểm tra & hợp nhất dữ liệu các trường EXT (DFF) của Shared LOV theo metadata PUBLISHED."""
+    from app.dynamic_form import repository as df_repo
+    from app.dynamic_form.coercion import CoercionError, coerce_bool_with_format, coerce_value
+    from app.dynamic_form.lov_helper import resolve_lov_options_by_code
+    from app.dynamic_form.renderer import extract_ext_form_spec
+    from app.dynamic_form.rules import evaluate_readonly_map, evaluate_visibility_map
+    from app.dynamic_form.validation import validate_field_value
+
+    pub = df_repo.get_published("LOV")
+    if pub is None:
+        return {}
+    fields, layout = pub
+    ext_fields, _ = extract_ext_form_spec(
+        fields,
+        layout.layout_json,
+        core_columns=set(SHARED_LOV_CORE_COLUMNS),
+    )
+    if not ext_fields:
+        return {}
+
+    existing_ext: dict[str, Any] = {}
+    if mode == "edit" and lov_id is not None:
+        engine = db_engine.get_recon_engine()
+        with engine.connect() as conn:
+            raw_ext_col = conn.execute(
+                select(recon_rpt_shared_lov.c.EXT_ATTRS).where(recon_rpt_shared_lov.c.ID == int(lov_id))
+            ).scalar_one_or_none()
+            existing_ext = _parse_ext_attrs(raw_ext_col)
+
+    role_codes = {r.value if hasattr(r, "value") else str(r) for r in ctx.roles}
+    ext_by_code = {f.field_code: f for f in ext_fields}
+    ext_codes = set(ext_by_code.keys())
+    locked_codes: set[str] = {
+        f.field_code
+        for f in ext_fields
+        if f.readonly
+        or (mode == "edit" and f.immutable_on_edit)
+        or any(f.role_rules.get(rc) in ("HIDDEN", "READONLY") for rc in role_codes)
+    }
+
+    submitted = dict(raw_ext_values or {})
+    eval_values: dict[str, Any] = normalize_lov_core_context(context_values)
+    eval_values.update(existing_ext)
+    if mode == "new":
+        for f in ext_fields:
+            if f.field_code in locked_codes and f.field_code not in eval_values and f.default_value not in (None, ""):
+                try:
+                    eval_values[f.field_code] = coerce_value(f.data_type, f.default_value, f.format_json)
+                except CoercionError:
+                    eval_values[f.field_code] = f.default_value
+    for k, v in submitted.items():
+        if k in ext_codes and k not in locked_codes:
+            f_meta = ext_by_code[k]
+            if f_meta.data_type == "BOOL" and isinstance(v, bool):
+                eval_values[k] = coerce_bool_with_format(v, f_meta.format_json)
+            else:
+                eval_values[k] = v
+
+    if "LOV_TYPE" in eval_values:
+        active_all = [f for f in fields if f.status == "ACTIVE"]
+        vis_map = evaluate_visibility_map(active_all, eval_values)
+    else:
+        vis_map = evaluate_visibility_map(ext_fields, eval_values)
+    ro_map = evaluate_readonly_map(ext_fields, eval_values, mode=mode)
+
+    field_errors: dict[str, str] = {}
+    ext_updates: dict[str, Any] = {}
+    for f in ext_fields:
+        fc = f.field_code
+        is_vis = vis_map.get(fc, True)
+        is_ro = ro_map.get(fc, False)
+        role_hidden = any(f.role_rules.get(rc) == "HIDDEN" for rc in role_codes)
+        role_ro = any(f.role_rules.get(rc) == "READONLY" for rc in role_codes)
+        if not is_vis or is_ro or role_hidden or role_ro:
+            continue
+
+        raw_val = submitted.get(fc)
+        try:
+            coerced = coerce_value(f.data_type, raw_val, f.format_json)
+        except CoercionError as exc:
+            field_errors[fc] = str(exc)
+            continue
+
+        lov_vals: set[str] | None = None
+        if f.data_type in ("LOV", "MULTI_LOV") and f.lov_code:
+            opts = resolve_lov_options_by_code(ctx, f.lov_code)
+            lov_vals = {o["value"] for o in opts}
+        err_msg = validate_field_value(f, coerced, lov_values=lov_vals)
+        if err_msg:
+            field_errors[fc] = err_msg
+            continue
+        ext_updates[fc] = coerced
+
+    if field_errors:
+        first_msg = next(iter(field_errors.values()))
+        raise ServiceError(
+            ErrorCode.VALIDATION_ERROR,
+            first_msg,
+            details={"field_errors": field_errors},
+        )
+
+    merged_ext = dict(existing_ext)
+    merged_ext.update(ext_updates)
+    return merged_ext

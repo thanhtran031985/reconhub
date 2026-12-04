@@ -6,10 +6,17 @@ from typing import Any, Literal
 
 import dash_mantine_components as dmc
 from dash import dcc, html
+from sqlalchemy import inspect
 
+import app.db.engine as db_engine
 from app.core.context import Ctx
 from app.dynamic_form import repository as repo
-from app.dynamic_form.coercion import CoercionError, coerce_value
+from app.dynamic_form.coercion import (
+    CoercionError,
+    coerce_bool_with_format,
+    coerce_value,
+    parse_bool_checked,
+)
 from app.dynamic_form.ids import (
     df_bool_id,
     df_error_id,
@@ -22,6 +29,7 @@ from app.dynamic_form.lov_helper import resolve_lov_options_by_code
 from app.dynamic_form.models import FieldMeta
 from app.dynamic_form.rules import evaluate_readonly_map, evaluate_visibility_map
 from app.dynamic_form.save_service import load_record_values
+from app.dynamic_form.seeds import DFF_ENTITIES, LOV_CORE_FIELD_CODES
 
 
 def _resolve_lov_options(ctx: Ctx | None, lov_code: str | None) -> list[dict[str, str]]:
@@ -34,6 +42,9 @@ def _render_control(
     val: Any,
     disabled: bool,
     lov_options: list[dict[str, str]],
+    *,
+    align_with_labeled_row: bool = False,
+    row_has_help_text: bool = False,
 ) -> Any:
     dtype = f.data_type
     fmt = f.format_json or {}
@@ -45,15 +56,51 @@ def _render_control(
     desc = f.help_text or None
 
     if dtype == "BOOL":
-        return dmc.Switch(
-            id=df_bool_id(form_key, f.field_code),
-            label=common_label,
-            description=desc,
-            checked=bool(val) if val is not None else False,
-            disabled=disabled,
-            size=ctrl_size,
-            mt="xs",
+        checked = parse_bool_checked(val, fmt)
+        widget = str(fmt.get("bool_widget") or "switch").lower()
+        bool_comp: Any
+        if widget == "checkbox":
+            bool_comp = dmc.Checkbox(
+                id=df_bool_id(form_key, f.field_code),
+                label=common_label,
+                description=desc,
+                checked=checked,
+                disabled=disabled,
+                size=ctrl_size,
+                mt=0,
+            )
+        else:
+            bool_comp = dmc.Switch(
+                id=df_bool_id(form_key, f.field_code),
+                label=common_label,
+                description=desc,
+                checked=checked,
+                disabled=disabled,
+                size=ctrl_size,
+                mt=0,
+            )
+        children_nodes: list[Any] = []
+        if align_with_labeled_row:
+            children_nodes.append(
+                html.Div(
+                    "\u00a0",
+                    className=f"df-bool-label-spacer df-bool-size-{ctrl_size}",
+                )
+            )
+            if row_has_help_text and not desc:
+                children_nodes.append(
+                    html.Div(
+                        "\u00a0",
+                        className="df-bool-desc-spacer",
+                    )
+                )
+        children_nodes.append(
+            html.Div(
+                bool_comp,
+                className=f"df-bool-control df-bool-size-{ctrl_size}",
+            )
         )
+        return html.Div(children_nodes, className="df-bool-wrapper")
 
     if dtype == "TEXTAREA":
         return dmc.Textarea(
@@ -147,6 +194,49 @@ def _render_control(
     )
 
 
+def extract_ext_form_spec(
+    fields: list[FieldMeta],
+    layout_json: dict[str, Any],
+    *,
+    core_columns: set[str] | None = None,
+) -> tuple[list[FieldMeta], dict[str, Any]]:
+    """Lọc riêng các trường EXT đang hoạt động và bố cục tương ứng (loại bỏ hàng/nhóm/tab rỗng)."""
+    upper_core = {c.upper() for c in core_columns} if core_columns else set()
+    ext_fields = [
+        f
+        for f in fields
+        if f.storage == "EXT"
+        and f.status == "ACTIVE"
+        and not (f.column_name and f.column_name.strip())
+        and f.field_code.upper() not in upper_core
+    ]
+    ext_codes = {f.field_code for f in ext_fields}
+    if not ext_codes:
+        return [], {"tabs": []}
+
+    filtered_tabs: list[dict[str, Any]] = []
+    placed_ext: set[str] = set()
+    for tab in layout_json.get("tabs") or []:
+        if tab.get("visible", True) is False:
+            continue
+        filtered_secs: list[dict[str, Any]] = []
+        for sec in tab.get("sections") or []:
+            filtered_rows: list[list[dict[str, Any]]] = []
+            for row in sec.get("rows") or []:
+                ext_cells = [cell for cell in row if str(cell.get("f") or "") in ext_codes]
+                if ext_cells:
+                    for cell in ext_cells:
+                        placed_ext.add(str(cell["f"]))
+                    filtered_rows.append(ext_cells)
+            if filtered_rows:
+                filtered_secs.append({**sec, "rows": filtered_rows})
+        if filtered_secs:
+            filtered_tabs.append({**tab, "sections": filtered_secs})
+
+    placed_fields = [f for f in ext_fields if f.field_code in placed_ext]
+    return placed_fields, {"tabs": filtered_tabs}
+
+
 def build_form_from_meta(
     entity_code: str,
     fields: list[FieldMeta],
@@ -160,6 +250,8 @@ def build_form_from_meta(
     use_draft: bool = False,
     lov_options_map: dict[str, list[dict[str, str]]] | None = None,
     extra_slots: dict[str, Any] | None = None,
+    context_values: dict[str, Any] | None = None,
+    empty_tab_messages: dict[str, str] | None = None,
 ) -> Any:
     """Dựng cây component DMC từ danh sách FieldMeta và layout_json."""
     fk = form_key or entity_code
@@ -169,18 +261,24 @@ def build_form_from_meta(
 
     values: dict[str, Any] = {}
     for f in active_fields:
-        if mode == "edit" and record is not None and f.field_code in record:
+        if record is not None and f.field_code in record and (mode == "edit" or record.get(f.field_code) is not None):
             values[f.field_code] = record.get(f.field_code)
         elif f.default_value not in (None, ""):
             try:
-                values[f.field_code] = coerce_value(f.data_type, f.default_value)
+                values[f.field_code] = coerce_value(f.data_type, f.default_value, f.format_json)
             except CoercionError:
                 values[f.field_code] = f.default_value
         else:
-            values[f.field_code] = False if f.data_type == "BOOL" else ([] if f.data_type == "MULTI_LOV" else None)
+            values[f.field_code] = (
+                coerce_bool_with_format(False, f.format_json)
+                if f.data_type == "BOOL"
+                else ([] if f.data_type == "MULTI_LOV" else None)
+            )
 
-    vis_map = evaluate_visibility_map(active_fields, values)
-    ro_map = evaluate_readonly_map(active_fields, values, mode=mode)
+    eval_values = dict(context_values or {})
+    eval_values.update(values)
+    vis_map = evaluate_visibility_map(active_fields, eval_values)
+    ro_map = evaluate_readonly_map(active_fields, eval_values, mode=mode)
 
     tabs = layout_json.get("tabs") or []
     tab_list = []
@@ -198,6 +296,14 @@ def build_form_from_meta(
             row_nodes = []
             for row in sec.get("rows") or []:
                 col_nodes = []
+                visible_row_fields = [
+                    by_code[str(c.get("f") or "")]
+                    for c in row
+                    if str(c.get("f") or "") in by_code
+                    and not any(by_code[str(c.get("f") or "")].role_rules.get(rc) == "HIDDEN" for rc in role_codes)
+                ]
+                row_has_non_bool = any(rf.data_type != "BOOL" for rf in visible_row_fields)
+                row_has_help = any(rf.data_type != "BOOL" and bool(rf.help_text) for rf in visible_row_fields)
                 for cell in row:
                     fc = str(cell.get("f") or "")
                     field_obj = by_code.get(fc)
@@ -216,7 +322,15 @@ def build_form_from_meta(
                         if lov_options_map and fc in lov_options_map
                         else (_resolve_lov_options(ctx, field_obj.lov_code) if field_obj.data_type in ("LOV", "MULTI_LOV") else [])
                     )
-                    ctrl = _render_control(fk, field_obj, values.get(fc), disabled, opts)
+                    ctrl = _render_control(
+                        fk,
+                        field_obj,
+                        values.get(fc),
+                        disabled,
+                        opts,
+                        align_with_labeled_row=row_has_non_bool,
+                        row_has_help_text=row_has_help,
+                    )
                     cell_children = [
                         ctrl,
                         dmc.Text(id=df_error_id(fk, fc), size="xs", c="red", mt=2),
@@ -252,7 +366,10 @@ def build_form_from_meta(
                         radius="sm",
                     )
                 )
-        tab_panels.append(dmc.TabsPanel(sec_nodes, value=t_code, pt="xs"))
+        panel_children: Any = sec_nodes
+        if not sec_nodes and empty_tab_messages and t_code in empty_tab_messages:
+            panel_children = [dmc.Alert(empty_tab_messages[t_code], color="blue", variant="light")]
+        tab_panels.append(dmc.TabsPanel(panel_children, value=t_code, pt="xs"))
 
     meta_payload = {
         "entity_code": entity_code,
@@ -260,6 +377,7 @@ def build_form_from_meta(
         "mode": mode,
         "record_id": record_id,
         "use_draft": use_draft,
+        "context_values": dict(context_values or {}),
         "fields": [
             {
                 "field_code": f.field_code,
@@ -271,6 +389,7 @@ def build_form_from_meta(
                 "readonly_when": f.readonly_when,
                 "lov_code": f.lov_code,
                 "lov_binds": f.lov_binds,
+                "bool_pair": str((f.format_json or {}).get("bool_pair") or "true_false"),
                 "role_readonly": any(f.role_rules.get(rc) == "READONLY" for rc in role_codes),
             }
             for f in active_fields
@@ -327,3 +446,56 @@ def build_form(
         use_draft=use_draft,
         extra_slots=extra_slots,
     )
+
+
+def _resolve_core_columns(entity_code: str, core_columns: set[str] | None = None) -> set[str]:
+    resolved: set[str] = {c.upper() for c in core_columns} if core_columns else set()
+    if entity_code in DFF_ENTITIES:
+        resolved |= {c.upper() for c in LOV_CORE_FIELD_CODES}
+    try:
+        entity = repo.get_entity(entity_code)
+        if entity is not None and entity.table_name:
+            engine = db_engine.get_recon_engine()
+            with engine.connect() as conn:
+                resolved |= {c["name"].upper() for c in inspect(conn).get_columns(entity.table_name)}
+    except Exception:
+        pass
+    return resolved
+
+
+def build_ext_form(
+    entity_code: str,
+    mode: Literal["new", "edit"],
+    ext_record: dict[str, Any] | None,
+    ctx: Ctx | None,
+    *,
+    form_key: str | None = None,
+    record_id: str | int | None = None,
+    context_values: dict[str, Any] | None = None,
+    core_columns: set[str] | None = None,
+) -> tuple[Any, int] | None:
+    """Dựng form chỉ gồm các trường EXT (DFF) từ bản PUBLISHED. Trả (component, version) hoặc None."""
+    pub = repo.get_published(entity_code)
+    if pub is None:
+        return None
+    fields, layout = pub
+    resolved_core = _resolve_core_columns(entity_code, core_columns)
+    ext_fields, ext_layout = extract_ext_form_spec(
+        fields,
+        layout.layout_json,
+        core_columns=resolved_core or None,
+    )
+    if not ext_fields:
+        return None
+    comp = build_form_from_meta(
+        entity_code=entity_code,
+        fields=ext_fields,
+        layout_json=ext_layout,
+        mode=mode,
+        record=ext_record,
+        ctx=ctx,
+        form_key=form_key,
+        record_id=record_id,
+        context_values=context_values,
+    )
+    return comp, int(layout.version)

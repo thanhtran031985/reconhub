@@ -13,7 +13,7 @@ import app.db.engine as db_engine
 from app.core.audit import write_audit_log
 from app.core.context import Ctx
 from app.dynamic_form import repository as repo
-from app.dynamic_form.coercion import CoercionError, coerce_value
+from app.dynamic_form.coercion import CoercionError, coerce_bool_with_format, coerce_value
 from app.dynamic_form.lov_helper import resolve_lov_options_by_code
 from app.dynamic_form.models import EntityMeta, SaveResult
 from app.dynamic_form.rules import evaluate_readonly_map, evaluate_visibility_map
@@ -37,10 +37,8 @@ def _reflect_table(conn: Any, table_name: str) -> Table:
     return Table(table_name, md, autoload_with=conn)
 
 
-def _lov_allowed_values(ctx: Ctx, lov_code: str) -> set[str] | None:
+def _lov_allowed_values(ctx: Ctx, lov_code: str) -> set[str]:
     opts = resolve_lov_options_by_code(ctx, lov_code)
-    if not opts:
-        return None
     return {o["value"] for o in opts}
 
 
@@ -71,7 +69,7 @@ def load_record_values(
         return {}
     fields, _ = meta_pair
 
-    engine = db_engine.get_db_engine()
+    engine = db_engine.get_recon_engine()
     with engine.connect() as conn:
         tbl = _reflect_table(conn, entity.table_name)
         pk_col = tbl.c[entity.pk_column]
@@ -104,7 +102,7 @@ def save_record(
     if entity is None or not entity.is_active:
         return SaveResult(ok=False, message=f"Entity '{entity_code}' chưa được đăng ký hoặc đang tắt.")
 
-    engine = db_engine.get_db_engine()
+    engine = db_engine.get_recon_engine()
     is_adm = is_admin(ctx, engine=engine) or "ADMIN" in {
         r.value if hasattr(r, "value") else str(r) for r in ctx.roles
     }
@@ -125,7 +123,9 @@ def save_record(
     existing_values: dict[str, Any] = {}
 
     with engine.connect() as conn:
-        cols_meta = {c["name"].upper(): c["name"] for c in inspect(conn).get_columns(entity.table_name)}
+        cols_info = inspect(conn).get_columns(entity.table_name)
+        cols_meta = {c["name"].upper(): c["name"] for c in cols_info}
+        cols_nullable = {c["name"].upper(): bool(c.get("nullable", True)) for c in cols_info}
         tbl = _reflect_table(conn, entity.table_name)
         if mode == "edit":
             if record_id is None:
@@ -141,11 +141,32 @@ def save_record(
                 elif f.storage == "EXT":
                     existing_values[f.field_code] = existing_ext.get(f.field_code)
 
-    # Merge để đánh giá rules (chỉ nhận key thuộc metadata)
+    role_codes = {r.value if hasattr(r, "value") else str(r) for r in ctx.roles}
+    locked_codes: set[str] = set()
+    for f in active_fields:
+        if (
+            f.readonly
+            or (mode == "edit" and f.immutable_on_edit)
+            or any(f.role_rules.get(rc) in ("HIDDEN", "READONLY") for rc in role_codes)
+        ):
+            locked_codes.add(f.field_code)
+
+    # Merge để đánh giá rules (chỉ nhận key thuộc metadata, giữ nguyên giá trị cũ cho field bị khóa)
     merged_raw: dict[str, Any] = dict(existing_values)
+    if mode == "new":
+        for f in active_fields:
+            if f.field_code in locked_codes and f.field_code not in merged_raw and f.default_value not in (None, ""):
+                try:
+                    merged_raw[f.field_code] = coerce_value(f.data_type, f.default_value, f.format_json)
+                except CoercionError:
+                    merged_raw[f.field_code] = f.default_value
     for k, v in (values or {}).items():
-        if k in by_code:
-            merged_raw[k] = v
+        if k in by_code and k not in locked_codes:
+            f_meta = by_code[k]
+            if f_meta.data_type == "BOOL" and isinstance(v, bool):
+                merged_raw[k] = coerce_bool_with_format(v, f_meta.format_json)
+            else:
+                merged_raw[k] = v
 
     vis_map = evaluate_visibility_map(active_fields, merged_raw)
     ro_map = evaluate_readonly_map(active_fields, merged_raw, mode=mode)
@@ -159,7 +180,6 @@ def save_record(
         fc = f.field_code
         is_vis = vis_map.get(fc, True)
         is_ro = ro_map.get(fc, False)
-        role_codes = {r.value if hasattr(r, "value") else str(r) for r in ctx.roles}
         role_hidden = any(f.role_rules.get(rc) == "HIDDEN" for rc in role_codes)
         role_ro = any(f.role_rules.get(rc) == "READONLY" for rc in role_codes)
         if not is_vis or is_ro or role_hidden or role_ro:
@@ -168,7 +188,7 @@ def save_record(
 
         raw_val = (values or {}).get(fc)
         try:
-            coerced = coerce_value(f.data_type, raw_val)
+            coerced = coerce_value(f.data_type, raw_val, f.format_json)
         except CoercionError as exc:
             errors[fc] = str(exc)
             continue
@@ -211,6 +231,21 @@ def save_record(
         )
 
     final_values = dict(core_updates)
+    if mode == "new":
+        for f in active_fields:
+            if (
+                f.field_code in skipped
+                and f.storage == "CORE"
+                and f.column_name
+                and f.column_name.upper() in cols_meta
+            ):
+                col_up = f.column_name.upper()
+                real_col = cols_meta[col_up]
+                if not cols_nullable.get(col_up, True) and real_col not in final_values and f.default_value not in (None, ""):
+                    try:
+                        final_values[real_col] = coerce_value(f.data_type, f.default_value, f.format_json)
+                    except CoercionError:
+                        pass
     if ext_col_real:
         final_values[ext_col_real] = json.dumps(merged_ext, ensure_ascii=False)
 

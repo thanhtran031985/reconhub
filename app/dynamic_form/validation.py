@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from app.dynamic_form.coercion import CoercionError, coerce_value
+from app.dynamic_form.lov_helper import SYSTEM_LOV_CODES
 from app.dynamic_form.models import EntityMeta, FieldMeta
 from app.dynamic_form.rules import detect_rule_cycles, extract_rule_dependencies
 
@@ -111,11 +112,28 @@ def validate_config(
                 used_core_cols[col_up] = f.field_code
                 if upper_table_cols is not None and col_up not in upper_table_cols:
                     _err("CORE_COLUMN_MISSING", f"Cột '{f.column_name}' không tồn tại trong bảng {entity.table_name}.", f.field_code)
+        elif f.storage == "EXT":
+            if upper_table_cols is not None and f.field_code.upper() in upper_table_cols:
+                _err(
+                    "EXT_COLUMN_COLLISION",
+                    f"Mã field EXT '{f.field_code}' trùng với cột vật lý của bảng {entity.table_name}.",
+                    f.field_code,
+                )
+            if f.column_name and f.column_name.strip():
+                _err(
+                    "EXT_HAS_COLUMN_NAME",
+                    f"Field EXT '{f.field_code}' không được gán tên cột vật lý (column_name).",
+                    f.field_code,
+                )
 
         if f.data_type in ("LOV", "MULTI_LOV"):
             if not f.lov_code:
                 _err("LOV_REQUIRED", f"Field '{f.field_code}' kiểu {f.data_type} chưa chọn LOV.", f.field_code)
-            elif active_lov_codes is not None and f.lov_code not in active_lov_codes:
+            elif (
+                active_lov_codes is not None
+                and f.lov_code not in SYSTEM_LOV_CODES
+                and f.lov_code not in active_lov_codes
+            ):
                 _err("LOV_INACTIVE", f"LOV '{f.lov_code}' của '{f.field_code}' không tồn tại hoặc đã ngừng hoạt động.", f.field_code)
 
         val_cfg = f.validation_json or {}
@@ -137,7 +155,7 @@ def validate_config(
 
         if f.default_value not in (None, ""):
             try:
-                coerced = coerce_value(f.data_type, f.default_value)
+                coerced = coerce_value(f.data_type, f.default_value, f.format_json)
                 msg = validate_field_value(f, coerced)
                 if msg:
                     _err("INVALID_DEFAULT", f"Giá trị mặc định của '{f.field_code}' không đạt ràng buộc: {msg}", f.field_code)

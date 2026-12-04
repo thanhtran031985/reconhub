@@ -81,6 +81,39 @@ def _parse_bool(raw: Any) -> bool:
     raise CoercionError("Giá trị đúng/sai không hợp lệ.")
 
 
+BOOL_PAIRS: dict[str, tuple[Any, Any]] = {
+    "true_false": (True, False),
+    "yes_no": ("yes", "no"),
+    "YES_NO": ("YES", "NO"),
+    "Y_N": ("Y", "N"),
+    "1_0": (1, 0),
+}
+
+
+def parse_bool_checked(raw: Any, format_json: dict[str, Any] | None = None) -> bool:
+    """Chuyển giá trị lưu trữ hoặc input của trường BOOL sang trạng thái checked (True/False)."""
+    fmt = format_json or {}
+    pair_key = str(fmt.get("bool_pair") or "true_false")
+    active_val, inactive_val = BOOL_PAIRS.get(pair_key, (True, False))
+    if raw is active_val or (not isinstance(raw, bool) and raw == active_val):
+        return True
+    if raw is inactive_val or (not isinstance(raw, bool) and raw == inactive_val):
+        return False
+    try:
+        return _parse_bool(raw)
+    except CoercionError:
+        return False
+
+
+def coerce_bool_with_format(raw: Any, format_json: dict[str, Any] | None = None) -> Any:
+    """Chuyển đổi giá trị BOOL về cặp Active / Inactive đã cấu hình (true/false, yes/no, Y/N...)."""
+    checked = _parse_bool(raw)
+    fmt = format_json or {}
+    pair_key = str(fmt.get("bool_pair") or "true_false")
+    active_val, inactive_val = BOOL_PAIRS.get(pair_key, (True, False))
+    return active_val if checked else inactive_val
+
+
 def _parse_multi_lov(raw: Any) -> list[str]:
     if raw is None or raw == "":
         return []
@@ -89,8 +122,8 @@ def _parse_multi_lov(raw: Any) -> list[str]:
     return [part.strip() for part in str(raw).split(",") if part.strip()]
 
 
-def coerce_value(data_type: str, raw: Any) -> Any:
-    """Chuyển đổi giá trị đầu vào theo data_type của Dynamic Form."""
+def coerce_value(data_type: str, raw: Any, format_json: dict[str, Any] | None = None) -> Any:
+    """Chuyển đổi giá trị đầu vào theo data_type (và format_json nếu có) của Dynamic Form."""
     if data_type in ("TEXT", "TEXTAREA", "CODE_SQL", "LOV"):
         if raw is None:
             return None
@@ -101,7 +134,7 @@ def coerce_value(data_type: str, raw: Any) -> Any:
     if data_type == "DATE":
         return _parse_date(raw)
     if data_type == "BOOL":
-        return _parse_bool(raw)
+        return coerce_bool_with_format(raw, format_json)
     if data_type == "MULTI_LOV":
         return _parse_multi_lov(raw)
     return raw

@@ -53,4 +53,6 @@ def get_db_engine(db_url: str | None = None) -> Engine:
         return create_engine(db_url, pool_pre_ping=True)
 
 
-get_recon_engine = get_db_engine
+def get_recon_engine(db_url: str | None = None) -> Engine:
+    """Alias tương thích ngược ủy quyền động cho get_db_engine."""
+    return get_db_engine(db_url)

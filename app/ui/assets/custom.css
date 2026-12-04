@@ -2240,3 +2240,85 @@ tr.menus-drop-into > td {
     height: 320px !important;
   }
 }
+
+/* Task 116 UI polish: ghost hover-border button & BOOL control row alignment */
+.rh-hover-border-btn {
+  border: 1px solid transparent !important;
+  border-radius: var(--mantine-radius-sm, 4px);
+  padding: 2px 8px !important;
+  height: 24px !important;
+  min-height: 24px !important;
+  font-size: 11px !important;
+  line-height: 1.2 !important;
+  text-decoration: none !important;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.rh-hover-border-btn:hover:not(:disabled):not([data-disabled]) {
+  border-color: var(--mantine-color-blue-5) !important;
+  background-color: var(--mantine-color-blue-light) !important;
+  text-decoration: none !important;
+}
+
+.df-bool-wrapper {
+  display: flex;
+  flex-direction: column;
+}
+
+.df-bool-label-spacer {
+  display: block;
+  font-weight: 500;
+  line-height: 1.55;
+  margin-bottom: 2px;
+  user-select: none;
+  pointer-events: none;
+}
+
+.df-bool-label-spacer.df-bool-size-xs {
+  font-size: var(--mantine-font-size-xs, 12px);
+}
+
+.df-bool-label-spacer.df-bool-size-sm {
+  font-size: var(--mantine-font-size-sm, 14px);
+}
+
+.df-bool-label-spacer.df-bool-size-md {
+  font-size: var(--mantine-font-size-md, 16px);
+}
+
+.df-bool-label-spacer.df-bool-size-lg {
+  font-size: var(--mantine-font-size-lg, 18px);
+}
+
+.df-bool-desc-spacer {
+  display: block;
+  font-size: calc(var(--mantine-font-size-xs, 12px) - 1px);
+  line-height: 1.4;
+  margin-bottom: 4px;
+  user-select: none;
+  pointer-events: none;
+}
+
+.df-bool-control {
+  display: flex;
+  align-items: center;
+}
+
+.df-bool-control.df-bool-size-xs {
+  min-height: 30px;
+}
+
+.df-bool-control.df-bool-size-sm {
+  min-height: 36px;
+}
+
+.df-bool-control.df-bool-size-md {
+  min-height: 42px;
+}
+
+.df-bool-control.df-bool-size-lg {
+  min-height: 50px;
+}
