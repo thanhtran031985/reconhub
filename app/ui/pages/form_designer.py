@@ -1330,6 +1330,48 @@ def _handle_span_select_change(
     return updated_layout
 
 
+def _triggered_value(trig_id: Any) -> Any:
+    """Lấy giá trị của input vừa kích hoạt (fallback qua inputs_list khi dict ID chứa ký tự Unicode)."""
+    if dash_ctx.triggered:
+        val = dash_ctx.triggered[0].get("value")
+        if val is not None:
+            return val
+    for group in dash_ctx.inputs_list:
+        items = group if isinstance(group, list) else [group]
+        for item in items:
+            if isinstance(item, dict) and item.get("id") == trig_id:
+                return item.get("value")
+    return None
+
+
+@callback(
+    Output("fd-selected-target-store", "data", allow_duplicate=True),
+    Input({"type": "fd-palette-item", "field": ALL}, "n_clicks"),
+    Input({"type": "fd-canvas-card", "field": ALL}, "n_clicks"),
+    Input({"type": "fd-sec-header", "idx": ALL}, "n_clicks"),
+    State("fd-active-tab-store", "data"),
+    prevent_initial_call=True,
+)
+def _handle_selection_click(
+    _pal_clicks: Any,
+    _card_clicks: Any,
+    _sec_clicks: Any,
+    active_tab: int | None,
+) -> Any:
+    trig = dash_ctx.triggered_id
+    if not isinstance(trig, dict):
+        raise PreventUpdate
+    trig_val = _triggered_value(trig)
+    if not trig_val:
+        raise PreventUpdate
+    t = trig.get("type")
+    if t in ("fd-palette-item", "fd-canvas-card"):
+        return {"kind": "field", "field": str(trig["field"])}
+    if t == "fd-sec-header":
+        return {"kind": "section", "tab": int(active_tab or 0), "sec": int(trig["idx"])}
+    raise PreventUpdate
+
+
 @callback(
     Output("fd-fields-store", "data", allow_duplicate=True),
     Output("fd-layout-store", "data", allow_duplicate=True),
@@ -1338,10 +1380,7 @@ def _handle_span_select_change(
     Input("fd-add-field-btn", "n_clicks"),
     Input({"type": "fd-canvas-action", "action": ALL}, "n_clicks"),
     Input({"type": "fd-prop-action", "action": ALL}, "n_clicks"),
-    Input({"type": "fd-palette-item", "field": ALL}, "n_clicks"),
-    Input({"type": "fd-canvas-card", "field": ALL}, "n_clicks"),
     Input({"type": "fd-tab-btn", "idx": ALL}, "n_clicks"),
-    Input({"type": "fd-sec-header", "idx": ALL}, "n_clicks"),
     Input({"type": "fd-sec-up", "idx": ALL}, "n_clicks"),
     Input({"type": "fd-sec-down", "idx": ALL}, "n_clicks"),
     Input({"type": "fd-sec-del", "idx": ALL}, "n_clicks"),
@@ -1357,10 +1396,7 @@ def _handle_canvas_and_layout_actions(
     _add_f: Any,
     _canvas_actions: Any,
     _prop_actions: Any,
-    _pal_clicks: Any,
-    _card_clicks: Any,
     _tab_clicks: Any,
-    _sec_clicks: Any,
     _sec_up: Any,
     _sec_down: Any,
     _sec_del: Any,
@@ -1406,7 +1442,7 @@ def _handle_canvas_and_layout_actions(
         changed_draft = True
     elif isinstance(trig, dict):
         t = trig.get("type")
-        trig_val = dash_ctx.triggered[0].get("value") if dash_ctx.triggered else None
+        trig_val = _triggered_value(trig)
         if not trig_val:
             raise PreventUpdate
         if t == "fd-canvas-action":
@@ -1451,13 +1487,9 @@ def _handle_canvas_and_layout_actions(
                 fields, layout_data = delete_field(fields, layout_data, sel_field)
                 target = {"kind": "field", "field": fields[0].field_code} if fields else {"kind": "tab", "tab": cur_tab}
                 changed_draft = True
-        elif t in ("fd-palette-item", "fd-canvas-card"):
-            target = {"kind": "field", "field": str(trig["field"])}
         elif t == "fd-tab-btn":
             cur_tab = int(trig["idx"])
             target = {"kind": "tab", "tab": cur_tab}
-        elif t == "fd-sec-header":
-            target = {"kind": "section", "tab": cur_tab, "sec": int(trig["idx"])}
         elif t == "fd-sec-up":
             layout_data = move_section(layout_data, cur_tab, int(trig["idx"]), -1)
             changed_draft = True
