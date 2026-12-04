@@ -441,3 +441,29 @@ def discard_draft(entity_code: str, actor: str) -> None:
         raise DynamicFormError("PUBLISHED_NOT_FOUND", f"Chưa có phiên bản PUBLISHED cho {entity_code}.")
     fields, layout = pub
     save_draft(entity_code, fields, layout.layout_json, actor)
+
+
+def unpublish(entity_code: str, actor: str) -> int | None:
+    """Chuyển bản PUBLISHED đang hoạt động về ARCHIVED (đưa entity về trạng thái Draft)."""
+    engine = db_engine.get_db_engine()
+    now = _now()
+    with engine.begin() as conn:
+        pub_row = conn.execute(
+            select(recon_df_layout.c.VERSION).where(
+                recon_df_layout.c.ENTITY_CODE == entity_code,
+                recon_df_layout.c.STATUS == "PUBLISHED",
+            )
+        ).first()
+        if pub_row is None:
+            return None
+        ver = int(pub_row.VERSION)
+        conn.execute(
+            update(recon_df_layout)
+            .where(
+                recon_df_layout.c.ENTITY_CODE == entity_code,
+                recon_df_layout.c.STATUS == "PUBLISHED",
+            )
+            .values(STATUS="ARCHIVED", UPDATED_BY=actor, UPDATED_AT=now)
+        )
+    clear_cache(entity_code)
+    return ver

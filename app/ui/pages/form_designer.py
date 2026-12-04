@@ -229,6 +229,14 @@ def _render_master_entities(entities: list[EntityMeta], selected_entity: str | N
     items = []
     for e in entities:
         is_sel = e.entity_code == selected_entity
+        pub = repo.get_published(e.entity_code)
+        pub_ver = pub[1].version if pub else None
+        status_badge = dmc.Badge(
+            f"v{pub_ver}" if pub_ver else "Draft",
+            size="xs",
+            variant="light",
+            color="teal" if pub_ver else "gray",
+        )
         items.append(
             dmc.Paper(
                 [
@@ -236,7 +244,7 @@ def _render_master_entities(entities: list[EntityMeta], selected_entity: str | N
                         [
                             html.Div(
                                 [
-                                    dmc.Text(e.entity_code, size="xs", fw=700, ff="monospace"),
+                                    dmc.Group([dmc.Text(e.entity_code, size="xs", fw=700, ff="monospace"), status_badge], gap=4, wrap="nowrap"),
                                     dmc.Text(e.entity_name, size="xs", c="dimmed", truncate="end"),
                                 ],
                                 id={"type": "fd-ent-item", "code": e.entity_code},
@@ -820,6 +828,7 @@ def layout(**_kwargs: Any) -> Any:
 
     return html.Div(
         [
+            dmc.NotificationContainer(id="fd-notif", position="top-right", zIndex=9999),
             dcc.Store(id="fd-entity-store", data=first_code),
             dcc.Store(id="fd-fields-store", data=_fields_to_state(fields)),
             dcc.Store(id="fd-layout-store", data=draft_layout.layout_json),
@@ -840,7 +849,13 @@ def layout(**_kwargs: Any) -> Any:
                                 variant="light",
                             ),
                             dmc.Title("Form Designer", order=4),
-                            dmc.Badge(f"Đang dùng v{pub_ver}" if pub_ver else "Chưa publish", id="fd-pub-badge", variant="light", size="sm"),
+                            dmc.Badge(
+                                f"Đã publish v{pub_ver}" if pub_ver else "Chưa publish",
+                                id="fd-pub-badge",
+                                variant="light",
+                                color="teal" if pub_ver else "gray",
+                                size="sm",
+                            ),
                         ],
                         gap="xs",
                     ),
@@ -849,6 +864,7 @@ def layout(**_kwargs: Any) -> Any:
                             dmc.Button("Phiên bản", id="fd-versions-btn", leftSection=DashIconify(icon="lucide:history", width=14), variant="subtle", size="xs", h=26, px="xs"),
                             dmc.Button("Metadata JSON", id="fd-json-btn", leftSection=DashIconify(icon="lucide:braces", width=14), variant="subtle", size="xs", h=26, px="xs"),
                             dmc.Button("Xem trước (Dry-run)", id="fd-preview-btn", leftSection=DashIconify(icon="lucide:eye", width=14), variant="light", size="xs", h=26, px="xs"),
+                            dmc.Button("Chuyển về Draft", id="fd-unpublish-btn", leftSection=DashIconify(icon="lucide:undo-2", width=14), variant="light", color="orange", size="xs", h=26, px="xs", disabled=pub_ver is None),
                             dmc.Button("Publish", id="fd-publish-btn", leftSection=DashIconify(icon="lucide:rocket", width=14), size="xs", h=26, px="sm"),
                         ],
                         gap=6,
@@ -1090,6 +1106,9 @@ def _autofill_entity_pk(table_name: str | None, modal_mode: str | None) -> Any:
     Output("fd-active-tab-store", "data", allow_duplicate=True),
     Output("fd-selected-target-store", "data", allow_duplicate=True),
     Output("fd-pub-badge", "children", allow_duplicate=True),
+    Output("fd-pub-badge", "color", allow_duplicate=True),
+    Output("fd-unpublish-btn", "disabled", allow_duplicate=True),
+    Output("fd-notif", "sendNotifications", allow_duplicate=True),
     Input("fd-ent-save-btn", "n_clicks"),
     Input("fd-ent-del-btn", "n_clicks"),
     Input({"type": "fd-ent-item", "code": ALL}, "n_clicks"),
@@ -1120,13 +1139,25 @@ def _handle_master_entity_actions(
     trig = dash_ctx.triggered_id
     target_code = cur_entity or "LOV"
     modal_open: Any = no_update
+    notif: Any = no_update
 
     if trig == "fd-ent-save-btn":
         code = (code_in or "").strip().upper()
         name = (name_in or "").strip()
         if not code or not name or not table_in:
-            toast_error("Vui lòng nhập Mã Entity, Tên biểu mẫu và Bảng DB.")
-            raise PreventUpdate
+            return (
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                [toast_error("Vui lòng nhập Mã Entity, Tên biểu mẫu và Bảng DB.")],
+            )
         repo.upsert_entity(
             EntityMeta(
                 entity_code=code,
@@ -1140,17 +1171,17 @@ def _handle_master_entity_actions(
         )
         target_code = code
         modal_open = False
-        toast_success(f"Đã lưu Entity {code}.")
+        notif = [toast_success(f"Đã lưu Entity {code}.")]
     elif trig == "fd-ent-del-btn":
         code = (code_in or "").strip().upper()
         if code:
             repo.delete_entity(code)
-            toast_success(f"Đã xóa Entity {code}.")
+            notif = [toast_success(f"Đã xóa Entity {code}.")]
         entities_left = repo.list_entities(active_only=False)
         target_code = entities_left[0].entity_code if entities_left else ""
         modal_open = False
     elif isinstance(trig, dict) and trig.get("type") == "fd-ent-item":
-        val = dash_ctx.triggered[0].get("value") if dash_ctx.triggered else None
+        val = _triggered_value(trig)
         if not val:
             raise PreventUpdate
         target_code = str(trig["code"])
@@ -1158,12 +1189,13 @@ def _handle_master_entity_actions(
     entities = repo.list_entities(active_only=False)
     master_children = _render_master_entities(entities, target_code)
     if not target_code:
-        return modal_open, master_children, "", [], default_layout(), 0, None, "Chưa chọn"
+        return modal_open, master_children, "", [], default_layout(), 0, None, "Chưa chọn", "gray", True, notif
 
     fields, draft_layout = repo.get_draft(target_code)
     pub = repo.get_published(target_code)
     pub_ver = pub[1].version if pub else None
-    badge_txt = f"Đang dùng v{pub_ver}" if pub_ver else "Chưa publish"
+    badge_txt = f"Đã publish v{pub_ver}" if pub_ver else "Chưa publish"
+    badge_color = "teal" if pub_ver else "gray"
     init_target = {"kind": "field", "field": fields[0].field_code} if fields else {"kind": "tab", "tab": 0}
     return (
         modal_open,
@@ -1174,6 +1206,9 @@ def _handle_master_entity_actions(
         0,
         init_target,
         badge_txt,
+        badge_color,
+        pub_ver is None,
+        notif,
     )
 
 
@@ -1600,6 +1635,7 @@ def _update_section_properties(
     Output("fd-fields-store", "data", allow_duplicate=True),
     Output("fd-layout-store", "data", allow_duplicate=True),
     Output("fd-selected-target-store", "data", allow_duplicate=True),
+    Output("fd-notif", "sendNotifications", allow_duplicate=True),
     Input({"type": "fd-field-prop-val", "prop": ALL}, "value"),
     Input({"type": "fd-field-prop-chk", "prop": ALL}, "checked"),
     State({"type": "fd-field-prop-val", "prop": ALL}, "id"),
@@ -1619,7 +1655,7 @@ def _update_field_properties(
     raw_fields: list[dict[str, Any]] | None,
     layout_json: dict[str, Any] | None,
     entity_code: str | None,
-) -> tuple[Any, Any, Any]:
+) -> tuple[Any, Any, Any, Any]:
     ctx = get_current_ctx()
     if ctx is None or not entity_code or not dash_ctx.triggered or not isinstance(selected_target, dict) or selected_target.get("kind") != "field":
         raise PreventUpdate
@@ -1676,44 +1712,71 @@ def _update_field_properties(
         target.visible_when = None
 
     new_sel = selected_field
+    notif: Any = no_update
     if code_val and str(code_val).strip().upper() != selected_field:
         new_code = str(code_val).strip().upper()
         if not _FIELD_CODE_RE.match(new_code):
-            toast_error(f"Mã field '{new_code}' sai định dạng (chỉ gồm A-Z, 0-9, _, bắt đầu bằng chữ cái).")
+            notif = [toast_error(f"Mã field '{new_code}' sai định dạng (chỉ gồm A-Z, 0-9, _, bắt đầu bằng chữ cái).")]
         elif any(f.field_code == new_code for f in fields):
-            toast_error(f"Mã field '{new_code}' đã tồn tại.")
+            notif = [toast_error(f"Mã field '{new_code}' đã tồn tại.")]
         else:
             fields, layout_data = rename_field_code(fields, layout_data, selected_field, new_code)
             new_sel = new_code
 
     if new_sel == selected_field and repo.field_to_dict(target) == before_snapshot:
+        if notif is not no_update:
+            return no_update, no_update, no_update, notif
         raise PreventUpdate
 
     repo.save_draft(entity_code, fields, layout_data, actor=ctx.username)
     next_target: Any = {"kind": "field", "field": new_sel} if new_sel != selected_field else no_update
-    return _fields_to_state(fields), layout_data, next_target
+    return _fields_to_state(fields), layout_data, next_target, notif
 
 
 @callback(
-    Output("fd-pub-badge", "children"),
+    Output("fd-pub-badge", "children", allow_duplicate=True),
+    Output("fd-pub-badge", "color", allow_duplicate=True),
+    Output("fd-unpublish-btn", "disabled", allow_duplicate=True),
+    Output("fd-master-list", "children", allow_duplicate=True),
+    Output("fd-notif", "sendNotifications", allow_duplicate=True),
     Input("fd-publish-btn", "n_clicks"),
+    Input("fd-unpublish-btn", "n_clicks"),
     State("fd-entity-store", "data"),
     State("fd-fields-store", "data"),
     State("fd-layout-store", "data"),
     prevent_initial_call=True,
 )
-def _publish_form(
-    n_clicks: int | None,
+def _handle_publish_toggle(
+    pub_clicks: int | None,
+    unpub_clicks: int | None,
     entity_code: str | None,
     raw_fields: list[dict[str, Any]] | None,
     layout_json: dict[str, Any] | None,
-) -> Any:
-    if not n_clicks or not entity_code:
+) -> tuple[Any, Any, Any, Any, Any]:
+    trig = dash_ctx.triggered_id
+    if not entity_code or trig not in ("fd-publish-btn", "fd-unpublish-btn"):
+        raise PreventUpdate
+    if trig == "fd-publish-btn" and not pub_clicks:
+        raise PreventUpdate
+    if trig == "fd-unpublish-btn" and not unpub_clicks:
         raise PreventUpdate
     ctx = get_current_ctx()
     if ctx is None or not is_admin(ctx):
-        toast_error("Không có quyền Publish.")
-        return no_update
+        return no_update, no_update, no_update, no_update, [toast_error("Không có quyền thao tác Publish/Draft.")]
+
+    if trig == "fd-unpublish-btn":
+        ver = repo.unpublish(entity_code, actor=ctx.username)
+        if ver is None:
+            return "Chưa publish", "gray", True, no_update, [toast_error("Entity này hiện chưa có bản publish.")]
+        master_children = _render_master_entities(repo.list_entities(active_only=False), entity_code)
+        return (
+            "Chưa publish",
+            "gray",
+            True,
+            master_children,
+            [toast_success(f"Đã chuyển từ v{ver} (Published) về trạng thái Draft.")],
+        )
+
     ent = repo.get_entity(entity_code)
     if ent is None:
         raise PreventUpdate
@@ -1726,12 +1789,23 @@ def _publish_form(
         active_lov_codes=_active_lov_codes(ctx),
     )
     if val_res["errors"]:
-        toast_error(f"Không thể Publish: còn {len(val_res['errors'])} lỗi cấu hình.")
-        return no_update
+        return (
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            [toast_error(f"Không thể Publish: còn {len(val_res['errors'])} lỗi cấu hình.")],
+        )
     repo.save_draft(entity_code, fields, layout_json or default_layout(), actor=ctx.username)
     ver = repo.publish(entity_code, note="Publish từ Form Designer", actor=ctx.username)
-    toast_success(f"Đã publish v{ver} thành công.")
-    return f"Đang dùng v{ver}"
+    master_children = _render_master_entities(repo.list_entities(active_only=False), entity_code)
+    return (
+        f"Đã publish v{ver}",
+        "teal",
+        False,
+        master_children,
+        [toast_success(f"Đã publish v{ver} thành công. Bạn vẫn có thể tiếp tục chỉnh sửa bản nháp.")],
+    )
 
 
 @callback(
