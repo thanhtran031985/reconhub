@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from typing import Any
 
 import dash
@@ -31,7 +32,6 @@ from app.dynamic_form.designer_state import (
     add_field,
     add_section,
     add_tab,
-    change_span,
     default_layout,
     default_span_for,
     delete_field,
@@ -43,6 +43,7 @@ from app.dynamic_form.designer_state import (
     remove_section,
     remove_tab,
     rename_field_code,
+    set_span,
     split_to_new_row,
     unplace_field,
     update_section_props,
@@ -64,6 +65,14 @@ try:
     )
 except Exception:
     pass
+
+_FIELD_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,49}$")
+_SIZE_OPTIONS = [
+    {"label": "Nhỏ (xs)", "value": "xs"},
+    {"label": "Vừa (sm)", "value": "sm"},
+    {"label": "Trung bình (md)", "value": "md"},
+    {"label": "Lớn (lg)", "value": "lg"},
+]
 
 
 def _ensure_default_entity(actor: str) -> list[EntityMeta]:
@@ -440,27 +449,18 @@ def _render_canvas(
                             dmc.Group(
                                 [
                                     label_node,
-                                    dmc.Group(
-                                        [
-                                            dmc.ActionIcon(
-                                                DashIconify(icon="lucide:minus", width=12),
-                                                id={"type": "fd-span-dec", "field": fc},
-                                                size="xs",
-                                                variant="subtle",
-                                            ),
-                                            dmc.Text(f"{span}/12", size="xs", c="dimmed"),
-                                            dmc.ActionIcon(
-                                                DashIconify(icon="lucide:plus", width=12),
-                                                id={"type": "fd-span-inc", "field": fc},
-                                                size="xs",
-                                                variant="subtle",
-                                            ),
-                                        ],
-                                        gap=2,
+                                    dmc.Select(
+                                        id={"type": "fd-span-select", "field": fc},
+                                        data=[{"label": f"{i}/12", "value": str(i)} for i in range(1, 13)],
+                                        value=str(span),
+                                        size="xs",
+                                        w=76,
+                                        allowDeselect=False,
                                     ),
                                 ],
                                 justify="space-between",
                                 wrap="nowrap",
+                                gap=4,
                             ),
                             dmc.Text(meta_txt, size="xs", c="dimmed", ff="monospace"),
                         ],
@@ -587,7 +587,7 @@ def _render_tab_properties(tab: dict[str, Any], tab_idx: int, total_tabs: int) -
         [
             dmc.Text("Thuộc tính Tab", fw=700, size="xs", c="blue"),
             dmc.TextInput(id="fd-tab-prop-code-ro", label="Mã Tab", value=str(tab.get("code") or ""), disabled=True, size="xs"),
-            dmc.TextInput(id={"type": "fd-tab-prop-val", "prop": "label"}, label="Tên Tab *", value=str(tab.get("label") or ""), debounce=400, size="xs"),
+            dmc.TextInput(id={"type": "fd-tab-prop-val", "prop": "label"}, label="Tên Tab *", value=str(tab.get("label") or ""), debounce=True, size="xs"),
             dmc.Switch(id={"type": "fd-tab-prop-chk", "prop": "visible"}, label="Hiển thị Tab trên form", checked=bool(tab.get("visible", True)), size="xs"),
             dmc.Divider(),
             dmc.Button(
@@ -609,7 +609,7 @@ def _render_section_properties(sec: dict[str, Any], sec_idx: int) -> Any:
         [
             dmc.Text("Thuộc tính Section", fw=700, size="xs", c="blue"),
             dmc.TextInput(id="fd-sec-prop-code-ro", label="Mã Section", value=str(sec.get("code") or ""), disabled=True, size="xs"),
-            dmc.TextInput(id={"type": "fd-sec-prop-val", "prop": "label"}, label="Tên Section *", value=str(sec.get("label") or ""), debounce=400, size="xs"),
+            dmc.TextInput(id={"type": "fd-sec-prop-val", "prop": "label"}, label="Tên Section *", value=str(sec.get("label") or ""), debounce=True, size="xs"),
             dmc.Switch(id={"type": "fd-sec-prop-chk", "prop": "show_title"}, label="Hiện tên Section", checked=bool(sec.get("show_title", True)), size="xs"),
             dmc.Switch(id={"type": "fd-sec-prop-chk", "prop": "bordered"}, label="Hiện đường kẻ viền", checked=bool(sec.get("bordered", True)), size="xs"),
         ],
@@ -688,24 +688,41 @@ def _render_field_properties(
         wrap="nowrap",
     )
 
+    cur_size = str((field.format_json or {}).get("size") or "xs")
     return dmc.Stack(
         [
             dmc.TextInput(
                 id={"type": "fd-field-prop-val", "prop": "code"},
-                label="Mã field",
+                label="Mã field (Enter/rời ô để đổi)",
                 value=field.field_code,
                 disabled=is_published_field,
-                debounce=400,
+                debounce=True,
                 size="xs",
             ),
-            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "label"}, label="Nhãn *", value=field.label, debounce=400, size="xs"),
-            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "help"}, label="Help text", value=field.help_text or "", debounce=400, size="xs"),
-            dmc.Select(
-                id={"type": "fd-field-prop-val", "prop": "dtype"},
-                label="Kiểu dữ liệu",
-                data=[{"label": t, "value": t} for t in VALID_DATA_TYPES],
-                value=field.data_type,
-                size="xs",
+            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "label"}, label="Nhãn *", value=field.label, debounce=True, size="xs"),
+            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "help"}, label="Help text", value=field.help_text or "", debounce=True, size="xs"),
+            dmc.Group(
+                [
+                    dmc.Select(
+                        id={"type": "fd-field-prop-val", "prop": "dtype"},
+                        label="Kiểu dữ liệu",
+                        data=[{"label": t, "value": t} for t in VALID_DATA_TYPES],
+                        value=field.data_type,
+                        size="xs",
+                        style={"flex": 1},
+                    ),
+                    dmc.Select(
+                        id={"type": "fd-field-prop-val", "prop": "size"},
+                        label="Chiều cao",
+                        data=_SIZE_OPTIONS,
+                        value=cur_size,
+                        size="xs",
+                        w=110,
+                        allowDeselect=False,
+                    ),
+                ],
+                gap="xs",
+                wrap="nowrap",
             ),
             move_icons,
             dmc.SegmentedControl(
@@ -721,7 +738,7 @@ def _render_field_properties(
                 label="Tên cột DB (khi CORE)",
                 value=field.column_name or "",
                 disabled=field.storage != "CORE",
-                debounce=400,
+                debounce=True,
                 size="xs",
             ),
             dmc.Select(
@@ -734,7 +751,7 @@ def _render_field_properties(
                 disabled=field.data_type not in ("LOV", "MULTI_LOV"),
                 size="xs",
             ),
-            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "default"}, label="Giá trị mặc định", value=field.default_value or "", debounce=400, size="xs"),
+            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "default"}, label="Giá trị mặc định", value=field.default_value or "", debounce=True, size="xs"),
             dmc.Group(
                 [
                     dmc.Checkbox(id={"type": "fd-field-prop-chk", "prop": "req"}, label="Bắt buộc", checked=field.required, size="xs"),
@@ -772,7 +789,7 @@ def _render_field_properties(
                         id={"type": "fd-field-prop-val", "prop": "vis_val"},
                         label="Giá trị",
                         value="" if vis_val is None else str(vis_val),
-                        debounce=400,
+                        debounce=True,
                         size="xs",
                         style={"flex": 1},
                     ),
@@ -835,6 +852,8 @@ def layout(**_kwargs: Any) -> Any:
                     ),
                 ],
                 justify="space-between",
+                wrap="wrap",
+                gap="xs",
                 mb="xs",
                 style={"flexShrink": 0},
             ),
@@ -862,7 +881,7 @@ def layout(**_kwargs: Any) -> Any:
                         withBorder=True,
                         p="xs",
                         radius="sm",
-                        style={"width": "210px", "flexShrink": 0, "display": "flex", "flexDirection": "column", "height": "100%"},
+                        style={"width": "185px", "flexShrink": 0, "display": "flex", "flexDirection": "column", "height": "100%"},
                     ),
                     # Detail cột 1: Palette Field
                     dmc.Paper(
@@ -875,7 +894,7 @@ def layout(**_kwargs: Any) -> Any:
                                 justify="space-between",
                                 mb=6,
                             ),
-                            dmc.TextInput(id="fd-search-input", placeholder="Tìm mã hoặc nhãn...", size="xs", mb=6),
+                            dmc.TextInput(id="fd-search-input", placeholder="Tìm mã hoặc nhãn...", debounce=300, size="xs", mb=6),
                             dmc.SegmentedControl(
                                 id="fd-placed-filter",
                                 data=[
@@ -893,7 +912,7 @@ def layout(**_kwargs: Any) -> Any:
                         withBorder=True,
                         p="xs",
                         radius="sm",
-                        style={"width": "265px", "flexShrink": 0, "display": "flex", "flexDirection": "column", "height": "100%"},
+                        style={"width": "235px", "flexShrink": 0, "display": "flex", "flexDirection": "column", "height": "100%"},
                     ),
                     # Detail cột 2: Canvas 12 cột
                     dmc.Paper(
@@ -909,10 +928,10 @@ def layout(**_kwargs: Any) -> Any:
                         withBorder=True,
                         p="xs",
                         radius="sm",
-                        style={"width": "310px", "flexShrink": 0, "height": "100%"},
+                        style={"width": "285px", "flexShrink": 0, "height": "100%"},
                     ),
                 ],
-                style={"display": "flex", "gap": "8px", "flex": 1, "minHeight": 0, "overflow": "hidden"},
+                style={"display": "flex", "gap": "8px", "flex": 1, "minHeight": 0, "overflow": "hidden", "width": "100%"},
             ),
             # Footer cố định đáy
             dmc.Paper(id="fd-validator-bar", withBorder=True, p="xs", mt="xs", radius="sm", style={"flexShrink": 0}),
@@ -1003,7 +1022,7 @@ def _toggle_master_panel(n_clicks: int | None, collapsed: bool | None) -> tuple[
     new_state = not bool(collapsed)
     if new_state:
         return {"display": "none"}, True
-    return {"width": "210px", "flexShrink": 0, "display": "flex", "flexDirection": "column", "height": "100%"}, False
+    return {"width": "185px", "flexShrink": 0, "display": "flex", "flexDirection": "column", "height": "100%"}, False
 
 
 @callback(
@@ -1272,8 +1291,7 @@ def _render_prop_panel(
     Input({"type": "fd-canvas-card", "field": ALL}, "n_clicks"),
     Input({"type": "fd-tab-btn", "idx": ALL}, "n_clicks"),
     Input({"type": "fd-sec-header", "idx": ALL}, "n_clicks"),
-    Input({"type": "fd-span-dec", "field": ALL}, "n_clicks"),
-    Input({"type": "fd-span-inc", "field": ALL}, "n_clicks"),
+    Input({"type": "fd-span-select", "field": ALL}, "value"),
     Input({"type": "fd-sec-up", "idx": ALL}, "n_clicks"),
     Input({"type": "fd-sec-down", "idx": ALL}, "n_clicks"),
     Input({"type": "fd-sec-del", "idx": ALL}, "n_clicks"),
@@ -1293,8 +1311,7 @@ def _handle_canvas_and_layout_actions(
     _card_clicks: Any,
     _tab_clicks: Any,
     _sec_clicks: Any,
-    _dec_clicks: Any,
-    _inc_clicks: Any,
+    _span_selects: Any,
     _sec_up: Any,
     _sec_down: Any,
     _sec_del: Any,
@@ -1340,10 +1357,15 @@ def _handle_canvas_and_layout_actions(
         changed_draft = True
     elif isinstance(trig, dict):
         t = trig.get("type")
-        val = dash_ctx.triggered[0].get("value") if dash_ctx.triggered else None
-        if not val:
+        trig_val = dash_ctx.triggered[0].get("value") if dash_ctx.triggered else None
+        if t == "fd-span-select":
+            if not trig_val:
+                raise PreventUpdate
+            layout_data = set_span(layout_data, str(trig["field"]), int(trig_val))
+            changed_draft = True
+        elif not trig_val:
             raise PreventUpdate
-        if t == "fd-canvas-action":
+        elif t == "fd-canvas-action":
             act = trig.get("action")
             if act == "add-tab":
                 layout_data = add_tab(layout_data)
@@ -1392,12 +1414,6 @@ def _handle_canvas_and_layout_actions(
             target = {"kind": "tab", "tab": cur_tab}
         elif t == "fd-sec-header":
             target = {"kind": "section", "tab": cur_tab, "sec": int(trig["idx"])}
-        elif t == "fd-span-dec":
-            layout_data = change_span(layout_data, str(trig["field"]), -1)
-            changed_draft = True
-        elif t == "fd-span-inc":
-            layout_data = change_span(layout_data, str(trig["field"]), +1)
-            changed_draft = True
         elif t == "fd-sec-up":
             layout_data = move_section(layout_data, cur_tab, int(trig["idx"]), -1)
             changed_draft = True
@@ -1545,6 +1561,7 @@ def _update_field_properties(
     label_val = vmap.get("label")
     help_val = vmap.get("help")
     dtype_val = vmap.get("dtype")
+    size_val = vmap.get("size")
     storage_val = vmap.get("storage")
     col_val = vmap.get("col")
     lov_val = vmap.get("lov")
@@ -1555,6 +1572,10 @@ def _update_field_properties(
 
     target.label = label_val or target.label
     target.help_text = help_val or None
+    if size_val in ("xs", "sm", "md", "lg"):
+        fmt = dict(target.format_json or {})
+        fmt["size"] = str(size_val)
+        target.format_json = fmt
     if dtype_val and dtype_val != target.data_type:
         target.data_type = dtype_val
         target.default_value = None
@@ -1576,7 +1597,11 @@ def _update_field_properties(
     new_sel = selected_field
     if code_val and str(code_val).strip().upper() != selected_field:
         new_code = str(code_val).strip().upper()
-        if not any(f.field_code == new_code for f in fields):
+        if not _FIELD_CODE_RE.match(new_code):
+            toast_error(f"Mã field '{new_code}' sai định dạng (chỉ gồm A-Z, 0-9, _, bắt đầu bằng chữ cái).")
+        elif any(f.field_code == new_code for f in fields):
+            toast_error(f"Mã field '{new_code}' đã tồn tại.")
+        else:
             fields, layout_data = rename_field_code(fields, layout_data, selected_field, new_code)
             new_sel = new_code
 

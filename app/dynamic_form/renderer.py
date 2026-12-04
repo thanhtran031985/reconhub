@@ -38,6 +38,9 @@ def _render_control(
     dtype = f.data_type
     fmt = f.format_json or {}
     val_cfg = f.validation_json or {}
+    ctrl_size = str(fmt.get("size") or "xs")
+    if ctrl_size not in ("xs", "sm", "md", "lg"):
+        ctrl_size = "xs"
     common_label = f"{f.label} *" if f.required else f.label
     desc = f.help_text or None
 
@@ -48,7 +51,7 @@ def _render_control(
             description=desc,
             checked=bool(val) if val is not None else False,
             disabled=disabled,
-            size="sm",
+            size=ctrl_size,
             mt="xs",
         )
 
@@ -62,7 +65,7 @@ def _render_control(
             minRows=2,
             inputProps={"maxLength": int(val_cfg["max_len"])} if val_cfg.get("max_len") else {},
             disabled=disabled,
-            size="xs",
+            size=ctrl_size,
         )
 
     if dtype == "CODE_SQL":
@@ -74,7 +77,7 @@ def _render_control(
             autosize=True,
             minRows=4,
             disabled=disabled,
-            size="xs",
+            size=ctrl_size,
             styles={"input": {"fontFamily": "var(--rh-font-mono, monospace)"}},
         )
 
@@ -91,7 +94,7 @@ def _render_control(
             min=val_cfg.get("min"),
             max=val_cfg.get("max"),
             disabled=disabled,
-            size="xs",
+            size=ctrl_size,
         )
 
     if dtype == "DATE":
@@ -104,7 +107,7 @@ def _render_control(
             valueFormat=date_fmt,
             clearable=not f.required,
             disabled=disabled,
-            size="xs",
+            size=ctrl_size,
         )
 
     if dtype == "LOV":
@@ -117,7 +120,7 @@ def _render_control(
             searchable=True,
             clearable=not f.required,
             disabled=disabled,
-            size="xs",
+            size=ctrl_size,
         )
 
     if dtype == "MULTI_LOV":
@@ -130,7 +133,7 @@ def _render_control(
             searchable=True,
             clearable=True,
             disabled=disabled,
-            size="xs",
+            size=ctrl_size,
         )
 
     return dmc.TextInput(
@@ -140,7 +143,7 @@ def _render_control(
         value="" if val is None else str(val),
         inputProps={"maxLength": int(val_cfg["max_len"])} if val_cfg.get("max_len") else {},
         disabled=disabled,
-        size="xs",
+        size=ctrl_size,
     )
 
 

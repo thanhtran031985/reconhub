@@ -106,6 +106,19 @@ def change_span(layout: dict[str, Any], field_code: str, delta: int) -> dict[str
     return out
 
 
+def set_span(layout: dict[str, Any], field_code: str, span: int) -> dict[str, Any]:
+    """Đặt trực tiếp độ rộng (1..12) cho một field trên layout."""
+    out = copy.deepcopy(layout)
+    clamped = min(12, max(1, int(span)))
+    for tab in out.get("tabs") or []:
+        for sec in tab.get("sections") or []:
+            for row in sec.get("rows") or []:
+                for cell in row:
+                    if cell.get("f") == field_code:
+                        cell["span"] = clamped
+    return out
+
+
 def move_in_row(layout: dict[str, Any], field_code: str, direction: Literal["left", "right"]) -> dict[str, Any]:
     out = copy.deepcopy(layout)
     for tab in out.get("tabs") or []:
