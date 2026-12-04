@@ -296,6 +296,7 @@ def _render_palette(
     selected_field: str | None,
     search: str,
     placed_filter: str,
+    is_locked: bool = False,
 ) -> list[Any]:
     placed = set(placed_field_codes(layout_json))
     q = (search or "").strip().lower()
@@ -348,7 +349,7 @@ def _render_palette(
             ),
             id={"type": "fd-palette-item", "field": f.field_code},
             n_clicks=0,
-            draggable="true",
+            draggable="false" if is_locked else "true",
             **{"data-fd-field": f.field_code},  # type: ignore[arg-type]
         )
         if is_placed:
@@ -381,6 +382,7 @@ def _render_canvas(
     layout_json: dict[str, Any],
     active_tab: int,
     selected_target: dict[str, Any] | None,
+    is_locked: bool = False,
 ) -> Any:
     by_code = {f.field_code: f for f in fields}
     tabs = layout_json.get("tabs") or []
@@ -408,7 +410,7 @@ def _render_canvas(
                 for idx, t in enumerate(tabs)
             ]
             + [
-                dmc.Button("＋ Tab", id={"type": "fd-canvas-action", "action": "add-tab"}, variant="subtle", size="xs", h=26),
+                dmc.Button("＋ Tab", id={"type": "fd-canvas-action", "action": "add-tab"}, variant="subtle", size="xs", h=26, disabled=is_locked),
             ],
             gap=6,
             mb="xs",
@@ -462,7 +464,7 @@ def _render_canvas(
                                     ],
                                     id={"type": "fd-canvas-card", "field": fc},
                                     n_clicks=0,
-                                    draggable="true",
+                                    draggable="false" if is_locked else "true",
                                     style={"flex": 1, "minWidth": 0, "cursor": "pointer"},
                                     **{
                                         "data-fd-field": fc,
@@ -480,6 +482,7 @@ def _render_canvas(
                                     size="xs",
                                     w=76,
                                     allowDeselect=False,
+                                    disabled=is_locked,
                                 ),
                             ],
                             justify="space-between",
@@ -553,12 +556,14 @@ def _render_canvas(
                                         id={"type": "fd-sec-up", "idx": s_idx},
                                         size="xs",
                                         variant="subtle",
+                                        disabled=is_locked,
                                     ),
                                     dmc.ActionIcon(
                                         DashIconify(icon="lucide:arrow-down", width=14),
                                         id={"type": "fd-sec-down", "idx": s_idx},
                                         size="xs",
                                         variant="subtle",
+                                        disabled=is_locked,
                                     ),
                                     dmc.ActionIcon(
                                         DashIconify(icon="lucide:trash-2", width=14),
@@ -566,6 +571,7 @@ def _render_canvas(
                                         size="xs",
                                         variant="subtle",
                                         color="red",
+                                        disabled=is_locked,
                                     ),
                                 ],
                                 gap=2,
@@ -584,22 +590,35 @@ def _render_canvas(
             )
         )
 
+    lock_notice = (
+        dmc.Alert(
+            "Entity đã publish — đang ở chế độ chỉ đọc. Bấm \"Chuyển về Draft\" để chỉnh sửa.",
+            color="teal",
+            variant="light",
+            p="xs",
+            mb="xs",
+        )
+        if is_locked
+        else None
+    )
+
     return html.Div(
         [
+            lock_notice,
             *tab_btns,
             *sec_cards,
-            dmc.Button("＋ Section", id={"type": "fd-canvas-action", "action": "add-sec"}, variant="light", size="xs", fullWidth=True),
+            dmc.Button("＋ Section", id={"type": "fd-canvas-action", "action": "add-sec"}, variant="light", size="xs", fullWidth=True, disabled=is_locked),
         ]
     )
 
 
-def _render_tab_properties(tab: dict[str, Any], tab_idx: int, total_tabs: int) -> Any:
+def _render_tab_properties(tab: dict[str, Any], tab_idx: int, total_tabs: int, is_locked: bool = False) -> Any:
     return dmc.Stack(
         [
             dmc.Text("Thuộc tính Tab", fw=700, size="xs", c="blue"),
             dmc.TextInput(id="fd-tab-prop-code-ro", label="Mã Tab", value=str(tab.get("code") or ""), disabled=True, size="xs"),
-            dmc.TextInput(id={"type": "fd-tab-prop-val", "prop": "label"}, label="Tên Tab *", value=str(tab.get("label") or ""), debounce=True, size="xs"),
-            dmc.Switch(id={"type": "fd-tab-prop-chk", "prop": "visible"}, label="Hiển thị Tab trên form", checked=bool(tab.get("visible", True)), size="xs"),
+            dmc.TextInput(id={"type": "fd-tab-prop-val", "prop": "label"}, label="Tên Tab *", value=str(tab.get("label") or ""), debounce=True, size="xs", disabled=is_locked),
+            dmc.Switch(id={"type": "fd-tab-prop-chk", "prop": "visible"}, label="Hiển thị Tab trên form", checked=bool(tab.get("visible", True)), size="xs", disabled=is_locked),
             dmc.Divider(),
             dmc.Button(
                 "Xóa Tab này",
@@ -607,7 +626,7 @@ def _render_tab_properties(tab: dict[str, Any], tab_idx: int, total_tabs: int) -
                 color="red",
                 variant="light",
                 size="xs",
-                disabled=total_tabs <= 1,
+                disabled=is_locked or total_tabs <= 1,
                 leftSection=DashIconify(icon="lucide:trash-2", width=14),
             ),
         ],
@@ -615,14 +634,14 @@ def _render_tab_properties(tab: dict[str, Any], tab_idx: int, total_tabs: int) -
     )
 
 
-def _render_section_properties(sec: dict[str, Any], sec_idx: int) -> Any:
+def _render_section_properties(sec: dict[str, Any], sec_idx: int, is_locked: bool = False) -> Any:
     return dmc.Stack(
         [
             dmc.Text("Thuộc tính Section", fw=700, size="xs", c="blue"),
             dmc.TextInput(id="fd-sec-prop-code-ro", label="Mã Section", value=str(sec.get("code") or ""), disabled=True, size="xs"),
-            dmc.TextInput(id={"type": "fd-sec-prop-val", "prop": "label"}, label="Tên Section *", value=str(sec.get("label") or ""), debounce=True, size="xs"),
-            dmc.Switch(id={"type": "fd-sec-prop-chk", "prop": "show_title"}, label="Hiện tên Section", checked=bool(sec.get("show_title", True)), size="xs"),
-            dmc.Switch(id={"type": "fd-sec-prop-chk", "prop": "bordered"}, label="Hiện đường kẻ viền", checked=bool(sec.get("bordered", True)), size="xs"),
+            dmc.TextInput(id={"type": "fd-sec-prop-val", "prop": "label"}, label="Tên Section *", value=str(sec.get("label") or ""), debounce=True, size="xs", disabled=is_locked),
+            dmc.Switch(id={"type": "fd-sec-prop-chk", "prop": "show_title"}, label="Hiện tên Section", checked=bool(sec.get("show_title", True)), size="xs", disabled=is_locked),
+            dmc.Switch(id={"type": "fd-sec-prop-chk", "prop": "bordered"}, label="Hiện đường kẻ viền", checked=bool(sec.get("bordered", True)), size="xs", disabled=is_locked),
         ],
         gap="xs",
     )
@@ -634,6 +653,7 @@ def _render_field_properties(
     is_placed: bool,
     is_published_field: bool,
     lov_options: list[dict[str, str]],
+    is_locked: bool = False,
 ) -> Any:
     other_active = [
         {"label": f"{f.field_code} — {f.label}", "value": f.field_code}
@@ -653,7 +673,7 @@ def _render_field_properties(
                     id={"type": "fd-prop-action", "action": "move-left"},
                     size="sm",
                     variant="light",
-                    disabled=not is_placed,
+                    disabled=is_locked or not is_placed,
                 ),
                 label="Đổi sang trái",
             ),
@@ -663,7 +683,7 @@ def _render_field_properties(
                     id={"type": "fd-prop-action", "action": "move-right"},
                     size="sm",
                     variant="light",
-                    disabled=not is_placed,
+                    disabled=is_locked or not is_placed,
                 ),
                 label="Đổi sang phải",
             ),
@@ -673,7 +693,7 @@ def _render_field_properties(
                     id={"type": "fd-prop-action", "action": "move-up"},
                     size="sm",
                     variant="light",
-                    disabled=not is_placed,
+                    disabled=is_locked or not is_placed,
                 ),
                 label="Nối lên dòng trên",
             ),
@@ -683,7 +703,7 @@ def _render_field_properties(
                     id={"type": "fd-prop-action", "action": "split-row"},
                     size="sm",
                     variant="light",
-                    disabled=not is_placed,
+                    disabled=is_locked or not is_placed,
                 ),
                 label="Tách xuống dòng riêng",
             ),
@@ -692,6 +712,7 @@ def _render_field_properties(
                 id={"type": "fd-prop-action", "action": "toggle-place"},
                 size="xs",
                 variant="outline",
+                disabled=is_locked,
                 ml="auto",
             ),
         ],
@@ -706,12 +727,12 @@ def _render_field_properties(
                 id={"type": "fd-field-prop-val", "prop": "code"},
                 label="Mã field (Enter/rời ô để đổi)",
                 value=field.field_code,
-                disabled=is_published_field,
+                disabled=is_locked or is_published_field,
                 debounce=True,
                 size="xs",
             ),
-            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "label"}, label="Nhãn *", value=field.label, debounce=True, size="xs"),
-            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "help"}, label="Help text", value=field.help_text or "", debounce=True, size="xs"),
+            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "label"}, label="Nhãn *", value=field.label, debounce=True, size="xs", disabled=is_locked),
+            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "help"}, label="Help text", value=field.help_text or "", debounce=True, size="xs", disabled=is_locked),
             dmc.Group(
                 [
                     dmc.Select(
@@ -720,6 +741,7 @@ def _render_field_properties(
                         data=[{"label": t, "value": t} for t in VALID_DATA_TYPES],
                         value=field.data_type,
                         size="xs",
+                        disabled=is_locked,
                         style={"flex": 1},
                     ),
                     dmc.Select(
@@ -730,6 +752,7 @@ def _render_field_properties(
                         size="xs",
                         w=110,
                         allowDeselect=False,
+                        disabled=is_locked,
                     ),
                 ],
                 gap="xs",
@@ -740,7 +763,7 @@ def _render_field_properties(
                 id={"type": "fd-field-prop-val", "prop": "storage"},
                 data=[{"label": "EXT (JSON)", "value": "EXT"}, {"label": "CORE (Cột)", "value": "CORE"}],
                 value=field.storage,
-                disabled=is_published_field,
+                disabled=is_locked or is_published_field,
                 size="xs",
                 fullWidth=True,
             ),
@@ -748,7 +771,7 @@ def _render_field_properties(
                 id={"type": "fd-field-prop-val", "prop": "col"},
                 label="Tên cột DB (khi CORE)",
                 value=field.column_name or "",
-                disabled=field.storage != "CORE",
+                disabled=is_locked or field.storage != "CORE",
                 debounce=True,
                 size="xs",
             ),
@@ -759,15 +782,15 @@ def _render_field_properties(
                 value=field.lov_code,
                 searchable=True,
                 clearable=True,
-                disabled=field.data_type not in ("LOV", "MULTI_LOV"),
+                disabled=is_locked or field.data_type not in ("LOV", "MULTI_LOV"),
                 size="xs",
             ),
-            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "default"}, label="Giá trị mặc định", value=field.default_value or "", debounce=True, size="xs"),
+            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "default"}, label="Giá trị mặc định", value=field.default_value or "", debounce=True, size="xs", disabled=is_locked),
             dmc.Group(
                 [
-                    dmc.Checkbox(id={"type": "fd-field-prop-chk", "prop": "req"}, label="Bắt buộc", checked=field.required, size="xs"),
-                    dmc.Checkbox(id={"type": "fd-field-prop-chk", "prop": "ro"}, label="Chỉ đọc", checked=field.readonly, size="xs"),
-                    dmc.Checkbox(id={"type": "fd-field-prop-chk", "prop": "imm"}, label="Khóa khi sửa", checked=field.immutable_on_edit, size="xs"),
+                    dmc.Checkbox(id={"type": "fd-field-prop-chk", "prop": "req"}, label="Bắt buộc", checked=field.required, size="xs", disabled=is_locked),
+                    dmc.Checkbox(id={"type": "fd-field-prop-chk", "prop": "ro"}, label="Chỉ đọc", checked=field.readonly, size="xs", disabled=is_locked),
+                    dmc.Checkbox(id={"type": "fd-field-prop-chk", "prop": "imm"}, label="Khóa khi sửa", checked=field.immutable_on_edit, size="xs", disabled=is_locked),
                 ],
                 gap="xs",
             ),
@@ -779,6 +802,7 @@ def _render_field_properties(
                 value=vis_field,
                 clearable=True,
                 size="xs",
+                disabled=is_locked,
             ),
             dmc.Group(
                 [
@@ -795,6 +819,7 @@ def _render_field_properties(
                         value=vis_op or "eq",
                         size="xs",
                         w=120,
+                        disabled=is_locked,
                     ),
                     dmc.TextInput(
                         id={"type": "fd-field-prop-val", "prop": "vis_val"},
@@ -802,13 +827,14 @@ def _render_field_properties(
                         value="" if vis_val is None else str(vis_val),
                         debounce=True,
                         size="xs",
+                        disabled=is_locked,
                         style={"flex": 1},
                     ),
                 ],
                 gap="xs",
             ),
             dmc.Divider(),
-            dmc.Button("Xóa field khỏi bản nháp", id={"type": "fd-prop-action", "action": "del-field"}, size="xs", color="red", variant="light"),
+            dmc.Button("Xóa field khỏi bản nháp", id={"type": "fd-prop-action", "action": "del-field"}, size="xs", color="red", variant="light", disabled=is_locked),
         ],
         gap="xs",
     )
@@ -849,13 +875,6 @@ def layout(**_kwargs: Any) -> Any:
                                 variant="light",
                             ),
                             dmc.Title("Form Designer", order=4),
-                            dmc.Badge(
-                                f"Đã publish v{pub_ver}" if pub_ver else "Chưa publish",
-                                id="fd-pub-badge",
-                                variant="light",
-                                color="teal" if pub_ver else "gray",
-                                size="sm",
-                            ),
                         ],
                         gap="xs",
                     ),
@@ -865,7 +884,7 @@ def layout(**_kwargs: Any) -> Any:
                             dmc.Button("Metadata JSON", id="fd-json-btn", leftSection=DashIconify(icon="lucide:braces", width=14), variant="subtle", size="xs", h=26, px="xs"),
                             dmc.Button("Xem trước (Dry-run)", id="fd-preview-btn", leftSection=DashIconify(icon="lucide:eye", width=14), variant="light", size="xs", h=26, px="xs"),
                             dmc.Button("Chuyển về Draft", id="fd-unpublish-btn", leftSection=DashIconify(icon="lucide:undo-2", width=14), variant="light", color="orange", size="xs", h=26, px="xs", disabled=pub_ver is None),
-                            dmc.Button("Publish", id="fd-publish-btn", leftSection=DashIconify(icon="lucide:rocket", width=14), size="xs", h=26, px="sm"),
+                            dmc.Button("Publish", id="fd-publish-btn", leftSection=DashIconify(icon="lucide:rocket", width=14), size="xs", h=26, px="sm", disabled=pub_ver is not None),
                         ],
                         gap=6,
                     ),
@@ -908,7 +927,7 @@ def layout(**_kwargs: Any) -> Any:
                             dmc.Group(
                                 [
                                     dmc.Text("Trường dữ liệu", fw=700, size="xs"),
-                                    dmc.Button("＋ Field", id="fd-add-field-btn", size="xs", h=24, px="xs"),
+                                    dmc.Button("＋ Field", id="fd-add-field-btn", size="xs", h=24, px="xs", disabled=pub_ver is not None),
                                 ],
                                 justify="space-between",
                                 mb=6,
@@ -1105,9 +1124,9 @@ def _autofill_entity_pk(table_name: str | None, modal_mode: str | None) -> Any:
     Output("fd-layout-store", "data", allow_duplicate=True),
     Output("fd-active-tab-store", "data", allow_duplicate=True),
     Output("fd-selected-target-store", "data", allow_duplicate=True),
-    Output("fd-pub-badge", "children", allow_duplicate=True),
-    Output("fd-pub-badge", "color", allow_duplicate=True),
     Output("fd-unpublish-btn", "disabled", allow_duplicate=True),
+    Output("fd-publish-btn", "disabled", allow_duplicate=True),
+    Output("fd-add-field-btn", "disabled", allow_duplicate=True),
     Output("fd-notif", "sendNotifications", allow_duplicate=True),
     Input("fd-ent-save-btn", "n_clicks"),
     Input("fd-ent-del-btn", "n_clicks"),
@@ -1189,13 +1208,11 @@ def _handle_master_entity_actions(
     entities = repo.list_entities(active_only=False)
     master_children = _render_master_entities(entities, target_code)
     if not target_code:
-        return modal_open, master_children, "", [], default_layout(), 0, None, "Chưa chọn", "gray", True, notif
+        return modal_open, master_children, "", [], default_layout(), 0, None, True, True, True, notif
 
     fields, draft_layout = repo.get_draft(target_code)
     pub = repo.get_published(target_code)
-    pub_ver = pub[1].version if pub else None
-    badge_txt = f"Đã publish v{pub_ver}" if pub_ver else "Chưa publish"
-    badge_color = "teal" if pub_ver else "gray"
+    is_locked = pub is not None
     init_target = {"kind": "field", "field": fields[0].field_code} if fields else {"kind": "tab", "tab": 0}
     return (
         modal_open,
@@ -1205,9 +1222,9 @@ def _handle_master_entity_actions(
         draft_layout.layout_json,
         0,
         init_target,
-        badge_txt,
-        badge_color,
-        pub_ver is None,
+        not is_locked,
+        is_locked,
+        is_locked,
         notif,
     )
 
@@ -1222,6 +1239,7 @@ def _handle_master_entity_actions(
     Input("fd-selected-target-store", "data"),
     Input("fd-search-input", "value"),
     Input("fd-placed-filter", "value"),
+    Input("fd-publish-btn", "disabled"),
     State("fd-entity-store", "data"),
 )
 def _render_designer_views(
@@ -1231,6 +1249,7 @@ def _render_designer_views(
     selected_target: dict[str, Any] | None,
     search: str | None,
     placed_filter: str | None,
+    _pub_disabled: bool | None,
     entity_code: str | None,
 ) -> tuple[Any, Any, Any]:
     if not entity_code:
@@ -1239,9 +1258,10 @@ def _render_designer_views(
     fields = _fields_from_state(raw_fields or [], entity_code)
     layout_data = layout_json or default_layout()
     sel_field = (selected_target or {}).get("field") if (selected_target or {}).get("kind") == "field" else None
+    is_locked = repo.get_published(entity_code) is not None
 
-    palette = _render_palette(fields, layout_data, sel_field, search or "", placed_filter or "all")
-    canvas = _render_canvas(fields, layout_data, int(active_tab or 0), selected_target)
+    palette = _render_palette(fields, layout_data, sel_field, search or "", placed_filter or "all", is_locked=is_locked)
+    canvas = _render_canvas(fields, layout_data, int(active_tab or 0), selected_target, is_locked=is_locked)
 
     ent = repo.get_entity(entity_code)
     val_res: dict[str, list[dict[str, Any]]] = {"errors": [], "warnings": []}
@@ -1270,6 +1290,7 @@ def _render_designer_views(
     Output("fd-prop-wrap", "children"),
     Input("fd-selected-target-store", "data"),
     Input("fd-active-tab-store", "data"),
+    Input("fd-publish-btn", "disabled"),
     State("fd-fields-store", "data"),
     State("fd-layout-store", "data"),
     State("fd-entity-store", "data"),
@@ -1277,6 +1298,7 @@ def _render_designer_views(
 def _render_prop_panel(
     selected_target: dict[str, Any] | None,
     active_tab: int | None,
+    _pub_disabled: bool | None,
     raw_fields: list[dict[str, Any]] | None,
     layout_json: dict[str, Any] | None,
     entity_code: str | None,
@@ -1288,15 +1310,17 @@ def _render_prop_panel(
     tabs = layout_data.get("tabs") or []
     t_idx = min(max(0, int(active_tab or 0)), len(tabs) - 1) if tabs else 0
     kind = (selected_target or {}).get("kind", "field")
+    pub = repo.get_published(entity_code)
+    is_locked = pub is not None
 
     if kind == "tab" and tabs:
-        return _render_tab_properties(tabs[t_idx], t_idx, len(tabs))
+        return _render_tab_properties(tabs[t_idx], t_idx, len(tabs), is_locked=is_locked)
 
     if kind == "section" and tabs:
         secs = tabs[t_idx].get("sections") or []
         s_idx = int((selected_target or {}).get("sec", 0))
         if 0 <= s_idx < len(secs):
-            return _render_section_properties(secs[s_idx], s_idx)
+            return _render_section_properties(secs[s_idx], s_idx, is_locked=is_locked)
 
     sel_field = (selected_target or {}).get("field")
     fields = _fields_from_state(raw_fields or [], entity_code)
@@ -1305,7 +1329,6 @@ def _render_prop_panel(
         return dmc.Text("Chọn Tab, Section hoặc Field để cấu hình.", size="xs", c="dimmed")
 
     placed = set(placed_field_codes(layout_data))
-    pub = repo.get_published(entity_code)
     pub_codes = {f.field_code for f in pub[0]} if pub else set()
     lov_opts = [{"label": c, "value": c} for c in sorted(_active_lov_codes(ctx))] if ctx else []
     return _render_field_properties(
@@ -1314,6 +1337,7 @@ def _render_prop_panel(
         is_placed=bool(sel_field and sel_field in placed),
         is_published_field=bool(sel_field and sel_field in pub_codes),
         lov_options=lov_opts,
+        is_locked=is_locked,
     )
 
 
@@ -1335,6 +1359,8 @@ def _handle_span_select_change(
 ) -> Any:
     ctx = get_current_ctx()
     if ctx is None or not entity_code or not dash_ctx.triggered:
+        raise PreventUpdate
+    if repo.get_published(entity_code) is not None:
         raise PreventUpdate
     trig = dash_ctx.triggered_id
     if not isinstance(trig, dict) or trig.get("type") != "fd-span-select":
@@ -1447,6 +1473,9 @@ def _handle_canvas_and_layout_actions(
         raise PreventUpdate
     trig = dash_ctx.triggered_id
     if trig is None:
+        raise PreventUpdate
+    is_tab_switch = isinstance(trig, dict) and trig.get("type") == "fd-tab-btn"
+    if not is_tab_switch and repo.get_published(entity_code) is not None:
         raise PreventUpdate
 
     fields = _fields_from_state(raw_fields or [], entity_code)
@@ -1567,6 +1596,8 @@ def _update_tab_properties(
     ctx = get_current_ctx()
     if ctx is None or not entity_code or not dash_ctx.triggered:
         raise PreventUpdate
+    if repo.get_published(entity_code) is not None:
+        raise PreventUpdate
     vmap = {i["prop"]: v for i, v in zip(val_ids or [], vals or [], strict=False) if i and i.get("prop")}
     cmap = {i["prop"]: v for i, v in zip(chk_ids or [], chks or [], strict=False) if i and i.get("prop")}
     if not vmap and not cmap:
@@ -1610,6 +1641,8 @@ def _update_section_properties(
 ) -> Any:
     ctx = get_current_ctx()
     if ctx is None or not entity_code or not dash_ctx.triggered or not isinstance(selected_target, dict) or selected_target.get("kind") != "section":
+        raise PreventUpdate
+    if repo.get_published(entity_code) is not None:
         raise PreventUpdate
     vmap = {i["prop"]: v for i, v in zip(val_ids or [], vals or [], strict=False) if i and i.get("prop")}
     cmap = {i["prop"]: v for i, v in zip(chk_ids or [], chks or [], strict=False) if i and i.get("prop")}
@@ -1658,6 +1691,8 @@ def _update_field_properties(
 ) -> tuple[Any, Any, Any, Any]:
     ctx = get_current_ctx()
     if ctx is None or not entity_code or not dash_ctx.triggered or not isinstance(selected_target, dict) or selected_target.get("kind") != "field":
+        raise PreventUpdate
+    if repo.get_published(entity_code) is not None:
         raise PreventUpdate
     selected_field = selected_target.get("field")
     if not selected_field:
@@ -1734,9 +1769,9 @@ def _update_field_properties(
 
 
 @callback(
-    Output("fd-pub-badge", "children", allow_duplicate=True),
-    Output("fd-pub-badge", "color", allow_duplicate=True),
     Output("fd-unpublish-btn", "disabled", allow_duplicate=True),
+    Output("fd-publish-btn", "disabled", allow_duplicate=True),
+    Output("fd-add-field-btn", "disabled", allow_duplicate=True),
     Output("fd-master-list", "children", allow_duplicate=True),
     Output("fd-notif", "sendNotifications", allow_duplicate=True),
     Input("fd-publish-btn", "n_clicks"),
@@ -1767,12 +1802,12 @@ def _handle_publish_toggle(
     if trig == "fd-unpublish-btn":
         ver = repo.unpublish(entity_code, actor=ctx.username)
         if ver is None:
-            return "Chưa publish", "gray", True, no_update, [toast_error("Entity này hiện chưa có bản publish.")]
+            return True, False, False, no_update, [toast_error("Entity này hiện chưa có bản publish.")]
         master_children = _render_master_entities(repo.list_entities(active_only=False), entity_code)
         return (
-            "Chưa publish",
-            "gray",
             True,
+            False,
+            False,
             master_children,
             [toast_success(f"Đã chuyển từ v{ver} (Published) về trạng thái Draft.")],
         )
@@ -1800,11 +1835,11 @@ def _handle_publish_toggle(
     ver = repo.publish(entity_code, note="Publish từ Form Designer", actor=ctx.username)
     master_children = _render_master_entities(repo.list_entities(active_only=False), entity_code)
     return (
-        f"Đã publish v{ver}",
-        "teal",
         False,
+        True,
+        True,
         master_children,
-        [toast_success(f"Đã publish v{ver} thành công. Bạn vẫn có thể tiếp tục chỉnh sửa bản nháp.")],
+        [toast_success(f"Đã publish v{ver} thành công. Bấm \"Chuyển về Draft\" nếu muốn chỉnh sửa lại.")],
     )
 
 

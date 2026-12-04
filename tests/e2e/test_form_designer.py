@@ -89,14 +89,15 @@ def test_form_designer_route_and_attach_save_flow(fd_client, monkeypatch) -> Non
         {"kind": "field", "field": "CODE"},
         "",
         "all",
+        False,
         "LOV",
     )
     assert pal is not None and can is not None and bar is not None
-    prop_field = fd_page._render_prop_panel({"kind": "field", "field": "CODE"}, 0, raw_fields, draft_layout.layout_json, "LOV")
+    prop_field = fd_page._render_prop_panel({"kind": "field", "field": "CODE"}, 0, False, raw_fields, draft_layout.layout_json, "LOV")
     assert prop_field is not None
-    prop_tab = fd_page._render_prop_panel({"kind": "tab", "tab": 0}, 0, raw_fields, draft_layout.layout_json, "LOV")
+    prop_tab = fd_page._render_prop_panel({"kind": "tab", "tab": 0}, 0, False, raw_fields, draft_layout.layout_json, "LOV")
     assert "Thuộc tính Tab" in str(prop_tab)
-    prop_sec = fd_page._render_prop_panel({"kind": "section", "tab": 0, "sec": 0}, 0, raw_fields, draft_layout.layout_json, "LOV")
+    prop_sec = fd_page._render_prop_panel({"kind": "section", "tab": 0, "sec": 0}, 0, False, raw_fields, draft_layout.layout_json, "LOV")
     assert "Thuộc tính Section" in str(prop_sec)
 
     # Regression guard (CAND-UI-005): mọi static string Input trong callback của form_designer phải có mặt trong layout()
