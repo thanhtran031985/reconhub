@@ -275,17 +275,51 @@ def delete_field(
     fields: list[FieldMeta],
     layout: dict[str, Any],
     field_code: str,
-    published_codes: set[str],
+    published_codes: set[str] | None = None,
 ) -> tuple[list[FieldMeta], dict[str, Any]]:
-    new_fields = copy.deepcopy(fields)
-    if field_code in published_codes:
-        for f in new_fields:
-            if f.field_code == field_code:
-                f.status = "INACTIVE"
-        return new_fields, unplace_field(layout, field_code)
-
-    new_fields = [f for f in new_fields if f.field_code != field_code]
+    """Xóa field khỏi bản nháp (gỡ khỏi canvas, danh sách field nháp và rule tham chiếu)."""
+    _ = published_codes  # Bản published cũ giữ snapshot riêng trong FIELDS_JSON
+    new_fields = [f for f in copy.deepcopy(fields) if f.field_code != field_code]
     for f in new_fields:
         f.visible_when = _replace_rule_field(f.visible_when, field_code, None)
         f.readonly_when = _replace_rule_field(f.readonly_when, field_code, None)
     return new_fields, unplace_field(layout, field_code)
+
+
+def update_tab_props(
+    layout: dict[str, Any],
+    tab_idx: int,
+    *,
+    label: str | None = None,
+    visible: bool | None = None,
+) -> dict[str, Any]:
+    """Cập nhật tên / trạng thái ẩn-hiện của một Tab."""
+    out = copy.deepcopy(layout)
+    tabs = out.get("tabs") or []
+    if 0 <= tab_idx < len(tabs):
+        if label is not None and label.strip():
+            tabs[tab_idx]["label"] = label.strip()
+        if visible is not None:
+            tabs[tab_idx]["visible"] = bool(visible)
+    return out
+
+
+def update_section_props(
+    layout: dict[str, Any],
+    tab_idx: int,
+    sec_idx: int,
+    *,
+    label: str | None = None,
+    bordered: bool | None = None,
+) -> dict[str, Any]:
+    """Cập nhật tên / đường kẻ viền của một Section."""
+    out = copy.deepcopy(layout)
+    tabs = out.get("tabs") or []
+    if 0 <= tab_idx < len(tabs):
+        secs = tabs[tab_idx].get("sections") or []
+        if 0 <= sec_idx < len(secs):
+            if label is not None and label.strip():
+                secs[sec_idx]["label"] = label.strip()
+            if bordered is not None:
+                secs[sec_idx]["bordered"] = bool(bordered)
+    return out

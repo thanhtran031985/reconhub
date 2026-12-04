@@ -184,6 +184,8 @@ def build_form_from_meta(
     tab_panels = []
 
     for idx, tab in enumerate(tabs):
+        if tab.get("visible", True) is False:
+            continue
         t_code = str(tab.get("code") or f"TAB_{idx}")
         t_label = str(tab.get("label") or t_code)
         tab_list.append(dmc.TabsTab(t_label, value=t_code))
@@ -238,7 +240,7 @@ def build_form_from_meta(
                             dmc.Text(str(sec.get("label") or ""), fw=600, size="sm", mb="xs"),
                             *row_nodes,
                         ],
-                        withBorder=True,
+                        withBorder=bool(sec.get("bordered", True)),
                         p="sm",
                         mb="sm",
                         radius="sm",

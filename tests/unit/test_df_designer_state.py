@@ -16,6 +16,8 @@ from app.dynamic_form.designer_state import (
     rename_field_code,
     split_to_new_row,
     unplace_field,
+    update_section_props,
+    update_tab_props,
 )
 from app.dynamic_form.models import FieldMeta
 
@@ -75,8 +77,17 @@ def test_add_tab_remove_tab_and_rename_delete_field() -> None:
     fields, new_code = add_field(fields, "E")
     assert new_code.startswith("FIELD_")
 
-    # Xóa field đã publish -> chuyển INACTIVE; chưa publish -> xóa hẳn
+    # Xóa field trong bản nháp -> xóa hẳn khỏi danh sách nháp & canvas
     fields, layout = delete_field(fields, layout, "A_NEW", published_codes={"A_NEW"})
-    assert next(f for f in fields if f.field_code == "A_NEW").status == "INACTIVE"
+    assert all(f.field_code != "A_NEW" for f in fields)
+    assert "A_NEW" not in placed_field_codes(layout)
     fields, layout = delete_field(fields, layout, new_code, published_codes={"A_NEW"})
     assert all(f.field_code != new_code for f in fields)
+
+    # Cập nhật thuộc tính Tab & Section
+    layout = update_tab_props(layout, 0, label="Tab mới sửa", visible=False)
+    assert layout["tabs"][0]["label"] == "Tab mới sửa"
+    assert layout["tabs"][0]["visible"] is False
+    layout = update_section_props(layout, 0, 0, label="Nhóm mới", bordered=False)
+    assert layout["tabs"][0]["sections"][0]["label"] == "Nhóm mới"
+    assert layout["tabs"][0]["sections"][0]["bordered"] is False

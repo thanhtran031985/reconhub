@@ -213,6 +213,16 @@ def upsert_entity(entity: EntityMeta, actor: str) -> None:
     clear_cache(entity.entity_code)
 
 
+def delete_entity(entity_code: str) -> None:
+    """Xóa một entity cùng toàn bộ field và layout liên quan."""
+    engine = db_engine.get_db_engine()
+    with engine.begin() as conn:
+        conn.execute(delete(recon_df_layout).where(recon_df_layout.c.ENTITY_CODE == entity_code))
+        conn.execute(delete(recon_df_field).where(recon_df_field.c.ENTITY_CODE == entity_code))
+        conn.execute(delete(recon_df_entity).where(recon_df_entity.c.ENTITY_CODE == entity_code))
+    clear_cache(entity_code)
+
+
 def _save_draft_conn(
     conn: Connection,
     entity_code: str,
