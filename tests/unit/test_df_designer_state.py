@@ -88,6 +88,7 @@ def test_add_tab_remove_tab_and_rename_delete_field() -> None:
     layout = update_tab_props(layout, 0, label="Tab mới sửa", visible=False)
     assert layout["tabs"][0]["label"] == "Tab mới sửa"
     assert layout["tabs"][0]["visible"] is False
-    layout = update_section_props(layout, 0, 0, label="Nhóm mới", bordered=False)
+    layout = update_section_props(layout, 0, 0, label="Nhóm mới", bordered=False, show_title=False)
     assert layout["tabs"][0]["sections"][0]["label"] == "Nhóm mới"
     assert layout["tabs"][0]["sections"][0]["bordered"] is False
+    assert layout["tabs"][0]["sections"][0]["show_title"] is False

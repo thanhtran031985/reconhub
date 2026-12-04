@@ -191,6 +191,17 @@ def _table_columns_for(table_name: str) -> set[str]:
         return set()
 
 
+def _table_pk_for(table_name: str) -> str:
+    try:
+        engine = db_engine.get_db_engine()
+        with engine.connect() as conn:
+            pk = inspect(conn).get_pk_constraint(table_name)
+            cols = pk.get("constrained_columns") or []
+            return str(cols[0]) if cols else "ID"
+    except Exception:
+        return "ID"
+
+
 def _active_lov_codes(ctx: Ctx) -> set[str]:
     return list_active_lov_codes(ctx)
 
@@ -515,6 +526,7 @@ def _render_canvas(
                                 dmc.Group(
                                     [
                                         dmc.Text(str(sec.get("label") or sec.get("code")), fw=600, size="sm"),
+                                        dmc.Badge("Ẩn tên", size="xs", color="gray", variant="light") if sec.get("show_title", True) is False else None,
                                         dmc.Badge("Không viền", size="xs", color="gray", variant="light") if not bordered else None,
                                     ],
                                     gap=6,
@@ -575,7 +587,7 @@ def _render_tab_properties(tab: dict[str, Any], tab_idx: int, total_tabs: int) -
         [
             dmc.Text("Thuộc tính Tab", fw=700, size="xs", c="blue"),
             dmc.TextInput(id="fd-tab-prop-code-ro", label="Mã Tab", value=str(tab.get("code") or ""), disabled=True, size="xs"),
-            dmc.TextInput(id={"type": "fd-tab-prop-val", "prop": "label"}, label="Tên Tab *", value=str(tab.get("label") or ""), size="xs"),
+            dmc.TextInput(id={"type": "fd-tab-prop-val", "prop": "label"}, label="Tên Tab *", value=str(tab.get("label") or ""), debounce=400, size="xs"),
             dmc.Switch(id={"type": "fd-tab-prop-chk", "prop": "visible"}, label="Hiển thị Tab trên form", checked=bool(tab.get("visible", True)), size="xs"),
             dmc.Divider(),
             dmc.Button(
@@ -597,7 +609,8 @@ def _render_section_properties(sec: dict[str, Any], sec_idx: int) -> Any:
         [
             dmc.Text("Thuộc tính Section", fw=700, size="xs", c="blue"),
             dmc.TextInput(id="fd-sec-prop-code-ro", label="Mã Section", value=str(sec.get("code") or ""), disabled=True, size="xs"),
-            dmc.TextInput(id={"type": "fd-sec-prop-val", "prop": "label"}, label="Tên Section *", value=str(sec.get("label") or ""), size="xs"),
+            dmc.TextInput(id={"type": "fd-sec-prop-val", "prop": "label"}, label="Tên Section *", value=str(sec.get("label") or ""), debounce=400, size="xs"),
+            dmc.Switch(id={"type": "fd-sec-prop-chk", "prop": "show_title"}, label="Hiện tên Section", checked=bool(sec.get("show_title", True)), size="xs"),
             dmc.Switch(id={"type": "fd-sec-prop-chk", "prop": "bordered"}, label="Hiện đường kẻ viền", checked=bool(sec.get("bordered", True)), size="xs"),
         ],
         gap="xs",
@@ -682,10 +695,11 @@ def _render_field_properties(
                 label="Mã field",
                 value=field.field_code,
                 disabled=is_published_field,
+                debounce=400,
                 size="xs",
             ),
-            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "label"}, label="Nhãn *", value=field.label, size="xs"),
-            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "help"}, label="Help text", value=field.help_text or "", size="xs"),
+            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "label"}, label="Nhãn *", value=field.label, debounce=400, size="xs"),
+            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "help"}, label="Help text", value=field.help_text or "", debounce=400, size="xs"),
             dmc.Select(
                 id={"type": "fd-field-prop-val", "prop": "dtype"},
                 label="Kiểu dữ liệu",
@@ -707,6 +721,7 @@ def _render_field_properties(
                 label="Tên cột DB (khi CORE)",
                 value=field.column_name or "",
                 disabled=field.storage != "CORE",
+                debounce=400,
                 size="xs",
             ),
             dmc.Select(
@@ -719,7 +734,7 @@ def _render_field_properties(
                 disabled=field.data_type not in ("LOV", "MULTI_LOV"),
                 size="xs",
             ),
-            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "default"}, label="Giá trị mặc định", value=field.default_value or "", size="xs"),
+            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "default"}, label="Giá trị mặc định", value=field.default_value or "", debounce=400, size="xs"),
             dmc.Group(
                 [
                     dmc.Checkbox(id={"type": "fd-field-prop-chk", "prop": "req"}, label="Bắt buộc", checked=field.required, size="xs"),
@@ -757,6 +772,7 @@ def _render_field_properties(
                         id={"type": "fd-field-prop-val", "prop": "vis_val"},
                         label="Giá trị",
                         value="" if vis_val is None else str(vis_val),
+                        debounce=400,
                         size="xs",
                         style={"flex": 1},
                     ),
@@ -1029,6 +1045,18 @@ def _open_entity_modal(_add_clicks: Any, _edit_clicks: Any) -> tuple[Any, ...]:
             False,
         )
     raise PreventUpdate
+
+
+@callback(
+    Output("fd-ent-pk-in", "value", allow_duplicate=True),
+    Input("fd-ent-table-in", "value"),
+    State("fd-ent-modal-mode", "data"),
+    prevent_initial_call=True,
+)
+def _autofill_entity_pk(table_name: str | None, modal_mode: str | None) -> Any:
+    if not table_name or modal_mode == "edit":
+        raise PreventUpdate
+    return _table_pk_for(str(table_name))
 
 
 @callback(
@@ -1466,6 +1494,7 @@ def _update_section_properties(
         sec_idx,
         label=vmap.get("label"),
         bordered=cmap.get("bordered"),
+        show_title=cmap.get("show_title"),
     )
     repo.save_draft(entity_code, fields, layout_data, actor=ctx.username)
     return layout_data
@@ -1552,7 +1581,8 @@ def _update_field_properties(
             new_sel = new_code
 
     repo.save_draft(entity_code, fields, layout_data, actor=ctx.username)
-    return _fields_to_state(fields), layout_data, {"kind": "field", "field": new_sel}
+    next_target: Any = {"kind": "field", "field": new_sel} if new_sel != selected_field else no_update
+    return _fields_to_state(fields), layout_data, next_target
 
 
 @callback(

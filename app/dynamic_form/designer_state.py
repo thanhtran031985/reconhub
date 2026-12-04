@@ -311,8 +311,9 @@ def update_section_props(
     *,
     label: str | None = None,
     bordered: bool | None = None,
+    show_title: bool | None = None,
 ) -> dict[str, Any]:
-    """Cập nhật tên / đường kẻ viền của một Section."""
+    """Cập nhật tên / đường kẻ viền / ẩn-hiện tên của một Section."""
     out = copy.deepcopy(layout)
     tabs = out.get("tabs") or []
     if 0 <= tab_idx < len(tabs):
@@ -322,4 +323,6 @@ def update_section_props(
                 secs[sec_idx]["label"] = label.strip()
             if bordered is not None:
                 secs[sec_idx]["bordered"] = bool(bordered)
+            if show_title is not None:
+                secs[sec_idx]["show_title"] = bool(show_title)
     return out

@@ -234,12 +234,15 @@ def build_form_from_meta(
                 if col_nodes:
                     row_nodes.append(dmc.Grid(col_nodes, gutter="sm", mb="xs"))
             if row_nodes:
+                show_title = bool(sec.get("show_title", True))
+                sec_title = sec.get("label") or ""
+                sec_children: list[Any] = []
+                if show_title and sec_title:
+                    sec_children.append(dmc.Text(str(sec_title), fw=600, size="sm", mb="xs"))
+                sec_children.extend(row_nodes)
                 sec_nodes.append(
                     dmc.Paper(
-                        [
-                            dmc.Text(str(sec.get("label") or ""), fw=600, size="sm", mb="xs"),
-                            *row_nodes,
-                        ],
+                        sec_children,
                         withBorder=bool(sec.get("bordered", True)),
                         p="sm",
                         mb="sm",
