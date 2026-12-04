@@ -140,8 +140,10 @@ class TestListTree:
         tree = res.data
         assert [g["code"] for g in tree["groups"]] == ["DOI_SOAT", "CAU_HINH", "QUAN_TRI"]
         assert [g["label"] for g in tree["groups"]] == ["Đối soát", "Cấu hình", "Quản trị"]
+        from app.ui.menus import MENUS
+
         total = sum(len(g["menus"]) for g in tree["groups"])
-        assert total == 20  # 13 menu gốc + 3 menu report (task 21) + 1 menu data model (task 31) + 1 menu cài đặt hệ thống (task 52) + 1 menu hàng đợi & worker (task 66) + 1 menu thông báo (task 78)
+        assert total == len(MENUS)
         dash = _menu_of(tree, "dashboard")
         assert dash["label"] == "Dashboard"
         assert dash["source_label"] == "Dashboard"

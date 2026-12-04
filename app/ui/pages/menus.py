@@ -12,6 +12,7 @@ bỏ nhãn Mới. Chỉ ADMIN truy cập (menu `menu_admin`).
 from __future__ import annotations
 
 import copy
+import uuid
 from typing import Any
 
 import dash
@@ -21,11 +22,12 @@ from dash_iconify import DashIconify
 
 from app.core.context import Ctx
 from app.core.session import get_current_ctx
-from app.services.menu_admin import list_menu_tree_admin, mark_seen, preview_sidebar, save_menu_changes
+from app.services.menu_admin import list_menu_tree_admin, mark_seen, save_menu_changes
 from app.services.perm import is_admin, page_gate
 from app.ui.components.alert_box import alert_box
 from app.ui.components.button import button_primary, button_subtle
 from app.ui.components.empty_state import empty_state
+from app.ui.components.notification import toast_success
 from app.ui.components.page_header import page_header
 
 try:
@@ -75,6 +77,127 @@ def _menu_changed(saved_menu: dict[str, Any], draft_menu: dict[str, Any]) -> boo
 
 def _group_changed(saved_group: dict[str, Any], draft_group: dict[str, Any]) -> bool:
     return saved_group.get("label") != draft_group.get("label") or saved_group.get("order") != draft_group.get("order")
+
+
+def normalize_draft_tree(draft: dict[str, Any]) -> dict[str, Any]:
+    """Đảm bảo danh sách nhóm và danh sách menu trong từng nhóm luôn khớp `group` và sắp tăng theo `order`."""
+    all_menus = [m for g in draft.get("groups", []) for m in g.get("menus", [])]
+    groups = sorted(draft.get("groups", []), key=lambda g: (int(g["order"]), str(g["code"])))
+    by_group: dict[str, list[dict[str, Any]]] = {g["code"]: [] for g in groups}
+    for m in all_menus:
+        by_group.setdefault(str(m["group"]), []).append(m)
+    for g in groups:
+        g["menus"] = sorted(by_group.get(g["code"], []), key=lambda m: (int(m["order"]), str(m["code"])))
+    draft["groups"] = groups
+    return draft
+
+
+def _assign_slot_orders(items: list[dict[str, Any]], lo: int, hi: int) -> None:
+    """Tái sử dụng đúng tập giá trị `order` sẵn có trong đoạn [lo..hi] để chỉ đánh dấu bẩn các mục thực sự dịch chuyển."""
+    slot_orders = sorted(int(it["order"]) for it in items[lo : hi + 1])
+    if len(set(slot_orders)) == len(slot_orders):
+        for idx, ord_val in zip(range(lo, hi + 1), slot_orders, strict=True):
+            items[idx]["order"] = ord_val
+    else:
+        for idx, it in enumerate(items):
+            it["order"] = (idx + 1) * 10
+
+
+def apply_dnd_reorder(draft: dict[str, Any], payload: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Áp thao tác kéo thả sắp xếp menu (cùng nhóm hoặc khác nhóm) hoặc nhóm menu lên bản nháp."""
+    if not draft or not isinstance(payload, dict):
+        return None
+    kind = str(payload.get("kind") or "")
+    code = str(payload.get("code") or "")
+    target_code = str(payload.get("target_code") or "")
+    target_group = str(payload.get("target_group") or "")
+    position = str(payload.get("position") or "after")
+    if not code or not target_code or code == target_code:
+        return None
+
+    new_draft = normalize_draft_tree(copy.deepcopy(draft))
+
+    if kind == "group":
+        groups = new_draft.get("groups", [])
+        old_idx = next((i for i, g in enumerate(groups) if g["code"] == code), None)
+        t_idx = next((i for i, g in enumerate(groups) if g["code"] == target_code), None)
+        if old_idx is None or t_idx is None or groups[old_idx].get("is_removed") or groups[t_idx].get("is_removed"):
+            return None
+        moved_grp = groups.pop(old_idx)
+        t_idx_after = next(i for i, g in enumerate(groups) if g["code"] == target_code)
+        new_idx = t_idx_after if position == "before" else t_idx_after + 1
+        groups.insert(new_idx, moved_grp)
+        if new_idx == old_idx:
+            return None
+        _assign_slot_orders(groups, min(old_idx, new_idx), max(old_idx, new_idx))
+        new_draft["groups"] = groups
+        return normalize_draft_tree(new_draft)
+
+    if kind != "menu":
+        return None
+
+    menu = _menu_index(new_draft).get(code)
+    if menu is None or menu.get("is_removed"):
+        return None
+    src_group_code = str(menu["group"])
+    dst_group_code = target_group or src_group_code
+    grp_map = _group_index(new_draft)
+    src_grp = grp_map.get(src_group_code)
+    dst_grp = grp_map.get(dst_group_code)
+    if src_grp is None or dst_grp is None or dst_grp.get("is_removed"):
+        return None
+
+    if src_group_code == dst_group_code:
+        siblings = list(src_grp.get("menus", []))
+        old_idx = next((i for i, m in enumerate(siblings) if m["code"] == code), None)
+        if old_idx is None:
+            return None
+        moved_menu = siblings.pop(old_idx)
+        if position == "into" or target_code == dst_group_code:
+            new_idx = 0
+        else:
+            t_idx = next((i for i, m in enumerate(siblings) if m["code"] == target_code), None)
+            if t_idx is None:
+                return None
+            new_idx = t_idx if position == "before" else t_idx + 1
+        siblings.insert(new_idx, moved_menu)
+        if new_idx == old_idx:
+            return None
+        _assign_slot_orders(siblings, min(old_idx, new_idx), max(old_idx, new_idx))
+        src_grp["menus"] = siblings
+        return normalize_draft_tree(new_draft)
+
+    src_grp["menus"] = [m for m in src_grp.get("menus", []) if m["code"] != code]
+    dst_menus = list(dst_grp.get("menus", []))
+    menu["group"] = dst_group_code
+    if position == "into" or target_code == dst_group_code:
+        insert_idx = 0
+    else:
+        t_idx = next((i for i, m in enumerate(dst_menus) if m["code"] == target_code), None)
+        insert_idx = len(dst_menus) if t_idx is None else (t_idx if position == "before" else t_idx + 1)
+    dst_menus.insert(insert_idx, menu)
+
+    if len(dst_menus) == 1:
+        menu["order"] = 10
+    elif insert_idx == 0:
+        nxt_ord = int(dst_menus[1]["order"])
+        if nxt_ord > 1:
+            menu["order"] = max(1, nxt_ord - 5) if nxt_ord > 5 else nxt_ord // 2
+        else:
+            for idx, m in enumerate(dst_menus):
+                m["order"] = (idx + 1) * 10
+    elif insert_idx == len(dst_menus) - 1:
+        menu["order"] = int(dst_menus[-2]["order"]) + 10
+    else:
+        prv_ord = int(dst_menus[insert_idx - 1]["order"])
+        nxt_ord = int(dst_menus[insert_idx + 1]["order"])
+        if nxt_ord - prv_ord >= 2:
+            menu["order"] = (prv_ord + nxt_ord) // 2
+        else:
+            for idx, m in enumerate(dst_menus):
+                m["order"] = (idx + 1) * 10
+    dst_grp["menus"] = dst_menus
+    return normalize_draft_tree(new_draft)
 
 
 def diff_changes(saved: dict[str, Any], draft: dict[str, Any]) -> list[dict[str, Any]]:
@@ -270,33 +393,21 @@ def render_menus_table(saved: dict[str, Any], draft: dict[str, Any], q: str = ""
         menus = visible[gcode]
         saved_group = saved_groups.get(gcode, {})
         group_changed = _group_changed(saved_group, group) if saved_group else False
-        g_pos = all_group_codes.index(gcode)
+        group_removed = bool(group.get("is_removed"))
         group_row_style = {"boxShadow": "inset 3px 0 0 var(--mantine-color-violet-6)"} if group_changed else None
         rows.append(
             dmc.TableTr(
                 dmc.TableTd(
                     dmc.Group(
                         [
-                            dmc.Group(
-                                [
-                                    dmc.ActionIcon(
-                                        DashIconify(icon="lucide:chevron-up", width=16),
-                                        id={"type": "menus-group-up", "index": gcode},
-                                        variant="subtle",
-                                        size="sm",
-                                        disabled=g_pos == 0,
-                                        **{"aria-label": f"Di chuyển nhóm {group['label']} lên"},
-                                    ),
-                                    dmc.ActionIcon(
-                                        DashIconify(icon="lucide:chevron-down", width=16),
-                                        id={"type": "menus-group-down", "index": gcode},
-                                        variant="subtle",
-                                        size="sm",
-                                        disabled=g_pos == len(all_group_codes) - 1,
-                                        **{"aria-label": f"Di chuyển nhóm {group['label']} xuống"},
-                                    ),
-                                ],
-                                gap=0,
+                            html.Span(
+                                DashIconify(icon="lucide:grip-vertical", width=16),
+                                className="menus-drag-handle menus-drag-handle-disabled"
+                                if group_removed
+                                else "menus-drag-handle",
+                                title="Nhóm đã gỡ khỏi code"
+                                if group_removed
+                                else f"Kéo thả để đổi thứ tự nhóm {group['label']}",
                             ),
                             html.Div(
                                 [
@@ -304,7 +415,7 @@ def render_menus_table(saved: dict[str, Any], draft: dict[str, Any], q: str = ""
                                         id={"type": "menus-group-label-input", "index": gcode},
                                         value=group["label"],
                                         debounce=500,
-                                        disabled=bool(group.get("is_removed")),
+                                        disabled=group_removed,
                                         className="menus-group-label-input",
                                     ),
                                     dmc.Text(
@@ -321,7 +432,7 @@ def render_menus_table(saved: dict[str, Any], draft: dict[str, Any], q: str = ""
                                 "Mặc định",
                                 "lucide:rotate-ccw",
                                 {"type": "menus-group-reset-btn", "index": gcode},
-                                disabled=not group_changed,
+                                disabled=group_removed,
                             ),
                         ],
                         gap="md",
@@ -329,10 +440,17 @@ def render_menus_table(saved: dict[str, Any], draft: dict[str, Any], q: str = ""
                     ),
                     tableProps={"colSpan": 7},
                 ),
+                id=f"menus-grp-tr-{gcode}",
                 style=group_row_style,
+                **{
+                    "data-menus-kind": "group",
+                    "data-menus-code": gcode,
+                    "data-group-code": gcode,
+                    "data-menus-disabled": "true" if group_removed else "false",
+                },
             )
         )
-        for pos, menu in enumerate(menus):
+        for menu in menus:
             saved_menu = _menu_index(saved).get(menu["code"], {})
             changed = _menu_changed(saved_menu, menu) if saved_menu else False
             row_style = {"boxShadow": "inset 3px 0 0 var(--mantine-color-violet-6)"} if changed else None
@@ -373,33 +491,21 @@ def render_menus_table(saved: dict[str, Any], draft: dict[str, Any], q: str = ""
                     "Mặc định",
                     "lucide:rotate-ccw",
                     {"type": "menus-reset-btn", "index": menu["code"]},
-                    disabled=not changed,
+                    disabled=removed,
                 )
             )
             rows.append(
                 dmc.TableTr(
                     [
                         dmc.TableTd(
-                            dmc.Group(
-                                [
-                                    dmc.ActionIcon(
-                                        DashIconify(icon="lucide:chevron-up", width=16),
-                                        id={"type": "menus-menu-up", "index": menu["code"]},
-                                        variant="subtle",
-                                        size="sm",
-                                        disabled=pos == 0 or removed,
-                                        **{"aria-label": f"Di chuyển {menu['label']} lên"},
-                                    ),
-                                    dmc.ActionIcon(
-                                        DashIconify(icon="lucide:chevron-down", width=16),
-                                        id={"type": "menus-menu-down", "index": menu["code"]},
-                                        variant="subtle",
-                                        size="sm",
-                                        disabled=pos == len(menus) - 1 or removed,
-                                        **{"aria-label": f"Di chuyển {menu['label']} xuống"},
-                                    ),
-                                ],
-                                gap=0,
+                            html.Span(
+                                DashIconify(icon="lucide:grip-vertical", width=16),
+                                className="menus-drag-handle menus-drag-handle-disabled"
+                                if removed
+                                else "menus-drag-handle",
+                                title="Menu đã gỡ khỏi code"
+                                if removed
+                                else f"Kéo thả để sắp xếp {menu['label']}",
                             )
                         ),
                         dmc.TableTd(
@@ -454,7 +560,14 @@ def render_menus_table(saved: dict[str, Any], draft: dict[str, Any], q: str = ""
                         dmc.TableTd(_status_badges(menu)),
                         dmc.TableTd(dmc.Group(actions, gap="xs")),
                     ],
+                    id=f"menus-item-tr-{menu['code']}",
                     style=row_style,
+                    **{
+                        "data-menus-kind": "menu",
+                        "data-menus-code": menu["code"],
+                        "data-group-code": gcode,
+                        "data-menus-disabled": "true" if removed else "false",
+                    },
                 )
             )
     th_style = {
@@ -493,25 +606,33 @@ def render_menus_table(saved: dict[str, Any], draft: dict[str, Any], q: str = ""
 
 def render_menus_preview(ctx: Ctx, saved: dict[str, Any], draft: dict[str, Any]) -> Any:
     """Khung mô phỏng thanh bên từ bản nháp (menu ẩn/bị gỡ không hiện)."""
-    changes = diff_changes(saved, draft)
-    res = preview_sidebar(ctx, changes)
-    if not res.ok or not isinstance(res.data, list):
-        return alert_box(res.message if res else "Không xem trước được thanh bên.", tone="crit")
+    _ = (ctx, saved)
+    all_menus = [m for g in draft.get("groups", []) for m in g.get("menus", [])]
+    groups = sorted(draft.get("groups", []), key=lambda g: (int(g["order"]), str(g["code"])))
     nav_groups: list[Any] = []
-    for group in res.data:
-        items: list[Any] = []
-        for item in group.get("items", []):
-            items.append(
-                dmc.NavLink(
-                    label=item["label"],
-                    href=item["href"],
-                    leftSection=DashIconify(icon=item.get("icon") or "lucide:circle", width=16),
-                )
+    for group in groups:
+        if group.get("is_removed"):
+            continue
+        gcode = group["code"]
+        visible_items = [
+            m
+            for m in sorted(all_menus, key=lambda m: (int(m["order"]), str(m["code"])))
+            if m["group"] == gcode and not m["is_hidden"] and not m["is_removed"]
+        ]
+        if not visible_items:
+            continue
+        items = [
+            dmc.NavLink(
+                label=item["label"],
+                href=item["path"],
+                leftSection=DashIconify(icon=item.get("icon") or "lucide:circle", width=16),
             )
+            for item in visible_items
+        ]
         nav_groups.append(
             html.Div(
                 [
-                    dmc.Text(group["title"], size="xs", fw=700, c="dimmed", mb=4, mt="sm"),
+                    dmc.Text(str(group["label"]).upper(), size="xs", fw=700, c="dimmed", mb=4, mt="sm"),
                     html.Div(items),
                 ]
             )
@@ -541,15 +662,8 @@ def render_suspended_preview(draft: dict[str, Any]) -> Any:
 
 
 def _alerts(saved: dict[str, Any], draft: dict[str, Any]) -> tuple[Any, Any]:
-    new_count = sum(1 for m in _menu_index(draft).values() if m["is_new"])
+    _ = saved
     removed_count = sum(1 for m in _menu_index(draft).values() if m["is_removed"])
-    new_alert = None
-    if new_count:
-        new_alert = alert_box(
-            f"Có {new_count} menu mới từ code chưa được xem.",
-            "Bấm “Đã xem” ở từng menu hoặc “Đã xem tất cả” để bỏ nhãn Mới.",
-            tone="info",
-        )
     removed_alert = None
     if removed_count:
         removed_alert = alert_box(
@@ -557,7 +671,7 @@ def _alerts(saved: dict[str, Any], draft: dict[str, Any]) -> tuple[Any, Any]:
             "Menu đã gỡ chỉ xem, không sửa được; lọc “Đã gỡ khỏi code” để xem riêng.",
             tone="warn",
         )
-    return new_alert, removed_alert
+    return None, removed_alert
 
 
 def _dirty_text(saved: dict[str, Any], draft: dict[str, Any]) -> str:
@@ -615,11 +729,13 @@ def layout() -> Any:
                 dcc.Store(id="menus-draft-store", data=None),
                 dcc.Store(id="menus-dirty-store", data=False),
                 dcc.Store(id="menus-hide-target-store", data=None),
+                dcc.Store(id="menus-dnd-store", data=None),
+                dmc.NotificationContainer(id="menus-notif", position="top-right", zIndex=9999),
             ],
         )
 
     tree: dict[str, Any] = res.data
-    new_alert, removed_alert = _alerts(tree, tree)
+    _, removed_alert = _alerts(tree, tree)
     return html.Div(
         id="menus-page-root",
         className="menus-page",
@@ -629,22 +745,22 @@ def layout() -> Any:
             dcc.Store(id="menus-draft-store", data=tree),
             dcc.Store(id="menus-dirty-store", data=False),
             dcc.Store(id="menus-hide-target-store", data=None),
+            dcc.Store(id="menus-dnd-store", data=None),
             # Task 82: trạng thái ẩn/hiện cột xem trước (mặc định hiện).
             dcc.Store(id="menus-preview-visible-store", data=True),
             html.Div(id="menus-beforeunload-sink", style={"display": "none"}),
             # Header
             page_header(
                 title="Danh sách menu",
-                subtitle="Menu do code khai báo; chỉnh tên hiển thị, nhóm, thứ tự và tạm ẩn menu tại đây.",
+                subtitle="Menu do code khai báo; kéo thả tay nắm để đổi thứ tự, sửa tên hiển thị, nhóm và tạm ẩn menu tại đây.",
                 style={"marginBottom": "4px"},
             ),
-            dmc.Box(id="menus-new-alert", children=[new_alert] if new_alert else None),
             dmc.Box(
                 id="menus-removed-alert",
                 children=[removed_alert] if removed_alert else None,
             ),
             html.Div(id="menus-error-box"),
-            dmc.Box(id="menus-toast"),
+            dmc.NotificationContainer(id="menus-notif", position="top-right", zIndex=9999),
             # Command bar riêng (task 82, chuẩn ui-dash 3 vùng)
             dmc.Paper(
                 dmc.Group(
@@ -844,12 +960,17 @@ def layout() -> Any:
 # ---------- Callbacks ----------
 
 
-def _update_draft(draft: dict[str, Any], code: str, **fields: Any) -> dict[str, Any]:
+def _update_draft(draft: dict[str, Any], code: str, skip_table: bool = False, **fields: Any) -> dict[str, Any]:
     new_draft = copy.deepcopy(draft)
+    new_draft.pop("_skip_table", None)
     menu = _menu_index(new_draft).get(code)
     if menu is None:
         raise dash.exceptions.PreventUpdate
+    if all(menu.get(k) == v for k, v in fields.items()):
+        raise dash.exceptions.PreventUpdate
     menu.update(fields)
+    if skip_table:
+        new_draft["_skip_table"] = True
     return new_draft
 
 
@@ -899,7 +1020,6 @@ def handle_preview_toggle(
     Output("menus-table-box", "children"),
     Output("menus-preview-box", "children"),
     Output("menus-suspended-box", "children"),
-    Output("menus-new-alert", "children"),
     Output("menus-removed-alert", "children"),
     Output("menus-dirty-text", "children"),
     Output("menus-save-btn", "disabled"),
@@ -921,14 +1041,25 @@ def handle_menus_render(
     ctx = _ctx_or_none()
     if ctx is None or not saved or not draft:
         raise dash.exceptions.PreventUpdate
-    new_alert, removed_alert = _alerts(saved, draft)
+    _, removed_alert = _alerts(saved, draft)
     dirty = _is_dirty(saved, draft)
     has_new = any(m["is_new"] for m in _menu_index(draft).values())
+    triggered = dash.callback_context.triggered_id
+    skip_tbl = triggered == "menus-draft-store" and bool(draft.get("_skip_table")) and (filter_value or "all") == "all"
+    table_out: Any = (
+        dash.no_update
+        if skip_tbl
+        else [
+            html.Div(
+                render_menus_table(saved, draft, q=q or "", filter_value=filter_value or "all"),
+                key=f"menus-tbl-{uuid.uuid4().hex[:8]}",
+            )
+        ]
+    )
     return (
-        render_menus_table(saved, draft, q=q or "", filter_value=filter_value or "all"),
+        table_out,
         render_menus_preview(ctx, saved, draft),
         render_suspended_preview(draft),
-        [new_alert] if new_alert else None,
         [removed_alert] if removed_alert else None,
         _dirty_text(saved, draft),
         not dirty,
@@ -958,7 +1089,7 @@ def handle_menus_label_change(values: list[str | None], draft: dict[str, Any] | 
     )
     if pos is None or values[pos] is None:
         raise dash.exceptions.PreventUpdate
-    return _update_draft(draft, str(triggered["index"]), label=values[pos])
+    return _update_draft(draft, str(triggered["index"]), skip_table=True, label=values[pos])
 
 
 @callback(
@@ -982,9 +1113,13 @@ def handle_menus_group_label_change(values: list[str | None], draft: dict[str, A
         raise dash.exceptions.PreventUpdate
     code = str(triggered["index"])
     new_draft = copy.deepcopy(draft)
+    new_draft.pop("_skip_table", None)
     for group in new_draft.get("groups", []):
         if group["code"] == code:
+            if group["label"] == values[pos]:
+                raise dash.exceptions.PreventUpdate
             group["label"] = values[pos]
+            new_draft["_skip_table"] = True
             return new_draft
     raise dash.exceptions.PreventUpdate
 
@@ -1017,69 +1152,26 @@ def handle_menus_group_change(values: list[str | None], draft: dict[str, Any] | 
     siblings = [m for m in _menu_index(new_draft).values() if m["group"] == new_group]
     menu["group"] = new_group
     menu["order"] = (max((m["order"] for m in siblings), default=0) + 10) if siblings else 10
-    return new_draft
+    new_draft.pop("_skip_table", None)
+    return normalize_draft_tree(new_draft)
 
 
 @callback(
     Output("menus-draft-store", "data", allow_duplicate=True),
-    Input({"type": "menus-menu-up", "index": ALL}, "n_clicks"),
-    Input({"type": "menus-menu-down", "index": ALL}, "n_clicks"),
-    Input({"type": "menus-group-up", "index": ALL}, "n_clicks"),
-    Input({"type": "menus-group-down", "index": ALL}, "n_clicks"),
+    Input("menus-dnd-store", "data"),
     State("menus-draft-store", "data"),
     prevent_initial_call=True,
 )
-def handle_menus_move(
-    _up: list[int | None],
-    _down: list[int | None],
-    _gup: list[int | None],
-    _gdown: list[int | None],
-    draft: dict[str, Any] | None,
-) -> Any:
-    if not draft:
+def handle_menus_dnd(payload: dict[str, Any] | None, draft: dict[str, Any] | None) -> Any:
+    if not draft or not payload:
         raise dash.exceptions.PreventUpdate
-    triggered = dash.callback_context.triggered_id
-    if not isinstance(triggered, dict) or not any([*_up, *_down, *_gup, *_gdown]):
+    updated = apply_dnd_reorder(draft, payload)
+    if updated is None:
         raise dash.exceptions.PreventUpdate
-    kind = str(triggered["type"])
-    code = str(triggered["index"])
-    new_draft = copy.deepcopy(draft)
-    if kind in ("menus-menu-up", "menus-menu-down"):
-        menu = _menu_index(new_draft).get(code)
-        if menu is None:
-            raise dash.exceptions.PreventUpdate
-        siblings = sorted(
-            (m for m in _menu_index(new_draft).values() if m["group"] == menu["group"]),
-            key=lambda m: m["order"],
-        )
-        pos = next((i for i, m in enumerate(siblings) if m["code"] == code), None)
-        if pos is None:
-            raise dash.exceptions.PreventUpdate
-        if kind == "menus-menu-up":
-            if pos == 0:
-                raise dash.exceptions.PreventUpdate
-            other = siblings[pos - 1]
-        else:
-            if pos == len(siblings) - 1:
-                raise dash.exceptions.PreventUpdate
-            other = siblings[pos + 1]
-        menu["order"], other["order"] = other["order"], menu["order"]
-        return new_draft
-    groups = sorted(new_draft.get("groups", []), key=lambda g: g["order"])
-    pos = next((i for i, g in enumerate(groups) if g["code"] == code), None)
-    if pos is None:
-        raise dash.exceptions.PreventUpdate
-    if kind == "menus-group-up":
-        if pos == 0:
-            raise dash.exceptions.PreventUpdate
-        other = groups[pos - 1]
-    else:
-        if pos == len(groups) - 1:
-            raise dash.exceptions.PreventUpdate
-        other = groups[pos + 1]
-    mine = next(g for g in new_draft["groups"] if g["code"] == code)
-    mine["order"], other["order"] = other["order"], mine["order"]
-    return new_draft
+    updated.pop("_skip_table", None)
+    if payload.get("skip_table"):
+        updated["_skip_table"] = True
+    return updated
 
 
 @callback(
@@ -1217,6 +1309,7 @@ def handle_menus_reset_one(
         raise dash.exceptions.PreventUpdate
     code = str(triggered["index"])
     new_draft = copy.deepcopy(draft)
+    new_draft.pop("_skip_table", None)
     if triggered["type"] == "menus-group-reset-btn":
         sg = _group_index(saved).get(code)
         dg = _group_index(new_draft).get(code)
@@ -1224,7 +1317,7 @@ def handle_menus_reset_one(
             raise dash.exceptions.PreventUpdate
         dg["label"] = sg["source_label"]
         dg["order"] = sg["source_order"]
-        return new_draft
+        return normalize_draft_tree(new_draft)
     sm = _menu_index(saved).get(code)
     dm = _menu_index(new_draft).get(code)
     if sm is None or dm is None:
@@ -1234,7 +1327,7 @@ def handle_menus_reset_one(
     dm["order"] = sm["source_order"]
     dm["is_hidden"] = sm["is_hidden"]
     dm["hidden_reason"] = sm["hidden_reason"]
-    return new_draft
+    return normalize_draft_tree(new_draft)
 
 
 @callback(
@@ -1252,6 +1345,7 @@ def handle_menus_reset_all(
     if not n_clicks or not draft or not saved:
         raise dash.exceptions.PreventUpdate
     new_draft = copy.deepcopy(draft)
+    new_draft.pop("_skip_table", None)
     saved_groups = _group_index(saved)
     for group in new_draft.get("groups", []):
         sg = saved_groups.get(group["code"])
@@ -1265,7 +1359,7 @@ def handle_menus_reset_all(
             menu["label"] = sm["source_label"]
             menu["group"] = sm["source_group"]
             menu["order"] = sm["source_order"]
-    return new_draft
+    return normalize_draft_tree(new_draft)
 
 
 @callback(
@@ -1319,7 +1413,7 @@ def handle_menus_save_cancel(_n: int | None) -> Any:
     Output("menus-draft-store", "data", allow_duplicate=True),
     Output("menus-save-modal", "opened", allow_duplicate=True),
     Output("menus-save-error", "children", allow_duplicate=True),
-    Output("menus-toast", "children"),
+    Output("menus-notif", "sendNotifications"),
     Input("menus-save-confirm", "n_clicks"),
     State("menus-saved-store", "data"),
     State("menus-draft-store", "data"),
@@ -1364,7 +1458,7 @@ def handle_menus_save_confirm(
         copy.deepcopy(fresh.data),
         False,
         None,
-        alert_box(f"Đã lưu {count} thay đổi.", tone="ok"),
+        [toast_success(f"Đã lưu {count} thay đổi thành công.")],
     )
 
 

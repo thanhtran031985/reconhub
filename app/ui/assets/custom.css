@@ -577,6 +577,47 @@ main > div > div,
   width: 140px;
 }
 
+.menus-drag-handle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  border-radius: 4px;
+  color: var(--mantine-color-dimmed);
+  cursor: grab;
+  user-select: none;
+}
+
+.menus-drag-handle:hover {
+  color: var(--mantine-color-text);
+  background-color: var(--mantine-color-gray-1);
+}
+
+.menus-drag-handle:active {
+  cursor: grabbing;
+}
+
+.menus-drag-handle-disabled {
+  cursor: not-allowed;
+  opacity: 0.35;
+}
+
+tr.menus-dragging {
+  opacity: 0.45;
+}
+
+tr.menus-drop-before > td {
+  box-shadow: inset 0 2px 0 var(--mantine-color-blue-6) !important;
+}
+
+tr.menus-drop-after > td {
+  box-shadow: inset 0 -2px 0 var(--mantine-color-blue-6) !important;
+}
+
+tr.menus-drop-into > td {
+  background-color: var(--mantine-color-blue-light) !important;
+}
+
 @media (max-width: 900px) {
   .menus-page {
     height: auto;

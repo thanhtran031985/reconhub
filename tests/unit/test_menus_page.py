@@ -16,7 +16,7 @@ from sqlalchemy import create_engine, text
 
 from app.core.context import Ctx
 from app.db.metadata import metadata
-from app.ui.pages.menus import describe_changes, diff_changes, new_flips, render_menus_table
+from app.ui.pages.menus import apply_dnd_reorder, describe_changes, diff_changes, new_flips, render_menus_table
 
 
 def _saved() -> dict:
@@ -259,28 +259,85 @@ class TestRenderMenusTable:
         text = _dump(render_menus_table(_saved(), _draft(), q="không-có", filter_value="all"))
         assert "Không có menu khớp bộ lọc" in text
 
-    def test_first_menu_up_disabled_last_down_disabled(self):
-        def _find(node, target_id, out):
-            node_id = getattr(node, "id", None)
-            if node_id == target_id:
-                out.append(node)
-            children = getattr(node, "children", None)
-            if isinstance(children, (list, tuple)):
-                for child in children:
-                    _find(child, target_id, out)
-            elif children is not None:
-                _find(children, target_id, out)
-
+    def test_renders_drag_handles_instead_of_arrow_buttons(self):
         comp = render_menus_table(_saved(), _draft(), q="", filter_value="all")
-        up_first: list = []
-        _find(comp, {"type": "menus-menu-up", "index": "dashboard"}, up_first)
-        assert up_first and up_first[0].disabled is True
-        down_last: list = []
-        _find(comp, {"type": "menus-menu-down", "index": "history"}, down_last)
-        assert down_last and down_last[0].disabled is True
-        up_second: list = []
-        _find(comp, {"type": "menus-menu-up", "index": "history"}, up_second)
-        assert up_second and up_second[0].disabled is not True
+        dumped = _dump(comp)
+        assert "menus-menu-up" not in dumped
+        assert "menus-menu-down" not in dumped
+        assert "menus-group-up" not in dumped
+        assert "menus-group-down" not in dumped
+        assert "menus-drag-handle" in dumped
+        assert "data-menus-kind='menu'" in dumped
+        assert "data-menus-kind='group'" in dumped
+
+
+class TestMenusDndReorder:
+    def test_reorder_menus_within_group_and_undo_cleanly(self):
+        saved = _saved()
+        draft = _draft()
+        reordered = apply_dnd_reorder(
+            draft,
+            {
+                "kind": "menu",
+                "code": "history",
+                "target_code": "dashboard",
+                "target_group": "DOI_SOAT",
+                "position": "before",
+            },
+        )
+        assert reordered is not None
+        codes = [m["code"] for m in reordered["groups"][0]["menus"]]
+        assert codes == ["history", "dashboard"]
+        assert reordered["groups"][0]["menus"][0]["order"] < reordered["groups"][0]["menus"][1]["order"]
+        assert len(diff_changes(saved, reordered)) == 2
+
+        # Kéo trả về vị trí cũ -> không còn thay đổi (diff rỗng)
+        restored = apply_dnd_reorder(
+            reordered,
+            {
+                "kind": "menu",
+                "code": "history",
+                "target_code": "dashboard",
+                "target_group": "DOI_SOAT",
+                "position": "after",
+            },
+        )
+        assert restored is not None
+        assert [m["code"] for m in restored["groups"][0]["menus"]] == ["dashboard", "history"]
+        assert diff_changes(saved, restored) == []
+
+    def test_move_menu_across_groups_via_dnd(self):
+        draft = _draft()
+        moved = apply_dnd_reorder(
+            draft,
+            {
+                "kind": "menu",
+                "code": "history",
+                "target_code": "lookup",
+                "target_group": "CAU_HINH",
+                "position": "before",
+            },
+        )
+        assert moved is not None
+        assert [m["code"] for m in moved["groups"][0]["menus"]] == ["dashboard"]
+        assert [m["code"] for m in moved["groups"][1]["menus"]] == ["history", "lookup"]
+        assert moved["groups"][1]["menus"][0]["group"] == "CAU_HINH"
+        assert moved["groups"][1]["menus"][0]["order"] < moved["groups"][1]["menus"][1]["order"]
+
+    def test_reorder_groups_via_dnd(self):
+        draft = _draft()
+        moved = apply_dnd_reorder(
+            draft,
+            {
+                "kind": "group",
+                "code": "CAU_HINH",
+                "target_code": "DOI_SOAT",
+                "position": "before",
+            },
+        )
+        assert moved is not None
+        assert [g["code"] for g in moved["groups"]] == ["CAU_HINH", "DOI_SOAT"]
+        assert moved["groups"][0]["order"] < moved["groups"][1]["order"]
 
 
 # ---------- Layout với DB thật (kiểm tra nội dung HTTP không thấy được) ----------
@@ -376,7 +433,7 @@ class TestMenusLayout:
         assert "Danh sách menu" in text
         assert "Tìm menu" in text
         assert "Dashboard" in text
-        assert "menu mới" in text
+        assert "menu mới từ code chưa được xem" not in text
         assert "Xem trước thanh bên" in text
 
     def test_layout_forbidden_for_operator(self, menus_env, monkeypatch):
