@@ -37,6 +37,7 @@ Kho tri thức kỹ thuật có kiểm soát của dự án ReconHub (Git-native
 | [CAND-UI-002](candidates/CAND-UI-002-dash-match-output-mode.md) | `UI-002` | `app/ui/pages/**`, `app/ui/components/**` | Không trộn output pattern-matching MATCH với output đơn tĩnh trong cùng nhánh xử lý mơ hồ | `candidate` | 2027-03-02 |
 | [CAND-UI-003](candidates/CAND-UI-003-multiselect-discrete-vs-range.md) | `UI-003` | `app/services/report_param.py`, `app/ui/components/report_widgets.py` | Giữ hai giá trị chọn từ dmc.MultiSelect là tập rời rạc (IN), không ép nhầm thành khoảng từ–đến (BETWEEN) | `candidate` | 2027-03-02 |
 | [CAND-UI-004](candidates/CAND-UI-004-dmc-modal-body-id-collision.md) | `UI-004` | `app/ui/pages/**`, `app/ui/components/**` | Tránh đặt ID hậu tố -body cho container bên trong dmc.Modal để không trùng slot nội bộ Mantine | `candidate` | 2027-03-03 |
+| [CAND-UI-005](candidates/CAND-UI-005-dash-dynamic-input-pattern-matching.md) | `—` | `*` | Dùng pattern-matching ID (ALL) cho component render động làm Input của callback Dash | `candidate` | — |
 <!-- CANDIDATE_INDEX_END -->
 
 ## 6. Superseded & archived

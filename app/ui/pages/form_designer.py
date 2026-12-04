@@ -380,7 +380,7 @@ def _render_canvas(
                 for idx, t in enumerate(tabs)
             ]
             + [
-                dmc.Button("＋ Tab", id="fd-add-tab-btn", variant="subtle", size="xs", h=26),
+                dmc.Button("＋ Tab", id={"type": "fd-canvas-action", "action": "add-tab"}, variant="subtle", size="xs", h=26),
             ],
             gap=6,
             mb="xs",
@@ -565,7 +565,7 @@ def _render_canvas(
         [
             *tab_btns,
             *sec_cards,
-            dmc.Button("＋ Section", id="fd-add-sec-btn", variant="light", size="xs", fullWidth=True),
+            dmc.Button("＋ Section", id={"type": "fd-canvas-action", "action": "add-sec"}, variant="light", size="xs", fullWidth=True),
         ]
     )
 
@@ -574,13 +574,13 @@ def _render_tab_properties(tab: dict[str, Any], tab_idx: int, total_tabs: int) -
     return dmc.Stack(
         [
             dmc.Text("Thuộc tính Tab", fw=700, size="xs", c="blue"),
-            dmc.TextInput(id="fd-tab-prop-code", label="Mã Tab", value=str(tab.get("code") or ""), disabled=True, size="xs"),
-            dmc.TextInput(id="fd-tab-prop-label", label="Tên Tab *", value=str(tab.get("label") or ""), size="xs"),
-            dmc.Switch(id="fd-tab-prop-visible", label="Hiển thị Tab trên form", checked=bool(tab.get("visible", True)), size="xs"),
+            dmc.TextInput(id="fd-tab-prop-code-ro", label="Mã Tab", value=str(tab.get("code") or ""), disabled=True, size="xs"),
+            dmc.TextInput(id={"type": "fd-tab-prop-val", "prop": "label"}, label="Tên Tab *", value=str(tab.get("label") or ""), size="xs"),
+            dmc.Switch(id={"type": "fd-tab-prop-chk", "prop": "visible"}, label="Hiển thị Tab trên form", checked=bool(tab.get("visible", True)), size="xs"),
             dmc.Divider(),
             dmc.Button(
                 "Xóa Tab này",
-                id="fd-del-tab-btn",
+                id={"type": "fd-prop-action", "action": "del-tab"},
                 color="red",
                 variant="light",
                 size="xs",
@@ -596,9 +596,9 @@ def _render_section_properties(sec: dict[str, Any], sec_idx: int) -> Any:
     return dmc.Stack(
         [
             dmc.Text("Thuộc tính Section", fw=700, size="xs", c="blue"),
-            dmc.TextInput(id="fd-sec-prop-code", label="Mã Section", value=str(sec.get("code") or ""), disabled=True, size="xs"),
-            dmc.TextInput(id="fd-sec-prop-label", label="Tên Section *", value=str(sec.get("label") or ""), size="xs"),
-            dmc.Switch(id="fd-sec-prop-bordered", label="Hiện đường kẻ viền", checked=bool(sec.get("bordered", True)), size="xs"),
+            dmc.TextInput(id="fd-sec-prop-code-ro", label="Mã Section", value=str(sec.get("code") or ""), disabled=True, size="xs"),
+            dmc.TextInput(id={"type": "fd-sec-prop-val", "prop": "label"}, label="Tên Section *", value=str(sec.get("label") or ""), size="xs"),
+            dmc.Switch(id={"type": "fd-sec-prop-chk", "prop": "bordered"}, label="Hiện đường kẻ viền", checked=bool(sec.get("bordered", True)), size="xs"),
         ],
         gap="xs",
     )
@@ -626,7 +626,7 @@ def _render_field_properties(
             dmc.Tooltip(
                 dmc.ActionIcon(
                     DashIconify(icon="lucide:arrow-left", width=14),
-                    id="fd-move-left-btn",
+                    id={"type": "fd-prop-action", "action": "move-left"},
                     size="sm",
                     variant="light",
                     disabled=not is_placed,
@@ -636,7 +636,7 @@ def _render_field_properties(
             dmc.Tooltip(
                 dmc.ActionIcon(
                     DashIconify(icon="lucide:arrow-right", width=14),
-                    id="fd-move-right-btn",
+                    id={"type": "fd-prop-action", "action": "move-right"},
                     size="sm",
                     variant="light",
                     disabled=not is_placed,
@@ -646,7 +646,7 @@ def _render_field_properties(
             dmc.Tooltip(
                 dmc.ActionIcon(
                     DashIconify(icon="lucide:corner-right-up", width=14),
-                    id="fd-move-up-btn",
+                    id={"type": "fd-prop-action", "action": "move-up"},
                     size="sm",
                     variant="light",
                     disabled=not is_placed,
@@ -656,7 +656,7 @@ def _render_field_properties(
             dmc.Tooltip(
                 dmc.ActionIcon(
                     DashIconify(icon="lucide:corner-down-left", width=14),
-                    id="fd-split-row-btn",
+                    id={"type": "fd-prop-action", "action": "split-row"},
                     size="sm",
                     variant="light",
                     disabled=not is_placed,
@@ -665,7 +665,7 @@ def _render_field_properties(
             ),
             dmc.Button(
                 "Gỡ khỏi form" if is_placed else "＋ Đặt vào form",
-                id="fd-toggle-place-btn",
+                id={"type": "fd-prop-action", "action": "toggle-place"},
                 size="xs",
                 variant="outline",
                 ml="auto",
@@ -678,16 +678,16 @@ def _render_field_properties(
     return dmc.Stack(
         [
             dmc.TextInput(
-                id="fd-prop-code",
+                id={"type": "fd-field-prop-val", "prop": "code"},
                 label="Mã field",
                 value=field.field_code,
                 disabled=is_published_field,
                 size="xs",
             ),
-            dmc.TextInput(id="fd-prop-label", label="Nhãn *", value=field.label, size="xs"),
-            dmc.TextInput(id="fd-prop-help", label="Help text", value=field.help_text or "", size="xs"),
+            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "label"}, label="Nhãn *", value=field.label, size="xs"),
+            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "help"}, label="Help text", value=field.help_text or "", size="xs"),
             dmc.Select(
-                id="fd-prop-dtype",
+                id={"type": "fd-field-prop-val", "prop": "dtype"},
                 label="Kiểu dữ liệu",
                 data=[{"label": t, "value": t} for t in VALID_DATA_TYPES],
                 value=field.data_type,
@@ -695,7 +695,7 @@ def _render_field_properties(
             ),
             move_icons,
             dmc.SegmentedControl(
-                id="fd-prop-storage",
+                id={"type": "fd-field-prop-val", "prop": "storage"},
                 data=[{"label": "EXT (JSON)", "value": "EXT"}, {"label": "CORE (Cột)", "value": "CORE"}],
                 value=field.storage,
                 disabled=is_published_field,
@@ -703,14 +703,14 @@ def _render_field_properties(
                 fullWidth=True,
             ),
             dmc.TextInput(
-                id="fd-prop-col",
+                id={"type": "fd-field-prop-val", "prop": "col"},
                 label="Tên cột DB (khi CORE)",
                 value=field.column_name or "",
                 disabled=field.storage != "CORE",
                 size="xs",
             ),
             dmc.Select(
-                id="fd-prop-lov",
+                id={"type": "fd-field-prop-val", "prop": "lov"},
                 label="Shared LOV (khi LOV/MULTI_LOV)",
                 data=lov_options,
                 value=field.lov_code,
@@ -719,18 +719,18 @@ def _render_field_properties(
                 disabled=field.data_type not in ("LOV", "MULTI_LOV"),
                 size="xs",
             ),
-            dmc.TextInput(id="fd-prop-default", label="Giá trị mặc định", value=field.default_value or "", size="xs"),
+            dmc.TextInput(id={"type": "fd-field-prop-val", "prop": "default"}, label="Giá trị mặc định", value=field.default_value or "", size="xs"),
             dmc.Group(
                 [
-                    dmc.Checkbox(id="fd-prop-req", label="Bắt buộc", checked=field.required, size="xs"),
-                    dmc.Checkbox(id="fd-prop-ro", label="Chỉ đọc", checked=field.readonly, size="xs"),
-                    dmc.Checkbox(id="fd-prop-imm", label="Khóa khi sửa", checked=field.immutable_on_edit, size="xs"),
+                    dmc.Checkbox(id={"type": "fd-field-prop-chk", "prop": "req"}, label="Bắt buộc", checked=field.required, size="xs"),
+                    dmc.Checkbox(id={"type": "fd-field-prop-chk", "prop": "ro"}, label="Chỉ đọc", checked=field.readonly, size="xs"),
+                    dmc.Checkbox(id={"type": "fd-field-prop-chk", "prop": "imm"}, label="Khóa khi sửa", checked=field.immutable_on_edit, size="xs"),
                 ],
                 gap="xs",
             ),
             dmc.Divider(label="Điều kiện hiển thị", labelPosition="left"),
             dmc.Select(
-                id="fd-prop-vis-field",
+                id={"type": "fd-field-prop-val", "prop": "vis_field"},
                 label="Hiện khi field",
                 data=other_active,
                 value=vis_field,
@@ -740,7 +740,7 @@ def _render_field_properties(
             dmc.Group(
                 [
                     dmc.Select(
-                        id="fd-prop-vis-op",
+                        id={"type": "fd-field-prop-val", "prop": "vis_op"},
                         label="Toán tử",
                         data=[
                             {"label": "=", "value": "eq"},
@@ -754,7 +754,7 @@ def _render_field_properties(
                         w=120,
                     ),
                     dmc.TextInput(
-                        id="fd-prop-vis-val",
+                        id={"type": "fd-field-prop-val", "prop": "vis_val"},
                         label="Giá trị",
                         value="" if vis_val is None else str(vis_val),
                         size="xs",
@@ -764,7 +764,7 @@ def _render_field_properties(
                 gap="xs",
             ),
             dmc.Divider(),
-            dmc.Button("Xóa field khỏi bản nháp", id="fd-del-field-btn", size="xs", color="red", variant="light"),
+            dmc.Button("Xóa field khỏi bản nháp", id={"type": "fd-prop-action", "action": "del-field"}, size="xs", color="red", variant="light"),
         ],
         gap="xs",
     )
@@ -1238,9 +1238,8 @@ def _render_prop_panel(
     Output("fd-selected-target-store", "data", allow_duplicate=True),
     Output("fd-active-tab-store", "data", allow_duplicate=True),
     Input("fd-add-field-btn", "n_clicks"),
-    Input("fd-add-tab-btn", "n_clicks"),
-    Input("fd-del-tab-btn", "n_clicks"),
-    Input("fd-add-sec-btn", "n_clicks"),
+    Input({"type": "fd-canvas-action", "action": ALL}, "n_clicks"),
+    Input({"type": "fd-prop-action", "action": ALL}, "n_clicks"),
     Input({"type": "fd-palette-item", "field": ALL}, "n_clicks"),
     Input({"type": "fd-canvas-card", "field": ALL}, "n_clicks"),
     Input({"type": "fd-tab-btn", "idx": ALL}, "n_clicks"),
@@ -1251,12 +1250,6 @@ def _render_prop_panel(
     Input({"type": "fd-sec-down", "idx": ALL}, "n_clicks"),
     Input({"type": "fd-sec-del", "idx": ALL}, "n_clicks"),
     Input("fd-dnd-event", "data"),
-    Input("fd-move-left-btn", "n_clicks"),
-    Input("fd-move-right-btn", "n_clicks"),
-    Input("fd-move-up-btn", "n_clicks"),
-    Input("fd-split-row-btn", "n_clicks"),
-    Input("fd-toggle-place-btn", "n_clicks"),
-    Input("fd-del-field-btn", "n_clicks"),
     State("fd-fields-store", "data"),
     State("fd-layout-store", "data"),
     State("fd-selected-target-store", "data"),
@@ -1266,9 +1259,8 @@ def _render_prop_panel(
 )
 def _handle_canvas_and_layout_actions(
     _add_f: Any,
-    _add_t: Any,
-    _del_t: Any,
-    _add_s: Any,
+    _canvas_actions: Any,
+    _prop_actions: Any,
     _pal_clicks: Any,
     _card_clicks: Any,
     _tab_clicks: Any,
@@ -1279,12 +1271,6 @@ def _handle_canvas_and_layout_actions(
     _sec_down: Any,
     _sec_del: Any,
     dnd_evt: dict[str, Any] | None,
-    _mv_l: Any,
-    _mv_r: Any,
-    _mv_u: Any,
-    _sp_r: Any,
-    _tgl_p: Any,
-    _del_f: Any,
     raw_fields: list[dict[str, Any]] | None,
     layout_json: dict[str, Any] | None,
     selected_target: dict[str, Any] | None,
@@ -1309,21 +1295,6 @@ def _handle_canvas_and_layout_actions(
         fields, new_code = add_field(fields, entity_code)
         target = {"kind": "field", "field": new_code}
         changed_draft = True
-    elif trig == "fd-add-tab-btn":
-        layout_data = add_tab(layout_data)
-        cur_tab = len(layout_data.get("tabs") or []) - 1
-        target = {"kind": "tab", "tab": cur_tab}
-        changed_draft = True
-    elif trig == "fd-del-tab-btn":
-        layout_data = remove_tab(layout_data, cur_tab)
-        cur_tab = max(0, cur_tab - 1)
-        target = {"kind": "tab", "tab": cur_tab}
-        changed_draft = True
-    elif trig == "fd-add-sec-btn":
-        layout_data = add_section(layout_data, cur_tab)
-        secs = (layout_data.get("tabs") or [])[cur_tab].get("sections") or []
-        target = {"kind": "section", "tab": cur_tab, "sec": max(0, len(secs) - 1)}
-        changed_draft = True
     elif trig == "fd-dnd-event" and isinstance(dnd_evt, dict) and dnd_evt.get("field"):
         fc = str(dnd_evt["field"])
         kind = dnd_evt.get("kind")
@@ -1339,35 +1310,54 @@ def _handle_canvas_and_layout_actions(
             layout_data = place_field(layout_data, fc, tab_idx=int(dnd_evt.get("tab", 0)), sec_idx=int(dnd_evt.get("sec", 0)), row_idx=dnd_evt.get("row"), col_idx=dnd_evt.get("col"), span=span)
         target = {"kind": "field", "field": fc}
         changed_draft = True
-    elif trig == "fd-move-left-btn" and sel_field:
-        layout_data = move_in_row(layout_data, sel_field, "left")
-        changed_draft = True
-    elif trig == "fd-move-right-btn" and sel_field:
-        layout_data = move_in_row(layout_data, sel_field, "right")
-        changed_draft = True
-    elif trig == "fd-move-up-btn" and sel_field:
-        layout_data = move_to_prev_row(layout_data, sel_field)
-        changed_draft = True
-    elif trig == "fd-split-row-btn" and sel_field:
-        layout_data = split_to_new_row(layout_data, sel_field)
-        changed_draft = True
-    elif trig == "fd-toggle-place-btn" and sel_field:
-        if sel_field in set(placed_field_codes(layout_data)):
-            layout_data = unplace_field(layout_data, sel_field)
-        else:
-            f_obj = next((f for f in fields if f.field_code == sel_field), None)
-            layout_data = place_field(layout_data, sel_field, tab_idx=cur_tab, sec_idx=0, span=default_span_for(f_obj.data_type if f_obj else "TEXT"))
-        changed_draft = True
-    elif trig == "fd-del-field-btn" and sel_field:
-        fields, layout_data = delete_field(fields, layout_data, sel_field)
-        target = {"kind": "field", "field": fields[0].field_code} if fields else {"kind": "tab", "tab": cur_tab}
-        changed_draft = True
     elif isinstance(trig, dict):
         t = trig.get("type")
         val = dash_ctx.triggered[0].get("value") if dash_ctx.triggered else None
         if not val:
             raise PreventUpdate
-        if t in ("fd-palette-item", "fd-canvas-card"):
+        if t == "fd-canvas-action":
+            act = trig.get("action")
+            if act == "add-tab":
+                layout_data = add_tab(layout_data)
+                cur_tab = len(layout_data.get("tabs") or []) - 1
+                target = {"kind": "tab", "tab": cur_tab}
+                changed_draft = True
+            elif act == "add-sec":
+                layout_data = add_section(layout_data, cur_tab)
+                secs = (layout_data.get("tabs") or [])[cur_tab].get("sections") or []
+                target = {"kind": "section", "tab": cur_tab, "sec": max(0, len(secs) - 1)}
+                changed_draft = True
+        elif t == "fd-prop-action":
+            act = trig.get("action")
+            if act == "del-tab":
+                layout_data = remove_tab(layout_data, cur_tab)
+                cur_tab = max(0, cur_tab - 1)
+                target = {"kind": "tab", "tab": cur_tab}
+                changed_draft = True
+            elif act == "move-left" and sel_field:
+                layout_data = move_in_row(layout_data, sel_field, "left")
+                changed_draft = True
+            elif act == "move-right" and sel_field:
+                layout_data = move_in_row(layout_data, sel_field, "right")
+                changed_draft = True
+            elif act == "move-up" and sel_field:
+                layout_data = move_to_prev_row(layout_data, sel_field)
+                changed_draft = True
+            elif act == "split-row" and sel_field:
+                layout_data = split_to_new_row(layout_data, sel_field)
+                changed_draft = True
+            elif act == "toggle-place" and sel_field:
+                if sel_field in set(placed_field_codes(layout_data)):
+                    layout_data = unplace_field(layout_data, sel_field)
+                else:
+                    f_obj = next((f for f in fields if f.field_code == sel_field), None)
+                    layout_data = place_field(layout_data, sel_field, tab_idx=cur_tab, sec_idx=0, span=default_span_for(f_obj.data_type if f_obj else "TEXT"))
+                changed_draft = True
+            elif act == "del-field" and sel_field:
+                fields, layout_data = delete_field(fields, layout_data, sel_field)
+                target = {"kind": "field", "field": fields[0].field_code} if fields else {"kind": "tab", "tab": cur_tab}
+                changed_draft = True
+        elif t in ("fd-palette-item", "fd-canvas-card"):
             target = {"kind": "field", "field": str(trig["field"])}
         elif t == "fd-tab-btn":
             cur_tab = int(trig["idx"])
@@ -1399,8 +1389,10 @@ def _handle_canvas_and_layout_actions(
 
 @callback(
     Output("fd-layout-store", "data", allow_duplicate=True),
-    Input("fd-tab-prop-label", "value"),
-    Input("fd-tab-prop-visible", "checked"),
+    Input({"type": "fd-tab-prop-val", "prop": ALL}, "value"),
+    Input({"type": "fd-tab-prop-chk", "prop": ALL}, "checked"),
+    State({"type": "fd-tab-prop-val", "prop": ALL}, "id"),
+    State({"type": "fd-tab-prop-chk", "prop": ALL}, "id"),
     State("fd-active-tab-store", "data"),
     State("fd-fields-store", "data"),
     State("fd-layout-store", "data"),
@@ -1408,26 +1400,39 @@ def _handle_canvas_and_layout_actions(
     prevent_initial_call=True,
 )
 def _update_tab_properties(
-    label_val: str | None,
-    vis_val: bool | None,
+    vals: list[Any] | None,
+    chks: list[Any] | None,
+    val_ids: list[dict[str, str]] | None,
+    chk_ids: list[dict[str, str]] | None,
     active_tab: int | None,
     raw_fields: list[dict[str, Any]] | None,
     layout_json: dict[str, Any] | None,
     entity_code: str | None,
 ) -> Any:
     ctx = get_current_ctx()
-    if ctx is None or not entity_code:
+    if ctx is None or not entity_code or not dash_ctx.triggered:
+        raise PreventUpdate
+    vmap = {i["prop"]: v for i, v in zip(val_ids or [], vals or [], strict=False) if i and i.get("prop")}
+    cmap = {i["prop"]: v for i, v in zip(chk_ids or [], chks or [], strict=False) if i and i.get("prop")}
+    if not vmap and not cmap:
         raise PreventUpdate
     fields = _fields_from_state(raw_fields or [], entity_code)
-    layout_data = update_tab_props(layout_json or default_layout(), int(active_tab or 0), label=label_val, visible=vis_val)
+    layout_data = update_tab_props(
+        layout_json or default_layout(),
+        int(active_tab or 0),
+        label=vmap.get("label"),
+        visible=cmap.get("visible"),
+    )
     repo.save_draft(entity_code, fields, layout_data, actor=ctx.username)
     return layout_data
 
 
 @callback(
     Output("fd-layout-store", "data", allow_duplicate=True),
-    Input("fd-sec-prop-label", "value"),
-    Input("fd-sec-prop-bordered", "checked"),
+    Input({"type": "fd-sec-prop-val", "prop": ALL}, "value"),
+    Input({"type": "fd-sec-prop-chk", "prop": ALL}, "checked"),
+    State({"type": "fd-sec-prop-val", "prop": ALL}, "id"),
+    State({"type": "fd-sec-prop-chk", "prop": ALL}, "id"),
     State("fd-selected-target-store", "data"),
     State("fd-active-tab-store", "data"),
     State("fd-fields-store", "data"),
@@ -1436,8 +1441,10 @@ def _update_tab_properties(
     prevent_initial_call=True,
 )
 def _update_section_properties(
-    label_val: str | None,
-    bordered_val: bool | None,
+    vals: list[Any] | None,
+    chks: list[Any] | None,
+    val_ids: list[dict[str, str]] | None,
+    chk_ids: list[dict[str, str]] | None,
     selected_target: dict[str, Any] | None,
     active_tab: int | None,
     raw_fields: list[dict[str, Any]] | None,
@@ -1445,7 +1452,11 @@ def _update_section_properties(
     entity_code: str | None,
 ) -> Any:
     ctx = get_current_ctx()
-    if ctx is None or not entity_code or not isinstance(selected_target, dict) or selected_target.get("kind") != "section":
+    if ctx is None or not entity_code or not dash_ctx.triggered or not isinstance(selected_target, dict) or selected_target.get("kind") != "section":
+        raise PreventUpdate
+    vmap = {i["prop"]: v for i, v in zip(val_ids or [], vals or [], strict=False) if i and i.get("prop")}
+    cmap = {i["prop"]: v for i, v in zip(chk_ids or [], chks or [], strict=False) if i and i.get("prop")}
+    if not vmap and not cmap:
         raise PreventUpdate
     sec_idx = int(selected_target.get("sec", 0))
     fields = _fields_from_state(raw_fields or [], entity_code)
@@ -1453,8 +1464,8 @@ def _update_section_properties(
         layout_json or default_layout(),
         int(active_tab or 0),
         sec_idx,
-        label=label_val,
-        bordered=bordered_val,
+        label=vmap.get("label"),
+        bordered=cmap.get("bordered"),
     )
     repo.save_draft(entity_code, fields, layout_data, actor=ctx.username)
     return layout_data
@@ -1464,20 +1475,10 @@ def _update_section_properties(
     Output("fd-fields-store", "data", allow_duplicate=True),
     Output("fd-layout-store", "data", allow_duplicate=True),
     Output("fd-selected-target-store", "data", allow_duplicate=True),
-    Input("fd-prop-code", "value"),
-    Input("fd-prop-label", "value"),
-    Input("fd-prop-help", "value"),
-    Input("fd-prop-dtype", "value"),
-    Input("fd-prop-storage", "value"),
-    Input("fd-prop-col", "value"),
-    Input("fd-prop-lov", "value"),
-    Input("fd-prop-default", "value"),
-    Input("fd-prop-req", "checked"),
-    Input("fd-prop-ro", "checked"),
-    Input("fd-prop-imm", "checked"),
-    Input("fd-prop-vis-field", "value"),
-    Input("fd-prop-vis-op", "value"),
-    Input("fd-prop-vis-val", "value"),
+    Input({"type": "fd-field-prop-val", "prop": ALL}, "value"),
+    Input({"type": "fd-field-prop-chk", "prop": ALL}, "checked"),
+    State({"type": "fd-field-prop-val", "prop": ALL}, "id"),
+    State({"type": "fd-field-prop-chk", "prop": ALL}, "id"),
     State("fd-selected-target-store", "data"),
     State("fd-fields-store", "data"),
     State("fd-layout-store", "data"),
@@ -1485,60 +1486,67 @@ def _update_section_properties(
     prevent_initial_call=True,
 )
 def _update_field_properties(
-    code_val: str | None,
-    label_val: str | None,
-    help_val: str | None,
-    dtype_val: str | None,
-    storage_val: str | None,
-    col_val: str | None,
-    lov_val: str | None,
-    default_val: str | None,
-    req_val: bool | None,
-    ro_val: bool | None,
-    imm_val: bool | None,
-    vis_field: str | None,
-    vis_op: str | None,
-    vis_val: str | None,
+    vals: list[Any] | None,
+    chks: list[Any] | None,
+    val_ids: list[dict[str, str]] | None,
+    chk_ids: list[dict[str, str]] | None,
     selected_target: dict[str, Any] | None,
     raw_fields: list[dict[str, Any]] | None,
     layout_json: dict[str, Any] | None,
     entity_code: str | None,
 ) -> tuple[Any, Any, Any]:
     ctx = get_current_ctx()
-    if ctx is None or not entity_code or not isinstance(selected_target, dict) or selected_target.get("kind") != "field":
+    if ctx is None or not entity_code or not dash_ctx.triggered or not isinstance(selected_target, dict) or selected_target.get("kind") != "field":
         raise PreventUpdate
     selected_field = selected_target.get("field")
     if not selected_field:
         raise PreventUpdate
+    vmap = {i["prop"]: v for i, v in zip(val_ids or [], vals or [], strict=False) if i and i.get("prop")}
+    cmap = {i["prop"]: v for i, v in zip(chk_ids or [], chks or [], strict=False) if i and i.get("prop")}
+    if not vmap and not cmap:
+        raise PreventUpdate
+
     fields = _fields_from_state(raw_fields or [], entity_code)
     layout_data = copy.deepcopy(layout_json or default_layout())
     target = next((f for f in fields if f.field_code == selected_field), None)
     if target is None:
         raise PreventUpdate
 
+    code_val = vmap.get("code")
+    label_val = vmap.get("label")
+    help_val = vmap.get("help")
+    dtype_val = vmap.get("dtype")
+    storage_val = vmap.get("storage")
+    col_val = vmap.get("col")
+    lov_val = vmap.get("lov")
+    default_val = vmap.get("default")
+    vis_field = vmap.get("vis_field")
+    vis_op = vmap.get("vis_op")
+    vis_val = vmap.get("vis_val")
+
     target.label = label_val or target.label
     target.help_text = help_val or None
     if dtype_val and dtype_val != target.data_type:
-        target.data_type = dtype_val  # type: ignore[assignment]
+        target.data_type = dtype_val
         target.default_value = None
         if dtype_val not in ("LOV", "MULTI_LOV"):
             target.lov_code = None
     if storage_val:
-        target.storage = storage_val  # type: ignore[assignment]
+        target.storage = storage_val
     target.column_name = (col_val or "").strip() or None
     target.lov_code = lov_val or None
     target.default_value = default_val if default_val not in (None, "") else None
-    target.required = bool(req_val)
-    target.readonly = bool(ro_val)
-    target.immutable_on_edit = bool(imm_val)
+    target.required = bool(cmap.get("req", target.required))
+    target.readonly = bool(cmap.get("ro", target.readonly))
+    target.immutable_on_edit = bool(cmap.get("imm", target.immutable_on_edit))
     if vis_field:
         target.visible_when = {"field": vis_field, "op": vis_op or "eq", "value": vis_val or ""}
     else:
         target.visible_when = None
 
     new_sel = selected_field
-    if code_val and code_val.strip().upper() != selected_field:
-        new_code = code_val.strip().upper()
+    if code_val and str(code_val).strip().upper() != selected_field:
+        new_code = str(code_val).strip().upper()
         if not any(f.field_code == new_code for f in fields):
             fields, layout_data = rename_field_code(fields, layout_data, selected_field, new_code)
             new_sel = new_code

@@ -73,8 +73,9 @@ def test_form_designer_route_and_attach_save_flow(fd_client, monkeypatch) -> Non
 
     ctx = Ctx(user_id=user_id, username="admin", full_name="Admin", roles={Role.ADMIN})
     monkeypatch.setattr(fd_page, "get_current_ctx", lambda: ctx)
+    monkeypatch.setattr(fd_page, "is_admin", lambda _ctx: True)
     layout_tree = fd_page.layout()
-    assert "Form Designer" in str(layout_tree)
+    assert "fd-toggle-master-btn" in str(layout_tree)
 
     # Seed default LOV entity giống trang /form-designer và publish
     entities = fd_page._ensure_default_entity("admin")
@@ -97,6 +98,16 @@ def test_form_designer_route_and_attach_save_flow(fd_client, monkeypatch) -> Non
     assert "Thuộc tính Tab" in str(prop_tab)
     prop_sec = fd_page._render_prop_panel({"kind": "section", "tab": 0, "sec": 0}, 0, raw_fields, draft_layout.layout_json, "LOV")
     assert "Thuộc tính Section" in str(prop_sec)
+
+    # Regression guard (CAND-UI-005): mọi static string Input trong callback của form_designer phải có mặt trong layout()
+    import dash
+
+    layout_str = str(layout_tree)
+    for cb_spec in dash.get_app().callback_map.values():
+        for inp in cb_spec.get("inputs", []):
+            cid = inp.get("id")
+            if isinstance(cid, str) and cid.startswith("fd-"):
+                assert cid in layout_str, f"Static Input ID '{cid}' không có trong layout() ban đầu!"
 
     ver = repo.publish("LOV", note="E2E v1", actor="admin")
     assert ver == 1
