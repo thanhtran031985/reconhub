@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+import html
 import secrets
 import time
 from typing import Any
@@ -76,11 +77,14 @@ def render_login_html(
     redirect_uri: str, error_msg: str | None = None, state: str | None = None
 ) -> str:
     """Render giao diện HTML đăng nhập SSO."""
+    safe_redirect_uri = html.escape(redirect_uri or "", quote=True)
+    safe_state = html.escape(state or "", quote=True)
     error_html = ""
     if error_msg:
+        safe_error = html.escape(error_msg)
         error_html = f"""
         <div style="background-color: #fee2e2; border: 1px solid #ef4444; color: #b91c1c; padding: 10px 14px; border-radius: 6px; font-size: 13px; margin-bottom: 16px;">
-            {error_msg}
+            {safe_error}
         </div>
         """
 
@@ -199,8 +203,8 @@ def render_login_html(
         {error_html}
 
         <form method="POST" action="/login">
-            <input type="hidden" name="redirect_uri" value="{redirect_uri}">
-            <input type="hidden" name="state" value="{state or ''}">
+            <input type="hidden" name="redirect_uri" value="{safe_redirect_uri}">
+            <input type="hidden" name="state" value="{safe_state}">
             <div class="form-group">
                 <label for="username">Tên đăng nhập</label>
                 <input type="text" id="username" name="username" placeholder="ví dụ: admin, thanh.tran" required autofocus autocomplete="username">

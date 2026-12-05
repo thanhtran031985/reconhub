@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
+from typing import Any
+
+from sqlalchemy import func, select
+
+import app.db.engine as db_engine
 from app.core.context import Ctx
+from app.db.metadata import recon_lookup_type, recon_rpt_shared_lov
+from app.schemas.errors import ErrorCode
 from app.services.data_source import options_data_sources
-from app.services.report_param import resolve_lov_payload
+from app.services.report_param import _resolve_lov_options, resolve_lov_payload
 from app.services.shared_lov import get_shared_lov, list_shared_lovs, options_lookup_types
 
 SYSTEM_LOV_CODES: dict[str, str] = {
@@ -84,16 +91,68 @@ def _resolve_system_lov(ctx: Ctx | None, lov_code: str) -> list[dict[str, str]] 
             return []
         try:
             res = options_lookup_types(ctx)
-            if not res.ok or not isinstance(res.data, list):
-                return []
-            return [
-                {"label": str(o.get("label", o.get("value"))), "value": str(o.get("value"))}
-                for o in res.data
-                if o.get("value") is not None
-            ]
+            if res.ok and isinstance(res.data, list):
+                return [
+                    {"label": str(o.get("label", o.get("value"))), "value": str(o.get("value"))}
+                    for o in res.data
+                    if o.get("value") is not None
+                ]
+            if res.code == ErrorCode.FORBIDDEN:
+                engine = db_engine.get_recon_engine()
+                with engine.connect() as conn:
+                    rows = (
+                        conn.execute(
+                            select(recon_lookup_type.c.LOOKUP_TYPE, recon_lookup_type.c.TYPE_NAME)
+                            .where(recon_lookup_type.c.IS_ACTIVE == "Y")
+                            .order_by(recon_lookup_type.c.LOOKUP_TYPE)
+                        )
+                        .mappings()
+                        .all()
+                    )
+                return [
+                    {
+                        "label": f"{r['LOOKUP_TYPE']} — {r['TYPE_NAME'] or r['LOOKUP_TYPE']}",
+                        "value": str(r["LOOKUP_TYPE"]),
+                    }
+                    for r in rows
+                ]
+            return []
         except Exception:
             return []
     return None
+
+
+def _resolve_active_shared_lov_internal(lov_code: str) -> list[dict[str, str]]:
+    """Phân giải trực tiếp Shared LOV đang ACTIVE cho người dùng đã đăng nhập (vd: VIEWER xem DFF trên /templates)."""
+    engine = db_engine.get_recon_engine()
+    with engine.connect() as conn:
+        row = (
+            conn.execute(
+                select(recon_rpt_shared_lov).where(
+                    func.upper(recon_rpt_shared_lov.c.CODE) == str(lov_code).strip().upper(),
+                    recon_rpt_shared_lov.c.IS_ACTIVE == "Y",
+                )
+            )
+            .mappings()
+            .first()
+        )
+    if row is None:
+        return []
+    lov_spec: dict[str, Any] = {
+        "lov_type": str(row["LOV_TYPE"]),
+        "data_source_id": row["DATA_SOURCE_ID"],
+        "sql_text": row["SQL_TEXT"],
+        "lookup_type": row["LOOKUP_TYPE"],
+        "static_json": row["STATIC_JSON"],
+        "cache_seconds": int(row["CACHE_SECONDS"] or 0),
+        "max_rows": int(row["MAX_ROWS"] or 5000),
+    }
+    raw_opts = _resolve_lov_options(engine, None, {"lov": lov_spec}, {})
+    return [
+        {"label": str(o.get("label", o.get("value"))), "value": str(o.get("value"))}
+        for o in raw_opts
+        if o.get("value") is not None
+    ]
 
 
 def resolve_lov_options_by_code(ctx: Ctx | None, lov_code: str | None) -> list[dict[str, str]]:
@@ -107,7 +166,11 @@ def resolve_lov_options_by_code(ctx: Ctx | None, lov_code: str | None) -> list[d
         return []
     try:
         list_res = list_shared_lovs(ctx, search=lov_code, active_only=True)
-        if not list_res.ok or not isinstance(list_res.data, list):
+        if not list_res.ok:
+            if list_res.code == ErrorCode.FORBIDDEN:
+                return _resolve_active_shared_lov_internal(lov_code)
+            return []
+        if not isinstance(list_res.data, list):
             return []
         match = next((r for r in list_res.data if isinstance(r, dict) and str(r.get("code")) == lov_code), None)
         if not match or match.get("id") is None:
@@ -116,6 +179,8 @@ def resolve_lov_options_by_code(ctx: Ctx | None, lov_code: str | None) -> list[d
         if not lov_res.ok or not isinstance(lov_res.data, dict):
             return []
         res = resolve_lov_payload(ctx, lov_res.data)
+        if not res.ok and res.code == ErrorCode.FORBIDDEN:
+            return _resolve_active_shared_lov_internal(lov_code)
     except Exception:
         return []
     if not res.ok or not isinstance(res.data, list):

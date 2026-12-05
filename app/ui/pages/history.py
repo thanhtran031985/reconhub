@@ -21,7 +21,7 @@ from app.ui.components.button import button_danger, button_primary, button_subtl
 from app.ui.components.empty_state import empty_state
 from app.ui.components.page_header import page_header
 from app.ui.components.status_chip import status_chip
-from app.ui.formatters import format_bytes
+from app.ui.formatters import format_bytes, format_date_range, format_short_dt
 
 try:
     dash.register_page(__name__, path="/history", title="Lịch sử – ReconHub")  # type: ignore[no-untyped-call]
@@ -29,26 +29,6 @@ except Exception:
     pass
 
 MENU_CODE = "history"
-
-
-def format_short_dt(iso_str: str | None) -> str:
-    """Định dạng ngày giờ ngắn gọn DD/MM HH:mm."""
-    if not iso_str:
-        return "—"
-    try:
-        dt = datetime.fromisoformat(iso_str)
-        return dt.strftime("%d/%m %H:%M")
-    except Exception:
-        return str(iso_str)
-
-
-def format_date_range(p_from: str | None, p_to: str | None) -> str:
-    """Định dạng khoảng ngày giờ: 01/02 00:00 → 05/02 23:59."""
-    f_str = format_short_dt(p_from)
-    t_str = format_short_dt(p_to)
-    if f_str == "—" and t_str == "—":
-        return "—"
-    return f"{f_str} → {t_str}"
 
 
 def render_header(count: int, month_year: str = "") -> Any:

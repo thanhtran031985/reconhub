@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, Field
@@ -17,13 +17,13 @@ from sqlalchemy import Connection, Engine, func, select
 
 from app.core.audit import write_audit_log
 from app.core.context import Ctx
+from app.core.time import utc_now_naive
 from app.db.engine import get_recon_engine
+from app.db.helpers import chunked_ints, pk_from_insert
 from app.db.metadata import (
     recon_data_source,
     recon_lookup_code,
     recon_lookup_type,
-    recon_report,
-    recon_report_template,
     recon_rpt_lov_cache,
     recon_rpt_param,
     recon_rpt_param_lov,
@@ -34,6 +34,7 @@ from app.engine.sql_guard import check_report_sql
 from app.schemas.errors import ErrorCode, ServiceError
 from app.services import service
 from app.services.perm import effective_menus, is_admin, requires_menu
+from app.services.report_column import load_visible_version_row
 from app.services.report_source import describe_report_sql, open_checked_connection
 
 _CODE_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,59}$")
@@ -45,7 +46,7 @@ _FILTER_OPERATORS = ("=", ">=", "<=", "BETWEEN", "IN", "LIKE_PREFIX", "IS_NULL")
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return utc_now_naive()
 
 
 class LovPayload(BaseModel):
@@ -310,63 +311,47 @@ def _load_version_draft(conn: Connection, version_id: int) -> Any:
 
 def _load_version_for_resolve(conn: Connection, version_id: int, admin: bool) -> Any:
     """Đọc version cho resolve/preview: người thường chỉ thấy report hiển thị."""
-    row = (
-        conn.execute(
-            select(recon_rpt_tpl_ver).where(recon_rpt_tpl_ver.c.ID == version_id)
-        )
-        .mappings()
-        .first()
-    )
-    if row is None:
-        raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy version.")
-    if not admin:
-        report_row = (
-            conn.execute(
-                select(recon_report)
-                .join(
-                    recon_report_template,
-                    recon_report_template.c.REPORT_ID == recon_report.c.ID,
-                )
-                .where(recon_report_template.c.ID == int(row["TEMPLATE_ID"]))
-            )
-            .mappings()
-            .first()
-        )
-        if (
-            report_row is None
-            or report_row["IS_VISIBLE"] != "Y"
-            or report_row["IS_ACTIVE"] != "Y"
-        ):
-            raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy version.")
-    return row
+    return load_visible_version_row(conn, version_id, admin)
 
 
-def _lov_dict(lov_row: Any, conn: Connection | None = None) -> dict[str, Any] | None:
+def _shared_lov_summary(srow: Any) -> dict[str, Any]:
+    return {
+        "id": int(srow["ID"]),
+        "code": str(srow["CODE"]),
+        "name": str(srow["NAME"]),
+        "lov_type": str(srow["LOV_TYPE"]),
+        "data_source_id": int(srow["DATA_SOURCE_ID"]) if srow["DATA_SOURCE_ID"] is not None else None,
+        "lookup_type": srow["LOOKUP_TYPE"],
+        "cache_seconds": int(srow["CACHE_SECONDS"]),
+        "is_active": srow["IS_ACTIVE"] == "Y",
+    }
+
+
+def _lov_dict(
+    lov_row: Any,
+    conn: Connection | None = None,
+    shared_map: dict[int, dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
     if lov_row is None:
         return None
     shared_id = lov_row["SHARED_LOV_ID"] if "SHARED_LOV_ID" in lov_row else None
     shared_meta: dict[str, Any] | None = None
-    if shared_id is not None and conn is not None:
-        srow = (
-            conn.execute(
-                select(recon_rpt_shared_lov).where(
-                    recon_rpt_shared_lov.c.ID == int(shared_id)
+    if shared_id is not None:
+        sid = int(shared_id)
+        if shared_map is not None:
+            shared_meta = shared_map.get(sid)
+        elif conn is not None:
+            srow = (
+                conn.execute(
+                    select(recon_rpt_shared_lov).where(
+                        recon_rpt_shared_lov.c.ID == sid
+                    )
                 )
+                .mappings()
+                .first()
             )
-            .mappings()
-            .first()
-        )
-        if srow is not None:
-            shared_meta = {
-                "id": int(srow["ID"]),
-                "code": str(srow["CODE"]),
-                "name": str(srow["NAME"]),
-                "lov_type": str(srow["LOV_TYPE"]),
-                "data_source_id": int(srow["DATA_SOURCE_ID"]) if srow["DATA_SOURCE_ID"] is not None else None,
-                "lookup_type": srow["LOOKUP_TYPE"],
-                "cache_seconds": int(srow["CACHE_SECONDS"]),
-                "is_active": srow["IS_ACTIVE"] == "Y",
-            }
+            if srow is not None:
+                shared_meta = _shared_lov_summary(srow)
     return {
         "lov_type": str(lov_row["LOV_TYPE"]),
         "data_source_id": lov_row["DATA_SOURCE_ID"],
@@ -380,16 +365,12 @@ def _lov_dict(lov_row: Any, conn: Connection | None = None) -> dict[str, Any] | 
     }
 
 
-def _param_dict(conn: Connection, param_row: Any) -> dict[str, Any]:
-    lov_row = (
-        conn.execute(
-            select(recon_rpt_param_lov).where(
-                recon_rpt_param_lov.c.PARAM_ID == param_row["ID"]
-            )
-        )
-        .mappings()
-        .first()
-    )
+def _build_param_dict(
+    param_row: Any,
+    lov_row: Any,
+    conn: Connection | None = None,
+    shared_map: dict[int, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     return {
         "id": int(param_row["ID"]),
         "version_id": int(param_row["VERSION_ID"]),
@@ -406,8 +387,21 @@ def _param_dict(conn: Connection, param_row: Any) -> dict[str, Any]:
         "filter_column": param_row["FILTER_COLUMN"],
         "filter_operator": param_row["FILTER_OPERATOR"],
         "is_visible": param_row["IS_VISIBLE"] == "Y",
-        "lov": _lov_dict(lov_row, conn=conn),
+        "lov": _lov_dict(lov_row, conn=conn, shared_map=shared_map),
     }
+
+
+def _param_dict(conn: Connection, param_row: Any) -> dict[str, Any]:
+    lov_row = (
+        conn.execute(
+            select(recon_rpt_param_lov).where(
+                recon_rpt_param_lov.c.PARAM_ID == param_row["ID"]
+            )
+        )
+        .mappings()
+        .first()
+    )
+    return _build_param_dict(param_row, lov_row, conn=conn)
 
 
 def _auto_place(conn: Connection, version_id: int, span: int) -> tuple[int, int]:
@@ -498,10 +492,7 @@ def create_param(ctx: Ctx, version_id: int, payload: dict[str, Any]) -> dict[str
                 IS_VISIBLE="Y" if dto.is_visible else "N",
             )
         )
-        pk = res.inserted_primary_key
-        if pk is None:
-            raise ServiceError(ErrorCode.INTERNAL_ERROR, "Không tạo được tham số.")
-        param_id = int(pk[0])
+        param_id = pk_from_insert(res)
         _insert_lov(conn, param_id, dto.lov or LovPayload())
         write_audit_log(
             conn,
@@ -696,7 +687,7 @@ def delete_param(ctx: Ctx, version_id: int, param_id: int) -> dict[str, Any]:
 
 
 def _load_params_with_lov(conn: Connection, version_id: int) -> list[dict[str, Any]]:
-    """Đọc toàn bộ param của version kèm LOV, theo DISPLAY_ROW/ORDER."""
+    """Đọc toàn bộ param của version kèm LOV, theo DISPLAY_ROW/ORDER (gộp truy vấn lô)."""
     rows = (
         conn.execute(
             select(recon_rpt_param)
@@ -706,7 +697,32 @@ def _load_params_with_lov(conn: Connection, version_id: int) -> list[dict[str, A
         .mappings()
         .all()
     )
-    return [_param_dict(conn, row) for row in rows]
+    if not rows:
+        return []
+    param_ids = [int(r["ID"]) for r in rows]
+    lov_by_param: dict[int, Any] = {}
+    shared_ids: set[int] = set()
+    for chunk in chunked_ints(param_ids):
+        for lrow in (
+            conn.execute(select(recon_rpt_param_lov).where(recon_rpt_param_lov.c.PARAM_ID.in_(chunk)))
+            .mappings()
+            .all()
+        ):
+            lov_by_param[int(lrow["PARAM_ID"])] = lrow
+            if lrow.get("SHARED_LOV_ID") is not None:
+                shared_ids.add(int(lrow["SHARED_LOV_ID"]))
+
+    shared_map: dict[int, dict[str, Any]] = {}
+    if shared_ids:
+        for chunk in chunked_ints(shared_ids):
+            for srow in (
+                conn.execute(select(recon_rpt_shared_lov).where(recon_rpt_shared_lov.c.ID.in_(chunk)))
+                .mappings()
+                .all()
+            ):
+                shared_map[int(srow["ID"])] = _shared_lov_summary(srow)
+
+    return [_build_param_dict(row, lov_by_param.get(int(row["ID"])), shared_map=shared_map) for row in rows]
 
 
 def _normalize_pair(value: Any) -> list[Any] | None:

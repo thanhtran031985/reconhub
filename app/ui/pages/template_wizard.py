@@ -2530,7 +2530,7 @@ def _render_step_4_right_panel(
                                         "border": "1px solid var(--line, #e2e8f0)",
                                         "borderRadius": "4px",
                                         "background": "var(--surface, #ffffff)",
-                                        "color": "var(--ink-2, #64748b)",
+                                        "color": "var(--ink-soft, #64748b)",
                                         "flexShrink": 0,
                                     },
                                 ),
@@ -6101,18 +6101,9 @@ def handle_step3_subtab_change(
 
 
 # --- Callbacks: Thêm trường dẫn xuất (Bước 2) ---
-@callback(
-    Output("wizard-add-derived-modal", "opened"),
-    Output("wizard-derived-modal-name", "value"),
-    Output("wizard-derived-modal-label", "value"),
-    Output("wizard-derived-modal-args", "value"),
-    Input("wizard-add-derived-btn", "n_clicks"),
-    Input("wizard-derived-modal-cancel-btn", "n_clicks"),
-    State("wizard-add-derived-modal", "opened"),
-    prevent_initial_call=True,
-)
 def handle_toggle_derived_modal(open_clicks: Any, cancel_clicks: Any, is_opened: bool) -> tuple[bool, str, str, str]:
     """Mở / đóng modal thêm trường dẫn xuất."""
+    del is_opened
     ctx_dash = dash.callback_context
     if not ctx_dash.triggered:
         raise PreventUpdate
@@ -6122,6 +6113,32 @@ def handle_toggle_derived_modal(open_clicks: Any, cancel_clicks: Any, is_opened:
     if trigger_id == "wizard-derived-modal-cancel-btn" and cancel_clicks:
         return False, "", "", ""
     raise PreventUpdate
+
+
+@callback(
+    Output("wizard-add-derived-modal", "opened"),
+    Output("wizard-derived-modal-name", "value"),
+    Output("wizard-derived-modal-label", "value"),
+    Output("wizard-derived-modal-args", "value"),
+    Input("wizard-add-derived-btn", "n_clicks"),
+    State("wizard-add-derived-modal", "opened"),
+    prevent_initial_call=True,
+)
+def _cb_open_derived_modal(open_clicks: Any, is_opened: bool) -> tuple[bool, str, str, str]:
+    return handle_toggle_derived_modal(open_clicks, None, is_opened)
+
+
+@callback(
+    Output("wizard-add-derived-modal", "opened", allow_duplicate=True),
+    Output("wizard-derived-modal-name", "value", allow_duplicate=True),
+    Output("wizard-derived-modal-label", "value", allow_duplicate=True),
+    Output("wizard-derived-modal-args", "value", allow_duplicate=True),
+    Input("wizard-derived-modal-cancel-btn", "n_clicks"),
+    State("wizard-add-derived-modal", "opened"),
+    prevent_initial_call=True,
+)
+def _cb_cancel_derived_modal(cancel_clicks: Any, is_opened: bool) -> tuple[bool, str, str, str]:
+    return handle_toggle_derived_modal(None, cancel_clicks, is_opened)
 
 
 @callback(

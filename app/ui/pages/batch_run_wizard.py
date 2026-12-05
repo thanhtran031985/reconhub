@@ -16,6 +16,7 @@ from typing import Any
 import dash
 import dash_mantine_components as dmc
 from dash import ALL, Input, Output, State, callback, dcc, html
+from dash.exceptions import PreventUpdate
 from dash_iconify import DashIconify
 
 from app.core.session import get_current_ctx
@@ -164,9 +165,14 @@ def render_wizard_header(run: dict[str, Any]) -> Any:
     actions: list[Any] = []
     if status == "DRAFT":
         actions.append(button_subtle("Lưu nháp", icon="lucide:save", id="brw-save-draft-btn", size="xs"))
-        actions.append(button_danger("Hủy lần chạy", id="brw-cancel-btn", size="xs"))
-    elif status == "RUNNING":
-        actions.append(button_danger("Hủy lần chạy", id="brw-cancel-btn", size="xs"))
+    actions.append(
+        button_danger(
+            "Hủy lần chạy",
+            id="brw-cancel-btn",
+            size="xs",
+            style={} if status in ("DRAFT", "RUNNING") else {"display": "none"},
+        )
+    )
 
     return dmc.Stack(
         [
@@ -2456,19 +2462,22 @@ def _confirm_prod_start(_confirm: Any, _cancel: Any, include_warn: Any, run_id: 
 @callback(
     Output("brw-cancel-modal", "opened"),
     Input("brw-cancel-btn", "n_clicks"),
-    Input("brw-cancel-modal-cancel", "n_clicks"),
-    State("brw-cancel-modal", "opened"),
     prevent_initial_call=True,
 )
-def _toggle_cancel_modal(_open: Any, _cancel: Any, opened: bool) -> bool:
-    ctx_dash = dash.callback_context
-    if not ctx_dash.triggered:
-        return False
-    triggered = ctx_dash.triggered_id
-    if triggered == "brw-cancel-modal-cancel":
-        return False
-    if triggered == "brw-cancel-btn" and bool(_open):
-        return True
+def _open_cancel_modal(_open: Any) -> bool:
+    if not _open:
+        raise PreventUpdate
+    return True
+
+
+@callback(
+    Output("brw-cancel-modal", "opened", allow_duplicate=True),
+    Input("brw-cancel-modal-cancel", "n_clicks"),
+    prevent_initial_call=True,
+)
+def _close_cancel_modal(_cancel: Any) -> bool:
+    if not _cancel:
+        raise PreventUpdate
     return False
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import threading
 from datetime import datetime, timezone
 from typing import Any
@@ -44,6 +45,24 @@ def _get_user_roles(conn: Connection, user_id: int) -> list[str]:
     )
 
 
+def _get_roles_for_users(conn: Connection, user_ids: list[int]) -> dict[int, list[str]]:
+    """Tải hàng loạt mã vai trò cho danh sách user_id (chống N+1 query trong list_users)."""
+    if not user_ids:
+        return {}
+    out: dict[int, list[str]] = {uid: [] for uid in user_ids}
+    # Chia lô tối đa 500 ID để an toàn với giới hạn IN (...) của Oracle (1000)
+    for start in range(0, len(user_ids), 500):
+        chunk = user_ids[start : start + 500]
+        rows = conn.execute(
+            select(recon_user_role.c.USER_ID, recon_role.c.CODE)
+            .select_from(recon_user_role.join(recon_role, recon_user_role.c.ROLE_ID == recon_role.c.ID))
+            .where(recon_user_role.c.USER_ID.in_(chunk))
+        ).all()
+        for uid, code in rows:
+            out.setdefault(int(uid), []).append(str(code))
+    return out
+
+
 def _role_ids_by_code(conn: Connection, codes: list[str]) -> dict[str, int]:
     """Tra ID vai trò theo mã; mã không tồn tại thì báo lỗi rõ."""
     rows = conn.execute(select(recon_role.c.ID, recon_role.c.CODE).where(recon_role.c.CODE.in_(codes))).all()
@@ -66,17 +85,22 @@ def _assign_roles(
 ) -> None:
     """Gán lại toàn bộ vai trò cho user (xóa cũ, thêm mới theo ROLE_ID)."""
     conn.execute(recon_user_role.delete().where(recon_user_role.c.USER_ID == user_id))
+    if not role_codes:
+        return
     role_ids = _role_ids_by_code(conn, role_codes)
-    for code in role_codes:
-        conn.execute(
-            recon_user_role.insert().values(
-                USER_ID=user_id,
-                ROLE_ID=role_ids[code],
-                ASSIGNED_BY=assigned_by,
-                ASSIGNED_AT=now,
-                CREATED_AT=now,
-            )
-        )
+    conn.execute(
+        recon_user_role.insert(),
+        [
+            {
+                "USER_ID": user_id,
+                "ROLE_ID": role_ids[code],
+                "ASSIGNED_BY": assigned_by,
+                "ASSIGNED_AT": now,
+                "CREATED_AT": now,
+            }
+            for code in role_codes
+        ],
+    )
 
 
 def _build_user_response(user_row: Any, roles: list[str]) -> UserResponse:
@@ -125,11 +149,12 @@ def list_users(
             )
 
         rows = conn.execute(stmt).mappings().all()
+        roles_map = _get_roles_for_users(conn, [int(r["ID"]) for r in rows])
 
         results: list[UserResponse] = []
         for row in rows:
             u_id = int(row["ID"])
-            roles = _get_user_roles(conn, u_id)
+            roles = roles_map.get(u_id, [])
             if role and role.upper() not in [r.upper() for r in roles]:
                 continue
             results.append(_build_user_response(row, roles))
@@ -294,17 +319,22 @@ def _send_welcome_user_email(ctx: Ctx, dto: UserCreateDTO, assigned_roles: list[
                 preheader=studio_tpl.get("preheader_template", ""),
             )
         else:
-            # Fallback HTML cơ bản đẹp mắt
+            # Fallback HTML cơ bản đẹp mắt (escape toàn bộ dữ liệu động)
+            safe_full_name = html.escape(dto.full_name.strip())
+            safe_sender = html.escape(sender_name)
+            safe_user = html.escape(dto.username.strip().lower())
+            safe_roles = html.escape(", ".join(assigned_roles))
+            safe_pw = html.escape(dto.password)
             subject = f"[ReconHub] Thông tin tài khoản người dùng {dto.username.strip()}"
             html_body = f"""
             <div style="font-family: Arial, sans-serif; color: #2D3748; line-height: 1.6; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #E2E8F0; border-radius: 8px;">
                 <h2 style="color: #1A365D; border-bottom: 2px solid #3182CE; padding-bottom: 8px;">ReconHub — Chào mừng người dùng mới</h2>
-                <p>Xin chào <strong>{dto.full_name.strip()}</strong>,</p>
-                <p>Tài khoản người dùng của bạn trên hệ thống ReconHub đã được tạo thành công bởi Quản trị viên <strong>{sender_name}</strong>.</p>
+                <p>Xin chào <strong>{safe_full_name}</strong>,</p>
+                <p>Tài khoản người dùng của bạn trên hệ thống ReconHub đã được tạo thành công bởi Quản trị viên <strong>{safe_sender}</strong>.</p>
                 <div style="background-color: #F7FAFC; padding: 12px 16px; border-radius: 6px; border-left: 4px solid #3182CE; margin: 16px 0;">
-                    <p style="margin: 4px 0;"><strong>Tên đăng nhập:</strong> <code style="font-family: monospace; font-size: 14px; background: #EDF2F7; padding: 2px 6px; border-radius: 3px;">{dto.username.strip().lower()}</code></p>
-                    <p style="margin: 4px 0;"><strong>Vai trò:</strong> {", ".join(assigned_roles)}</p>
-                    <p style="margin: 4px 0;"><strong>Mật khẩu ban đầu:</strong> <code style="font-family: monospace; font-size: 14px; background: #EDF2F7; padding: 2px 6px; border-radius: 3px;">{dto.password}</code></p>
+                    <p style="margin: 4px 0;"><strong>Tên đăng nhập:</strong> <code style="font-family: monospace; font-size: 14px; background: #EDF2F7; padding: 2px 6px; border-radius: 3px;">{safe_user}</code></p>
+                    <p style="margin: 4px 0;"><strong>Vai trò:</strong> {safe_roles}</p>
+                    <p style="margin: 4px 0;"><strong>Mật khẩu ban đầu:</strong> <code style="font-family: monospace; font-size: 14px; background: #EDF2F7; padding: 2px 6px; border-radius: 3px;">{safe_pw}</code></p>
                 </div>
                 <p>Vui lòng đăng nhập hệ thống và thực hiện đổi mật khẩu ngay trong lần đăng nhập đầu tiên.</p>
                 <p style="font-size: 12px; color: #718096; margin-top: 30px; border-top: 1px solid #E2E8F0; padding-top: 10px;">
@@ -619,6 +649,49 @@ def change_password(ctx: Ctx, old_pw: str, new_pw: str) -> bool:
         )
 
         return True
+
+
+@service
+def complete_forced_password_change(ctx: Ctx, new_pw: str) -> int:
+    """Hoàn tất đổi mật khẩu bắt buộc lần đầu (/login?step=change), xóa cache phiên và ghi audit."""
+    require_role(ctx)
+    clean_pw = (new_pw or "").strip()
+    if len(clean_pw) < 6:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, "Mật khẩu mới phải có tối thiểu 6 ký tự")
+
+    engine = get_recon_engine()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    new_hash = hash_password(clean_pw)
+
+    with engine.begin() as conn:
+        user_row = conn.execute(select(recon_user).where(recon_user.c.ID == ctx.user_id)).mappings().first()
+        if user_row is None:
+            raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy người dùng")
+
+        new_ver = int(user_row["SESSION_VERSION"] or 1) + 1
+        conn.execute(
+            update(recon_user)
+            .where(recon_user.c.ID == ctx.user_id)
+            .values(
+                PASSWORD_HASH=new_hash,
+                MUST_CHANGE_PW="N",
+                PW_CHANGED_AT=now,
+                SESSION_VERSION=new_ver,
+                UPDATED_AT=now,
+            )
+        )
+        write_audit_log(
+            conn=conn,
+            entity="USER",
+            entity_id=ctx.user_id,
+            action="FORCE_CHANGE_PASSWORD",
+            actor=ctx.username,
+            new_data={"password_hash": "***", "must_change_pw": "N"},
+            now=now,
+        )
+
+    invalidate_user_session_cache(ctx.user_id)
+    return new_ver
 
 
 @service

@@ -8,6 +8,7 @@ from dash import Input, Output, State, callback, html
 from dash_iconify import DashIconify
 from flask import has_request_context, request
 
+from app.core.config import get_settings
 from app.db.engine import get_recon_engine
 from app.services.password_reset import request_password_reset
 from app.services.smtp_settings import DEFAULT_APP_BASE_URL, get_app_base_url
@@ -23,13 +24,16 @@ except Exception:
 
 
 def _resolve_request_context() -> tuple[str | None, str]:
-    """Lấy địa chỉ IP người gửi và Base URL an toàn cho liên kết email."""
+    """Lấy địa chỉ IP người gửi và Base URL an toàn từ cấu hình hệ thống (không tin cậy Host header từ client)."""
     ip = request.remote_addr if has_request_context() else None
     configured = get_app_base_url()
     if configured != DEFAULT_APP_BASE_URL:
         return ip, configured
-    if has_request_context() and request.host_url:
-        return ip, request.host_url.rstrip("/")
+    public_base = get_settings().PUBLIC_BASE_URL.strip().rstrip("/")
+    if public_base:
+        if not public_base.startswith("http://") and not public_base.startswith("https://"):
+            public_base = f"https://{public_base}"
+        return ip, public_base
     return ip, configured
 
 

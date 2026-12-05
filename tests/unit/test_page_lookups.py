@@ -200,20 +200,53 @@ class TestDeleteModalCallbackIds83:
     {id}-cancel-btn / {id}-confirm-btn — sai id làm Dash văng ReferenceError
     và modal xóa không bao giờ mở."""
 
-    def test_delete_callback_string_inputs_exist_in_layout(self, lookups_env: Any, monkeypatch: Any) -> None:
-        import dash._callback as cbmod
+    @staticmethod
+    def _static_callback_input_ids(output_spec: str) -> list[str]:
+        """Đọc danh sách Input(id: str, ...) tĩnh của @callback từ AST lookups.py.
 
+        Không dựa vào dash._callback.GLOBAL_CALLBACK_LIST vì create_app() ở
+        test chạy trước sẽ drain GLOBAL_CALLBACK_LIST sang app.callback_map.
+        """
+        import ast
+        from pathlib import Path
+
+        path = Path(__file__).resolve().parent.parent.parent / "app" / "ui" / "pages" / "lookups.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.FunctionDef):
+                continue
+            for dec in node.decorator_list:
+                if not (isinstance(dec, ast.Call) and getattr(dec.func, "id", None) == "callback"):
+                    continue
+                outputs = {
+                    f"{arg.args[0].value}.{arg.args[1].value}"
+                    for arg in dec.args
+                    if isinstance(arg, ast.Call)
+                    and getattr(arg.func, "id", None) == "Output"
+                    and len(arg.args) >= 2
+                    and all(isinstance(a, ast.Constant) for a in arg.args[:2])
+                }
+                if output_spec not in outputs:
+                    continue
+                return [
+                    str(arg.args[0].value)
+                    for arg in dec.args
+                    if isinstance(arg, ast.Call)
+                    and getattr(arg.func, "id", None) == "Input"
+                    and len(arg.args) >= 2
+                    and isinstance(arg.args[0], ast.Constant)
+                    and isinstance(arg.args[0].value, str)
+                ]
+        raise AssertionError(f"Không tìm thấy @callback cho Output {output_spec}")
+
+    def test_delete_callback_string_inputs_exist_in_layout(self, lookups_env: Any, monkeypatch: Any) -> None:
         from app.ui.pages.lookups import layout
 
         monkeypatch.setattr("app.services.lookup.get_recon_engine", lambda: lookups_env)
         monkeypatch.setattr("app.ui.pages.lookups.get_current_ctx", lambda: _admin_ctx())
         node = layout()
         layout_ids = {getattr(c, "id", None) for c in _walk(node) if isinstance(getattr(c, "id", None), str)}
-        entry = next(e for e in cbmod.GLOBAL_CALLBACK_LIST if "lookups-delete-code-modal.opened" in e["output"])
-        # Registry lưu input dạng dict {"id": ..., "property": ...}; id
-        # pattern-matching lưu dạng chuỗi JSON -> loại khỏi id thường.
-        input_ids = [(inp.get("id") if isinstance(inp, dict) else getattr(inp, "id", None)) for inp in entry["inputs"]]
-        input_ids = [i for i in input_ids if isinstance(i, str) and not i.startswith("{")]
+        input_ids = self._static_callback_input_ids("lookups-delete-code-modal.opened")
         assert "lookups-delete-code-modal-cancel" in input_ids
         assert "lookups-delete-code-modal-confirm" in input_ids
         missing = [i for i in input_ids if i not in layout_ids]
@@ -523,17 +556,13 @@ class TestDeleteTypeModal84:
         assert dup_marked["lookups-page-alert.children"] == 1
 
     def test_delete_type_callback_string_inputs_exist_in_layout(self, lookups_env: Any, monkeypatch: Any) -> None:
-        import dash._callback as cbmod
-
         from app.ui.pages.lookups import layout
 
         monkeypatch.setattr("app.services.lookup.get_recon_engine", lambda: lookups_env)
         monkeypatch.setattr("app.ui.pages.lookups.get_current_ctx", lambda: _admin_ctx())
         node = layout()
         layout_ids = {getattr(c, "id", None) for c in _walk(node) if isinstance(getattr(c, "id", None), str)}
-        entry = next(e for e in cbmod.GLOBAL_CALLBACK_LIST if "lookups-delete-type-modal.opened" in e["output"])
-        input_ids = [(inp.get("id") if isinstance(inp, dict) else getattr(inp, "id", None)) for inp in entry["inputs"]]
-        input_ids = [i for i in input_ids if isinstance(i, str) and not i.startswith("{")]
+        input_ids = TestDeleteModalCallbackIds83._static_callback_input_ids("lookups-delete-type-modal.opened")
         assert "lookups-delete-type-modal-cancel" in input_ids
         assert "lookups-delete-type-modal-confirm" in input_ids
         assert "lookups-delete-type-modal-cancel-btn" not in input_ids

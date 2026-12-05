@@ -1,15 +1,14 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
-
-from sqlalchemy import select
 
 from app.core.audit import write_audit_log
 from app.core.context import Ctx
 from app.core.crypto import decrypt_secret, encrypt_secret
+from app.core.time import utc_now_naive
 from app.db.engine import get_recon_engine
-from app.db.metadata import recon_app_setting
+from app.db.helpers import get_app_setting, get_app_settings, upsert_app_setting
 from app.engine.mailer import send_smtp_email
 from app.schemas.errors import ErrorCode, ServiceError
 from app.services import logger, service
@@ -24,33 +23,42 @@ SMTP_FROM_EMAIL_KEY = "SMTP_FROM_EMAIL"
 SMTP_FROM_NAME_KEY = "SMTP_FROM_NAME"
 APP_BASE_URL_KEY = "APP_BASE_URL"
 DEFAULT_APP_BASE_URL = "http://127.0.0.1:8050"
+_ALL_SMTP_KEYS = (
+    SMTP_HOST_KEY,
+    SMTP_PORT_KEY,
+    SMTP_SECURITY_KEY,
+    SMTP_USERNAME_KEY,
+    SMTP_PASSWORD_KEY,
+    SMTP_FROM_EMAIL_KEY,
+    SMTP_FROM_NAME_KEY,
+    APP_BASE_URL_KEY,
+)
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc)
+    return utc_now_naive()
 
 
 def _get_setting(engine: Any, key: str) -> str | None:
-    with engine.connect() as conn:
-        value = conn.execute(
-            select(recon_app_setting.c.VALUE).where(recon_app_setting.c.KEY == key)
-        ).scalar_one_or_none()
-    return str(value) if value is not None else None
+    return get_app_setting(engine, key)
+
+
+def _normalize_base_url(raw: str | None) -> str:
+    if raw and raw.strip():
+        url = raw.strip().rstrip("/")
+        if not url.startswith("http://") and not url.startswith("https://"):
+            url = f"http://{url}"
+        return url
+    return DEFAULT_APP_BASE_URL
 
 
 def get_app_base_url() -> str:
     """Lấy địa chỉ URL gốc của hệ thống (Base URL) từ cấu hình, fallback 127.0.0.1:8050."""
     try:
         engine = get_recon_engine()
-        raw = _get_setting(engine, APP_BASE_URL_KEY)
-        if raw and raw.strip():
-            url = raw.strip().rstrip("/")
-            if not url.startswith("http://") and not url.startswith("https://"):
-                url = f"http://{url}"
-            return url
+        return _normalize_base_url(get_app_setting(engine, APP_BASE_URL_KEY))
     except Exception:
-        pass
-    return DEFAULT_APP_BASE_URL
+        return DEFAULT_APP_BASE_URL
 
 
 def build_app_url(path: str = "") -> str:
@@ -64,34 +72,21 @@ def build_app_url(path: str = "") -> str:
 
 
 def _upsert_setting(conn: Any, key: str, value: str, username: str, now: datetime) -> None:
-    existing = conn.execute(select(recon_app_setting.c.KEY).where(recon_app_setting.c.KEY == key)).scalar_one_or_none()
-    if existing is None:
-        conn.execute(recon_app_setting.insert().values(KEY=key, VALUE=value, UPDATED_BY=username, UPDATED_AT=now))
-    else:
-        conn.execute(
-            recon_app_setting.update()
-            .where(recon_app_setting.c.KEY == key)
-            .values(VALUE=value, UPDATED_BY=username, UPDATED_AT=now)
-        )
+    upsert_app_setting(conn, key, value, username, now=now)
 
 
-def get_smtp_config_internal() -> dict[str, Any]:
-    """Hàm nội bộ đọc cấu hình SMTP thực tế (đã giải mã password) cho mailer.
-
-    Không kiểm tra quyền admin vì được gọi ngầm bởi các service gửi mail nghiệp vụ.
-    """
-    engine = get_recon_engine()
-    host = _get_setting(engine, SMTP_HOST_KEY) or ""
-    port_str = _get_setting(engine, SMTP_PORT_KEY) or "587"
+def _read_smtp_bundle(engine: Any) -> dict[str, Any]:
+    vals = get_app_settings(engine, _ALL_SMTP_KEYS)
+    host = vals.get(SMTP_HOST_KEY) or ""
+    port_str = vals.get(SMTP_PORT_KEY) or "587"
     try:
         port = int(port_str)
     except ValueError:
         port = 587
 
-    security = _get_setting(engine, SMTP_SECURITY_KEY) or "STARTTLS"
-    username = _get_setting(engine, SMTP_USERNAME_KEY) or ""
-
-    raw_pass = _get_setting(engine, SMTP_PASSWORD_KEY)
+    security = vals.get(SMTP_SECURITY_KEY) or "STARTTLS"
+    username = vals.get(SMTP_USERNAME_KEY) or ""
+    raw_pass = vals.get(SMTP_PASSWORD_KEY)
     password = ""
     if raw_pass:
         try:
@@ -99,9 +94,8 @@ def get_smtp_config_internal() -> dict[str, Any]:
         except Exception as exc:
             logger.warn("Không giải mã được mật khẩu SMTP", error=str(exc))
 
-    from_email = _get_setting(engine, SMTP_FROM_EMAIL_KEY) or ""
-    from_name = _get_setting(engine, SMTP_FROM_NAME_KEY) or "ReconHub"
-
+    from_email = vals.get(SMTP_FROM_EMAIL_KEY) or ""
+    from_name = vals.get(SMTP_FROM_NAME_KEY) or "ReconHub"
     return {
         "host": host,
         "port": port,
@@ -110,7 +104,18 @@ def get_smtp_config_internal() -> dict[str, Any]:
         "password": password,
         "from_email": from_email,
         "from_name": from_name,
+        "app_base_url": _normalize_base_url(vals.get(APP_BASE_URL_KEY)),
     }
+
+
+def get_smtp_config_internal() -> dict[str, Any]:
+    """Hàm nội bộ đọc cấu hình SMTP thực tế (đã giải mã password) cho mailer.
+
+    Không kiểm tra quyền admin vì được gọi ngầm bởi các service gửi mail nghiệp vụ.
+    """
+    bundle = _read_smtp_bundle(get_recon_engine())
+    bundle.pop("app_base_url", None)
+    return bundle
 
 
 @service
@@ -121,7 +126,7 @@ def get_smtp_settings(ctx: Ctx) -> dict[str, Any]:
     if not is_admin(ctx, engine):
         raise ServiceError(ErrorCode.FORBIDDEN, "Chỉ ADMIN mới có quyền xem cấu hình SMTP.")
 
-    cfg = get_smtp_config_internal()
+    cfg = _read_smtp_bundle(engine)
     return {
         "host": cfg["host"],
         "port": cfg["port"],
@@ -130,7 +135,7 @@ def get_smtp_settings(ctx: Ctx) -> dict[str, Any]:
         "has_password": bool(cfg["password"]),
         "from_email": cfg["from_email"],
         "from_name": cfg["from_name"],
-        "app_base_url": get_app_base_url(),
+        "app_base_url": cfg["app_base_url"],
     }
 
 

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import re
+from datetime import datetime, timezone
 from typing import Any
 
 import dash
@@ -8,11 +8,16 @@ import dash_mantine_components as dmc
 from dash import ALL, Input, Output, State, callback, dcc, html
 from dash.exceptions import PreventUpdate
 from dash_iconify import DashIconify
+from sqlalchemy import select
 
+import app.db.engine as db_engine
+from app.core.audit import write_audit_log
 from app.core.config import get_settings
+from app.core.context import Ctx
 from app.core.session import get_current_ctx
+from app.db.metadata import recon_app_setting
 from app.schemas.sso import SsoProviderCreateDTO, SsoProviderResponse, SsoProviderUpdateDTO
-from app.services.perm import page_gate
+from app.services.perm import is_admin, page_gate
 from app.services.sso_provider import (
     SSO_PROVIDER_PRESETS,
     create_sso_provider,
@@ -40,27 +45,68 @@ except Exception:
 MENU_CODE = "sso_flow"
 
 
-def set_sso_enabled_setting(enabled: bool) -> None:
-    """Cập nhật trạng thái SSO vào cấu hình runtime và lưu bền vững vào file .env."""
+def set_sso_enabled_setting(enabled: bool, actor: str = "system") -> None:
+    """Cập nhật trạng thái SSO vào cấu hình runtime và lưu bền vững vào RECON_APP_SETTING kèm Audit."""
     settings = get_settings()
-    settings.SSO_ENABLED = enabled
-    env_path = settings.PROJECT_ROOT / ".env"
-    if env_path.exists():
-        try:
-            content = env_path.read_text(encoding="utf-8")
-            val_str = "true" if enabled else "false"
-            if re.search(r"^SSO_ENABLED=.*$", content, flags=re.MULTILINE):
-                new_content = re.sub(
-                    r"^SSO_ENABLED=.*$",
-                    f"SSO_ENABLED={val_str}",
-                    content,
-                    flags=re.MULTILINE,
+    old_val = "true" if settings.SSO_ENABLED else "false"
+    val_str = "true" if enabled else "false"
+    settings.SSO_ENABLED = bool(enabled)
+
+    engine = db_engine.get_recon_engine()
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    with engine.begin() as conn:
+        existing = conn.execute(
+            select(recon_app_setting.c.KEY).where(recon_app_setting.c.KEY == "SSO_ENABLED")
+        ).scalar_one_or_none()
+        if existing is None:
+            conn.execute(
+                recon_app_setting.insert().values(
+                    KEY="SSO_ENABLED",
+                    VALUE=val_str,
+                    UPDATED_BY=actor,
+                    UPDATED_AT=now,
                 )
-            else:
-                new_content = content + f"\nSSO_ENABLED={val_str}\n"
-            env_path.write_text(new_content, encoding="utf-8")
-        except Exception:
-            pass
+            )
+        else:
+            conn.execute(
+                recon_app_setting.update()
+                .where(recon_app_setting.c.KEY == "SSO_ENABLED")
+                .values(VALUE=val_str, UPDATED_BY=actor, UPDATED_AT=now)
+            )
+        write_audit_log(
+            conn=conn,
+            entity="RECON_APP_SETTING",
+            entity_id="SSO_ENABLED",
+            action="TOGGLE_SSO_ENABLED",
+            actor=actor,
+            old_data={"sso_enabled": old_val},
+            new_data={"sso_enabled": val_str},
+            now=now,
+        )
+
+
+def _require_sso_admin_ctx() -> Ctx:
+    ctx = get_current_ctx()
+    if ctx is None or not is_admin(ctx) or page_gate(ctx, MENU_CODE) is not None:
+        raise PreventUpdate
+    return ctx
+
+
+def _effective_sso_enabled() -> bool:
+    settings = get_settings()
+    try:
+        engine = db_engine.get_recon_engine()
+        with engine.connect() as conn:
+            raw = conn.execute(
+                select(recon_app_setting.c.VALUE).where(recon_app_setting.c.KEY == "SSO_ENABLED")
+            ).scalar_one_or_none()
+        if raw is not None:
+            enabled = str(raw).strip().lower() in ("true", "1", "yes", "y")
+            settings.SSO_ENABLED = enabled
+            return enabled
+    except Exception:
+        pass
+    return bool(settings.SSO_ENABLED)
 
 
 def _effective_base_url() -> str:
@@ -231,7 +277,7 @@ def render_providers_table(providers: list[SsoProviderResponse]) -> Any:
 def _render_provider_modal() -> dmc.Modal:
     return dmc.Modal(
         id="sso-provider-modal",
-        title=dmc.Text("Đăng ký nhà cung cấp SSO", id="sso-provider-modal-title", fw=700, size="md"),
+        title=dmc.Text("Đăng ký nhà cung cấp SSO", id="sso-provider-modal-heading", fw=700, size="md"),
         opened=False,
         size="lg",
         radius="md",
@@ -681,7 +727,8 @@ def layout() -> Any:
         )
 
     settings = get_settings()
-    status_badge = _render_status_badge(settings.SSO_ENABLED)
+    sso_enabled = _effective_sso_enabled()
+    status_badge = _render_status_badge(sso_enabled)
 
     # Nạp danh sách provider ban đầu ngay khi render để tránh trống trước callback
     initial_table: Any
@@ -722,7 +769,7 @@ def layout() -> Any:
                             html.Div(id="sso-status-badge-container", children=status_badge),
                             dmc.Switch(
                                 id="sso-toggle-switch",
-                                checked=settings.SSO_ENABLED,
+                                checked=sso_enabled,
                                 label="Bật SSO",
                                 size="sm",
                                 color="primary",
@@ -1029,9 +1076,10 @@ def layout() -> Any:
     prevent_initial_call=True,
 )
 def handle_toggle_sso(is_checked: bool) -> tuple[Any, Any]:
-    """Xử lý bật/tắt SSO trực tiếp trên giao diện."""
-    set_sso_enabled_setting(is_checked)
-    badge = _render_status_badge(is_checked)
+    """Xử lý bật/tắt SSO trực tiếp trên giao diện (chỉ ADMIN)."""
+    ctx = _require_sso_admin_ctx()
+    set_sso_enabled_setting(bool(is_checked), actor=ctx.username)
+    badge = _render_status_badge(bool(is_checked))
     msg = (
         "Đã kích hoạt chế độ đăng nhập SSO."
         if is_checked
@@ -1068,7 +1116,7 @@ def update_callback_preview(code: str | None) -> tuple[str, str]:
 
 @callback(
     Output("sso-provider-modal", "opened"),
-    Output("sso-provider-modal-title", "children"),
+    Output("sso-provider-modal-heading", "children"),
     Output("sso-editing-id-store", "data"),
     Output("sso-form-code", "value"),
     Output("sso-form-code", "disabled"),
@@ -1108,6 +1156,8 @@ def open_or_close_provider_modal(
     trig_id = dash.ctx.triggered_id
     if trig_id == "sso-form-cancel-btn":
         return (False,) + (dash.no_update,) * 22
+
+    ctx = _require_sso_admin_ctx()
 
     if trig_id == "sso-add-btn":
         return (
@@ -1166,9 +1216,6 @@ def open_or_close_provider_modal(
         )
 
     if isinstance(trig_id, dict) and trig_id.get("type") == "sso-prov-edit":
-        ctx = get_current_ctx()
-        if not ctx:
-            raise PreventUpdate
         pid = int(trig_id["id"])
         res = list_sso_providers(ctx)
         if not res.ok or not res.data:
@@ -1426,6 +1473,7 @@ def open_delete_modal(_del_clicks: list[int | None], _cancel_clicks: int | None)
     trig_id = dash.ctx.triggered_id
     if trig_id == "sso-delete-confirm-modal-cancel":
         return False, None
+    _require_sso_admin_ctx()
     if isinstance(trig_id, dict) and trig_id.get("type") == "sso-prov-delete":
         return True, int(trig_id["id"])
     raise PreventUpdate

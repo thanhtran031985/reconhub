@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import structlog
 from flask import Blueprint, jsonify
 from sqlalchemy import text
 
@@ -9,6 +10,7 @@ from app.core.config import get_settings
 from app.db.engine import get_db_engine
 
 health_bp = Blueprint("health", __name__)
+logger = structlog.get_logger()
 
 
 @health_bp.route("/health")
@@ -21,7 +23,8 @@ def health() -> Any:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
     except Exception as exc:
-        db_status = f"down: {exc}"
+        logger.warning("health_db_check_failed", error_type=type(exc).__name__)
+        db_status = "down"
 
     is_healthy = db_status == "up"
     return jsonify(

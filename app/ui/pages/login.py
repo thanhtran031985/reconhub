@@ -6,14 +6,14 @@ import dash
 import dash_mantine_components as dmc
 from dash import Input, Output, State, callback, dcc, html
 from dash_iconify import DashIconify
-from sqlalchemy import update
+from flask import has_request_context, session
 
-from app.core.auth import authenticate_user, hash_password
+from app.core.auth import authenticate_user
 from app.core.config import get_settings
 from app.core.session import get_current_ctx, login_session
 from app.db.engine import get_recon_engine
-from app.db.metadata import recon_user
 from app.services.sso_provider import list_active_login_providers
+from app.services.user import complete_forced_password_change
 
 try:
     dash.register_page(  # type: ignore[no-untyped-call]
@@ -278,19 +278,19 @@ def handle_forced_password_change(n_clicks: int, new_pw: str | None, confirm_pw:
     if ctx is None:
         return "/login", None
 
-    engine = get_recon_engine()
-    new_hash = hash_password(new_pw)
-
-    with engine.begin() as conn:
-        conn.execute(
-            update(recon_user)
-            .where(recon_user.c.ID == ctx.user_id)
-            .values(
-                PASSWORD_HASH=new_hash,
-                MUST_CHANGE_PW="N",
-                SESSION_VERSION=recon_user.c.SESSION_VERSION + 1,
-            )
+    res = complete_forced_password_change(ctx, new_pw)
+    if not res.ok or res.data is None:
+        alert = dmc.Alert(
+            res.message or "Không thể cập nhật mật khẩu mới",
+            color="red",
+            icon=DashIconify(icon="lucide:alert-triangle"),
+            mb="md",
         )
+        return dash.no_update, alert
+
+    if has_request_context():
+        session["session_version"] = int(res.data)
+        session["must_change_pw"] = False
 
     # Đổi xong -> chuyển về trang chủ
     return "/", None

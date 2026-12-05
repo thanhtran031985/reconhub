@@ -39,6 +39,14 @@ ASSETS_TOKENS_CSS = ROOT / "app" / "ui" / "assets" / "tokens.css"
 # chữ #dce8ff) — đọc được ở cả 2 mode, không phải lỗi.
 ALLOWED_BARE_HEX = {("app/ui/pages/report_admin.py", "#0a1427"), ("app/ui/pages/report_admin.py", "#dce8ff")}
 
+# Các module có bảng màu hex không dùng được CSS custom properties:
+# - semantic_visuals.py: bảng màu Plotly JS (_CHART_THEME light + dark riêng biệt)
+# - mail_template_studio.py: HTML email inline + swatch chọn màu (email client không hỗ trợ var(--...))
+ALLOWED_BARE_HEX_FILES = {
+    "app/ui/components/semantic_visuals.py",
+    "app/ui/pages/mail_template_studio.py",
+}
+
 
 def _defined_vars() -> set[str]:
     t = json.loads(TOKENS_JSON.read_text(encoding="utf-8"))
@@ -129,7 +137,9 @@ def test_no_bare_light_hex() -> None:
     for path in files:
         if path.name in ("theme.py", "tokens.css"):
             continue
-        rel = str(path.relative_to(ROOT))
+        rel = path.relative_to(ROOT).as_posix()
+        if rel in ALLOWED_BARE_HEX_FILES:
+            continue
         for i, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             stripped = var_pat.sub("", line)
             if line.strip().startswith("#"):

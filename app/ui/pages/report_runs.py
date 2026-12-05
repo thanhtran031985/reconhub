@@ -18,7 +18,6 @@ import dash
 import dash_mantine_components as dmc
 from dash import Input, Output, State, callback, clientside_callback, dcc, html
 from dash.exceptions import PreventUpdate
-from dash_iconify import DashIconify
 
 from app.core.session import get_current_ctx
 from app.db.engine import get_recon_engine
@@ -36,7 +35,11 @@ from app.ui.components.command_bar import command_bar
 from app.ui.components.data_grid import data_grid
 from app.ui.components.notification import notify_error, notify_success
 from app.ui.components.page_header import page_header
-from app.ui.components.saved_view_toolbar import saved_view_toolbar
+from app.ui.components.saved_view_toolbar import (
+    register_saved_view_callbacks,
+    saved_view_modals,
+    saved_view_toolbar,
+)
 from app.ui.formatters import format_datetime
 from app.ui.layout_cache import cached_layout
 from app.ui.swr import should_skip_swr_update
@@ -445,100 +448,9 @@ def _build_report_runs_layout(can_delete: bool) -> Any:
                 gap="md",
                 mt=2,
             ),
-            # Modal Lưu Template / View mới
-            dmc.Modal(
-                id="rruns-save-view-modal",
-                title=dmc.Group(
-                    [
-                        DashIconify(icon="lucide:layout-grid", width=18, color="var(--primary, #2563EB)"),
-                        dmc.Text("Lưu Template / View mới", fw=600, size="sm"),
-                    ],
-                    gap="xs",
-                ),
-                children=dmc.Stack(
-                    [
-                        dmc.TextInput(
-                            id="rruns-new-view-name",
-                            label="Tên Template / View",
-                            placeholder="Nhập tên template (vd: Theo dõi xuất file, Xem gọn...)",
-                            withAsterisk=True,
-                            size="sm",
-                        ),
-                        dmc.Checkbox(
-                            id="rruns-new-view-default",
-                            label="Đặt làm giao diện mặc định khi mở trang",
-                            size="sm",
-                        ),
-                        dmc.Group(
-                            [
-                                dmc.Button(
-                                    "Hủy",
-                                    id="rruns-cancel-save-view-btn",
-                                    variant="subtle",
-                                    color="gray",
-                                    size="xs",
-                                ),
-                                dmc.Button(
-                                    "Lưu Template",
-                                    id="rruns-confirm-save-view-btn",
-                                    color="primary",
-                                    size="xs",
-                                ),
-                            ],
-                            justify="flex-end",
-                            gap="xs",
-                            mt="sm",
-                        ),
-                    ],
-                    gap="md",
-                ),
-                opened=False,
-                size="sm",
-                centered=True,
-            ),
-            # Modal Xóa Template / View
-            dmc.Modal(
-                id="rruns-delete-view-modal",
-                title=dmc.Group(
-                    [
-                        DashIconify(icon="lucide:trash-2", width=18, color="#DC2626"),
-                        dmc.Text("Xóa Template / View", fw=600, size="sm", c="#DC2626"),
-                    ],
-                    gap="xs",
-                ),
-                children=dmc.Stack(
-                    [
-                        dmc.Text(
-                            "Bạn có chắc chắn muốn xóa Template / View này? Thao tác này không thể hoàn tác.",
-                            size="sm",
-                            c="dimmed",
-                        ),
-                        dmc.Group(
-                            [
-                                dmc.Button(
-                                    "Hủy",
-                                    id="rruns-cancel-delete-view-btn",
-                                    variant="subtle",
-                                    color="gray",
-                                    size="xs",
-                                ),
-                                dmc.Button(
-                                    "Xóa Template",
-                                    id="rruns-confirm-delete-view-btn",
-                                    color="red",
-                                    size="xs",
-                                ),
-                            ],
-                            justify="flex-end",
-                            gap="xs",
-                            mt="sm",
-                        ),
-                    ],
-                    gap="md",
-                ),
-                opened=False,
-                size="sm",
-                centered=True,
+            *saved_view_modals(
+                "rruns",
+                placeholder="Nhập tên template (vd: Theo dõi xuất file, Xem gọn...)",
             ),
         ],
         style={
@@ -876,173 +788,7 @@ clientside_callback(
     Input("rruns-view-init-trigger", "data"),
 )
 
-clientside_callback(
-    """
-    function(n_clicks) {
-        if (n_clicks && window.reportRunsViews) {
-            window.reportRunsViews.saveCurrentView();
-        }
-        return "";
-    }
-    """,
-    Output("rruns-grid-notification", "children", allow_duplicate=True),
-    Input("rruns-btn-save-view", "n_clicks"),
-    prevent_initial_call=True,
-)
-
-clientside_callback(
-    """
-    function(n_clicks) {
-        if (!n_clicks) {
-            return [
-                window.dash_clientside.no_update,
-                window.dash_clientside.no_update,
-                window.dash_clientside.no_update,
-                window.dash_clientside.no_update
-            ];
-        }
-        return [true, "", null, false];
-    }
-    """,
-    Output("rruns-save-view-modal", "opened"),
-    Output("rruns-new-view-name", "value"),
-    Output("rruns-new-view-name", "error"),
-    Output("rruns-new-view-default", "checked"),
-    Input("rruns-btn-save-as-view", "n_clicks"),
-    prevent_initial_call=True,
-)
-
-clientside_callback(
-    """
-    function(n_clicks) {
-        if (!n_clicks) return window.dash_clientside.no_update;
-        return false;
-    }
-    """,
-    Output("rruns-save-view-modal", "opened", allow_duplicate=True),
-    Input("rruns-cancel-save-view-btn", "n_clicks"),
-    prevent_initial_call=True,
-)
-
-clientside_callback(
-    """
-    function(n_clicks, name, isDefault) {
-        if (!n_clicks) {
-            return [window.dash_clientside.no_update, window.dash_clientside.no_update];
-        }
-        var vName = (name || "").trim();
-        if (!vName) {
-            return [true, "Vui lòng nhập tên cho Template / View."];
-        }
-        if (window.reportRunsViews && window.reportRunsViews.saveNewView) {
-            window.reportRunsViews.saveNewView(vName, !!isDefault);
-        }
-        return [false, null];
-    }
-    """,
-    Output("rruns-save-view-modal", "opened", allow_duplicate=True),
-    Output("rruns-new-view-name", "error", allow_duplicate=True),
-    Input("rruns-confirm-save-view-btn", "n_clicks"),
-    State("rruns-new-view-name", "value"),
-    State("rruns-new-view-default", "checked"),
-    prevent_initial_call=True,
-)
-
-clientside_callback(
-    """
-    function(n_clicks, viewId) {
-        if (n_clicks && window.reportRunsViews) {
-            window.reportRunsViews.setDefaultView(viewId || "default");
-        }
-        return "";
-    }
-    """,
-    Output("rruns-grid-notification", "children", allow_duplicate=True),
-    Input("rruns-btn-set-default", "n_clicks"),
-    State("rruns-view-select", "value"),
-    prevent_initial_call=True,
-)
-
-clientside_callback(
-    """
-    function(n_clicks) {
-        if (n_clicks && window.reportRunsViews) {
-            window.reportRunsViews.resetToDefault();
-        }
-        return "";
-    }
-    """,
-    Output("rruns-grid-notification", "children", allow_duplicate=True),
-    Input("rruns-btn-reset-default", "n_clicks"),
-    prevent_initial_call=True,
-)
-
-clientside_callback(
-    """
-    function(n_clicks, viewId) {
-        if (!n_clicks) return window.dash_clientside.no_update;
-        var activeId = (window.reportRunsViews && window.reportRunsViews.activeViewId)
-            ? window.reportRunsViews.activeViewId
-            : viewId;
-        if (!activeId || activeId === "default") {
-            if (window.reportRunsViews && window.reportRunsViews.showStatusNotification) {
-                window.reportRunsViews.showStatusNotification("Không thể xóa View mặc định hệ thống.");
-            }
-            return false;
-        }
-        return true;
-    }
-    """,
-    Output("rruns-delete-view-modal", "opened"),
-    Input("rruns-btn-delete-view", "n_clicks"),
-    State("rruns-view-select", "value"),
-    prevent_initial_call=True,
-)
-
-clientside_callback(
-    """
-    function(n_clicks) {
-        if (!n_clicks) return window.dash_clientside.no_update;
-        return false;
-    }
-    """,
-    Output("rruns-delete-view-modal", "opened", allow_duplicate=True),
-    Input("rruns-cancel-delete-view-btn", "n_clicks"),
-    prevent_initial_call=True,
-)
-
-clientside_callback(
-    """
-    function(n_clicks, viewId) {
-        if (!n_clicks) return window.dash_clientside.no_update;
-        var activeId = (window.reportRunsViews && window.reportRunsViews.activeViewId)
-            ? window.reportRunsViews.activeViewId
-            : viewId;
-        if (window.reportRunsViews && window.reportRunsViews.deleteView) {
-            window.reportRunsViews.deleteView(activeId);
-        }
-        return false;
-    }
-    """,
-    Output("rruns-delete-view-modal", "opened", allow_duplicate=True),
-    Input("rruns-confirm-delete-view-btn", "n_clicks"),
-    State("rruns-view-select", "value"),
-    prevent_initial_call=True,
-)
-
-clientside_callback(
-    """
-    function(viewId) {
-        if (viewId && window.reportRunsViews) {
-            window.reportRunsViews.applyView(viewId);
-        }
-        return "";
-    }
-    """,
-    Output("rruns-grid-notification", "children", allow_duplicate=True),
-    Input("rruns-view-select", "value"),
-    prevent_initial_call=True,
-)
+register_saved_view_callbacks("rruns", "window.reportRunsViews")
 
 # Client-side SWR: nạp ngay rowData từ sessionStorage khi quay lại /report-runs
 clientside_callback(

@@ -519,7 +519,8 @@ def test_cau_hinh_dff_end_to_end_playwright(live_cau_hinh_dff_server: dict[str, 
             timeout=10000,
         )
 
-        # Đang ở trạng thái Published: gạt tắt Switch 'Mặc định hiện cột trên bảng' cho RPT_NOTE trực tiếp
+        # Đang ở trạng thái Published: chờ _render_prop_panel khóa input thường rồi gạt tắt Switch 'Mặc định hiện cột trên bảng' cho RPT_NOTE
+        expect(lbl_in).to_be_disabled(timeout=10000)
         expect(show_list_sw).to_be_enabled()
         show_list_sw.uncheck(force=True)
         page.get_by_text("Đã cập nhật mặc định hiển thị cột trên bảng.").first.wait_for(

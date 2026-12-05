@@ -15,7 +15,7 @@ from typing import Any
 from app.core.context import Ctx
 from app.db.engine import get_recon_engine
 from app.services import service
-from app.services.perm import requires_menu
+from app.services.perm import require_admin, requires_menu
 from app.services.schema_drift import check_live_drift
 from app.services.schema_inspector import generate_all, normalize_manifest
 
@@ -116,7 +116,7 @@ def sync_schema(ctx: Ctx, out_dir: Path | str | None = None) -> dict[str, Any]:
     push). Nhanh trên SQLite vì manifest suy từ model + migration, drift chỉ
     inspect database của app.
     """
-    _ = ctx
+    require_admin(ctx, get_recon_engine())
     directory = Path(out_dir) if out_dir is not None else DATA_MODEL_DIR
     prev_manifest: dict[str, Any] | None = None
     manifest_path = directory / MANIFEST_FILE

@@ -1,4 +1,74 @@
-/* HTML5 Drag & Drop cho Form Designer (/form-designer) */
+/* HTML5 Drag & Drop + Mantine Select renderOption cho Form Designer (/form-designer) */
+window.dashMantineFunctions = window.dashMantineFunctions || {};
+window.dashMantineFunctions.renderEntityPkOption = function (payload) {
+  var opt = (payload && payload.option) || {};
+  var checked = !!(payload && payload.checked);
+  var label = opt.label != null ? String(opt.label) : String(opt.value || "");
+  var isPk = !!opt.is_pk;
+  var R = window.React;
+  if (!R || typeof R.createElement !== "function") {
+    return label;
+  }
+  var children = [
+    R.createElement(
+      "span",
+      {
+        key: "col-label",
+        style: {
+          fontFamily: "var(--font-mono, Consolas, monospace)",
+          fontSize: "12px",
+          fontWeight: checked || isPk ? 600 : 400,
+          color: "var(--ink, #242424)",
+          minWidth: 0,
+          overflow: "hidden",
+          textOverflow: "ellipsis",
+          whiteSpace: "nowrap",
+        },
+      },
+      label
+    ),
+  ];
+  if (isPk) {
+    children.push(
+      R.createElement(
+        "span",
+        {
+          key: "pk-badge",
+          "data-pk-badge": "true",
+          style: {
+            display: "inline-flex",
+            alignItems: "center",
+            padding: "1px 6px",
+            borderRadius: "4px",
+            fontSize: "10px",
+            fontWeight: 700,
+            letterSpacing: "0.03em",
+            lineHeight: 1.4,
+            flexShrink: 0,
+            color: "var(--primary, #0F6CBD)",
+            backgroundColor: "color-mix(in srgb, var(--primary, #0F6CBD) 14%, transparent)",
+            border: "1px solid color-mix(in srgb, var(--primary, #0F6CBD) 35%, transparent)",
+          },
+        },
+        "PK"
+      )
+    );
+  }
+  return R.createElement(
+    "div",
+    {
+      style: {
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: "8px",
+        width: "100%",
+      },
+    },
+    children
+  );
+};
+
 (function () {
   if (window.__reconFormDesignerDndInit) return;
   window.__reconFormDesignerDndInit = true;

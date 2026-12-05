@@ -38,15 +38,17 @@ evidence:
     ref: app/ui/pages/queue_health.py
   - type: code
     ref: app/ui/components/lov_helpers.py
+  - type: code
+    ref: app/ui/formatters.py
   - type: test
     ref: tests/unit/test_page_registry_guard.py
   - type: commit
-    ref: 3de9909
+    ref: 2d188b4
 
 validity:
-  last_verified_date: "2026-12-02"
-  last_verified_branch: feat/112-ai-project-learning-memory
-  last_verified_commit: 3de9909
+  last_verified_date: "2026-12-05"
+  last_verified_branch: feat/118-codebase-audit-and-optimization
+  last_verified_commit: 2d188b4
   expires_after_days: 180
   revalidate_when:
     - app/ui/app.py
@@ -122,3 +124,4 @@ Sao chép cục bộ hàm định dạng rất nhỏ (3–5 dòng) ngay trong pa
 
 ## Change history
 - 2026-12-02: Khởi tạo và kích hoạt `UI-001` kèm automated AST guard `tests/unit/test_page_registry_guard.py`.
+- 2026-12-05: Xác minh lại trên `2d188b4` (Task 118) và gom `format_short_dt` / `format_date_range` từ `dashboard.py`, `history.py`, `queue_health.py` về `app/ui/formatters.py`.

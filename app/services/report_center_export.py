@@ -13,6 +13,7 @@ studio_reports_to_grid_rows ở app/ui/pages/report_studio_center.py.
 
 from __future__ import annotations
 
+import html
 from datetime import datetime
 from typing import Any, Callable
 
@@ -255,11 +256,12 @@ def _send_list_email(
     sender_name = ctx.full_name or ctx.username
     filenames = [att.filename for att in attachments]
     notes_text = notes.strip() if notes and notes.strip() else ""
+    escaped_notes = html.escape(notes_text).replace("\n", "<br>")
     safe_notes_html = (
         f"""
     <div style="background-color: #f8f9fa; border-left: 4px solid #1971c2; padding: 12px 16px; margin: 16px 0; border-radius: 4px;">
         <strong style="font-size: 13px;">Lời nhắn từ người gửi:</strong>
-        <p style="margin: 4px 0 0 0; color: #495057; font-size: 13px;">{notes_text.replace(chr(10), "<br>")}</p>
+        <p style="margin: 4px 0 0 0; color: #495057; font-size: 13px;">{escaped_notes}</p>
     </div>
     """
         if notes_text

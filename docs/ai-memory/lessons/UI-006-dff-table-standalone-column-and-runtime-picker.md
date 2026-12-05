@@ -57,12 +57,12 @@ evidence:
   - type: test
     ref: tests/e2e/test_cau_hinh_dff_e2e.py
   - type: commit
-    ref: 0e2d291
+    ref: 2d188b4
 
 validity:
   last_verified_date: "2026-12-05"
-  last_verified_branch: feat/117-dynamic-form-cau-hinh
-  last_verified_commit: 0e2d291
+  last_verified_branch: feat/118-codebase-audit-and-optimization
+  last_verified_commit: 2d188b4
   expires_after_days: 180
   revalidate_when:
     - app/dynamic_form/dff_service.py
@@ -146,4 +146,4 @@ Không dùng workaround cục bộ trên từng trang; xử lý tập trung tạ
 - Bài học liên quan: [UI-001](UI-001-avoid-duplicate-dash-page-registration.md).
 
 ## Change history
-- 2026-12-05: Khởi tạo và kích hoạt `UI-006` từ phản hồi duyệt giao diện thực tế ở Task `117-dynamic-form-cau-hinh`.
+- 2026-12-05: Khởi tạo và kích hoạt `UI-006` từ phản hồi duyệt giao diện thực tế ở Task `117-dynamic-form-cau-hinh`, cập nhật xác minh commit `2d188b4` ở Task `118`.

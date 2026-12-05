@@ -15,17 +15,19 @@ import tempfile
 import threading
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, func, insert, select, update
 from sqlalchemy.engine import Connection, Engine
 
 from app.core.audit import write_audit_log
 from app.core.config import get_settings
 from app.core.context import Ctx, Role, require_role
+from app.core.time import to_iso, utc_now_naive
 from app.db.engine import get_recon_engine
+from app.db.helpers import chunked_ints
 from app.db.metadata import (
     recon_batch_def,
     recon_batch_def_item,
@@ -87,11 +89,11 @@ def _parse_json(raw: Any, default: Any) -> Any:
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return utc_now_naive()
 
 
 def _iso(value: Any) -> str | None:
-    return value.isoformat() if value is not None else None
+    return to_iso(value)
 
 
 def _run_dict(row: Any) -> dict[str, Any]:
@@ -225,24 +227,29 @@ def _load_items(conn: Connection, run_id: int, with_files: bool = True) -> list[
         ):
             ds_map[int(ds["ID"])] = (str(ds["NAME"]), str(ds["ENV"]))
 
-    tmpl_vers = sorted({(int(r["TEMPLATE_ID"]), int(r.get("TEMPLATE_VERSION") or 1)) for r in item_rows})
+    tmpl_vers = {(int(r["TEMPLATE_ID"]), int(r.get("TEMPLATE_VERSION") or 1)) for r in item_rows}
     cfg_map: dict[tuple[int, int], Any] = {}
     if tmpl_vers:
-        for tid, ver in tmpl_vers:
-            ver_row = (
+        for chunk in chunked_ints(tid for tid, _ in tmpl_vers):
+            ver_rows = (
                 conn.execute(
-                    select(recon_template_version.c.CONFIG_JSON)
-                    .where(recon_template_version.c.TEMPLATE_ID == tid)
-                    .where(recon_template_version.c.VERSION == ver)
+                    select(
+                        recon_template_version.c.TEMPLATE_ID,
+                        recon_template_version.c.VERSION,
+                        recon_template_version.c.CONFIG_JSON,
+                    ).where(recon_template_version.c.TEMPLATE_ID.in_(chunk))
                 )
                 .mappings()
-                .first()
+                .all()
             )
-            if ver_row:
+            for ver_row in ver_rows:
+                key_tv = (int(ver_row["TEMPLATE_ID"]), int(ver_row["VERSION"]))
+                if key_tv not in tmpl_vers:
+                    continue
                 raw_c = ver_row["CONFIG_JSON"]
                 cfg_dict = json.loads(raw_c) if isinstance(raw_c, str) else raw_c
                 try:
-                    cfg_map[(tid, ver)] = TemplateConfig.model_validate(cfg_dict)
+                    cfg_map[key_tv] = TemplateConfig.model_validate(cfg_dict)
                 except Exception:
                     pass
 
@@ -645,7 +652,7 @@ def list_batch_runs(
         base = base.where(recon_batch_run.c.NAME.like(f"%{q}%"))
 
     with engine.connect() as conn:
-        total = len(conn.execute(base).all())
+        total = int(conn.execute(select(func.count()).select_from(base.order_by(None).subquery())).scalar() or 0)
         page = max(page, 1)
         rows = conn.execute(base.offset((page - 1) * page_size).limit(page_size)).mappings().all()
         items = []
@@ -2307,18 +2314,56 @@ def _compute_matrix(engine: Engine, run: dict[str, Any]) -> dict[str, Any]:
                 .mappings()
                 .all()
             )
+            prev_run_ids = [int(p["CURRENT_RUN_ID"]) for p in prev_items if p["CURRENT_RUN_ID"] is not None]
+            prev_summaries: dict[int, Any] = {}
+            for chunk in chunked_ints(prev_run_ids):
+                for s_row in (
+                    conn.execute(select(recon_run_summary).where(recon_run_summary.c.RUN_ID.in_(chunk)))
+                    .mappings()
+                    .all()
+                ):
+                    prev_summaries[int(s_row["RUN_ID"])] = s_row
             for prev_item in prev_items:
                 if prev_item["CURRENT_RUN_ID"] is None:
                     continue
-                summ = (
-                    conn.execute(
-                        select(recon_run_summary).where(recon_run_summary.c.RUN_ID == int(prev_item["CURRENT_RUN_ID"]))
-                    )
-                    .mappings()
-                    .first()
-                )
+                summ = prev_summaries.get(int(prev_item["CURRENT_RUN_ID"]))
                 if summ is not None:
                     prev_rates[int(prev_item["TEMPLATE_ID"])] = _match_rate(summ)
+
+        curr_run_ids = [int(it["current_run_id"]) for it in items if it["current_run_id"] is not None]
+        summaries_by_run: dict[int, Any] = {}
+        child_runs_by_id: dict[int, Any] = {}
+        for chunk in chunked_ints(curr_run_ids):
+            for s_row in (
+                conn.execute(select(recon_run_summary).where(recon_run_summary.c.RUN_ID.in_(chunk)))
+                .mappings()
+                .all()
+            ):
+                summaries_by_run[int(s_row["RUN_ID"])] = s_row
+            for c_row in conn.execute(select(recon_run).where(recon_run.c.ID.in_(chunk))).mappings().all():
+                child_runs_by_id[int(c_row["ID"])] = c_row
+
+        needed_tvs = {
+            (int(it["template_id"]), int(it["template_version"]))
+            for it in items
+            if it["current_run_id"] is not None and it["template_version"] is not None
+        }
+        cfg_by_tv: dict[tuple[int, int], TemplateConfig] = {}
+        if needed_tvs:
+            for chunk in chunked_ints(tid for tid, _ in needed_tvs):
+                for tv_row in conn.execute(
+                    select(
+                        recon_template_version.c.TEMPLATE_ID,
+                        recon_template_version.c.VERSION,
+                        recon_template_version.c.CONFIG_JSON,
+                    ).where(recon_template_version.c.TEMPLATE_ID.in_(chunk))
+                ).all():
+                    key_tv = (int(tv_row[0]), int(tv_row[1]))
+                    if key_tv in needed_tvs:
+                        try:
+                            cfg_by_tv[key_tv] = TemplateConfig.model_validate(_parse_config(tv_row[2]))
+                        except Exception:
+                            pass
 
         rows: list[dict[str, Any]] = []
         kpis = {
@@ -2330,35 +2375,27 @@ def _compute_matrix(engine: Engine, run: dict[str, Any]) -> dict[str, Any]:
             "skipped_items": 0,
         }
         for item in items:
-            tmpl = conn.execute(
-                select(recon_template.c.CODE, recon_template.c.NAME).where(
-                    recon_template.c.ID == int(item["template_id"])
-                )
-            ).first()
             summary = None
             child_run = None
             if item["current_run_id"] is not None:
-                summary = (
-                    conn.execute(
-                        select(recon_run_summary).where(recon_run_summary.c.RUN_ID == int(item["current_run_id"]))
-                    )
-                    .mappings()
-                    .first()
-                )
-                child_run = (
-                    conn.execute(select(recon_run).where(recon_run.c.ID == int(item["current_run_id"])))
-                    .mappings()
-                    .first()
-                )
+                c_rid = int(item["current_run_id"])
+                summary = summaries_by_run.get(c_rid)
+                child_run = child_runs_by_id.get(c_rid)
             main_measure = None
             excel_total = None
             db_total = None
             diff_total = None
             if summary is not None:
                 totals = _parse_json(summary["MEASURE_TOTALS_JSON"], {})
-                main_measure = _main_measure(
-                    conn, int(item["template_id"]), item["template_version"], item["profile_code"]
-                )
+                t_ver = item["template_version"]
+                cfg_obj = cfg_by_tv.get((int(item["template_id"]), int(t_ver))) if t_ver is not None else None
+                if cfg_obj is not None:
+                    prof = next(
+                        (p for p in cfg_obj.profiles if p.code == item["profile_code"]),
+                        cfg_obj.profiles[0] if cfg_obj.profiles else None,
+                    )
+                    if prof is not None:
+                        main_measure = prof.main_measure or (prof.measures[0].name if prof.measures else None)
                 if main_measure and main_measure in totals:
                     excel_total = _to_float(totals[main_measure].get("excel"))
                     db_total = _to_float(totals[main_measure].get("db"))
@@ -2391,8 +2428,8 @@ def _compute_matrix(engine: Engine, run: dict[str, Any]) -> dict[str, Any]:
                 {
                     "item_id": int(item["id"]),
                     "template_id": int(item["template_id"]),
-                    "template_code": str(tmpl[0]) if tmpl else "",
-                    "template_name": str(tmpl[1]) if tmpl else "",
+                    "template_code": str(item.get("template_code") or ""),
+                    "template_name": str(item.get("template_name") or ""),
                     "file_count": len(item["files"]),
                     "status": status,
                     "skip_reason": item["skip_reason"],

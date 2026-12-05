@@ -23,15 +23,15 @@ from __future__ import annotations
 import functools
 import time
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, ParamSpec, TypeVar, cast
-from weakref import WeakKeyDictionary
 
 from sqlalchemy import Connection, Engine, Table, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.inspection import inspect
 
 from app.core.context import Ctx
+from app.core.time import utc_now_naive
 from app.db.engine import get_recon_engine
 from app.db.metadata import (
     recon_app_setting,
@@ -51,8 +51,17 @@ _REVISION_CACHE: dict[str, Any] = {"value": 0, "at": 0.0}
 _REVISION_TTL_S = 1.0
 _MENUS_CACHE: dict[tuple[int, int], tuple[set[str], float]] = {}
 _MENUS_TTL_S = 5.0
-_TABLES_EXIST_CACHE: WeakKeyDictionary[Engine, bool] = WeakKeyDictionary()
+_TABLES_EXIST_CACHE: dict[str, bool] = {}
 _CACHE_CLEAR_HOOKS: list[Callable[[], None]] = []
+
+
+def engine_cache_key(engine: Engine) -> str:
+    """Khóa cache theo URL (riêng SQLite in-memory tách theo id(engine) để không trộn giữa các test)."""
+    url = str(engine.url)
+    lower = url.lower()
+    if ":memory:" in lower or "mode=memory" in lower or lower in ("sqlite://", "sqlite:///"):
+        return f"mem:{id(engine)}"
+    return url
 
 
 def register_cache_clear_hook(hook: Callable[[], None]) -> None:
@@ -75,7 +84,8 @@ def clear_perm_cache() -> None:
 
 
 def _tables_exist(engine: Engine) -> bool:
-    if _TABLES_EXIST_CACHE.get(engine):
+    key = engine_cache_key(engine)
+    if _TABLES_EXIST_CACHE.get(key):
         return True
     try:
         names = inspect(engine).get_table_names()
@@ -83,7 +93,7 @@ def _tables_exist(engine: Engine) -> bool:
         return False
     exists = "RECON_MENU" in names and "RECON_ROLE" in names and "RECON_USER_ROLE" in names
     if exists:
-        _TABLES_EXIST_CACHE[engine] = True
+        _TABLES_EXIST_CACHE[key] = True
     return exists
 
 
@@ -119,6 +129,28 @@ def _legacy_menus_for_roles(roles: list[str]) -> set[str]:
     return menus
 
 
+def _query_active_user_roles(conn: Connection, user_id: int) -> tuple[bool, bool, set[str]]:
+    """Tra 1 câu SQL lấy (exists_in_db, is_active, active_role_codes) của user."""
+    rows = conn.execute(
+        select(recon_user.c.IS_ACTIVE, recon_role.c.CODE)
+        .select_from(
+            recon_user.outerjoin(
+                recon_user_role, recon_user_role.c.USER_ID == recon_user.c.ID
+            ).outerjoin(
+                recon_role,
+                (recon_role.c.ID == recon_user_role.c.ROLE_ID) & (recon_role.c.IS_ACTIVE == "Y"),
+            )
+        )
+        .where(recon_user.c.ID == int(user_id))
+    ).all()
+    if not rows:
+        return False, False, set()
+    active = rows[0][0] == "Y"
+    if not active:
+        return True, False, set()
+    return True, True, {str(code) for _, code in rows if code is not None}
+
+
 def effective_menus(ctx: Ctx | None, engine: Engine | None = None) -> set[str]:
     """Tập menu user được dùng (đã trừ menu ẩn/gỡ, trừ ADMIN)."""
     if ctx is None:
@@ -134,27 +166,15 @@ def effective_menus(ctx: Ctx | None, engine: Engine | None = None) -> set[str]:
 
     menus: set[str] = set()
     with engine.connect() as conn:
-        user = (
-            conn.execute(select(recon_user.c.IS_ACTIVE).where(recon_user.c.ID == int(ctx.user_id))).mappings().first()
-        )
-        if user is None:
+        exists, active, role_codes = _query_active_user_roles(conn, int(ctx.user_id))
+        if not exists:
             menus = _legacy_menus_for_roles(list(ctx.roles))
             _MENUS_CACHE[key] = (set(menus), time.monotonic())
             return set(menus)
-        if user["IS_ACTIVE"] != "Y":
+        if not active:
             _MENUS_CACHE[key] = (set(), time.monotonic())
             return set()
-        is_admin = (
-            conn.execute(
-                select(recon_role.c.ID)
-                .select_from(recon_user_role.join(recon_role, recon_user_role.c.ROLE_ID == recon_role.c.ID))
-                .where(recon_user_role.c.USER_ID == int(ctx.user_id))
-                .where(recon_role.c.CODE == "ADMIN")
-                .where(recon_role.c.IS_ACTIVE == "Y")
-            ).first()
-            is not None
-        )
-        if is_admin:
+        if "ADMIN" in role_codes:
             rows = conn.execute(select(recon_menu.c.CODE).where(recon_menu.c.IS_REMOVED == "N")).scalars().all()
             menus = {str(code) for code in rows}
         else:
@@ -185,7 +205,7 @@ def bump_perm_revision(conn: Connection, actor: str = "system") -> int:
     Gọi sau mỗi lần đổi vai trò/menu/gán vai trò để các process khác thấy
     quyền mới trong tối đa 5 giây. Trả về revision mới.
     """
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    now: datetime = utc_now_naive()
     raw = conn.execute(
         select(recon_app_setting.c.VALUE).where(recon_app_setting.c.KEY == "PERM_REVISION")
     ).scalar_one_or_none()
@@ -221,26 +241,12 @@ def user_role_codes(ctx: Ctx | None, engine: Engine | None = None) -> set[str]:
     if not _tables_exist(engine):
         return {str(r) for r in ctx.roles}
     with engine.connect() as conn:
-        row = (
-            conn.execute(select(recon_user.c.ID, recon_user.c.IS_ACTIVE).where(recon_user.c.ID == ctx.user_id))
-            .mappings()
-            .first()
-        )
-        if row is None:
-            return {str(r) for r in ctx.roles}
-        if row["IS_ACTIVE"] != "Y":
-            return set()
-        roles = (
-            conn.execute(
-                select(recon_role.c.CODE)
-                .select_from(recon_user_role.join(recon_role, recon_user_role.c.ROLE_ID == recon_role.c.ID))
-                .where(recon_user_role.c.USER_ID == ctx.user_id)
-                .where(recon_role.c.IS_ACTIVE == "Y")
-            )
-            .scalars()
-            .all()
-        )
-    return {str(r) for r in roles}
+        exists, active, roles = _query_active_user_roles(conn, int(ctx.user_id))
+    if not exists:
+        return {str(r) for r in ctx.roles}
+    if not active:
+        return set()
+    return roles
 
 
 def has_role(ctx: Ctx | None, *codes: str, engine: Engine | None = None) -> bool:
@@ -292,23 +298,12 @@ def is_admin(ctx: Ctx | None, engine: Engine | None = None) -> bool:
     if not _tables_exist(engine):
         return ctx.has_role("ADMIN")
     with engine.connect() as conn:
-        user = (
-            conn.execute(select(recon_user.c.IS_ACTIVE).where(recon_user.c.ID == int(ctx.user_id))).mappings().first()
-        )
-        if user is None:
-            return ctx.has_role("ADMIN")
-        if user["IS_ACTIVE"] != "Y":
-            return False
-        return (
-            conn.execute(
-                select(recon_role.c.ID)
-                .select_from(recon_user_role.join(recon_role, recon_user_role.c.ROLE_ID == recon_role.c.ID))
-                .where(recon_user_role.c.USER_ID == int(ctx.user_id))
-                .where(recon_role.c.CODE == "ADMIN")
-                .where(recon_role.c.IS_ACTIVE == "Y")
-            ).first()
-            is not None
-        )
+        exists, active, roles = _query_active_user_roles(conn, int(ctx.user_id))
+    if not exists:
+        return ctx.has_role("ADMIN")
+    if not active:
+        return False
+    return "ADMIN" in roles
 
 
 def require_admin(ctx: Ctx | None, engine: Engine | None = None) -> None:

@@ -31,7 +31,7 @@ from app.services.report_source import (
 )
 
 
-def _load_version_row(conn: Connection, version_id: int, admin: bool) -> Any:
+def load_visible_version_row(conn: Connection, version_id: int, admin: bool) -> Any:
     """Đọc version; người thường chỉ thấy version của report hiển thị."""
     row = (
         conn.execute(
@@ -62,6 +62,9 @@ def _load_version_row(conn: Connection, version_id: int, admin: bool) -> Any:
         ):
             raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy version.")
     return row
+
+
+_load_version_row = load_visible_version_row
 
 
 def _load_version_draft(conn: Connection, version_id: int) -> Any:

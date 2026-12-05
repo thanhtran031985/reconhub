@@ -5,12 +5,13 @@ from __future__ import annotations
 import copy
 import json
 from dataclasses import asdict
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import Connection, delete, func, insert, select, update
 
 import app.db.engine as db_engine
+from app.core.time import utc_now_naive
 from app.db.metadata import recon_df_entity, recon_df_field, recon_df_layout
 from app.dynamic_form.errors import DynamicFormError
 from app.dynamic_form.models import EntityMeta, FieldMeta, LayoutMeta
@@ -28,7 +29,7 @@ def _db_key() -> str:
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return utc_now_naive()
 
 
 def clear_cache(entity_code: str | None = None) -> None:
@@ -242,35 +243,39 @@ def _save_draft_conn(
 ) -> None:
     now = _now()
     conn.execute(delete(recon_df_field).where(recon_df_field.c.ENTITY_CODE == entity_code))
-    for f in fields:
+    if fields:
         conn.execute(
-            insert(recon_df_field).values(
-                ENTITY_CODE=entity_code,
-                FIELD_CODE=f.field_code,
-                LABEL=f.label,
-                HELP_TEXT=f.help_text,
-                DATA_TYPE=f.data_type,
-                STORAGE=f.storage,
-                COLUMN_NAME=f.column_name,
-                REQUIRED=1 if f.required else 0,
-                DEFAULT_VALUE=f.default_value,
-                LOV_CODE=f.lov_code,
-                LOV_BINDS_JSON=_json_dumps(f.lov_binds) if f.lov_binds else None,
-                FORMAT_JSON=_json_dumps(f.format_json) if f.format_json else None,
-                VALIDATION_JSON=_json_dumps(f.validation_json) if f.validation_json else None,
-                VISIBLE_WHEN=_json_dumps(f.visible_when) if f.visible_when else None,
-                READONLY_WHEN=_json_dumps(f.readonly_when) if f.readonly_when else None,
-                READONLY=1 if f.readonly else 0,
-                IMMUTABLE_ON_EDIT=1 if f.immutable_on_edit else 0,
-                SEARCHABLE=1 if f.searchable else 0,
-                SHOW_IN_LIST=1 if f.show_in_list else 0,
-                ROLE_RULES_JSON=_json_dumps(f.role_rules) if f.role_rules else None,
-                STATUS=f.status,
-                CREATED_BY=actor,
-                CREATED_AT=now,
-                UPDATED_BY=actor,
-                UPDATED_AT=now,
-            )
+            insert(recon_df_field),
+            [
+                {
+                    "ENTITY_CODE": entity_code,
+                    "FIELD_CODE": f.field_code,
+                    "LABEL": f.label,
+                    "HELP_TEXT": f.help_text,
+                    "DATA_TYPE": f.data_type,
+                    "STORAGE": f.storage,
+                    "COLUMN_NAME": f.column_name,
+                    "REQUIRED": 1 if f.required else 0,
+                    "DEFAULT_VALUE": f.default_value,
+                    "LOV_CODE": f.lov_code,
+                    "LOV_BINDS_JSON": _json_dumps(f.lov_binds) if f.lov_binds else None,
+                    "FORMAT_JSON": _json_dumps(f.format_json) if f.format_json else None,
+                    "VALIDATION_JSON": _json_dumps(f.validation_json) if f.validation_json else None,
+                    "VISIBLE_WHEN": _json_dumps(f.visible_when) if f.visible_when else None,
+                    "READONLY_WHEN": _json_dumps(f.readonly_when) if f.readonly_when else None,
+                    "READONLY": 1 if f.readonly else 0,
+                    "IMMUTABLE_ON_EDIT": 1 if f.immutable_on_edit else 0,
+                    "SEARCHABLE": 1 if f.searchable else 0,
+                    "SHOW_IN_LIST": 1 if f.show_in_list else 0,
+                    "ROLE_RULES_JSON": _json_dumps(f.role_rules) if f.role_rules else None,
+                    "STATUS": f.status,
+                    "CREATED_BY": actor,
+                    "CREATED_AT": now,
+                    "UPDATED_BY": actor,
+                    "UPDATED_AT": now,
+                }
+                for f in fields
+            ],
         )
     draft_exists = conn.execute(
         select(recon_df_layout.c.VERSION).where(

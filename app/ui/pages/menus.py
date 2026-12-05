@@ -914,7 +914,7 @@ def layout() -> Any:
                 title="Tạm ẩn menu",
                 opened=False,
                 children=[
-                    html.Div(id="menus-hide-modal-body"),
+                    html.Div(id="menus-hide-modal-content"),
                     dmc.Textarea(
                         id="menus-hide-reason",
                         label="Lý do tạm ẩn",
@@ -941,7 +941,7 @@ def layout() -> Any:
                 title="Lưu thay đổi",
                 opened=False,
                 children=[
-                    html.Div(id="menus-save-modal-body"),
+                    html.Div(id="menus-save-modal-content"),
                     html.Div(id="menus-save-error"),
                     dmc.Group(
                         [
@@ -1177,7 +1177,7 @@ def handle_menus_dnd(payload: dict[str, Any] | None, draft: dict[str, Any] | Non
 @callback(
     Output("menus-hide-modal", "opened"),
     Output("menus-hide-target-store", "data"),
-    Output("menus-hide-modal-body", "children"),
+    Output("menus-hide-modal-content", "children"),
     Output("menus-hide-reason", "value"),
     Output("menus-hide-error", "children"),
     Input({"type": "menus-hide-btn", "index": ALL}, "n_clicks"),
@@ -1376,7 +1376,7 @@ def handle_menus_discard(n_clicks: int | None, saved: dict[str, Any] | None) -> 
 
 @callback(
     Output("menus-save-modal", "opened"),
-    Output("menus-save-modal-body", "children"),
+    Output("menus-save-modal-content", "children"),
     Output("menus-save-error", "children"),
     Input("menus-save-btn", "n_clicks"),
     State("menus-saved-store", "data"),

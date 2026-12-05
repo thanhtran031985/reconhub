@@ -201,7 +201,8 @@ def test_studio_layout_three_panels_and_explorer_search(studio_env, monkeypatch:
     assert "Kiểm tra model" in root_dump
     assert "Lưu nháp" in root_dump
     assert "Phát hành" in root_dump
-    assert "Khả dụng ở Task 109" in root_dump
+    assert "Mở Report Studio" in root_dump
+    assert "/report-studio" in root_dump
 
     # Search theo cột -> tự mở bảng & highlight match
     bundle = get_model_version_detail(_owner(), ver_id).data

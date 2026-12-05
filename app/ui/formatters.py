@@ -58,6 +58,51 @@ def format_datetime(val: Any) -> str:
     return str(val)
 
 
+def format_short_dt(iso_str: str | None) -> str:
+    """Định dạng ngày giờ ngắn gọn DD/MM HH:mm (dùng chung cho Dashboard, Lịch sử, Hàng đợi)."""
+    if not iso_str:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(iso_str)
+        return dt.strftime("%d/%m %H:%M")
+    except Exception:
+        return str(iso_str)
+
+
+def format_date_range(p_from: str | None, p_to: str | None) -> str:
+    """Định dạng khoảng ngày giờ: 01/02 00:00 → 05/02 23:59."""
+    f_str = format_short_dt(p_from)
+    t_str = format_short_dt(p_to)
+    if f_str == "—" and t_str == "—":
+        return "—"
+    return f"{f_str} → {t_str}"
+
+
+def format_vn_minute_dt(val: Any) -> str:
+    """Định dạng ngày giờ DD/MM/YYYY HH:MM gọn cho các màn hình Report/Model Center."""
+    if not val:
+        return "—"
+    if isinstance(val, datetime):
+        return val.strftime("%d/%m/%Y %H:%M")
+    try:
+        dt = datetime.fromisoformat(str(val).replace("Z", ""))
+        return dt.strftime("%d/%m/%Y %H:%M")
+    except Exception:
+        return str(val)
+
+
+def format_iso_minute_dt(val: Any) -> str:
+    """Định dạng ngày giờ YYYY-MM-DD HH:MM gọn cho các màn hình Report/Model Center."""
+    if val is None or val == "":
+        return "—"
+    if isinstance(val, datetime):
+        return val.strftime("%Y-%m-%d %H:%M")
+    text = str(val).strip()
+    if not text:
+        return "—"
+    return text.replace("T", " ")[:16]
+
+
 def format_bytes(bytes_cnt: Any) -> str:
     """Định dạng dung lượng byte ra B, KB, MB, GB với dấu phẩy thập phân kiểu Việt Nam.
 

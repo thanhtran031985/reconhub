@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 import structlog
 from sqlalchemy import select
 
 from app.core.config import get_settings
+from app.core.time import utc_now_naive
 from app.db.dialect import get_dialect
 from app.db.engine import get_db_engine
 from app.db.metadata import recon_rpt_export
@@ -26,6 +27,7 @@ from app.services.export_retention import (
 from app.services.notification import notify_for_export
 from app.services.report_export import MAX_RUNNING_PER_USER, execute_export
 from app.services.worker_health import write_worker_heartbeat
+from worker.heartbeat import start_heartbeat_thread
 
 logger = structlog.get_logger("export-worker")
 
@@ -65,7 +67,7 @@ class ReportExportWorker:
     def maybe_sweep_old_exports(self) -> int:
         """Dọn file export quá hạn (task 52): tối đa 1 lần/giờ, chỉ khi
         mode=scheduler. Trả số file đã xóa."""
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        now = utc_now_naive()
         if (
             self._last_sweep_at is not None
             and (now - self._last_sweep_at).total_seconds() < SWEEP_INTERVAL_SECONDS
@@ -83,10 +85,8 @@ class ReportExportWorker:
 
     def reset_stale_exports(self, timeout_seconds: int = 300) -> int:
         """Export RUNNING quá hạn heartbeat → FAILED (worker trước bị ngắt)."""
-        threshold = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
-            seconds=timeout_seconds
-        )
-        reset_count = 0
+        now = utc_now_naive()
+        threshold = now - timedelta(seconds=timeout_seconds)
         with self.engine.begin() as conn:
             stmt = select(recon_rpt_export.c.ID).where(
                 recon_rpt_export.c.STATUS == "RUNNING",
@@ -97,21 +97,22 @@ class ReportExportWorker:
                 ),
             )
             stale_ids = [int(r[0]) for r in conn.execute(stmt).fetchall()]
-            for export_id in stale_ids:
-                logger.warn(
-                    "Phát hiện export bị treo quá hạn, chuyển sang FAILED",
-                    export_id=export_id,
-                )
+            if stale_ids:
+                for export_id in stale_ids:
+                    logger.warn(
+                        "Phát hiện export bị treo quá hạn, chuyển sang FAILED",
+                        export_id=export_id,
+                    )
                 conn.execute(
                     recon_rpt_export.update()
-                    .where(recon_rpt_export.c.ID == export_id)
+                    .where(recon_rpt_export.c.ID.in_(stale_ids))
                     .values(
                         STATUS="FAILED",
                         ERROR_MESSAGE="Worker bị ngắt đột ngột, export bị treo.",
-                        FINISHED_AT=datetime.now(timezone.utc).replace(tzinfo=None),
+                        FINISHED_AT=now,
                     )
                 )
-                reset_count += 1
+        reset_count = len(stale_ids)
         # Task 78: báo chủ export bị treo (mỗi export chỉ reset 1 lần nên không spam).
         for export_id in stale_ids:
             notify_for_export(
@@ -128,26 +129,22 @@ class ReportExportWorker:
     ) -> threading.Thread:
         """Thread gửi tín hiệu nhịp tim định kỳ trong lúc export đang chạy."""
 
-        def hb_worker() -> None:
-            while not stop_ev.wait(timeout=3.0):
-                now = datetime.now(timezone.utc).replace(tzinfo=None)
-                try:
-                    with self.engine.begin() as conn:
-                        conn.execute(
-                            recon_rpt_export.update()
-                            .where(recon_rpt_export.c.ID == export_id)
-                            .values(HEARTBEAT_AT=now)
-                        )
-                except Exception as exc:
-                    logger.warn(
-                        "Không thể cập nhật heartbeat export",
-                        export_id=export_id,
-                        error=str(exc),
+        def _beat(now: datetime) -> None:
+            try:
+                with self.engine.begin() as conn:
+                    conn.execute(
+                        recon_rpt_export.update()
+                        .where(recon_rpt_export.c.ID == export_id)
+                        .values(HEARTBEAT_AT=now)
                     )
+            except Exception as exc:
+                logger.warn(
+                    "Không thể cập nhật heartbeat export",
+                    export_id=export_id,
+                    error=str(exc),
+                )
 
-        t = threading.Thread(target=hb_worker, daemon=True)
-        t.start()
-        return t
+        return start_heartbeat_thread(stop_ev, _beat, interval_seconds=3.0)
 
     def _current_limit(self) -> int:
         """Giới hạn song song hiện tại: tham số khởi tạo (nếu có), rồi

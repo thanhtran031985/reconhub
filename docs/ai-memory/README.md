@@ -24,7 +24,7 @@ Kho tri thức kỹ thuật có kiểm soát của dự án ReconHub (Git-native
 <!-- LESSON_INDEX_START -->
 | ID | Area | Scope/Trigger | Summary | Severity | Last verified |
 |---|---|---|---|---|---|
-| [UI-001](lessons/UI-001-avoid-duplicate-dash-page-registration.md) | Python | `app/ui/pages/**` | Không import trực tiếp giữa các module trang Dash trong app/ui/pages | High | 2026-12-02 |
+| [UI-001](lessons/UI-001-avoid-duplicate-dash-page-registration.md) | Python | `app/ui/pages/**` | Không import trực tiếp giữa các module trang Dash trong app/ui/pages | High | 2026-12-05 |
 | [UI-006](lessons/UI-006-dff-table-standalone-column-and-runtime-picker.md) | Python | `app/dynamic_form/**`, `app/ui/components/dff_*.py` | Tách cột Mở rộng độc lập, bật/tắt cột DFF lúc chạy và dựng đủ 100% trường EXT trong Modal | Medium | 2026-12-05 |
 <!-- LESSON_INDEX_END -->
 
@@ -38,7 +38,7 @@ Kho tri thức kỹ thuật có kiểm soát của dự án ReconHub (Git-native
 | [CAND-UI-002](candidates/CAND-UI-002-dash-match-output-mode.md) | `UI-002` | `app/ui/pages/**`, `app/ui/components/**` | Không trộn output pattern-matching MATCH với output đơn tĩnh trong cùng nhánh xử lý mơ hồ | `candidate` | 2027-03-02 |
 | [CAND-UI-003](candidates/CAND-UI-003-multiselect-discrete-vs-range.md) | `UI-003` | `app/services/report_param.py`, `app/ui/components/report_widgets.py` | Giữ hai giá trị chọn từ dmc.MultiSelect là tập rời rạc (IN), không ép nhầm thành khoảng từ–đến (BETWEEN) | `candidate` | 2027-03-02 |
 | [CAND-UI-004](candidates/CAND-UI-004-dmc-modal-body-id-collision.md) | `UI-004` | `app/ui/pages/**`, `app/ui/components/**` | Tránh đặt ID hậu tố -body cho container bên trong dmc.Modal để không trùng slot nội bộ Mantine | `candidate` | 2027-03-03 |
-| [CAND-UI-005](candidates/CAND-UI-005-dash-dynamic-input-pattern-matching.md) | `—` | `*` | Dùng pattern-matching ID (ALL) cho component render động làm Input của callback Dash | `candidate` | — |
+| [CAND-UI-005](candidates/CAND-UI-005-dash-dynamic-input-pattern-matching.md) | `UI-005` | `app/ui/pages/**`, `app/ui/components/**` | Dùng pattern-matching ID (ALL) hoặc tách callback đơn cho component render động làm Input của callback Dash | `candidate` | 2027-03-04 |
 <!-- CANDIDATE_INDEX_END -->
 
 ## 6. Superseded & archived

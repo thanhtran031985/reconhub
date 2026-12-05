@@ -52,7 +52,7 @@ def build_key(row: dict[str, Any], group_by: list[str]) -> tuple[str, str, dict[
     return internal_key, key_text, key_dict
 
 
-def _round_decimal(val: Decimal, round_places: int) -> Decimal:
+def round_decimal(val: Decimal, round_places: int) -> Decimal:
     """Làm tròn Decimal theo cơ chế ROUND_HALF_UP."""
     if round_places <= 0:
         target = Decimal("1")
@@ -61,7 +61,7 @@ def _round_decimal(val: Decimal, round_places: int) -> Decimal:
     return val.quantize(target, rounding=ROUND_HALF_UP)
 
 
-def _to_decimal(val: Any) -> Decimal | None:
+def to_decimal(val: Any) -> Decimal | None:
     if val is None or val == "":
         return None
     if isinstance(val, Decimal):
@@ -70,6 +70,10 @@ def _to_decimal(val: Any) -> Decimal | None:
         return Decimal(str(val))
     except Exception:
         return None
+
+
+_round_decimal = round_decimal
+_to_decimal = to_decimal
 
 
 def aggregate(

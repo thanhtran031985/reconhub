@@ -8,7 +8,8 @@ Impact Analysis.
 from __future__ import annotations
 
 import copy
-from datetime import datetime, timezone
+from collections.abc import Sequence
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import Connection, delete, func, inspect, or_, select, text
@@ -16,7 +17,9 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.audit import write_audit_log
 from app.core.context import Ctx
+from app.core.time import utc_now_naive
 from app.db.engine import get_recon_engine
+from app.db.helpers import chunked_ints, pk_from_insert
 from app.db.metadata import (
     recon_data_source,
     recon_rpt_model,
@@ -54,20 +57,20 @@ from app.schemas.semantic_model import (
 )
 from app.services import service
 from app.services.lookup import get_db_column_mappings
-from app.services.perm import requires_menu
+from app.services.perm import engine_cache_key, register_cache_clear_hook, requires_menu
 from app.services.report_source import effective_column_label, map_oracle_type
+
+_IMPACT_SCHEMA_CACHE: dict[str, tuple[bool, bool, bool]] = {}
+register_cache_clear_hook(_IMPACT_SCHEMA_CACHE.clear)
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return utc_now_naive()
 
 
 def _pk_from_insert(res: Any) -> int:
     """Lấy khóa chính int sau khi thực thi INSERT đơn dòng."""
-    pk = res.inserted_primary_key
-    if not pk:
-        raise RuntimeError("Insert did not return primary key")
-    return int(pk[0])
+    return pk_from_insert(res)
 
 
 # ─── Serializers & Loaders ───────────────────────────────────────────────────
@@ -356,50 +359,21 @@ def load_version_bundle(conn: Connection, version_id: int) -> dict[str, Any]:
     }
 
 
-def _build_model_response(conn: Connection, model_row: Any, ds_map: dict[int, dict[str, Any]]) -> dict[str, Any]:
+def _assemble_model_item(
+    model_row: Any,
+    vers: list[Any],
+    role_counts: dict[str, int],
+    rel_count: int,
+    ds_map: dict[int, dict[str, Any]],
+) -> dict[str, Any]:
     model_id = int(model_row["ID"])
-    vers = (
-        conn.execute(
-            select(recon_rpt_model_ver)
-            .where(recon_rpt_model_ver.c.MODEL_ID == model_id)
-            .order_by(recon_rpt_model_ver.c.VERSION_NO.desc())
-        )
-        .mappings()
-        .all()
-    )
     ver_list = [_ver_summary(v) for v in vers]
     draft_ver = next((v for v in ver_list if v["status"] in ("DRAFT", "VALIDATED")), None)
     active_ver = next((v for v in ver_list if v["id"] == model_row["ACTIVE_VERSION_ID"]), None)
-    target_ver_id = (
-        active_ver["id"]
-        if active_ver is not None
-        else (draft_ver["id"] if draft_ver is not None else (ver_list[0]["id"] if ver_list else None))
-    )
 
-    fact_count = 0
-    dim_count = 0
-    bridge_count = 0
-    rel_count = 0
-    if target_ver_id is not None:
-        role_rows = conn.execute(
-            select(recon_rpt_model_table.c.TABLE_ROLE, func.count(recon_rpt_model_table.c.ID))
-            .where(recon_rpt_model_table.c.MODEL_VERSION_ID == target_ver_id)
-            .group_by(recon_rpt_model_table.c.TABLE_ROLE)
-        ).all()
-        for role, cnt in role_rows:
-            if role == "FACT":
-                fact_count = int(cnt)
-            elif role == "DIMENSION":
-                dim_count = int(cnt)
-            elif role == "BRIDGE":
-                bridge_count = int(cnt)
-        rel_count = int(
-            conn.execute(
-                select(func.count(recon_rpt_model_rel.c.ID)).where(
-                    recon_rpt_model_rel.c.MODEL_VERSION_ID == target_ver_id
-                )
-            ).scalar_one()
-        )
+    fact_count = int(role_counts.get("FACT", 0))
+    dim_count = int(role_counts.get("DIMENSION", 0))
+    bridge_count = int(role_counts.get("BRIDGE", 0))
 
     if model_row["IS_ARCHIVED"] == "Y":
         overall_status = "ARCHIVED"
@@ -434,6 +408,91 @@ def _build_model_response(conn: Connection, model_row: Any, ds_map: dict[int, di
         "row_version": int(model_row["ROW_VERSION"]),
         "ext_attrs": model_row.get("EXT_ATTRS"),
     }
+
+
+def _build_model_responses_batch(
+    conn: Connection,
+    model_rows: Sequence[Any],
+    ds_map: dict[int, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    if not model_rows:
+        return []
+    model_ids = [int(r["ID"]) for r in model_rows]
+    vers_by_model: dict[int, list[Any]] = {mid: [] for mid in model_ids}
+    for chunk in chunked_ints(model_ids):
+        ver_rows = (
+            conn.execute(
+                select(recon_rpt_model_ver)
+                .where(recon_rpt_model_ver.c.MODEL_ID.in_(chunk))
+                .order_by(recon_rpt_model_ver.c.MODEL_ID, recon_rpt_model_ver.c.VERSION_NO.desc())
+            )
+            .mappings()
+            .all()
+        )
+        for v in ver_rows:
+            vers_by_model.setdefault(int(v["MODEL_ID"]), []).append(v)
+
+    target_ver_by_model: dict[int, int | None] = {}
+    target_ver_ids: set[int] = set()
+    for m_row in model_rows:
+        mid = int(m_row["ID"])
+        vers = vers_by_model.get(mid, [])
+        active_id = int(m_row["ACTIVE_VERSION_ID"]) if m_row["ACTIVE_VERSION_ID"] is not None else None
+        has_active = active_id is not None and any(int(v["ID"]) == active_id for v in vers)
+        if has_active:
+            tvid: int | None = active_id
+        else:
+            draft_v = next((v for v in vers if v["STATUS"] in ("DRAFT", "VALIDATED")), None)
+            tvid = int(draft_v["ID"]) if draft_v is not None else (int(vers[0]["ID"]) if vers else None)
+        target_ver_by_model[mid] = tvid
+        if tvid is not None:
+            target_ver_ids.add(tvid)
+
+    roles_by_ver: dict[int, dict[str, int]] = {}
+    rels_by_ver: dict[int, int] = {}
+    if target_ver_ids:
+        for chunk in chunked_ints(target_ver_ids):
+            role_rows = conn.execute(
+                select(
+                    recon_rpt_model_table.c.MODEL_VERSION_ID,
+                    recon_rpt_model_table.c.TABLE_ROLE,
+                    func.count(recon_rpt_model_table.c.ID),
+                )
+                .where(recon_rpt_model_table.c.MODEL_VERSION_ID.in_(chunk))
+                .group_by(recon_rpt_model_table.c.MODEL_VERSION_ID, recon_rpt_model_table.c.TABLE_ROLE)
+            ).all()
+            for vid, trole, cnt in role_rows:
+                roles_by_ver.setdefault(int(vid), {})[str(trole)] = int(cnt)
+
+            rel_rows = conn.execute(
+                select(
+                    recon_rpt_model_rel.c.MODEL_VERSION_ID,
+                    func.count(recon_rpt_model_rel.c.ID),
+                )
+                .where(recon_rpt_model_rel.c.MODEL_VERSION_ID.in_(chunk))
+                .group_by(recon_rpt_model_rel.c.MODEL_VERSION_ID)
+            ).all()
+            for vid, cnt in rel_rows:
+                rels_by_ver[int(vid)] = int(cnt)
+
+    out: list[dict[str, Any]] = []
+    for m_row in model_rows:
+        mid = int(m_row["ID"])
+        tvid = target_ver_by_model.get(mid)
+        out.append(
+            _assemble_model_item(
+                m_row,
+                vers_by_model.get(mid, []),
+                roles_by_ver.get(tvid, {}) if tvid is not None else {},
+                rels_by_ver.get(tvid, 0) if tvid is not None else 0,
+                ds_map,
+            )
+        )
+    return out
+
+
+def _build_model_response(conn: Connection, model_row: Any, ds_map: dict[int, dict[str, Any]]) -> dict[str, Any]:
+    return _build_model_responses_batch(conn, [model_row], ds_map)[0]
 
 
 def _remap_expr_ids(
@@ -662,7 +721,7 @@ def list_models(
         rows = conn.execute(stmt).mappings().all()
         ds_ids = {int(r["DATA_SOURCE_ID"]) for r in rows}
         ds_map = _ds_summary_map(conn, ds_ids)
-        items = [_build_model_response(conn, r, ds_map) for r in rows]
+        items = _build_model_responses_batch(conn, rows, ds_map)
 
     q_norm = (query or "").strip().lower()
     st_norm = (status or "").strip().upper()
@@ -1976,11 +2035,26 @@ def impact_analysis(ctx: Ctx, model_id: int, target_version_id: int | None = Non
         reports: list[dict[str, Any]] = []
         visuals: list[dict[str, Any]] = []
 
-        insp = inspect(conn)
-        table_names = set(insp.get_table_names())
-        if ver_ids and "RECON_RPT_TPL_VER" in table_names:
-            tpl_ver_cols = {c["name"].upper() for c in insp.get_columns("RECON_RPT_TPL_VER")}
-            if "MODEL_VERSION_ID" in tpl_ver_cols:
+        if ver_ids:
+            cache_key = engine_cache_key(engine)
+            caps = _IMPACT_SCHEMA_CACHE.get(cache_key)
+            if caps is None:
+                insp = inspect(conn)
+                table_names = set(insp.get_table_names())
+                has_tpl_model = False
+                if "RECON_RPT_TPL_VER" in table_names:
+                    tpl_ver_cols = {c["name"].upper() for c in insp.get_columns("RECON_RPT_TPL_VER")}
+                    has_tpl_model = "MODEL_VERSION_ID" in tpl_ver_cols
+                has_vis_tables = "RECON_RPT_VISUAL" in table_names and "RECON_RPT_VISUAL_FIELD" in table_names
+                has_vis_code = False
+                if has_vis_tables:
+                    vis_cols = {c["name"].upper() for c in insp.get_columns("RECON_RPT_VISUAL")}
+                    has_vis_code = "CODE" in vis_cols
+                caps = (has_tpl_model, has_vis_tables, has_vis_code)
+                if all(caps):
+                    _IMPACT_SCHEMA_CACHE[cache_key] = caps
+            has_tpl_model_col, has_visual_tables, has_visual_code_col = caps
+            if has_tpl_model_col:
                 placeholders = ", ".join(f":vid_{i}" for i in range(len(ver_ids)))
                 params = {f"vid_{i}": vid for i, vid in enumerate(ver_ids)}
                 rpt_rows = (
@@ -2011,18 +2085,8 @@ def impact_analysis(ctx: Ctx, model_id: int, target_version_id: int | None = Non
                 )
                 reports = [dict(r) for r in rpt_rows]
 
-                if (
-                    reports
-                    and "RECON_RPT_VISUAL" in table_names
-                    and "RECON_RPT_VISUAL_FIELD" in table_names
-                ):
-                    vis_cols = {
-                        c["name"].upper()
-                        for c in insp.get_columns("RECON_RPT_VISUAL")
-                    }
-                    code_select = (
-                        ", vis.CODE AS visual_code" if "CODE" in vis_cols else ""
-                    )
+                if reports and has_visual_tables:
+                    code_select = ", vis.CODE AS visual_code" if has_visual_code_col else ""
                     vis_rows = (
                         conn.execute(
                             text(

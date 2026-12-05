@@ -1244,7 +1244,7 @@ def layout() -> Any:
                 size="sm",
                 trapFocus=False,
                 children=[
-                    html.Div(id="roles-save-modal-body"),
+                    html.Div(id="roles-save-modal-content"),
                     dmc.Group(
                         [
                             button_subtle("Hủy", id="roles-save-cancel", size="xs"),
@@ -1415,7 +1415,7 @@ def handle_role_form_change(
 
 @callback(
     Output("roles-save-modal", "opened"),
-    Output("roles-save-modal-body", "children"),
+    Output("roles-save-modal-content", "children"),
     Input("roles-save-btn", "n_clicks"),
     State("roles-selected-store", "data"),
     State("roles-name-input", "value"),

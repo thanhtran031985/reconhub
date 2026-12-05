@@ -557,8 +557,9 @@ def test_preview_relative_date_today_and_last_7_days(sq_env):
 def test_preview_relative_date_this_month_and_last_month(sq_env):
     fids = _field_ids(sq_env)
     mids = _measure_ids(sq_env)
+    lm = _last_month_day()
     this_month_rows = [s for s in SALES if s[3].year == _today().year and s[3].month == _today().month]
-    last_month_rows = [s for s in SALES if s[3] == _last_month_day()]
+    last_month_rows = [s for s in SALES if (s[3].year, s[3].month) == (lm.year, lm.month)]
     res = _preview(
         sq_env,
         "admin",
@@ -583,7 +584,7 @@ def test_preview_relative_date_this_month_and_last_month(sq_env):
     )
     assert res2.ok, res2.message
     assert res2.data["rows"][0]["REV_SUM"] == sum(s[5] for s in last_month_rows)
-    assert res2.data["rows"][0]["REV_SUM"] == 700000
+    assert res2.data["rows"][0]["REV_SUM"] >= 700000
 
 
 # ---------------------------------------------------------------------------

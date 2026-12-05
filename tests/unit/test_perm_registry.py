@@ -10,24 +10,34 @@ from __future__ import annotations
 import importlib
 import inspect
 import pkgutil
+from collections.abc import Iterator
 
 import app.services as services_pkg
 import app.ui.pages as pages_pkg
 from app.ui.menus import MENU_BY_CODE
 
-# Page không cần menu_code (Q6): tài khoản cá nhân, đăng nhập, trang lỗi,
-# trang tạm ngưng, gallery dev.
-EXEMPT_PAGES = {"account", "login", "forbidden", "suspended", "dev_gallery"}
+# Page không cần menu_code (Q6): tài khoản cá nhân, đăng nhập, quên/đặt lại
+# mật khẩu công khai, trang lỗi, trang tạm ngưng, gallery dev.
+EXEMPT_PAGES = {
+    "account",
+    "login",
+    "forgot_password",
+    "reset_password",
+    "forbidden",
+    "suspended",
+    "dev_gallery",
+}
 
 # Hàm @service có ctx nhưng không gắn menu_code, kèm lý do:
 # - file_service.get_file: quyền tải file theo chủ sở hữu (Q8), kiểm tra ở bước 4.
-# - user.change_password: tự đổi mật khẩu của chính mình, không gắn menu.
+# - user.change_password / complete_forced_password_change: tự đổi mật khẩu của chính mình.
 # - menu_sync.sync_from_code / sync_menus_safely: chạy khi khởi động, không có ctx.
 # - telegram_notify.* (task 94): tự liên kết Telegram của chính mình
 #   (trang /account miễn menu như trang tài khoản; chỉ chạm user_id của ctx).
 EXEMPT_SERVICES = {
     ("file_service", "get_file"): "quyền tải file theo chủ sở hữu (Q8, bước 4)",
     ("user", "change_password"): "tự đổi mật khẩu của chính mình",
+    ("user", "complete_forced_password_change"): "đổi mật khẩu bắt buộc lần đầu của chính mình (/login?step=change)",
     ("telegram_notify", "generate_link_code"): "tự liên kết Telegram của chính mình (task 94)",
     ("telegram_notify", "get_telegram_link_status"): "tự xem liên kết Telegram của chính mình (task 94)",
     ("telegram_notify", "set_telegram_enabled"): "tự bật/tắt nhận tin Telegram của chính mình (task 94)",
@@ -35,18 +45,18 @@ EXEMPT_SERVICES = {
 }
 
 
-def _iter_service_modules():
+def _iter_service_modules() -> Iterator[str]:
     for mod in pkgutil.iter_modules(services_pkg.__path__):
         yield mod.name
 
 
-def _iter_page_modules():
+def _iter_page_modules() -> Iterator[str]:
     for mod in pkgutil.iter_modules(pages_pkg.__path__):
         yield mod.name
 
 
 class TestPageMenuRegistry:
-    def test_every_page_declares_menu_code(self):
+    def test_every_page_declares_menu_code(self) -> None:
         missing = []
         for name in _iter_page_modules():
             if name in EXEMPT_PAGES:
@@ -59,7 +69,7 @@ class TestPageMenuRegistry:
                 assert code in MENU_BY_CODE, f"page {name} khai MENU_CODE không tồn tại: {code}"
         assert not missing, f"page thiếu MENU_CODE: {missing}"
 
-    def test_page_menu_codes_match_expected(self):
+    def test_page_menu_codes_match_expected(self) -> None:
         expected = {
             "dashboard": "dashboard",
             "new_run": "run",
@@ -81,6 +91,22 @@ class TestPageMenuRegistry:
             "report_admin": "report_admin",
             # Task 66: tab Hàng đợi & worker tách khỏi dashboard.
             "queue_health": "queue_health",
+            # Các phân hệ bổ sung (Task 31, 78, 95–117):
+            "data_model": "data_model",
+            "notifications": "notifications",
+            "settings": "system_settings",
+            "sso_flow": "sso_flow",
+            "form_designer": "form_designer",
+            "batch_defs": "batch_def",
+            "batch_def_edit": "batch_def",
+            "batch_run_wizard": "batch_run",
+            "batch_run_result": "batch_run",
+            "report_models": "report_model",
+            "report_model_studio": "report_model",
+            "report_studio": "report_studio",
+            "report_studio_center": "report_studio",
+            "report_lovs": "report_lov",
+            "mail_template_studio": "mail_template_studio",
         }
         for name, code in expected.items():
             mod = importlib.import_module(f"app.ui.pages.{name}")
@@ -88,7 +114,7 @@ class TestPageMenuRegistry:
 
 
 class TestServiceMenuRegistry:
-    def test_every_service_with_ctx_declares_menu(self):
+    def test_every_service_with_ctx_declares_menu(self) -> None:
         missing = []
         bad_codes = []
         for name in _iter_service_modules():
@@ -113,13 +139,25 @@ class TestServiceMenuRegistry:
         assert not missing, f"service có ctx nhưng thiếu menu_code: {missing}"
         assert not bad_codes, f"service khai menu_code không tồn tại: {bad_codes}"
 
-    def test_service_menu_mapping_matches_expected(self):
+    def test_service_menu_mapping_matches_expected(self) -> None:
         expected = {
             ("dashboard", "get_dashboard_summary"): ["dashboard"],
             ("dashboard", "compare_runs"): ["dashboard"],
             ("dashboard", "get_previous_run"): ["dashboard"],
             ("data_source", "list_data_sources"): ["data_source"],
-            ("data_source", "options_data_sources"): ["template", "data_source", "batch_run", "report_model"],
+            ("data_source", "options_data_sources"): [
+                "template",
+                "data_source",
+                "batch_run",
+                "report_model",
+                "report_studio",
+                "report_lov",
+                "report_admin",
+            ],
+            ("email_template", "list_supported_functions"): ["system_settings"],
+            ("email_template", "get_email_template_for_function"): ["system_settings"],
+            ("email_template", "save_email_template"): ["system_settings"],
+            ("email_template", "reset_email_template_to_default"): ["system_settings"],
             ("excel_load", "load_excel_to_temp"): ["run"],
             ("file_service", "upload_file"): ["run", "template"],
             ("issue", "list_issues"): ["issue"],
@@ -171,9 +209,9 @@ class TestServiceMenuRegistry:
             ("report_param", "create_param"): ["report_admin"],
             ("report_param", "delete_param"): ["report_admin"],
             ("report_param", "move_param"): ["report_admin"],
-            ("report_param", "preview_layout"): ["report_center"],
+            ("report_param", "preview_layout"): ["report_center", "report_studio", "report_admin", "report_lov"],
             ("report_param", "reorder_params"): ["report_admin"],
-            ("report_param", "resolve_lov"): ["report_center"],
+            ("report_param", "resolve_lov"): ["report_center", "report_studio", "report_admin", "report_lov"],
             ("report_param", "resolve_param_values"): ["report_center"],
             ("report_param", "update_param"): ["report_admin"],
             ("report_param", "validate_layout"): ["report_center"],

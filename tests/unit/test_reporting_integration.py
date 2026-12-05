@@ -47,6 +47,9 @@ class TestReportMenusSeeded:
             "report_center",
             "report_history",
             "report_admin",
+            "report_model",
+            "report_studio",
+            "report_lov",
         }
         # Operator có center/history, không có admin; ADMIN có tất cả.
         from app.core.context import Ctx

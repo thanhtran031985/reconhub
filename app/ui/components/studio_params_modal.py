@@ -1057,7 +1057,7 @@ def render_studio_params_modal() -> dmc.Modal:
         trapFocus=False,
         children=dmc.Stack(
             [
-                html.Div(id="rs-params-modal-body"),
+                html.Div(id="rs-params-modal-content"),
                 dmc.Divider(),
                 dmc.Group(
                     [

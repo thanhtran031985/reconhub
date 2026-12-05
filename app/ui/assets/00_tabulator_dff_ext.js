@@ -8,6 +8,9 @@ window.ReconTabulatorDFF = {
     _pickerDocBound: false,
 
     escapeHtml: function(str) {
+        if (window.ReconTabulatorShared && window.ReconTabulatorShared.escapeHtml) {
+            return window.ReconTabulatorShared.escapeHtml(str);
+        }
         return String(str == null ? "" : str)
             .replace(/&/g, "&amp;")
             .replace(/</g, "&lt;")
@@ -442,47 +445,16 @@ window.ReconTabulatorDFF = {
 
             menu.appendChild(listBox);
             document.body.appendChild(menu);
-
-            var rect = btn.getBoundingClientRect();
-            var menuRect = menu.getBoundingClientRect();
-            var top = rect.bottom + 4;
-            var left = rect.left;
-            if (top + menuRect.height > window.innerHeight - 8) {
-                top = Math.max(8, rect.top - menuRect.height - 4);
+            if (window.ReconTabulatorShared && window.ReconTabulatorShared.positionFloatingMenu) {
+                window.ReconTabulatorShared.positionFloatingMenu(menu, btn);
+            } else {
+                var rect = btn.getBoundingClientRect();
+                menu.style.top = (rect.bottom + 4) + "px";
+                menu.style.left = rect.left + "px";
             }
-            if (left + menuRect.width > window.innerWidth - 8) {
-                left = Math.max(8, window.innerWidth - menuRect.width - 8);
-            }
-            menu.style.top = top + "px";
-            menu.style.left = left + "px";
         });
 
         slot.innerHTML = "";
         slot.appendChild(btn);
-    },
-
-    /**
-     * Giữ tương thích ngược cho các lời gọi cũ (không dùng trong cột Thao tác mới).
-     */
-    dffActionButtonHtml: function(globalControllerExpr, rowId, hasDff) {
-        if (!hasDff || rowId === undefined || rowId === null || rowId === "") {
-            return "";
-        }
-        var safeId = this.escapeHtml(rowId);
-        return '<button type="button" class="tab-icon-btn tab-action-icon-btn" data-dff-row-id="' + safeId + '" ' +
-            'title="Nhập / xem thông tin mở rộng" aria-label="Nhập / xem thông tin mở rộng" ' +
-            'onclick="event.stopPropagation(); ' + globalControllerExpr + '.triggerRowAction(\'dff\', this.getAttribute(\'data-dff-row-id\'))">' +
-            this._slidersSvg(14) + '</button>';
-    },
-
-    dffMenuItem: function(hasDff) {
-        if (!hasDff) {
-            return null;
-        }
-        return {
-            action: "dff",
-            label: "Thông tin mở rộng",
-            icon: this._slidersSvg(14)
-        };
     }
 };

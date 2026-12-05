@@ -669,8 +669,8 @@ tr.menus-drop-into > td {
   transition: background-color 0.15s ease;
 }
 .mail-drag-handle:hover {
-  background-color: #e2e8f0;
-  color: #1e293b;
+  background-color: var(--surface-2, #e2e8f0);
+  color: var(--ink, #1e293b);
 }
 .mail-drag-handle:active {
   cursor: grabbing;
@@ -680,15 +680,15 @@ tr.menus-drop-into > td {
 }
 .mail-item-dragging {
   opacity: 0.35 !important;
-  outline: 2px dashed #2563eb !important;
+  outline: 2px dashed var(--primary, #2563eb) !important;
   outline-offset: 2px;
 }
 .mail-item-drag-over-top {
-  border-top: 3px solid #2563eb !important;
+  border-top: 3px solid var(--primary, #2563eb) !important;
   box-shadow: 0 -4px 6px -1px rgba(37, 99, 235, 0.2);
 }
 .mail-item-drag-over-bottom {
-  border-bottom: 3px solid #2563eb !important;
+  border-bottom: 3px solid var(--primary, #2563eb) !important;
   box-shadow: 0 4px 6px -1px rgba(37, 99, 235, 0.2);
 }
 
@@ -1605,7 +1605,7 @@ tr.menus-drop-into > td {
 
 /* Follow-up 109f mục 4: dòng "Đang gắn vào..." ở header (inline, gọn). */
 .rs-header-hint {
-  color: var(--muted, #757575);
+  color: var(--ink-soft, #757575);
   font-size: 12px;
   white-space: nowrap;
   overflow: hidden;

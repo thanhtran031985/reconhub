@@ -8,6 +8,7 @@ from sqlalchemy import Connection, desc, func, or_, select, update
 from app.core.audit import write_audit_log
 from app.core.context import Ctx, Role, require_role
 from app.db.engine import get_recon_engine
+from app.db.helpers import pk_from_insert
 from app.db.metadata import (
     recon_issue,
     recon_issue_reason,
@@ -483,7 +484,7 @@ def upsert_issue_for_row(
                     ROW_VERSION=1,
                 )
             )
-            issue_id = int(ins.inserted_primary_key[0]) if ins.inserted_primary_key else 1
+            issue_id = pk_from_insert(ins, default=1)
             action = "CREATE_ISSUE"
 
         new_data = {
@@ -634,7 +635,7 @@ def bulk_upsert_issues(
                         ROW_VERSION=1,
                     )
                 )
-                new_id = int(ins.inserted_primary_key[0]) if ins.inserted_primary_key else 1
+                new_id = pk_from_insert(ins, default=1)
                 updated_ids.append(new_id)
 
         # Ghi một bản ghi audit log duy nhất cho thao tác hàng loạt
@@ -682,7 +683,7 @@ def list_issues(
     page_size = max(1, min(200, page_size))
     offset = (page - 1) * page_size
 
-    scope = owner_filter(ctx, get_recon_engine())
+    scope = owner_filter(ctx, engine)
     with engine.connect() as conn:
         stmt = (
             select(

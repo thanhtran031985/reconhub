@@ -18,11 +18,11 @@ from app.engine.email_template import (
 )
 from app.schemas.errors import ErrorCode, ServiceError
 from app.services import service
-from app.services.perm import is_admin
+from app.services.perm import is_admin, requires_menu
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def _row_to_dict(row: Any) -> dict[str, Any]:
@@ -96,21 +96,21 @@ def get_email_template_internal(function_code: str) -> dict[str, Any]:
 
 
 @service
+@requires_menu("system_settings")
 def list_supported_functions(ctx: Ctx) -> list[dict[str, Any]]:
     """Trả về danh sách các chức năng hỗ trợ tùy biến template email."""
     return SUPPORTED_EMAIL_FUNCTIONS
 
 
 @service
+@requires_menu("system_settings")
 def get_email_template_for_function(ctx: Ctx, function_code: str) -> dict[str, Any]:
-    """Lấy mẫu email cho chức năng chỉ định.
-
-    Mọi người dùng đã đăng nhập đều có thể đọc để xem mẫu.
-    """
+    """Lấy mẫu email cho chức năng chỉ định trong màn Cài đặt hệ thống."""
     return get_email_template_internal(function_code)
 
 
 @service
+@requires_menu("system_settings")
 def save_email_template(ctx: Ctx, data: dict[str, Any]) -> dict[str, Any]:
     """Lưu tùy biến mẫu email cho chức năng. Yêu cầu quyền admin."""
     if not is_admin(ctx):
@@ -175,18 +175,20 @@ def save_email_template(ctx: Ctx, data: dict[str, Any]) -> dict[str, Any]:
             )
 
         write_audit_log(
-            conn,
-            ctx.username,
-            "UPDATE_EMAIL_TEMPLATE",
-            "RECON_EMAIL_TEMPLATE",
-            template_code,
-            {"function_code": function_code, "subject_pattern": subject_pattern},
+            conn=conn,
+            entity="RECON_EMAIL_TEMPLATE",
+            entity_id=template_code,
+            action="UPDATE_EMAIL_TEMPLATE",
+            actor=ctx.username,
+            new_data={"function_code": function_code, "subject_pattern": subject_pattern},
+            now=now,
         )
 
     return get_email_template_internal(function_code)
 
 
 @service
+@requires_menu("system_settings")
 def reset_email_template_to_default(ctx: Ctx, function_code: str) -> dict[str, Any]:
     """Khôi phục mẫu email của chức năng về mặc định của hệ thống. Yêu cầu quyền admin."""
     if not is_admin(ctx):
@@ -219,12 +221,13 @@ def reset_email_template_to_default(ctx: Ctx, function_code: str) -> dict[str, A
             )
 
         write_audit_log(
-            conn,
-            ctx.username,
-            "RESET_EMAIL_TEMPLATE",
-            "RECON_EMAIL_TEMPLATE",
-            function_code,
-            {"function_code": function_code},
+            conn=conn,
+            entity="RECON_EMAIL_TEMPLATE",
+            entity_id=function_code,
+            action="RESET_EMAIL_TEMPLATE",
+            actor=ctx.username,
+            new_data={"function_code": function_code},
+            now=now,
         )
 
     return get_email_template_internal(function_code)

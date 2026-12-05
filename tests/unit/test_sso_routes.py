@@ -38,11 +38,12 @@ def test_sso_login_route_disabled(flask_test_app):
         assert res.headers["Location"].endswith("/login")
 
 
-def test_sso_login_route_enabled(flask_test_app):
+def test_sso_login_route_enabled(flask_test_app, test_engine):
     client = flask_test_app.test_client()
     settings = get_settings()
 
     with (
+        patch("app.routes.auth_routes.get_recon_engine", return_value=test_engine),
         patch.object(settings, "SSO_ENABLED", True),
         patch.object(settings, "SSO_SERVER_URL", "http://localhost:9000"),
     ):

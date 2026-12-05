@@ -308,23 +308,23 @@ def layout() -> Any:
                     dmc.MenuItem(
                         "Xuất Excel (.xlsx)",
                         id="users-export-excel-btn",
-                        leftSection=DashIconify(icon="lucide:file-spreadsheet", width=14, color="#1D6F42"),
+                        leftSection=DashIconify(icon="lucide:file-spreadsheet", width=14, color="var(--ok, #1D6F42)"),
                     ),
                     dmc.MenuItem(
                         "Xuất Word (.docx)",
                         id="users-export-word-btn",
-                        leftSection=DashIconify(icon="lucide:file-text", width=14, color="#185ABD"),
+                        leftSection=DashIconify(icon="lucide:file-text", width=14, color="var(--primary, #185ABD)"),
                     ),
                     dmc.MenuItem(
                         "Xuất PDF (.pdf)",
                         id="users-export-pdf-btn",
-                        leftSection=DashIconify(icon="lucide:file-type-2", width=14, color="#E02424"),
+                        leftSection=DashIconify(icon="lucide:file-type-2", width=14, color="var(--crit, #E02424)"),
                     ),
                     dmc.MenuDivider(),
                     dmc.MenuItem(
                         "Gửi qua Email...",
                         id="users-export-email-btn",
-                        leftSection=DashIconify(icon="lucide:mail", width=14, color="#0C8599"),
+                        leftSection=DashIconify(icon="lucide:mail", width=14, color="var(--info, #0C8599)"),
                     ),
                 ]
             ),
@@ -667,7 +667,7 @@ def layout() -> Any:
                             [
                                 dmc.Group(
                                     [
-                                        DashIconify(icon="lucide:loader-2", width=14, color="#228be6"),
+                                        DashIconify(icon="lucide:loader-2", width=14, color="var(--primary, #228be6)"),
                                         dmc.Text(
                                             "Đang kết xuất tệp và gửi email qua SMTP...",
                                             size="xs",

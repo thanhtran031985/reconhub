@@ -9,14 +9,13 @@ Kẹp 1..3600 giây. Chỉ ADMIN xem/sửa (qua menu system_settings).
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
-from sqlalchemy import select
-
 from app.core.context import Ctx
+from app.core.time import utc_now_naive
 from app.db.engine import get_recon_engine
-from app.db.metadata import recon_app_setting
+from app.db.helpers import get_app_settings, upsert_app_setting
 from app.schemas.errors import ErrorCode, ServiceError
 from app.services import service
 from app.services.perm import is_admin, requires_menu
@@ -29,7 +28,7 @@ MAX_TIMEOUT_SEC = 3600
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return utc_now_naive()
 
 
 def _parse_timeout(value: Any) -> int:
@@ -45,14 +44,7 @@ def _parse_timeout(value: Any) -> int:
 
 def get_report_timeouts(engine: Any) -> dict[str, int]:
     """Đọc timeout câu COUNT + câu dữ liệu (không cần ctx — report_run dùng)."""
-    with engine.connect() as conn:
-        rows = dict(
-            conn.execute(
-                select(recon_app_setting.c.KEY, recon_app_setting.c.VALUE).where(
-                    recon_app_setting.c.KEY.in_([COUNT_TIMEOUT_KEY, DATA_TIMEOUT_KEY])
-                )
-            ).all()
-        )
+    rows = get_app_settings(engine, (COUNT_TIMEOUT_KEY, DATA_TIMEOUT_KEY))
     return {
         "count_timeout_sec": _parse_timeout(rows.get(COUNT_TIMEOUT_KEY)),
         "data_timeout_sec": _parse_timeout(rows.get(DATA_TIMEOUT_KEY)),
@@ -60,15 +52,7 @@ def get_report_timeouts(engine: Any) -> dict[str, int]:
 
 
 def _upsert_setting(conn: Any, key: str, value: int, username: str, now: datetime) -> None:
-    existing = conn.execute(select(recon_app_setting.c.KEY).where(recon_app_setting.c.KEY == key)).scalar_one_or_none()
-    if existing is None:
-        conn.execute(recon_app_setting.insert().values(KEY=key, VALUE=str(value), UPDATED_BY=username, UPDATED_AT=now))
-    else:
-        conn.execute(
-            recon_app_setting.update()
-            .where(recon_app_setting.c.KEY == key)
-            .values(VALUE=str(value), UPDATED_BY=username, UPDATED_AT=now)
-        )
+    upsert_app_setting(conn, key, str(value), username, now=now)
 
 
 def _validate_timeout(value: Any, label: str) -> int:

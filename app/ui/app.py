@@ -96,7 +96,7 @@ def create_app() -> Dash:
             "/favicon.ico",
             "/auth/sso",
         )
-        if path in ("/login", "/logout", "/sso-flow", "/forgot-password", "/reset-password") or path.startswith(public_prefixes):
+        if path in ("/login", "/logout", "/forgot-password", "/reset-password") or path.startswith(public_prefixes):
             return None
 
         # 3. Với Dash component update khi chưa đăng nhập
@@ -142,12 +142,28 @@ def create_app() -> Dash:
         must_change_pw = must_change == "Y"
         session["must_change_pw"] = must_change_pw
 
-        # Nếu bắt buộc đổi mật khẩu, chỉ cho phép trang đổi mật khẩu hoặc đăng xuất
+        # Nếu bắt buộc đổi mật khẩu, chỉ cho phép trang đổi mật khẩu, tài khoản cá nhân hoặc đăng xuất
         if must_change_pw:
             allowed_pw_paths = ("/login", "/account", "/logout")
             if not any(path.startswith(p) for p in allowed_pw_paths):
                 if path == "/_dash-update-component":
-                    return None  # Cho phép các callback UI chạy
+                    allowed_output_prefixes = ("_pages_", "app-", "login-", "change-", "account-")
+                    try:
+                        payload = request.get_json(silent=True) or {}
+                        raw_output = str(payload.get("output") or "").strip(".")
+                        if raw_output:
+                            target_ids = [
+                                part.split(".", 1)[0]
+                                for part in raw_output.split("...")
+                                if part
+                            ]
+                            if target_ids and all(
+                                tid.startswith(allowed_output_prefixes) for tid in target_ids
+                            ):
+                                return None
+                    except Exception:
+                        pass
+                    return {"error": "MUST_CHANGE_PW"}, 403
                 return redirect("/login?step=change")
 
         return None

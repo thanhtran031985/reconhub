@@ -7,13 +7,14 @@ REPORT_RUN snapshot + thực thi bind/whitelist (bước 1), phân trang server-
 from __future__ import annotations
 
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import Connection, func, select
 
 from app.core.audit import write_audit_log
 from app.core.context import Ctx
+from app.core.time import utc_now_naive
 from app.db.engine import get_recon_engine
 from app.db.metadata import (
     recon_data_source,
@@ -47,7 +48,7 @@ from app.services.report_timeouts import get_report_timeouts
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return utc_now_naive()
 
 
 # ─── Loaders ────────────────────────────────────────────────────────────────
@@ -888,25 +889,26 @@ def report_run_metrics(ctx: Ctx) -> dict[str, Any]:
     engine = get_recon_engine()
     admin = is_admin(ctx, engine)
     with engine.connect() as conn:
-        stmt = select(recon_report_run)
+        status_stmt = select(recon_report_run.c.STATUS, func.count()).group_by(
+            recon_report_run.c.STATUS
+        )
+        agg_stmt = select(
+            func.count(recon_report_run.c.QUERY_MS),
+            func.sum(recon_report_run.c.QUERY_MS),
+            func.coalesce(func.sum(recon_report_run.c.ROW_COUNT), 0),
+        )
         if not admin:
-            stmt = stmt.where(recon_report_run.c.CREATED_BY == ctx.username)
-        rows = conn.execute(stmt).mappings().all()
-    by_status: dict[str, int] = {}
-    query_ms_values: list[int] = []
-    total_rows = 0
-    for row in rows:
-        status = str(row["STATUS"])
-        by_status[status] = by_status.get(status, 0) + 1
-        if row["QUERY_MS"] is not None:
-            query_ms_values.append(int(row["QUERY_MS"]))
-        if row["ROW_COUNT"] is not None:
-            total_rows += int(row["ROW_COUNT"])
+            status_stmt = status_stmt.where(recon_report_run.c.CREATED_BY == ctx.username)
+            agg_stmt = agg_stmt.where(recon_report_run.c.CREATED_BY == ctx.username)
+        by_status = {str(st): int(cnt) for st, cnt in conn.execute(status_stmt).all()}
+        cnt_ms, sum_ms, sum_rows = conn.execute(agg_stmt).one()
+    total_runs = sum(by_status.values())
+    avg_ms = int(sum_ms) // int(cnt_ms) if cnt_ms and sum_ms is not None else None
     return {
-        "total_runs": len(rows),
+        "total_runs": total_runs,
         "by_status": by_status,
-        "avg_query_ms": (sum(query_ms_values) // len(query_ms_values) if query_ms_values else None),
-        "total_rows": total_rows,
+        "avg_query_ms": avg_ms,
+        "total_rows": int(sum_rows or 0),
     }
 
 
@@ -985,7 +987,7 @@ def list_report_runs(
             base = base.where(func.lower(recon_report.c.NAME).like(f"%{escaped.lower()}%"))
         if created_by is not None and str(created_by).strip() != "":
             base = base.where(recon_report_run.c.CREATED_BY == str(created_by).strip())
-        total = len(conn.execute(base).mappings().all())
+        total = int(conn.execute(select(func.count()).select_from(base.subquery())).scalar() or 0)
         rows = (
             conn.execute(
                 base.order_by(

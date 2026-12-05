@@ -202,6 +202,7 @@ def check_sec02_env_reads(tracked_files: list[str]) -> CheckResult:
     forbidden_env_patterns = [
         (re.compile(r"""open\s*\(\s*["'][^"']*\.env["']"""), "Mở trực tiếp file .env qua hàm open()"),
         (re.compile(r"""Path\s*\(\s*["'][^"']*\.env["']\s*\)"""), "Đọc file .env qua Path()"),
+        (re.compile(r"""/\s*["']\.env["']"""), "Ghép đường dẫn trực tiếp tới file .env"),
         (re.compile(r"""\bload_dotenv\s*\("""), "Gọi load_dotenv() trực tiếp"),
         (re.compile(r"""\bdotenv_values\s*\("""), "Gọi dotenv_values() trực tiếp"),
     ]

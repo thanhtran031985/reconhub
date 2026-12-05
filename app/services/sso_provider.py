@@ -16,6 +16,7 @@ from app.core.config import get_settings
 from app.core.context import Ctx
 from app.core.crypto import decrypt_secret, encrypt_secret
 from app.db.engine import get_recon_engine
+from app.db.helpers import pk_from_insert
 from app.db.metadata import recon_sso_provider
 from app.schemas.errors import ErrorCode, ServiceError
 from app.schemas.sso import (
@@ -27,7 +28,10 @@ from app.schemas.sso import (
     SsoProviderUpdateDTO,
 )
 from app.services import service
-from app.services.perm import require_admin, requires_menu
+from app.services.perm import engine_cache_key, register_cache_clear_hook, require_admin, requires_menu
+
+_PROVIDER_TABLE_CACHE: dict[str, bool] = {}
+register_cache_clear_hook(_PROVIDER_TABLE_CACHE.clear)
 
 # Mẫu gợi ý nhanh khi đăng ký SSO trên giao diện Admin
 SSO_PROVIDER_PRESETS: dict[str, dict[str, Any]] = {
@@ -258,7 +262,7 @@ def create_sso_provider(ctx: Ctx, dto: SsoProviderCreateDTO) -> SsoProviderRespo
                 ROW_VERSION=1,
             )
         )
-        new_id = int(res.inserted_primary_key[0])  # type: ignore[index]
+        new_id = pk_from_insert(res)
         created = conn.execute(select(recon_sso_provider).where(recon_sso_provider.c.ID == new_id)).mappings().one()
         write_audit_log(
             conn=conn,
@@ -381,10 +385,16 @@ def delete_sso_provider(ctx: Ctx, provider_id: int) -> dict[str, Any]:
 
 
 def _provider_table_exists(engine: Engine) -> bool:
+    key = engine_cache_key(engine)
+    if _PROVIDER_TABLE_CACHE.get(key):
+        return True
     try:
-        return "RECON_SSO_PROVIDER" in inspect(engine).get_table_names()
+        exists = "RECON_SSO_PROVIDER" in inspect(engine).get_table_names()
     except SQLAlchemyError:
         return False
+    if exists:
+        _PROVIDER_TABLE_CACHE[key] = True
+    return exists
 
 
 def list_active_login_providers(engine: Engine) -> list[SsoLoginButton]:

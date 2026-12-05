@@ -29,6 +29,7 @@ from sqlalchemy import inspect
 import app.db.engine as db_engine
 from app.core.context import Ctx
 from app.core.session import get_current_ctx
+from app.db.metadata import metadata as app_metadata
 from app.dynamic_form import repository as repo
 from app.dynamic_form.designer_state import (
     add_field,
@@ -57,7 +58,7 @@ from app.dynamic_form.renderer import build_form_from_meta
 from app.dynamic_form.save_service import save_record
 from app.dynamic_form.seeds import DFF_CORE_FIELD_CODES, DFF_ENTITIES, ensure_all_dff_seeds
 from app.dynamic_form.validation import validate_config
-from app.services.perm import is_admin
+from app.services.perm import is_admin, menu_state, page_gate
 from app.ui.components.notification import toast_error, toast_success
 
 try:
@@ -68,6 +69,8 @@ try:
     )
 except Exception:
     pass
+
+MENU_CODE = "form_designer"
 
 _FIELD_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,49}$")
 _SIZE_OPTIONS = [
@@ -120,24 +123,88 @@ def _all_db_tables() -> list[str]:
         return []
 
 
-def _table_columns_for(table_name: str) -> set[str]:
+def _table_columns_and_pks(table_name: str) -> tuple[list[str], list[str]]:
+    target = str(table_name or "").strip()
+    if not target:
+        return [], []
+    target_upper = target.upper()
+    for tname, tbl in app_metadata.tables.items():
+        if tname.upper() == target_upper:
+            cols = [str(c.name) for c in tbl.columns]
+            pks = [str(c.name) for c in tbl.primary_key.columns]
+            return cols, pks
     try:
         engine = db_engine.get_recon_engine()
         with engine.connect() as conn:
-            return {c["name"] for c in inspect(conn).get_columns(table_name)}
+            insp = inspect(conn)
+            cols = [str(c["name"]) for c in insp.get_columns(target)]
+            pk = insp.get_pk_constraint(target)
+            pks = [str(c) for c in (pk.get("constrained_columns") or [])]
+            return cols, pks
     except Exception:
-        return set()
+        return [], []
+
+
+def _table_columns_for(table_name: str) -> set[str]:
+    cols, _ = _table_columns_and_pks(table_name)
+    return set(cols)
 
 
 def _table_pk_for(table_name: str) -> str:
-    try:
-        engine = db_engine.get_recon_engine()
-        with engine.connect() as conn:
-            pk = inspect(conn).get_pk_constraint(table_name)
-            cols = pk.get("constrained_columns") or []
-            return ",".join(str(c) for c in cols) if cols else "ID"
-    except Exception:
-        return "ID"
+    cols, pks = _table_columns_and_pks(table_name)
+    if pks:
+        return ",".join(pks)
+    for col in cols:
+        if col.upper() == "ID":
+            return col
+    return cols[0] if cols else "ID"
+
+
+def _table_pk_column_options(
+    table_name: str | None,
+    current_val: str | None = None,
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Dựng danh sách LOV cột khóa chính cho `table_name` (ưu tiên cột PK có badge ở đầu)."""
+    cur = str(current_val or "").strip()
+    if not table_name or not str(table_name).strip():
+        base_opts: list[dict[str, Any]] = [{"value": "ID", "label": "ID", "is_pk": True}]
+        native_vals = {"ID"}
+        if cur and cur not in native_vals:
+            base_opts.append({"value": cur, "label": cur, "is_pk": False})
+        return base_opts, native_vals
+
+    all_cols, pk_cols = _table_columns_and_pks(str(table_name))
+    options: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    if len(pk_cols) > 1:
+        comp_val = ",".join(pk_cols)
+        comp_label = ", ".join(pk_cols)
+        options.append({"value": comp_val, "label": comp_label, "is_pk": True, "pk_kind": "composite"})
+        seen.add(comp_val)
+
+    for col in pk_cols:
+        if col not in seen:
+            options.append({"value": col, "label": col, "is_pk": True, "pk_kind": "single"})
+            seen.add(col)
+
+    for col in all_cols:
+        if col not in seen:
+            options.append({"value": col, "label": col, "is_pk": False})
+            seen.add(col)
+
+    native_vals = set(seen)
+    if not options:
+        options.append({"value": "ID", "label": "ID", "is_pk": True})
+        native_vals.add("ID")
+        seen.add("ID")
+
+    if cur and cur not in seen:
+        cur_parts = {p.strip().upper() for p in cur.split(",") if p.strip()}
+        pk_upper = {p.upper() for p in pk_cols}
+        options.append({"value": cur, "label": cur, "is_pk": bool(pk_upper and cur_parts == pk_upper)})
+
+    return options, native_vals
 
 
 def _active_lov_codes(ctx: Ctx) -> set[str]:
@@ -859,10 +926,26 @@ def _render_field_properties(
 
 def layout(**kwargs: Any) -> Any:
     ctx = get_current_ctx()
-    if ctx is None or not is_admin(ctx):
+    if ctx is None:
         return html.Div(
             [
-                dcc.Location(id="fd-url", refresh=False),
+                dcc.Location(id="fd-gate-redirect", href="/login", refresh=True),
+                dmc.Alert("Vui lòng đăng nhập để truy cập Form Designer.", color="red", m="md"),
+            ]
+        )
+    st = menu_state(MENU_CODE)
+    if st and st.get("removed"):
+        return html.Div(
+            [
+                dcc.Location(id="fd-gate-redirect", href="/forbidden", refresh=True),
+                dmc.Alert("Chức năng đã bị gỡ khỏi hệ thống.", color="red", m="md"),
+            ]
+        )
+    if not is_admin(ctx):
+        gate = page_gate(ctx, MENU_CODE) or "/forbidden"
+        return html.Div(
+            [
+                dcc.Location(id="fd-gate-redirect", href=gate, refresh=True),
                 dmc.Alert("Chỉ Quản trị viên (Admin) mới được truy cập Form Designer.", color="red", m="md"),
             ]
         )
@@ -1019,7 +1102,17 @@ def layout(**kwargs: Any) -> Any:
                             ),
                             dmc.Group(
                                 [
-                                    dmc.TextInput(id="fd-ent-pk-in", label="Cột khóa chính *", value="ID", size="xs", style={"flex": 1}),
+                                    dmc.Select(
+                                        id="fd-ent-pk-in",
+                                        label="Cột khóa chính *",
+                                        data=[{"value": "ID", "label": "ID", "is_pk": True}],
+                                        value="ID",
+                                        searchable=True,
+                                        allowDeselect=False,
+                                        size="xs",
+                                        style={"flex": 1},
+                                        renderOption={"function": "renderEntityPkOption"},
+                                    ),
                                     dmc.TextInput(id="fd-ent-ext-in", label="Cột EXT JSON", value="EXT_ATTRS", size="xs", style={"flex": 1}),
                                 ],
                                 gap="xs",
@@ -1096,6 +1189,7 @@ def _toggle_master_panel(n_clicks: int | None, collapsed: bool | None) -> tuple[
     Output("fd-ent-code-in", "disabled"),
     Output("fd-ent-name-in", "value"),
     Output("fd-ent-table-in", "value"),
+    Output("fd-ent-pk-in", "data"),
     Output("fd-ent-pk-in", "value"),
     Output("fd-ent-ext-in", "value"),
     Output("fd-ent-menu-in", "value"),
@@ -1110,7 +1204,8 @@ def _open_entity_modal(_add_clicks: Any, _edit_clicks: Any) -> tuple[Any, ...]:
         raise PreventUpdate
     trig = dash_ctx.triggered_id
     if trig == "fd-add-ent-btn":
-        return True, "new", "", False, "", None, "ID", "EXT_ATTRS", "", True
+        pk_opts, _ = _table_pk_column_options(None, "ID")
+        return True, "new", "", False, "", None, pk_opts, "ID", "EXT_ATTRS", "", True
     if isinstance(trig, dict) and trig.get("type") == "fd-ent-edit":
         val = dash_ctx.triggered[0].get("value") if dash_ctx.triggered else None
         if not val:
@@ -1118,6 +1213,7 @@ def _open_entity_modal(_add_clicks: Any, _edit_clicks: Any) -> tuple[Any, ...]:
         ent = repo.get_entity(str(trig["code"]), use_cache=False)
         if ent is None:
             raise PreventUpdate
+        pk_opts, _ = _table_pk_column_options(ent.table_name, ent.pk_column)
         return (
             True,
             "edit",
@@ -1125,6 +1221,7 @@ def _open_entity_modal(_add_clicks: Any, _edit_clicks: Any) -> tuple[Any, ...]:
             True,
             ent.entity_name,
             ent.table_name,
+            pk_opts,
             ent.pk_column,
             ent.ext_column,
             ent.menu_code or "",
@@ -1134,18 +1231,36 @@ def _open_entity_modal(_add_clicks: Any, _edit_clicks: Any) -> tuple[Any, ...]:
 
 
 @callback(
+    Output("fd-ent-pk-in", "data", allow_duplicate=True),
     Output("fd-ent-pk-in", "value", allow_duplicate=True),
     Input("fd-ent-table-in", "value"),
     State("fd-ent-modal-mode", "data"),
+    State("fd-ent-pk-in", "value"),
     prevent_initial_call=True,
 )
-def _autofill_entity_pk(table_name: str | None, modal_mode: str | None) -> Any:
+def _autofill_entity_pk(
+    table_name: str | None,
+    modal_mode: str | None = None,
+    pk_in: str | None = None,
+) -> tuple[list[dict[str, Any]], str]:
     ctx = get_current_ctx()
     if ctx is None or not is_admin(ctx):
         raise PreventUpdate
-    if not table_name or modal_mode == "edit":
-        raise PreventUpdate
-    return _table_pk_for(str(table_name))
+    if not table_name:
+        opts, _ = _table_pk_column_options(None, "ID")
+        return opts, "ID"
+    tname = str(table_name)
+    cur_pk = (pk_in or "").strip()
+    _, native_vals = _table_pk_column_options(tname)
+    table_cols_upper = {c.upper() for c in _table_columns_for(tname)}
+    cur_parts = [p.strip() for p in cur_pk.split(",") if p.strip()]
+    cur_is_valid_for_table = bool(cur_pk) and (
+        cur_pk in native_vals
+        or (bool(cur_parts) and all(p.upper() in table_cols_upper for p in cur_parts))
+    )
+    next_val = _table_pk_for(tname) if (modal_mode == "new" or not cur_is_valid_for_table) else cur_pk
+    opts, _ = _table_pk_column_options(tname, next_val)
+    return opts, next_val
 
 
 @callback(
@@ -1223,12 +1338,31 @@ def _handle_master_entity_actions(
                 no_update,
                 [toast_error(f"Bảng DB '{table_in}' không hợp lệ hoặc không tồn tại.")],
             )
+        table_cols = _table_columns_for(str(table_in))
+        table_col_by_upper = {c.upper(): c for c in table_cols}
+        pk_parts = [p.strip() for p in (pk_in or "").split(",") if p.strip()]
+        invalid_pk_cols = [p for p in pk_parts if p.upper() not in table_col_by_upper]
+        if not pk_parts or invalid_pk_cols:
+            return (
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                [toast_error(f"Cột khóa chính '{pk_in or ''}' không thuộc bảng '{table_in}'.")],
+            )
+        normalized_pk = ",".join(table_col_by_upper[p.upper()] for p in pk_parts)
         repo.upsert_entity(
             EntityMeta(
                 entity_code=code,
                 entity_name=name,
                 table_name=str(table_in),
-                pk_column=(pk_in or "ID").strip() or "ID",
+                pk_column=normalized_pk,
                 ext_column=(ext_in or "EXT_ATTRS").strip() or "EXT_ATTRS",
                 menu_code=(menu_in or "").strip() or None,
             ),

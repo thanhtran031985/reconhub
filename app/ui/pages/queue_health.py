@@ -10,7 +10,6 @@ kẹt — xem _health_card_body).
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Any
 
 import dash
@@ -29,6 +28,8 @@ from app.ui.components.button import button_subtle
 from app.ui.components.notification import toast_error, toast_success
 from app.ui.components.page_header import page_header
 from app.ui.components.status_chip import status_chip
+from app.ui.formatters import format_datetime as format_full_dt
+from app.ui.formatters import format_short_dt
 
 try:
     dash.register_page(__name__, path="/queue-health", title="Hàng đợi & worker – ReconHub")  # type: ignore[no-untyped-call]
@@ -36,36 +37,6 @@ except Exception:
     pass
 
 MENU_CODE = "queue_health"
-
-
-def format_short_dt(iso_str: str | None) -> str:
-    """Định dạng ngày giờ ngắn gọn DD/MM HH:mm.
-
-    Bản sao y hệt của dashboard.py/history.py — cố ý trùng lặp: các
-    module trang Dash KHÔNG được import lẫn nhau (Dash nạp trang theo
-    tên ``pages.<mod>``; import ``app.ui.pages.dashboard`` từ một trang
-    khác khiến cùng một file có 2 tên module → lỗi "duplicate paths"
-    và mọi request trả 500).
-    """
-    if not iso_str:
-        return "—"
-    try:
-        dt = datetime.fromisoformat(iso_str)
-        return dt.strftime("%d/%m %H:%M")
-    except Exception:
-        return str(iso_str)
-
-
-def format_full_dt(iso_str: str | None) -> str:
-    """Định dạng ngày giờ đầy đủ DD/MM/YYYY HH:mm:ss (task 80: cột
-    "Tạo lúc" ở /queue-health)."""
-    if not iso_str:
-        return "—"
-    try:
-        dt = datetime.fromisoformat(iso_str)
-        return dt.strftime("%d/%m/%Y %H:%M:%S")
-    except Exception:
-        return str(iso_str)
 
 
 def fetch_queue_health(ctx: Ctx) -> dict[str, Any]:

@@ -20,7 +20,7 @@ from app.db.engine import get_recon_engine
 from app.db.metadata import recon_app_setting, recon_menu, recon_menu_group, recon_role, recon_role_menu
 from app.schemas.errors import ErrorCode, ServiceError
 from app.services import service
-from app.services.perm import bump_perm_revision, requires_menu
+from app.services.perm import bump_perm_revision, require_admin, requires_menu
 
 _MAX_REASON_LEN = 300
 
@@ -138,6 +138,7 @@ def _check_version(row: Any, change: MenuChange, what: str) -> None:
 def list_menu_tree_admin(ctx: Ctx) -> dict[str, Any]:
     """Cây nhóm + menu cho màn /menus (kèm menu đã gỡ, vai trò đang bật)."""
     engine = get_recon_engine()
+    require_admin(ctx, engine)
     with engine.connect() as conn:
         return _tree_data(conn)
 
@@ -150,8 +151,9 @@ def save_menu_changes(ctx: Ctx, changes: list[dict[str, Any]]) -> dict[str, Any]
     Kiểm tra hết mọi thay đổi trước rồi mới ghi, trong một transaction:
     sai một dòng thì không ghi dòng nào. Tăng PERM_REVISION một lần.
     """
-    parsed = [MenuChange.model_validate(c) for c in (changes or [])]
     engine = get_recon_engine()
+    require_admin(ctx, engine)
+    parsed = [MenuChange.model_validate(c) for c in (changes or [])]
     now = _now()
     with engine.begin() as conn:
         groups, menus = _load_tree(conn)
@@ -370,6 +372,7 @@ def reset_menus(ctx: Ctx, code: str, row_version: int | None = None) -> dict[str
     Không đổi trạng thái ẩn, không đổi phân quyền vai trò.
     """
     engine = get_recon_engine()
+    require_admin(ctx, engine)
     now = _now()
     with engine.begin() as conn:
         groups, menus = _load_tree(conn)
@@ -501,6 +504,7 @@ def reset_menus(ctx: Ctx, code: str, row_version: int | None = None) -> dict[str
 def mark_seen(ctx: Ctx, code: str) -> dict[str, Any]:
     """Đánh dấu đã xem menu mới (bỏ nhãn Mới), một menu hoặc tất cả (Q1)."""
     engine = get_recon_engine()
+    require_admin(ctx, engine)
     now = _now()
     with engine.begin() as conn:
         _, menus = _load_tree(conn)
@@ -533,6 +537,7 @@ def preview_sidebar(ctx: Ctx, changes: list[dict[str, Any]]) -> list[dict[str, A
     quản trị), không lọc theo vai trò.
     """
     engine = get_recon_engine()
+    require_admin(ctx, engine)
     with engine.connect() as conn:
         groups, menus = _load_tree(conn)
     # Áp thay đổi trong bộ nhớ, bỏ qua dòng không hợp lệ (chỉ xem trước).

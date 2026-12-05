@@ -11,6 +11,7 @@ from typing import Any
 import dash
 import dash_mantine_components as dmc
 from dash import ALL, Input, Output, State, callback, dcc, html
+from dash.exceptions import PreventUpdate
 from dash_iconify import DashIconify
 from sqlalchemy import desc, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -1486,21 +1487,37 @@ def handle_purge_preview(
 
 
 # Callback mở modal xác nhận Xóa
-@callback(
-    Output("ds-purge-confirm-modal", "opened"),
-    Input("ds-purge-open-modal-btn", "n_clicks"),
-    Input("ds-purge-confirm-modal-cancel", "n_clicks"),
-    State("ds-purge-confirm-modal", "opened"),
-    prevent_initial_call=True,
-)
 def toggle_purge_confirm_modal(open_clicks: Any, cancel_clicks: Any, is_opened: bool) -> bool:
+    del cancel_clicks, is_opened
     ctx_dash = dash.callback_context
     if not ctx_dash.triggered:
         return False
     trigger = ctx_dash.triggered[0]
     trigger_id = trigger["prop_id"].split(".")[0]
     trigger_val = trigger.get("value")
-    return trigger_id == "ds-purge-open-modal-btn" and bool(trigger_val)
+    return trigger_id == "ds-purge-open-modal-btn" and bool(trigger_val or open_clicks)
+
+
+@callback(
+    Output("ds-purge-confirm-modal", "opened"),
+    Input("ds-purge-open-modal-btn", "n_clicks"),
+    prevent_initial_call=True,
+)
+def _cb_open_purge_confirm_modal(open_clicks: Any) -> bool:
+    if not open_clicks:
+        raise PreventUpdate
+    return True
+
+
+@callback(
+    Output("ds-purge-confirm-modal", "opened", allow_duplicate=True),
+    Input("ds-purge-confirm-modal-cancel", "n_clicks"),
+    prevent_initial_call=True,
+)
+def _cb_cancel_purge_confirm_modal(cancel_clicks: Any) -> bool:
+    if not cancel_clicks:
+        raise PreventUpdate
+    return False
 
 
 # Callback thực hiện Purge khi gõ đúng XOA
@@ -2319,28 +2336,6 @@ def _mig_target_name(ctx: Any, ds_id: Any) -> str:
     return f"ID {ds_id}"
 
 
-@callback(
-    Output("ds-mig-modal", "opened"),
-    Output("ds-mig-modal-summary", "children"),
-    Output("ds-mig-real-switch", "checked"),
-    Output("ds-mig-real-warning", "children", allow_duplicate=True),
-    Output("ds-mig-stepper", "children", allow_duplicate=True),
-    Output("ds-mig-detail", "children", allow_duplicate=True),
-    Output("ds-mig-selected-step", "data", allow_duplicate=True),
-    Output("ds-mig-state", "data", allow_duplicate=True),
-    Output("ds-mig-real-run-store", "data", allow_duplicate=True),
-    Output("ds-mig-fake-tick", "disabled", allow_duplicate=True),
-    Output("ds-mig-real-tick", "disabled", allow_duplicate=True),
-    Output("ds-mig-run-btn", "disabled", allow_duplicate=True),
-    Output("ds-mig-result-container", "children", allow_duplicate=True),
-    Output("ds-mig-progress", "children", allow_duplicate=True),
-    Input("ds-mig-start-btn", "n_clicks"),
-    Input("ds-mig-modal-close-btn", "n_clicks"),
-    State("ds-mig-modal", "opened"),
-    State("ds-mig-target-select", "value"),
-    State("ds-mig-mode-select", "value"),
-    prevent_initial_call=True,
-)
 def toggle_mig_modal(
     open_clicks: Any, close_clicks: Any, is_opened: bool, target_ds_id: Any, mode: str | None
 ) -> tuple[Any, ...]:
@@ -2505,6 +2500,56 @@ def toggle_mig_modal(
         dash.no_update,
         _render_mig_progress(empty),
     )
+
+
+@callback(
+    Output("ds-mig-modal", "opened"),
+    Output("ds-mig-modal-summary", "children"),
+    Output("ds-mig-real-switch", "checked"),
+    Output("ds-mig-real-warning", "children", allow_duplicate=True),
+    Output("ds-mig-stepper", "children", allow_duplicate=True),
+    Output("ds-mig-detail", "children", allow_duplicate=True),
+    Output("ds-mig-selected-step", "data", allow_duplicate=True),
+    Output("ds-mig-state", "data", allow_duplicate=True),
+    Output("ds-mig-real-run-store", "data", allow_duplicate=True),
+    Output("ds-mig-fake-tick", "disabled", allow_duplicate=True),
+    Output("ds-mig-real-tick", "disabled", allow_duplicate=True),
+    Output("ds-mig-run-btn", "disabled", allow_duplicate=True),
+    Output("ds-mig-result-container", "children", allow_duplicate=True),
+    Output("ds-mig-progress", "children", allow_duplicate=True),
+    Input("ds-mig-start-btn", "n_clicks"),
+    State("ds-mig-modal", "opened"),
+    State("ds-mig-target-select", "value"),
+    State("ds-mig-mode-select", "value"),
+    prevent_initial_call=True,
+)
+def _cb_open_mig_modal(
+    open_clicks: Any, is_opened: bool, target_ds_id: Any, mode: str | None
+) -> tuple[Any, ...]:
+    return toggle_mig_modal(open_clicks, None, is_opened, target_ds_id, mode)
+
+
+@callback(
+    Output("ds-mig-modal", "opened", allow_duplicate=True),
+    Output("ds-mig-modal-summary", "children", allow_duplicate=True),
+    Output("ds-mig-real-switch", "checked", allow_duplicate=True),
+    Output("ds-mig-real-warning", "children", allow_duplicate=True),
+    Output("ds-mig-stepper", "children", allow_duplicate=True),
+    Output("ds-mig-detail", "children", allow_duplicate=True),
+    Output("ds-mig-selected-step", "data", allow_duplicate=True),
+    Output("ds-mig-state", "data", allow_duplicate=True),
+    Output("ds-mig-real-run-store", "data", allow_duplicate=True),
+    Output("ds-mig-fake-tick", "disabled", allow_duplicate=True),
+    Output("ds-mig-real-tick", "disabled", allow_duplicate=True),
+    Output("ds-mig-run-btn", "disabled", allow_duplicate=True),
+    Output("ds-mig-result-container", "children", allow_duplicate=True),
+    Output("ds-mig-progress", "children", allow_duplicate=True),
+    Input("ds-mig-modal-close-btn", "n_clicks"),
+    State("ds-mig-modal", "opened"),
+    prevent_initial_call=True,
+)
+def _cb_close_mig_modal(close_clicks: Any, is_opened: bool) -> tuple[Any, ...]:
+    return toggle_mig_modal(None, close_clicks, is_opened, None, None)
 
 
 @callback(
@@ -2976,21 +3021,37 @@ def handle_mig_real_switch(checked: Any) -> Any:
 
 
 
-@callback(
-    Output("ds-mig-clean-modal", "opened"),
-    Input("ds-mig-clean-open-btn", "n_clicks"),
-    Input("ds-mig-clean-modal-cancel", "n_clicks"),
-    State("ds-mig-clean-modal", "opened"),
-    prevent_initial_call=True,
-)
 def toggle_clean_modal(open_clicks: Any, cancel_clicks: Any, is_opened: bool) -> bool:
+    del cancel_clicks, is_opened
     ctx_dash = dash.callback_context
     if not ctx_dash.triggered:
         return False
     trigger = ctx_dash.triggered[0]
     trigger_id = trigger["prop_id"].split(".")[0]
     trigger_val = trigger.get("value")
-    return trigger_id == "ds-mig-clean-open-btn" and bool(trigger_val)
+    return trigger_id == "ds-mig-clean-open-btn" and bool(trigger_val or open_clicks)
+
+
+@callback(
+    Output("ds-mig-clean-modal", "opened"),
+    Input("ds-mig-clean-open-btn", "n_clicks"),
+    prevent_initial_call=True,
+)
+def _cb_open_clean_modal(open_clicks: Any) -> bool:
+    if not open_clicks:
+        raise PreventUpdate
+    return True
+
+
+@callback(
+    Output("ds-mig-clean-modal", "opened", allow_duplicate=True),
+    Input("ds-mig-clean-modal-cancel", "n_clicks"),
+    prevent_initial_call=True,
+)
+def _cb_cancel_clean_modal(cancel_clicks: Any) -> bool:
+    if not cancel_clicks:
+        raise PreventUpdate
+    return False
 
 
 @callback(
@@ -3033,21 +3094,37 @@ def handle_clean_schema(n_clicks: Any, input_val: str | None, target_ds_id: Any)
     )
 
 
-@callback(
-    Output("ds-mig-delete-sqlite-modal", "opened"),
-    Input("ds-mig-delete-sqlite-open-btn", "n_clicks"),
-    Input("ds-mig-delete-sqlite-modal-cancel", "n_clicks"),
-    State("ds-mig-delete-sqlite-modal", "opened"),
-    prevent_initial_call=True,
-)
 def toggle_delete_sqlite_modal(open_clicks: Any, cancel_clicks: Any, is_opened: bool) -> bool:
+    del cancel_clicks, is_opened
     ctx_dash = dash.callback_context
     if not ctx_dash.triggered:
         return False
     trigger = ctx_dash.triggered[0]
     trigger_id = trigger["prop_id"].split(".")[0]
     trigger_val = trigger.get("value")
-    return trigger_id == "ds-mig-delete-sqlite-open-btn" and bool(trigger_val)
+    return trigger_id == "ds-mig-delete-sqlite-open-btn" and bool(trigger_val or open_clicks)
+
+
+@callback(
+    Output("ds-mig-delete-sqlite-modal", "opened"),
+    Input("ds-mig-delete-sqlite-open-btn", "n_clicks"),
+    prevent_initial_call=True,
+)
+def _cb_open_delete_sqlite_modal(open_clicks: Any) -> bool:
+    if not open_clicks:
+        raise PreventUpdate
+    return True
+
+
+@callback(
+    Output("ds-mig-delete-sqlite-modal", "opened", allow_duplicate=True),
+    Input("ds-mig-delete-sqlite-modal-cancel", "n_clicks"),
+    prevent_initial_call=True,
+)
+def _cb_cancel_delete_sqlite_modal(cancel_clicks: Any) -> bool:
+    if not cancel_clicks:
+        raise PreventUpdate
+    return False
 
 
 @callback(

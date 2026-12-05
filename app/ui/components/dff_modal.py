@@ -17,7 +17,11 @@ from dash import ctx as dash_ctx
 from dash.exceptions import PreventUpdate
 
 from app.core.session import get_current_ctx
-from app.dynamic_form.dff_service import can_write_dff_entity, load_dff_record_for_modal
+from app.dynamic_form.dff_service import (
+    can_read_dff_entity,
+    can_write_dff_entity,
+    load_dff_record_for_modal,
+)
 from app.dynamic_form.ids import (
     df_modal_content_id,
     df_modal_id,
@@ -115,6 +119,18 @@ def open_dff_modal_view(
     ctx = get_current_ctx()
     if ctx is None:
         raise PreventUpdate
+
+    if not can_read_dff_entity(ctx, entity_code):
+        return (
+            True,
+            [dmc.Text(title_prefix, fw=700, size="sm")],
+            dmc.Alert(
+                "Bạn không có quyền xem thông tin mở rộng của mục này.",
+                color="red",
+                variant="light",
+            ),
+            True,
+        )
 
     record_id = trigger_data["record_id"]
     is_adm = is_admin(ctx)

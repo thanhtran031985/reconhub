@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 
 import structlog
 from sqlalchemy import select
 
 from app.core.config import get_settings
 from app.core.logging import setup_logging
+from app.core.time import utc_now_naive
 from app.db.dialect import get_dialect
 from app.db.engine import get_db_engine
 from app.db.metadata import recon_run, recon_run_queue
@@ -16,6 +17,7 @@ from app.services.notification import notify_for_run
 from app.services.run_executor import execute_run
 from app.services.telegram_notify import notify_telegram_for_run
 from app.services.worker_health import write_worker_heartbeat
+from worker.heartbeat import start_heartbeat_thread
 
 logger = structlog.get_logger("worker")
 
@@ -32,8 +34,8 @@ class ReconWorker:
 
     def reset_stale_jobs(self, timeout_seconds: int = 300) -> int:
         """Kiểm tra và phục hồi/hủy các job bị treo khi worker trước đó bị ngắt đột ngột."""
-        threshold = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=timeout_seconds)
-        reset_count = 0
+        now = utc_now_naive()
+        threshold = now - timedelta(seconds=timeout_seconds)
 
         with self.engine.begin() as conn:
             stmt = select(recon_run_queue.c.RUN_ID).where(
@@ -43,21 +45,26 @@ class ReconWorker:
             )
             stale_run_ids = [int(r[0]) for r in conn.execute(stmt).fetchall()]
 
-            for r_id in stale_run_ids:
-                logger.warn("Phát hiện job bị treo quá hạn, chuyển sang ERROR", run_id=r_id)
-                conn.execute(recon_run_queue.update().where(recon_run_queue.c.RUN_ID == r_id).values(STATUS="ERROR"))
+            if stale_run_ids:
+                for r_id in stale_run_ids:
+                    logger.warn("Phát hiện job bị treo quá hạn, chuyển sang ERROR", run_id=r_id)
+                conn.execute(
+                    recon_run_queue.update()
+                    .where(recon_run_queue.c.RUN_ID.in_(stale_run_ids))
+                    .values(STATUS="ERROR")
+                )
                 conn.execute(
                     recon_run.update()
-                    .where(recon_run.c.ID == r_id)
+                    .where(recon_run.c.ID.in_(stale_run_ids))
                     .values(
                         STATUS="FAILED",
                         STAGE="ERROR",
                         ERROR_CODE="INTERNAL_ERROR",
                         ERROR_MSG="Worker bị ngắt đột ngột, job bị treo.",
-                        FINISHED_AT=datetime.now(timezone.utc).replace(tzinfo=None),
+                        FINISHED_AT=now,
                     )
                 )
-                reset_count += 1
+        reset_count = len(stale_run_ids)
 
         # Run con của batch bị treo -> đồng bộ trạng thái batch (mục FAILED,
         # batch có thể kết thúc PARTIAL). Lỗi đồng bộ không chặn reset.
@@ -96,20 +103,16 @@ class ReconWorker:
     def _start_heartbeat(self, run_id: int, stop_ev: threading.Event) -> threading.Thread:
         """Tạo thread gửi tín hiệu nhịp tim định kỳ trong lúc job đang chạy."""
 
-        def hb_worker() -> None:
-            while not stop_ev.wait(timeout=3.0):
-                now = datetime.now(timezone.utc).replace(tzinfo=None)
-                try:
-                    with self.engine.begin() as conn:
-                        conn.execute(
-                            recon_run_queue.update().where(recon_run_queue.c.RUN_ID == run_id).values(HEARTBEAT_AT=now)
-                        )
-                except Exception as exc:
-                    logger.warn("Không thể cập nhật heartbeat job", run_id=run_id, error=str(exc))
+        def _beat(now: datetime) -> None:
+            try:
+                with self.engine.begin() as conn:
+                    conn.execute(
+                        recon_run_queue.update().where(recon_run_queue.c.RUN_ID == run_id).values(HEARTBEAT_AT=now)
+                    )
+            except Exception as exc:
+                logger.warn("Không thể cập nhật heartbeat job", run_id=run_id, error=str(exc))
 
-        t = threading.Thread(target=hb_worker, daemon=True)
-        t.start()
-        return t
+        return start_heartbeat_thread(stop_ev, _beat, interval_seconds=3.0)
 
     def poll_once(self) -> bool:
         """Kiểm tra và nhận 1 job từ hàng đợi nếu có."""

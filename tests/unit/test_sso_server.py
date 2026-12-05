@@ -109,9 +109,10 @@ def test_sso_login_flow_and_verify() -> None:
 
 def test_sso_cookie_auto_login() -> None:
     redirect_uri = "http://localhost:8050/auth/sso/callback"
+    cookie_client = TestClient(app)
 
     # Đăng nhập lấy cookie
-    login_res = client.post(
+    login_res = cookie_client.post(
         "/login",
         data={
             "username": "thanh.tran",
@@ -121,11 +122,11 @@ def test_sso_cookie_auto_login() -> None:
         follow_redirects=False,
     )
     sso_cookie = login_res.cookies[SSO_COOKIE_NAME]
+    cookie_client.cookies.set(SSO_COOKIE_NAME, sso_cookie)
 
     # Bây giờ truy cập /login mà kèm SSO Cookie -> Phải tự động redirect kèm code mới
-    auto_res = client.get(
+    auto_res = cookie_client.get(
         f"/login?redirect_uri={redirect_uri}",
-        cookies={SSO_COOKIE_NAME: sso_cookie},
         follow_redirects=False,
     )
     assert auto_res.status_code == 302

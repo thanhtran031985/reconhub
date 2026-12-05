@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import hashlib
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 from typing import Any
 
 import polars as pl
 
+from app.engine.aggregate import round_decimal as _round_decimal
+from app.engine.aggregate import to_decimal as _to_decimal
 from app.schemas.template_config import MeasureSpec, ProfileSpec
 
 STATUS_PRIORITY = {
@@ -17,25 +19,6 @@ STATUS_PRIORITY = {
     "MISMATCH": 6,
     "MATCHED": 7,
 }
-
-
-def _round_decimal(val: Decimal, round_places: int) -> Decimal:
-    if round_places <= 0:
-        target = Decimal("1")
-    else:
-        target = Decimal("10") ** (-round_places)
-    return val.quantize(target, rounding=ROUND_HALF_UP)
-
-
-def _to_decimal(val: Any) -> Decimal | None:
-    if val is None or val == "":
-        return None
-    if isinstance(val, Decimal):
-        return val
-    try:
-        return Decimal(str(val))
-    except Exception:
-        return None
 
 
 def _is_number(val: Any) -> bool:

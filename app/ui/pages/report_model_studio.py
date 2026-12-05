@@ -1115,7 +1115,7 @@ def layout(model_id: str | None = None) -> Any:
                 radius="md",
                 children=dmc.Stack(
                     [
-                        html.Div(id="rms-stale-modal-body"),
+                        html.Div(id="rms-stale-modal-content"),
                         dmc.Group(
                             [
                                 button_subtle("Giữ phiên bản đang sửa", id="rms-stale-keep-btn", size="xs"),
@@ -1134,7 +1134,7 @@ def layout(model_id: str | None = None) -> Any:
                 opened=False,
                 size="lg",
                 radius="md",
-                children=html.Div(render_publish_modal_body(bundle, None), id="rms-publish-modal-body"),
+                children=html.Div(render_publish_modal_body(bundle, None), id="rms-publish-modal-content"),
             ),
         ],
         id="rms-page",
@@ -3050,7 +3050,7 @@ def handle_validation_issue_click(
     Output("rms-properties-body", "children", allow_duplicate=True),
     Output("rms-status-wrap", "children", allow_duplicate=True),
     Output("rms-stale-modal", "opened"),
-    Output("rms-stale-modal-body", "children"),
+    Output("rms-stale-modal-content", "children"),
     Output("rms-studio-notif", "sendNotifications", allow_duplicate=True),
     Input("rms-save-btn", "n_clicks"),
     State("rms-bundle-store", "data"),
@@ -3189,7 +3189,7 @@ def handle_stale_conflict_action(
 
 @callback(
     Output("rms-publish-modal", "opened"),
-    Output("rms-publish-modal-body", "children"),
+    Output("rms-publish-modal-content", "children"),
     Input("rms-publish-btn", "n_clicks"),
     Input("rms-pub-cancel-btn", "n_clicks"),
     State("rms-bundle-store", "data"),
@@ -3227,7 +3227,7 @@ def handle_open_publish_modal(
     Output("rms-properties-body", "children", allow_duplicate=True),
     Output("rms-status-wrap", "children", allow_duplicate=True),
     Output("rms-stale-modal", "opened", allow_duplicate=True),
-    Output("rms-stale-modal-body", "children", allow_duplicate=True),
+    Output("rms-stale-modal-content", "children", allow_duplicate=True),
     Output("rms-studio-notif", "sendNotifications", allow_duplicate=True),
     Input("rms-pub-confirm-btn", "n_clicks"),
     State("rms-pub-change-note", "value"),

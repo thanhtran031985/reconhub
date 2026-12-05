@@ -35,8 +35,17 @@ from app.db.metadata import (
 from app.engine.sql_guard import check_report_sql
 from app.schemas.errors import ErrorCode, ServiceError
 from app.services import service
-from app.services.perm import requires_menu
+from app.services.perm import is_admin, requires_menu, user_role_codes
 from app.services.report_source import describe_report_sql, open_checked_connection
+
+
+def _require_lov_write_role(ctx: Ctx, engine: Any) -> None:
+    """Chặn vai trò chỉ xem (VIEWER) thực hiện thao tác ghi/xóa trên Thư viện Shared LOV."""
+    if is_admin(ctx, engine=engine):
+        return
+    roles = {str(r).upper() for r in user_role_codes(ctx, engine=engine)}
+    if not (roles - {"VIEWER"}):
+        raise ServiceError(ErrorCode.FORBIDDEN, "Vai trò chỉ xem không có quyền thay đổi Shared LOV.")
 
 _CODE_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,59}$")
 _SHARED_LOV_TYPES = ("STATIC", "SQL", "LOOKUP")
@@ -409,6 +418,7 @@ def create_shared_lov(ctx: Ctx, payload: dict[str, Any]) -> dict[str, Any]:
     dto = SharedLovCreateDTO(**payload)
     code_upper = dto.code.strip().upper()
     engine = db_engine.get_recon_engine()
+    _require_lov_write_role(ctx, engine)
     with engine.begin() as conn:
         exists = conn.execute(
             select(recon_rpt_shared_lov.c.ID).where(
@@ -484,6 +494,7 @@ def update_shared_lov(ctx: Ctx, lov_id: int, payload: dict[str, Any]) -> dict[st
     """Cập nhật Shared LOV (kiểm tra ROW_VERSION + xóa cache LOV cũ nếu là SQL)."""
     dto = SharedLovUpdateDTO(**payload)
     engine = db_engine.get_recon_engine()
+    _require_lov_write_role(ctx, engine)
     with engine.begin() as conn:
         old_row = (
             conn.execute(
@@ -575,6 +586,7 @@ def update_shared_lov(ctx: Ctx, lov_id: int, payload: dict[str, Any]) -> dict[st
 def toggle_shared_lov_status(ctx: Ctx, lov_id: int, is_active: bool) -> dict[str, Any]:
     """Bật / tắt trạng thái hoạt động của một Shared LOV."""
     engine = db_engine.get_recon_engine()
+    _require_lov_write_role(ctx, engine)
     with engine.begin() as conn:
         row = (
             conn.execute(
@@ -681,6 +693,7 @@ def list_shared_lov_usages(ctx: Ctx, lov_id: int) -> list[dict[str, Any]]:
 def delete_shared_lov(ctx: Ctx, lov_id: int) -> dict[str, Any]:
     """Xóa Shared LOV khi chưa có báo cáo/tham số nào sử dụng."""
     engine = db_engine.get_recon_engine()
+    _require_lov_write_role(ctx, engine)
     with engine.begin() as conn:
         row = (
             conn.execute(
@@ -874,6 +887,7 @@ def save_shared_lov_dynamic(
     by_code = {f.field_code: f for f in active_fields}
 
     engine = db_engine.get_recon_engine()
+    _require_lov_write_role(ctx, engine)
     submitted = dict(values or {})
     role_codes = {r.value if hasattr(r, "value") else str(r) for r in ctx.roles}
 

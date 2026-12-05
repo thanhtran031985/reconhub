@@ -14,6 +14,7 @@ from typing import Any
 import dash
 import dash_mantine_components as dmc
 from dash import ALL, Input, Output, State, callback, dcc, html
+from dash.exceptions import PreventUpdate
 from dash_iconify import DashIconify
 
 from app.core.context import Role
@@ -556,7 +557,13 @@ def layout(def_id: str | int | None = 1, **kwargs: Any) -> Any:
                         underline=False,
                         style={"display": "inline-flex", "marginBottom": "2px"},
                     ),
-                    html.Div(id="bdef-edit-header"),
+                    html.Div(
+                        [
+                            html.Button(id="bdef-activate-btn", style={"display": "none"}),
+                            html.Button(id="bdef-archive-btn", style={"display": "none"}),
+                        ],
+                        id="bdef-edit-header",
+                    ),
                     html.Div(id="bdef-edit-notifications"),
                 ],
                 style={"flexShrink": 0},
@@ -926,12 +933,24 @@ def _populate_info(store_data: Any) -> tuple[Any, str, str, int, str, Any]:
             tone="warn",
         )
 
-    header_actions = []
-    if can_write and not is_new:
-        if status == "DRAFT":
-            header_actions.append(button_subtle("Kích hoạt", id="bdef-activate-btn", icon="lucide:play", size="xs"))
-        if status != "ARCHIVED":
-            header_actions.append(button_subtle("Lưu trữ", id="bdef-archive-btn", icon="lucide:archive", size="xs"))
+    show_activate = bool(can_write and not is_new and status == "DRAFT")
+    show_archive = bool(can_write and not is_new and status != "ARCHIVED")
+    header_actions = [
+        button_subtle(
+            "Kích hoạt",
+            id="bdef-activate-btn",
+            icon="lucide:play",
+            size="xs",
+            style={} if show_activate else {"display": "none"},
+        ),
+        button_subtle(
+            "Lưu trữ",
+            id="bdef-archive-btn",
+            icon="lucide:archive",
+            size="xs",
+            style={} if show_archive else {"display": "none"},
+        ),
+    ]
 
     header = dmc.Group(
         [
@@ -1530,31 +1549,25 @@ def _confirm_remove_item(_n: Any, target: Any, def_id: Any, store_data: Any) -> 
 @callback(
     Output("bdef-edit-archive-modal", "opened"),
     Input("bdef-archive-btn", "n_clicks"),
-    Input("bdef-edit-archive-modal-cancel", "n_clicks"),
-    State("bdef-edit-archive-modal", "opened"),
     prevent_initial_call=True,
 )
-def _toggle_archive_modal(_open: Any, _cancel: Any, opened: bool) -> bool:
-    ctx_dash = dash.callback_context
-    if not ctx_dash.triggered:
-        return False
-    triggered = ctx_dash.triggered_id
-    if triggered == "bdef-edit-archive-modal-cancel":
-        return False
-    if triggered == "bdef-archive-btn" and bool(_open):
-        return True
-    return False
+def _open_archive_modal(_open: Any) -> bool:
+    if not _open:
+        raise PreventUpdate
+    return True
 
 
 @callback(
-    Output("bdef-edit-notifications", "children", allow_duplicate=True),
-    Output("bdef-edit-store", "data", allow_duplicate=True),
     Output("bdef-edit-archive-modal", "opened", allow_duplicate=True),
-    Input("bdef-edit-archive-modal-confirm", "n_clicks"),
-    Input("bdef-activate-btn", "n_clicks"),
-    State("bdef-def-id", "data"),
+    Input("bdef-edit-archive-modal-cancel", "n_clicks"),
     prevent_initial_call=True,
 )
+def _cancel_archive_modal(_cancel: Any) -> bool:
+    if not _cancel:
+        raise PreventUpdate
+    return False
+
+
 def _run_def_action(_confirm: Any, _activate: Any, def_id: Any) -> tuple[Any, Any, bool]:
     ctx_dash = dash.callback_context
     if not ctx_dash.triggered or str(def_id).lower() == "new":
@@ -1578,3 +1591,27 @@ def _run_def_action(_confirm: Any, _activate: Any, def_id: Any) -> tuple[Any, An
     if not refreshed.ok:
         return notify_error(refreshed.message or "Không tải lại được bộ."), dash.no_update, False
     return notify_success(f"Đã {action_name} bộ đối soát thành công."), refreshed.data, False
+
+
+@callback(
+    Output("bdef-edit-notifications", "children", allow_duplicate=True),
+    Output("bdef-edit-store", "data", allow_duplicate=True),
+    Output("bdef-edit-archive-modal", "opened", allow_duplicate=True),
+    Input("bdef-edit-archive-modal-confirm", "n_clicks"),
+    State("bdef-def-id", "data"),
+    prevent_initial_call=True,
+)
+def _confirm_archive_def_action(_confirm: Any, def_id: Any) -> tuple[Any, Any, bool]:
+    return _run_def_action(_confirm, None, def_id)
+
+
+@callback(
+    Output("bdef-edit-notifications", "children", allow_duplicate=True),
+    Output("bdef-edit-store", "data", allow_duplicate=True),
+    Output("bdef-edit-archive-modal", "opened", allow_duplicate=True),
+    Input("bdef-activate-btn", "n_clicks"),
+    State("bdef-def-id", "data"),
+    prevent_initial_call=True,
+)
+def _activate_def_action(_activate: Any, def_id: Any) -> tuple[Any, Any, bool]:
+    return _run_def_action(None, _activate, def_id)

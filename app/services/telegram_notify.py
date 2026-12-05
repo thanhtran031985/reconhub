@@ -150,6 +150,7 @@ def _pref_row(engine: Any, user_id: int, event_type: str) -> str | None:
 
 def send_telegram_message(chat_id: Any, text: str, engine: Any = None) -> bool:
     """Gửi 1 tin text thuần qua Bot API; lỗi → False, không raise."""
+    token: str | None = None
     try:
         eng = engine if engine is not None else get_recon_engine()
         token = _get_token(eng)
@@ -170,7 +171,8 @@ def send_telegram_message(chat_id: Any, text: str, engine: Any = None) -> bool:
             return False
         return True
     except Exception as exc:  # noqa: BLE001 — gửi không được raise
-        logger.warn("Không gửi được tin Telegram", error=str(exc))
+        safe_err = str(exc).replace(token, "***") if token else str(exc)
+        logger.warn("Không gửi được tin Telegram", error=safe_err)
         return False
 
 
@@ -419,7 +421,8 @@ def poll_telegram_updates_once(engine: Any) -> int:
             with urllib.request.urlopen(url, timeout=HTTP_TIMEOUT_S) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except Exception as exc:  # noqa: BLE001 — lỗi mạng thì trả 0
-            logger.warn("Không poll được Telegram getUpdates", error=str(exc))
+            safe_err = str(exc).replace(token, "***") if token else str(exc)
+            logger.warn("Không poll được Telegram getUpdates", error=safe_err)
             return 0
         if not data.get("ok"):
             logger.warn("Telegram API trả lỗi khi poll getUpdates", response=str(data)[:200])

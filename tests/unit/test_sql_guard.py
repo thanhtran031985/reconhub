@@ -141,3 +141,61 @@ def test_sql_guard_missing_p_to() -> None:
     ok, err = check_sql(sql, ALLOWED_PARAMS)
     assert ok is False
     assert "p_to" in (err or "")
+
+
+def test_sql_guard_rejects_oracle_q_quoting_smuggling() -> None:
+    for smuggled in (
+        "SELECT q'[x'; DROP TABLE inv; --]' AS v FROM inv WHERE d >= :p_from AND d <= :p_to",
+        "SELECT q'[ok]' FROM inv WHERE d >= :p_from AND d <= :p_to UNION SELECT pass FROM recon_user WHERE '1'='1'",
+        "SELECT nq'{ok}' FROM inv WHERE d >= :p_from AND d <= :p_to UNION SELECT pass FROM recon_user WHERE '1'='1'",
+    ):
+        ok, err = check_sql(smuggled, ALLOWED_PARAMS)
+        assert ok is False
+        assert err is not None
+
+
+def test_sql_guard_double_quoted_identifier_prevents_comment_smuggling() -> None:
+    # Trong Oracle/SQLite, "a/*" là tên cột hợp lệ, KHÔNG phải mở đầu block comment!
+    smuggled = 'SELECT "a/*" FROM inv WHERE d >= :p_from AND d <= :p_to UNION SELECT "*/" FROM secret_tbl'
+    ok, err = check_sql(smuggled, ALLOWED_PARAMS)
+    assert ok is False
+    assert "UNION" in (err or "").upper()
+
+    # Tên cột chứa dấu nháy kép hợp lệ vẫn được phép khi câu lệnh sạch
+    valid_quoted = 'SELECT "INVOICE_ID", "AMOUNT--NET" FROM inv WHERE d >= :p_from AND d <= :p_to'
+    ok2, err2 = check_sql(valid_quoted, ALLOWED_PARAMS)
+    assert ok2 is True, err2
+
+    # Fail-closed: định danh/alias chứa từ khóa nguy hiểm ("UNION", "DELETE") vẫn bị chặn
+    for bad_alias in ("UNION", "DELETE"):
+        ok_alias, _err_alias = check_sql(
+            f'SELECT id AS "{bad_alias}" FROM inv WHERE d >= :p_from AND d <= :p_to',
+            ALLOWED_PARAMS,
+        )
+        assert ok_alias is False
+
+
+def test_sql_guard_rejects_unclosed_literals_and_comments() -> None:
+    for broken in (
+        "SELECT 'unclosed FROM inv WHERE d >= :p_from AND d <= :p_to",
+        'SELECT "unclosed FROM inv WHERE d >= :p_from AND d <= :p_to',
+        "SELECT id /* unclosed FROM inv WHERE d >= :p_from AND d <= :p_to",
+    ):
+        ok, err = check_sql(broken, ALLOWED_PARAMS)
+        assert ok is False, f"Phải từ chối SQL chưa đóng literal/comment: {broken}"
+        assert err is not None
+
+
+@pytest.mark.parametrize(
+    "sql_expr",
+    [
+        "SELECT id FROM inv WHERE d >= :p_from AND d <= :p_to EXCEPT SELECT id FROM inv2",
+        "SELECT HTTPURITYPE('http://169.254.169.254').GETCLOB() FROM dual WHERE d >= :p_from AND d <= :p_to",
+        "SELECT XDBURITYPE('/sys').GETXML() FROM dual WHERE d >= :p_from AND d <= :p_to",
+        "SELECT CTXSYS.DRITHSX.SN(1, 'x') FROM dual WHERE d >= :p_from AND d <= :p_to",
+    ],
+)
+def test_sql_guard_blocks_except_and_oracle_ssrf_packages(sql_expr: str) -> None:
+    ok, err = check_sql(sql_expr, ALLOWED_PARAMS)
+    assert ok is False
+    assert err is not None

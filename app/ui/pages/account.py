@@ -6,8 +6,10 @@ import dash
 import dash_mantine_components as dmc
 from dash import Input, Output, State, callback, html
 from dash_iconify import DashIconify
+from flask import has_request_context, session
 
-from app.core.session import get_current_ctx
+from app.core.session import get_current_ctx, get_user_session_state
+from app.db.engine import get_recon_engine
 from app.services.telegram_notify import (
     generate_link_code,
     get_telegram_link_status,
@@ -281,6 +283,12 @@ def handle_account_change_password(
             color="red",
             icon=DashIconify(icon="lucide:alert-triangle"),
         )
+
+    if has_request_context():
+        state = get_user_session_state(get_recon_engine(), ctx.user_id)
+        if state is not None:
+            session["session_version"] = int(state[0])
+        session["must_change_pw"] = False
 
     return dmc.Alert(
         "Đổi mật khẩu thành công. Các phiên làm việc khác đã được đăng xuất.",

@@ -14,13 +14,15 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
 
 from app.core.context import Ctx
+from app.core.time import utc_now_naive
 from app.db.engine import get_recon_engine
+from app.db.helpers import upsert_app_setting
 from app.db.metadata import (
     recon_app_setting,
     recon_report,
@@ -43,21 +45,12 @@ WORKER_KIND_LABELS = {"recon": "Đối soát", "export": "Export"}
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return utc_now_naive()
 
 
 def _upsert_setting(conn: Any, key: str, value: str, updated_by: str) -> None:
     """Ghi đè 1 key RECON_APP_SETTING (mẫu set_export_retention)."""
-    now = _now()
-    existing = conn.execute(select(recon_app_setting.c.KEY).where(recon_app_setting.c.KEY == key)).scalar_one_or_none()
-    if existing is None:
-        conn.execute(recon_app_setting.insert().values(KEY=key, VALUE=value, UPDATED_BY=updated_by, UPDATED_AT=now))
-    else:
-        conn.execute(
-            recon_app_setting.update()
-            .where(recon_app_setting.c.KEY == key)
-            .values(VALUE=value, UPDATED_BY=updated_by, UPDATED_AT=now)
-        )
+    upsert_app_setting(conn, key, value, updated_by, now=_now())
 
 
 def write_worker_heartbeat(engine: Any, worker_id: str, kind: str, now: datetime | None = None) -> dict[str, Any]:
@@ -90,6 +83,31 @@ def _read_heartbeat(engine: Any, kind: str) -> tuple[datetime | None, str | None
     return last_seen, str(row["UPDATED_BY"])
 
 
+def _read_heartbeats_batch(engine: Any) -> dict[str, tuple[datetime | None, str | None]]:
+    key_to_kind = {v: k for k, v in HEARTBEAT_KEYS.items()}
+    out: dict[str, tuple[datetime | None, str | None]] = {k: (None, None) for k in HEARTBEAT_KEYS}
+    with engine.connect() as conn:
+        rows = (
+            conn.execute(
+                select(recon_app_setting).where(
+                    recon_app_setting.c.KEY.in_(list(key_to_kind.keys()))
+                )
+            )
+            .mappings()
+            .all()
+        )
+    for row in rows:
+        kind = key_to_kind.get(str(row["KEY"]))
+        if kind is None:
+            continue
+        try:
+            last_seen = datetime.fromisoformat(str(row["VALUE"]))
+        except ValueError:
+            continue
+        out[kind] = (last_seen, str(row["UPDATED_BY"]))
+    return out
+
+
 def get_worker_health(engine: Any, now: datetime | None = None) -> dict[str, Any]:
     """Trạng thái worker theo nhịp tim (worker + dashboard dùng).
 
@@ -97,10 +115,11 @@ def get_worker_health(engine: Any, now: datetime | None = None) -> dict[str, Any
     "down" (không luồng nào mới — gồm cả chưa từng chạy).
     """
     now = now or _now()
+    hb_map = _read_heartbeats_batch(engine)
     workers: dict[str, Any] = {}
     fresh: list[bool] = []
     for kind in ("recon", "export"):
-        last_seen, worker_id = _read_heartbeat(engine, kind)
+        last_seen, worker_id = hb_map.get(kind, (None, None))
         alive = last_seen is not None and (now - last_seen).total_seconds() <= HEARTBEAT_STALE_SECONDS
         workers[kind] = {
             "alive": alive,

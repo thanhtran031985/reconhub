@@ -3,7 +3,6 @@ from __future__ import annotations
 import time
 import unicodedata
 from typing import Any
-from weakref import WeakKeyDictionary
 
 import dash
 import dash_mantine_components as dmc
@@ -316,14 +315,20 @@ def get_nav_items_for_menus(menus: set[str], engine: Any = None, is_admin: bool 
     return groups
 
 
-_SIDEBAR_TABLES_READY: WeakKeyDictionary[Engine, bool] = WeakKeyDictionary()
-_SIDEBAR_TREE_CACHE: WeakKeyDictionary[Engine, tuple[int, float, dict[str, Any] | None]] = WeakKeyDictionary()
+_SIDEBAR_TABLES_READY: dict[str, bool] = {}
+_SIDEBAR_TREE_CACHE: dict[str, tuple[int, float, dict[str, Any] | None]] = {}
 _SIDEBAR_TREE_TTL_S = 10.0
 
-_MAINT_CACHE: WeakKeyDictionary[Engine, tuple[bool, float]] = WeakKeyDictionary()
+_MAINT_CACHE: dict[str, tuple[bool, float]] = {}
 _MAINT_TTL_S = 30.0
-_STORAGE_USAGE_CACHE: WeakKeyDictionary[Engine, dict[int, tuple[tuple[int, float, bool], float]]] = WeakKeyDictionary()
+_STORAGE_USAGE_CACHE: dict[str, dict[int, tuple[tuple[int, float, bool], float]]] = {}
 _STORAGE_USAGE_TTL_S = 300.0
+
+
+def _engine_cache_key(engine: Any) -> str:
+    """Khóa chuỗi ổn định theo URL của Engine (tránh miss khi get_recon_engine tạo instance mới)."""
+    url = getattr(engine, "url", None)
+    return str(url) if url is not None else str(id(engine))
 
 
 def invalidate_sidebar_tree_cache() -> None:
@@ -346,31 +351,33 @@ def _sidebar_tree(engine: Any) -> dict[str, Any] | None:
     """Cây nhóm + menu hiển thị từ DB (cache theo PERM_REVISION + TTL 10s)."""
     rev = get_perm_revision(engine)
     now = time.monotonic()
-    cached = _SIDEBAR_TREE_CACHE.get(engine)
+    ekey = _engine_cache_key(engine)
+    cached = _SIDEBAR_TREE_CACHE.get(ekey)
     if cached is not None and cached[0] == rev and (now - cached[1]) < _SIDEBAR_TREE_TTL_S:
         return cached[2]
 
-    if not _SIDEBAR_TABLES_READY.get(engine):
+    if not _SIDEBAR_TABLES_READY.get(ekey):
         try:
             names = inspect(engine).get_table_names()
         except SQLAlchemyError:
             return None
         if "RECON_MENU" not in names or "RECON_MENU_GROUP" not in names:
             return None
-        _SIDEBAR_TABLES_READY[engine] = True
+        _SIDEBAR_TABLES_READY[ekey] = True
 
     from app.services.menu_sync import read_display_tree
 
     with engine.connect() as conn:
         tree = read_display_tree(conn)
-    _SIDEBAR_TREE_CACHE[engine] = (rev, now, tree)
+    _SIDEBAR_TREE_CACHE[ekey] = (rev, now, tree)
     return tree
 
 
 def _get_cached_maintenance_mode(engine: Engine) -> bool:
     """Kiểm tra chế độ bảo trì từ RECON_APP_SETTING (cache TTL 30s)."""
     now = time.monotonic()
-    cached = _MAINT_CACHE.get(engine)
+    ekey = _engine_cache_key(engine)
+    cached = _MAINT_CACHE.get(ekey)
     if cached is not None and (now - cached[1]) < _MAINT_TTL_S:
         return cached[0]
 
@@ -385,14 +392,15 @@ def _get_cached_maintenance_mode(engine: Engine) -> bool:
             is_maint = any(str(r[0]) == "Y" for r in rows if r and r[0] is not None)
     except Exception:
         is_maint = False
-    _MAINT_CACHE[engine] = (is_maint, now)
+    _MAINT_CACHE[ekey] = (is_maint, now)
     return is_maint
 
 
 def _get_cached_storage_usage(ctx: Ctx, engine: Engine) -> tuple[int, float, bool]:
     """Đọc dung lượng dữ liệu tạm cho Admin (cache TTL 300s để tránh os.walk lặp)."""
     now = time.monotonic()
-    by_user = _STORAGE_USAGE_CACHE.setdefault(engine, {})
+    ekey = _engine_cache_key(engine)
+    by_user = _STORAGE_USAGE_CACHE.setdefault(ekey, {})
     uid = int(ctx.user_id)
     cached = by_user.get(uid)
     if cached is not None and (now - cached[1]) < _STORAGE_USAGE_TTL_S:
@@ -640,7 +648,16 @@ def create_header(
     )
 
     # Task 78: chuông thông báo — badge số chưa đọc, bấm mở panel 5 mục mới nhất.
-    bell: Any = html.Div()
+    # Khi ctx=None vẫn giữ placeholder ẩn đủ ID để CAND-UI-005 an toàn với app-notif-poll.
+    bell: Any = html.Div(
+        [
+            html.Button(id="app-notif-bell"),
+            dmc.Indicator(html.Span(), id="app-notif-indicator", disabled=True),
+            dmc.Tabs(id="app-notif-tabs", value="all", children=[]),
+            html.Div(id="app-notif-panel"),
+        ],
+        style={"display": "none"},
+    )
     if ctx is not None:
         try:
             unread = count_unread(get_recon_engine(), ctx.user_id)
@@ -1056,6 +1073,10 @@ def render_app_shell(pathname: str | None, is_collapsed_data: Any) -> Any:
                         html.Div(id="app-shell-navbar"),
                         html.Div(id="app-sidebar-toggle-btn"),
                         html.Div(id="app-sidebar-toggle-tooltip"),
+                        html.Button(id="app-notif-bell"),
+                        dmc.Indicator(html.Span(), id="app-notif-indicator", disabled=True),
+                        dmc.Tabs(id="app-notif-tabs", value="all", children=[]),
+                        html.Div(id="app-notif-panel"),
                     ],
                     style={"display": "none"},
                 ),
@@ -1401,13 +1422,19 @@ def handle_notif_poll(_n_intervals: int, pathname: str | None) -> tuple[str, boo
     Input("app-notif-bell", "n_clicks"),
     Input("app-notif-poll", "n_intervals"),
     Input("app-notif-tabs", "value"),
+    State("app-location", "pathname"),
     prevent_initial_call=True,
 )
-def handle_notif_panel(_n_clicks: int | None, _n_intervals: int, tab_value: str | None) -> Any:
+def handle_notif_panel(
+    _n_clicks: int | None,
+    _n_intervals: int,
+    tab_value: str | None,
+    pathname: str | None = None,
+) -> Any:
     """Vẽ lại panel chuông khi bấm chuông (hoặc mỗi 60s nếu đang mở)
     hoặc khi đổi tab Tất cả / Chưa đọc."""
     ctx = get_current_ctx()
-    if ctx is None:
+    if ctx is None or pathname in _SHELLLESS_PATHS:
         raise dash.exceptions.PreventUpdate
     try:
         return _notif_panel_items(ctx, unread_only=(tab_value == "unread"))

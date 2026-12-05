@@ -5,12 +5,29 @@ from typing import Any
 
 from flask import Blueprint, abort, send_file
 
+from app.core.config import get_settings
 from app.core.session import get_current_ctx
 from app.schemas.errors import ErrorCode
 from app.services.file_service import get_file
 from app.services.report_export import download_export as download_report_export
 
 file_bp = Blueprint("file_routes", __name__)
+
+
+def _resolve_confined_storage_path(raw_path: str | Path) -> Path | None:
+    """Chuẩn hóa đường dẫn thực tế và chỉ cho phép đọc file nằm trong RECON_STORAGE_DIR."""
+    try:
+        resolved = Path(raw_path).resolve()
+        settings = get_settings()
+        allowed_roots = (
+            settings.storage_dir.resolve(),
+            Path(settings.RECON_STORAGE_DIR).resolve(),
+        )
+        if any(resolved.is_relative_to(root) for root in allowed_roots):
+            return resolved
+    except Exception:
+        return None
+    return None
 
 
 @file_bp.route("/download/report-export/<int:export_id>", methods=["GET"])
@@ -31,7 +48,9 @@ def download_report_export_file(export_id: int) -> Any:
             abort(404)
         abort(403)
 
-    export_path = Path(str(res.data["file_path"])).resolve()
+    export_path = _resolve_confined_storage_path(str(res.data["file_path"]))
+    if export_path is None:
+        abort(403)
     if not export_path.exists():
         abort(404)
 
@@ -57,7 +76,9 @@ def download_file(file_id: int) -> Any:
         abort(403)
 
     f_info: dict[str, Any] = res.data
-    storage_path = Path(str(f_info["storage_path"]))
+    storage_path = _resolve_confined_storage_path(str(f_info["storage_path"]))
+    if storage_path is None:
+        abort(403)
     if not storage_path.exists():
         return "File Excel gốc không còn trên máy chủ.", 410
 
@@ -82,7 +103,9 @@ def download_export(run_id: int) -> Any:
             abort(404)
         abort(403)
 
-    export_path = Path(str(res.data["export_path"])).resolve()
+    export_path = _resolve_confined_storage_path(str(res.data["export_path"]))
+    if export_path is None:
+        abort(403)
     if not export_path.exists():
         abort(404)
 

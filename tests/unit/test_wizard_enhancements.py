@@ -215,7 +215,8 @@ def test_render_step_4_three_card_layout():
     ui_str = str(ui)
     assert "Trường có sẵn" in ui_str
     assert "Thông tin Profile" in ui_str
-    assert "SQL gộp sinh tự động (chỉ đọc)" in ui_str
+    assert "SQL gộp sinh tự động" in ui_str
+    assert "wizard-grouped-sql-container" in ui_str
     # Không còn alert số dòng Excel -> số nhóm
     assert "dòng Excel →" not in ui_str
 
@@ -489,10 +490,12 @@ def test_step4_card1_reduced_span_and_scroll():
     assert card1_col.span == {"base": 12, "lg": 3}
     assert right_col.span == {"base": 12, "lg": 9}
 
-    # Card 1 container có overflowY auto
+    # Card 1 container co giãn theo cột flex trọn chiều cao (không cuộn con lồng nhau)
     left_fields_div = card1_col.children.children[2]
-    assert left_fields_div.style.get("overflowY") == "auto"
-    assert "maxHeight" in left_fields_div.style
+    assert left_fields_div.id == "wizard-step4-left-fields"
+    assert left_fields_div.style.get("flex") == 1
+    assert left_fields_div.style.get("display") == "flex"
+    assert left_fields_div.style.get("flexDirection") == "column"
 
 
 def test_table_compact_paddings():

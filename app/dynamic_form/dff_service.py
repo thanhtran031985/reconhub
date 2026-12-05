@@ -39,9 +39,10 @@ from app.dynamic_form.save_service import (
     resolve_entity_table,
 )
 from app.dynamic_form.validation import validate_field_value
-from app.services.perm import user_role_codes
+from app.services.perm import effective_menus, is_admin, user_role_codes
 
 __all__ = [
+    "can_read_dff_entity",
     "can_write_dff_entity",
     "enrich_rows_with_ext_columns",
     "get_all_published_ext_columns",
@@ -341,6 +342,23 @@ def _build_record_display_title(entity: EntityMeta, row_up: dict[str, Any], reco
     if sub_val:
         return sub_val
     return str(record_id)
+
+
+def can_read_dff_entity(ctx: Ctx | None, entity_code: str, *, engine: Any = None) -> bool:
+    """Kiểm tra quyền xem bản ghi trong Modal DFF theo menu_code của entity và vai trò hệ thống."""
+    if ctx is None:
+        return False
+    code = str(entity_code).strip().upper()
+    ent = repo.get_entity(code)
+    menu = ent.menu_code if ent else None
+    eng = engine or db_engine.get_recon_engine()
+    if code == "DATA_SOURCE" or menu == "data_source":
+        return is_admin(ctx, engine=eng)
+    if is_admin(ctx, engine=eng):
+        return (not menu) or (menu in effective_menus(ctx, engine=eng))
+    if menu:
+        return menu in effective_menus(ctx, engine=eng)
+    return True
 
 
 def load_dff_record_for_modal(

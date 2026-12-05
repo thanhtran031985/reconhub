@@ -117,7 +117,7 @@ def effective_column_label(
         name_upper = raw_name.upper()
         if name_upper in lookup_map:
             return lookup_map[name_upper]
-    return stored or pretty
+    return pretty
 
 
 # Operator filter cho phép (khớp check constraint RECON_RPT_PARAM, task 21).

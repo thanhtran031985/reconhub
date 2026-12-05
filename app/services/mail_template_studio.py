@@ -42,8 +42,17 @@ from app.engine.mail_token_inspector import get_mock_payload_for_page
 from app.engine.mailer import send_smtp_email
 from app.schemas.errors import ErrorCode, ServiceError
 from app.services import service
-from app.services.perm import is_admin, requires_menu
+from app.services.perm import is_admin, requires_menu, user_role_codes
 from app.services.smtp_settings import get_smtp_config_internal
+
+
+def _require_mail_studio_write_role(ctx: Ctx, engine: Any) -> None:
+    """Chặn vai trò chỉ xem (VIEWER) thay đổi hoặc kích hoạt mẫu email."""
+    if is_admin(ctx, engine=engine):
+        return
+    roles = {str(r).upper() for r in user_role_codes(ctx, engine=engine)}
+    if not (roles - {"VIEWER"}):
+        raise ServiceError(ErrorCode.FORBIDDEN, "Vai trò chỉ xem không có quyền chỉnh sửa mẫu email.")
 
 
 def _now() -> datetime:
@@ -592,6 +601,7 @@ def create_mail_template(
         raise ServiceError(ErrorCode.VALIDATION_ERROR, f"Mã sự kiện '{event_code}' không tồn tại trong hệ thống.")
 
     engine = get_recon_engine()
+    _require_mail_studio_write_role(ctx, engine)
     t = recon_mail_template
     v = recon_mail_tpl_version
     now = _now()
@@ -687,6 +697,7 @@ def save_draft_version(
     Cập nhật page_code và event_code tương ứng nếu được truyền vào.
     """
     engine = get_recon_engine()
+    _require_mail_studio_write_role(ctx, engine)
     t = recon_mail_template
     v = recon_mail_tpl_version
     now = _now()
@@ -852,6 +863,7 @@ def activate_version(
     - Ghi audit log.
     """
     engine = get_recon_engine()
+    _require_mail_studio_write_role(ctx, engine)
     t = recon_mail_template
     v = recon_mail_tpl_version
     now = _now()
@@ -942,6 +954,7 @@ def clone_version(
 ) -> dict[str, Any]:
     """Nhân bản một version sẵn có thành version DRAFT mới."""
     engine = get_recon_engine()
+    _require_mail_studio_write_role(ctx, engine)
     t = recon_mail_template
     v = recon_mail_tpl_version
     now = _now()
@@ -1102,9 +1115,10 @@ def test_send_template(
     )
 
     if not res.get("ok"):
+        err_detail = res.get("message") or res.get("error") or "Lỗi kết nối SMTP"
         raise ServiceError(
             ErrorCode.INTERNAL_ERROR,
-            f"Không thể gửi email thử nghiệm: {res.get('error', 'Lỗi kết nối SMTP')}",
+            f"Không thể gửi email thử nghiệm: {err_detail}",
         )
 
     with engine.begin() as conn:

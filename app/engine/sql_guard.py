@@ -24,12 +24,13 @@ DISALLOWED_KEYWORDS = [
 ]
 
 
-def strip_comments_and_literals(sql: str) -> str:
-    """Loại bỏ các chú thích (-- và /* */) và chuỗi ký tự nháy đơn khỏi câu lệnh SQL."""
+def _scan_sql(sql: str) -> tuple[bool, str | None, str]:
+    """Quét từ vựng SQL: loại bỏ chú thích, chuẩn hóa literal/identifier có dấu nháy và chặn cú pháp mở chưa đóng."""
     res: list[str] = []
     i = 0
     n = len(sql)
     in_single_quote = False
+    in_double_quote = False
     in_line_comment = False
     in_block_comment = False
 
@@ -43,6 +44,21 @@ def strip_comments_and_literals(sql: str) -> str:
             i += 1
             continue
 
+        if in_double_quote:
+            if sql[i] == '"':
+                if i + 1 < n and sql[i + 1] == '"':
+                    res.append(" ")
+                    i += 2
+                    continue
+                in_double_quote = False
+                res.append('" ')
+                i += 1
+                continue
+            ch = sql[i]
+            res.append(ch if (ch.isalnum() or ch in ("_", "$", "#", ";", "@", " ")) else " ")
+            i += 1
+            continue
+
         if in_line_comment:
             if sql[i] == "\n":
                 in_line_comment = False
@@ -53,15 +69,30 @@ def strip_comments_and_literals(sql: str) -> str:
         if in_block_comment:
             if sql[i : i + 2] == "*/":
                 in_block_comment = False
+                res.append(" ")
                 i += 2
                 continue
             i += 1
             continue
 
+        # Chặn cú pháp alternative quoting q'...' / nq'...' của Oracle ở ngoài comment/literal
+        prev_is_ident = i > 0 and (sql[i - 1].isalnum() or sql[i - 1] in ("_", "$", "#"))
+        if not prev_is_ident:
+            if sql[i] in ("q", "Q") and i + 1 < n and sql[i + 1] == "'":
+                return False, "Không cho phép sử dụng cú pháp trích dẫn mở rộng q'...' của Oracle.", ""
+            if sql[i : i + 2].lower() == "nq" and i + 2 < n and sql[i + 2] == "'":
+                return False, "Không cho phép sử dụng cú pháp trích dẫn mở rộng nq'...' của Oracle.", ""
+
         # Trạng thái văn bản SQL thông thường
         if sql[i] == "'":
             in_single_quote = True
             res.append(" 'LITERAL' ")
+            i += 1
+            continue
+
+        if sql[i] == '"':
+            in_double_quote = True
+            res.append(' "')
             i += 1
             continue
 
@@ -78,7 +109,20 @@ def strip_comments_and_literals(sql: str) -> str:
         res.append(sql[i])
         i += 1
 
-    return "".join(res)
+    if in_single_quote:
+        return False, "Câu lệnh SQL có chuỗi ký tự nháy đơn (') chưa được đóng.", ""
+    if in_double_quote:
+        return False, 'Câu lệnh SQL có định danh nháy kép (") chưa được đóng.', ""
+    if in_block_comment:
+        return False, "Câu lệnh SQL có chú thích khối (/* ... */) chưa được đóng.", ""
+
+    return True, None, "".join(res)
+
+
+def strip_comments_and_literals(sql: str) -> str:
+    """Loại bỏ các chú thích (-- và /* */), chuỗi nháy đơn và định danh nháy kép khỏi câu lệnh SQL."""
+    _ok, _err, cleaned = _scan_sql(sql)
+    return cleaned
 
 
 def _check_core(sql: str) -> tuple[bool, str | None, str]:
@@ -89,7 +133,11 @@ def _check_core(sql: str) -> tuple[bool, str | None, str]:
     if not sql or not sql.strip():
         return False, "Câu lệnh SQL không được để trống.", ""
 
-    cleaned = strip_comments_and_literals(sql).strip()
+    scan_ok, scan_err, raw_cleaned = _scan_sql(sql)
+    if not scan_ok:
+        return False, scan_err, ""
+
+    cleaned = raw_cleaned.strip()
     if not cleaned:
         return False, "Câu lệnh SQL không được để trống sau khi loại bỏ chú thích.", ""
 
@@ -112,20 +160,24 @@ def _check_core(sql: str) -> tuple[bool, str | None, str]:
             return False, f"Không cho phép sử dụng câu lệnh hoặc từ khóa nguy hiểm '{kw}'.", ""
 
     # 4b. Kiểm tra toán tử tập hợp (task 28, T28-08): chỉ cho phép một
-    # SELECT duy nhất — UNION/INTERSECT/MINUS có thể đọc trộm bảng khác
+    # SELECT duy nhất — UNION/INTERSECT/MINUS/EXCEPT có thể đọc trộm bảng khác
     # mà tài khoản read-only vẫn thấy được.
-    if re.search(r"\b(UNION|INTERSECT|MINUS)\b", cleaned, re.IGNORECASE):
-        return False, "Không cho phép sử dụng toán tử tập hợp (UNION/INTERSECT/MINUS).", ""
+    if re.search(r"\b(UNION|INTERSECT|MINUS|EXCEPT)\b", cleaned, re.IGNORECASE):
+        return False, "Không cho phép sử dụng toán tử tập hợp (UNION/INTERSECT/MINUS/EXCEPT).", ""
 
     # 5. Kiểm tra Database link (@)
     if "@" in cleaned:
         return False, "Không cho phép sử dụng liên kết cơ sở dữ liệu (@ - Database Link).", ""
 
-    # 6. Kiểm tra Package hệ thống DBMS_ và UTL_
+    # 6. Kiểm tra Package / kiểu hệ thống nguy hiểm (DBMS_, UTL_, URITYPE, CTXSYS, ORDSYS)
     if re.search(r"\bDBMS_[A-Z0-9_]*", cleaned, re.IGNORECASE):
         return False, "Không cho phép gọi các package hệ thống DBMS_.", ""
     if re.search(r"\bUTL_[A-Z0-9_]*", cleaned, re.IGNORECASE):
         return False, "Không cho phép gọi các package hệ thống UTL_.", ""
+    if re.search(r"\b(?:HTTP|DB|XDB|FTP)URITYPE\b", cleaned, re.IGNORECASE):
+        return False, "Không cho phép sử dụng kiểu dữ liệu URITYPE truy cập mạng/hệ thống.", ""
+    if re.search(r"\b(?:CTXSYS|ORDSYS)\.", cleaned, re.IGNORECASE):
+        return False, "Không cho phép gọi các schema hệ thống CTXSYS/ORDSYS.", ""
 
     return True, None, cleaned
 

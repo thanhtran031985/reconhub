@@ -172,10 +172,16 @@ def test_build_reports_list_pdf() -> None:
 
 @pytest.fixture()
 def center_export_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from app.core.config import get_settings
+
     db_path = tmp_path / "center_export.db"
-    engine = create_engine(f"sqlite:///{db_path.as_posix()}", echo=False)
+    db_url = f"sqlite:///{db_path.as_posix()}"
+    monkeypatch.setenv("RECON_DB_URL", db_url)
+    get_settings.cache_clear()
+    engine = create_engine(db_url, echo=False)
     metadata.create_all(engine)
     for mod in (
+        "app.db.engine",
         "app.services.menu_sync",
         "app.services.perm",
         "app.services.data_source",
@@ -183,6 +189,9 @@ def center_export_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "app.services.semantic_model_validate",
         "app.services.report_center_export",
         "app.services.report_studio",
+        "app.services.smtp_settings",
+        "app.services.email_template",
+        "app.services.mail_template_studio",
     ):
         monkeypatch.setattr(f"{mod}.get_recon_engine", lambda: engine)
 

@@ -8,7 +8,7 @@ PERM_REVISION để quyền có hiệu lực trong tối đa 5 giây.
 from __future__ import annotations
 
 import re
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import Connection, func, select
@@ -16,7 +16,9 @@ from sqlalchemy.exc import IntegrityError
 
 from app.core.audit import write_audit_log
 from app.core.context import Ctx
+from app.core.time import to_iso, utc_now_naive
 from app.db.engine import get_recon_engine
+from app.db.helpers import pk_from_insert
 from app.db.metadata import recon_menu, recon_role, recon_role_menu, recon_user, recon_user_role
 from app.schemas.errors import ErrorCode, ServiceError
 from app.services import service
@@ -26,7 +28,7 @@ _CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,29}$")
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return utc_now_naive()
 
 
 def _role_row(conn: Connection, role_id: int) -> Any:
@@ -93,8 +95,8 @@ def _role_dict(row: Any, menus: list[str], user_count: int) -> dict[str, Any]:
         "user_count": user_count,
         "row_version": int(row["ROW_VERSION"] or 1),
         "created_by": str(row["CREATED_BY"]),
-        "created_at": row["CREATED_AT"].isoformat() if row["CREATED_AT"] else None,
-        "updated_at": row["UPDATED_AT"].isoformat() if row["UPDATED_AT"] else None,
+        "created_at": to_iso(row["CREATED_AT"]),
+        "updated_at": to_iso(row["UPDATED_AT"]),
     }
 
 
@@ -121,14 +123,18 @@ def _clear_new_flags(conn: Connection, menu_codes: list[str]) -> None:
 
 def _set_menus(conn: Connection, role_id: int, menus: list[str], actor: str, now: datetime) -> None:
     conn.execute(recon_role_menu.delete().where(recon_role_menu.c.ROLE_ID == role_id))
-    for code in menus:
+    if menus:
         conn.execute(
-            recon_role_menu.insert().values(
-                ROLE_ID=role_id,
-                MENU_CODE=code,
-                GRANTED_BY=actor,
-                GRANTED_AT=now,
-            )
+            recon_role_menu.insert(),
+            [
+                {
+                    "ROLE_ID": role_id,
+                    "MENU_CODE": code,
+                    "GRANTED_BY": actor,
+                    "GRANTED_AT": now,
+                }
+                for code in menus
+            ],
         )
 
 
@@ -143,8 +149,28 @@ def list_roles(ctx: Ctx, include_inactive: bool = False) -> list[dict[str, Any]]
         if not include_inactive:
             stmt = stmt.where(recon_role.c.IS_ACTIVE == "Y")
         rows = conn.execute(stmt).mappings().all()
+        if not rows:
+            return []
+        role_ids = [int(r["ID"]) for r in rows]
+        menus_by_role: dict[int, list[str]] = {rid: [] for rid in role_ids}
+        for rid, mcode in conn.execute(
+            select(recon_role_menu.c.ROLE_ID, recon_role_menu.c.MENU_CODE)
+            .where(recon_role_menu.c.ROLE_ID.in_(role_ids))
+            .order_by(recon_role_menu.c.ROLE_ID, recon_role_menu.c.MENU_CODE)
+        ).all():
+            menus_by_role.setdefault(int(rid), []).append(str(mcode))
+
+        counts_by_role = {
+            int(rid): int(cnt)
+            for rid, cnt in conn.execute(
+                select(recon_user_role.c.ROLE_ID, func.count())
+                .where(recon_user_role.c.ROLE_ID.in_(role_ids))
+                .group_by(recon_user_role.c.ROLE_ID)
+            ).all()
+        }
         return [
-            _role_dict(row, _menus_of_role(conn, int(row["ID"])), _user_count(conn, int(row["ID"]))) for row in rows
+            _role_dict(row, menus_by_role.get(int(row["ID"]), []), counts_by_role.get(int(row["ID"]), 0))
+            for row in rows
         ]
 
 
@@ -201,10 +227,7 @@ def create_role(
             )
         except IntegrityError:
             raise ServiceError(ErrorCode.ROLE_CODE_EXISTS, f"Mã vai trò '{norm_code}' đã tồn tại.") from None
-        pk = res.inserted_primary_key
-        if pk is None:
-            raise ServiceError(ErrorCode.INTERNAL_ERROR, "Không tạo được vai trò.")
-        role_id = int(pk[0])
+        role_id = pk_from_insert(res)
         _set_menus(conn, role_id, menu_codes, ctx.username, now)
         _clear_new_flags(conn, menu_codes)
         bump_perm_revision(conn, ctx.username)

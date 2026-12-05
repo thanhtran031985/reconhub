@@ -8,6 +8,18 @@ from app.schemas.errors import ErrorCode, ServiceError
 from app.schemas.template_config import ProfileSpec, TemplateConfig
 
 
+def _sql_str_literal(val: Any) -> str:
+    """Chuẩn hóa chuỗi sang SQL string literal an toàn (nhân đôi dấu nháy đơn)."""
+    return "'" + str(val).replace("'", "''") + "'"
+
+
+def _sql_scalar_literal(val: Any) -> str:
+    """Chuẩn hóa giá trị vô hướng cho mệnh đề tĩnh (lưu ý bool là subclass của int trong Python)."""
+    if isinstance(val, (int, float, Decimal)) and not isinstance(val, bool):
+        return str(val)
+    return _sql_str_literal(val)
+
+
 def _render_field_db_expr(f_name: str, config: TemplateConfig) -> str:
     """Sinh biểu thức SQL Oracle cho trường logic hoặc trường phái sinh."""
     field_map: dict[str, Any] = {}
@@ -36,7 +48,7 @@ def _render_field_db_expr(f_name: str, config: TemplateConfig) -> str:
                 base = f"LOWER({base})"
             elif isinstance(op, dict) and "value_map" in op:
                 vmap = op["value_map"]
-                cases = " ".join(f"WHEN '{k}' THEN '{v}'" for k, v in vmap.items())
+                cases = " ".join(f"WHEN {_sql_str_literal(k)} THEN {_sql_str_literal(v)}" for k, v in vmap.items())
                 base = f"CASE {base} {cases} ELSE {base} END"
         return base
 
@@ -127,10 +139,10 @@ def build_source_sql(
             col_expr = quote_identifier(sflt.column)
             if sflt.op.lower() == "in":
                 if isinstance(sflt.value, list):
-                    items = ", ".join(f"'{v}'" if isinstance(v, str) else str(v) for v in sflt.value)
+                    items = ", ".join(_sql_scalar_literal(v) for v in sflt.value)
                     conditions.append(f"{col_expr} IN ({items})")
                 else:
-                    conditions.append(f"{col_expr} IN ({sflt.value})")
+                    conditions.append(f"{col_expr} IN ({_sql_scalar_literal(sflt.value)})")
             elif sflt.value is None or str(sflt.value).lower() == "null":
                 if sflt.op == "=":
                     conditions.append(f"{col_expr} IS NULL")
@@ -138,10 +150,8 @@ def build_source_sql(
                     conditions.append(f"{col_expr} IS NOT NULL")
                 else:
                     conditions.append(f"{col_expr} {sflt.op} NULL")
-            elif isinstance(sflt.value, (int, float, Decimal)):
-                conditions.append(f"{col_expr} {sflt.op} {sflt.value}")
             else:
-                conditions.append(f"{col_expr} {sflt.op} '{sflt.value}'")
+                conditions.append(f"{col_expr} {sflt.op} {_sql_scalar_literal(sflt.value)}")
 
         base_sql = f"SELECT\n    {select_clause}\nFROM {from_tbl}"
         if conditions:

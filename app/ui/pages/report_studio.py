@@ -242,18 +242,6 @@ _FILTER_OPERATOR_LABELS: dict[str, str] = {
 }
 
 
-def _fmt_dt(val: Any) -> str:
-    if not val:
-        return "—"
-    if isinstance(val, datetime):
-        return val.strftime("%d/%m/%Y %H:%M")
-    try:
-        dt = datetime.fromisoformat(str(val).replace("Z", ""))
-        return dt.strftime("%d/%m/%Y %H:%M")
-    except Exception:
-        return str(val)
-
-
 def load_designer_draft(
     ctx: Ctx, report_id: str | int | None
 ) -> tuple[dict[str, Any] | None, str | None, bool]:
@@ -3151,7 +3139,7 @@ def layout(report_id: str | None = None) -> Any:
         radius="md",
         children=dmc.Stack(
             [
-                html.Div(id="rs-stale-modal-body"),
+                html.Div(id="rs-stale-modal-content"),
                 dmc.Group(
                     [
                         button_subtle("Giữ phiên bản đang sửa", id="rs-stale-keep-btn", size="xs"),
@@ -4073,7 +4061,7 @@ clientside_callback(
     Output("rs-dirty-store", "data", allow_duplicate=True),
     Output("rs-studio-notif", "sendNotifications", allow_duplicate=True),
     Output("rs-stale-modal", "opened"),
-    Output("rs-stale-modal-body", "children"),
+    Output("rs-stale-modal-content", "children"),
     Output("rs-settings-body", "children", allow_duplicate=True),
     Output("rs-save-btn", "loading"),
     Input("rs-save-btn", "n_clicks"),
@@ -5183,7 +5171,7 @@ def handle_report_param_action(
 @callback(
     Output("rs-params-modal", "opened", allow_duplicate=True),
     Output("rs-params-modal-store", "data", allow_duplicate=True),
-    Output("rs-params-modal-body", "children", allow_duplicate=True),
+    Output("rs-params-modal-content", "children", allow_duplicate=True),
     Input({"type": "rs-param-open-modal-btn", "k": ALL}, "n_clicks"),
     Input({"type": "rs-param-edit-btn", "code": ALL}, "n_clicks"),
     Input("rs-pmodal-cancel-btn", "n_clicks"),
@@ -5283,7 +5271,7 @@ def handle_pm_test_sql(
 
 @callback(
     Output("rs-params-modal-store", "data", allow_duplicate=True),
-    Output("rs-params-modal-body", "children", allow_duplicate=True),
+    Output("rs-params-modal-content", "children", allow_duplicate=True),
     Output("rs-studio-notif", "sendNotifications", allow_duplicate=True),
     Input({"type": "rs-pm-sel", "code": ALL}, "n_clicks"),
     Input({"type": "rs-pm-new-btn", "k": ALL}, "n_clicks"),

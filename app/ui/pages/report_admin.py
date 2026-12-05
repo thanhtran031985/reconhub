@@ -226,8 +226,6 @@ def _draft_version_of(ctx: Ctx, template_id: int) -> dict[str, Any] | None:
     versions = [dict(v) for v in res.data.get("versions", []) if isinstance(v, dict)]
     drafts = [v for v in versions if v.get("status") in ("DRAFT", "DRY_RUN_OK")]
     if not drafts:
-        if versions:
-            return max(versions, key=lambda v: int(v.get("version_no") or 0))
         return None
     return max(drafts, key=lambda v: int(v.get("version_no") or 0))
 

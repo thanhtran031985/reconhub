@@ -19,12 +19,16 @@ from sqlalchemy.inspection import inspect
 
 from app.core.audit import write_audit_log
 from app.core.auth import LoginData
+from app.db.helpers import pk_from_insert
 from app.db.metadata import recon_role, recon_user, recon_user_identity, recon_user_role
 from app.schemas.errors import ErrorCode, ServiceResult
 from app.schemas.sso import SsoProviderRuntime
+from app.services.perm import engine_cache_key, register_cache_clear_hook
 from app.services.sso_provider import fetch_oidc_discovery_doc
 
 ALLOWED_JIT_ROLES = {"VIEWER", "OPERATOR", "TEMPLATE_OWNER"}
+_IDENTITY_TABLE_CACHE: dict[str, bool] = {}
+register_cache_clear_hook(_IDENTITY_TABLE_CACHE.clear)
 
 
 def generate_pkce_pair() -> tuple[str, str]:
@@ -266,10 +270,16 @@ def _derive_username_from_email(email: str) -> str:
 
 
 def _identity_table_exists(engine: Engine) -> bool:
+    key = engine_cache_key(engine)
+    if _IDENTITY_TABLE_CACHE.get(key):
+        return True
     try:
-        return "RECON_USER_IDENTITY" in inspect(engine).get_table_names()
+        exists = "RECON_USER_IDENTITY" in inspect(engine).get_table_names()
     except SQLAlchemyError:
         return False
+    if exists:
+        _IDENTITY_TABLE_CACHE[key] = True
+    return exists
 
 
 def _upsert_user_identity(
@@ -428,31 +438,39 @@ def sync_sso_user(
                     LAST_LOGIN_AT=now,
                 )
             )
-            user_id = int(res.inserted_primary_key[0])  # type: ignore[index]
+            user_id = pk_from_insert(res)
 
-            assigned_roles: list[str] = []
-            for r_code in raw_roles:
-                code_upper = str(r_code).strip().upper()
-                # Chỉ chấp nhận role nằm trong ALLOWED_JIT_ROLES (tuyệt đối không tự cấp ADMIN qua JIT)
-                if code_upper not in ALLOWED_JIT_ROLES:
-                    continue
-                role_id = conn.execute(
-                    select(recon_role.c.ID).where(recon_role.c.CODE == code_upper)
-                ).scalar_one_or_none()
-
-                if role_id is not None:
-                    conn.execute(
-                        recon_user_role.insert().values(
-                            USER_ID=user_id,
-                            ROLE_ID=role_id,
-                            ASSIGNED_BY="SSO",
-                            ASSIGNED_AT=now,
-                            CREATED_AT=now,
-                        )
-                    )
-                    assigned_roles.append(code_upper)
-
-            if not assigned_roles:
+            valid_codes = list(
+                dict.fromkeys(
+                    str(r_code).strip().upper()
+                    for r_code in raw_roles
+                    if str(r_code).strip().upper() in ALLOWED_JIT_ROLES
+                )
+            )
+            role_id_by_code: dict[str, int] = {}
+            if valid_codes:
+                role_id_by_code = {
+                    str(code): int(rid)
+                    for code, rid in conn.execute(
+                        select(recon_role.c.CODE, recon_role.c.ID).where(recon_role.c.CODE.in_(valid_codes))
+                    ).all()
+                }
+            assigned_roles = [c for c in valid_codes if c in role_id_by_code]
+            if assigned_roles:
+                conn.execute(
+                    recon_user_role.insert(),
+                    [
+                        {
+                            "USER_ID": user_id,
+                            "ROLE_ID": role_id_by_code[c],
+                            "ASSIGNED_BY": "SSO",
+                            "ASSIGNED_AT": now,
+                            "CREATED_AT": now,
+                        }
+                        for c in assigned_roles
+                    ],
+                )
+            else:
                 viewer_role_id = conn.execute(
                     select(recon_role.c.ID).where(recon_role.c.CODE == "VIEWER")
                 ).scalar_one_or_none()
@@ -469,12 +487,12 @@ def sync_sso_user(
                             UPDATED_AT=now,
                         )
                     )
-                    viewer_role_id = ins_viewer.inserted_primary_key[0]  # type: ignore[index]
+                    viewer_role_id = pk_from_insert(ins_viewer)
 
                 conn.execute(
                     recon_user_role.insert().values(
                         USER_ID=user_id,
-                        ROLE_ID=viewer_role_id,
+                        ROLE_ID=int(viewer_role_id),
                         ASSIGNED_BY="SSO",
                         ASSIGNED_AT=now,
                         CREATED_AT=now,

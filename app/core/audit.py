@@ -7,6 +7,15 @@ from sqlalchemy import Connection
 
 from app.db.metadata import recon_audit_log
 
+_SENSITIVE_AUDIT_TOKENS: tuple[str, ...] = (
+    "password",
+    "secret",
+    "token",
+    "_enc",
+    "api_key",
+    "private_key",
+)
+
 
 def _mask_sensitive(data: Any) -> Any:
     """Ẩn toàn bộ trường chứa mật khẩu hoặc khóa bí mật trước khi lưu audit."""
@@ -16,7 +25,7 @@ def _mask_sensitive(data: Any) -> Any:
         masked: dict[str, Any] = {}
         for k, v in data.items():
             k_lower = str(k).lower()
-            if any(s in k_lower for s in ("password", "secret", "token")):
+            if any(s in k_lower for s in _SENSITIVE_AUDIT_TOKENS):
                 masked[k] = "***"
             elif isinstance(v, (dict, list)):
                 masked[k] = _mask_sensitive(v)

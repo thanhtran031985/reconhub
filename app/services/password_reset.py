@@ -67,7 +67,7 @@ def send_password_reset_email(to_email: str, full_name: str, reset_url: str) -> 
             subject=subject,
             body_html=body_html,
         )
-        return bool(res.get("success", False))
+        return bool(res.get("ok", False))
     except Exception:
         return False
 
@@ -184,7 +184,10 @@ def validate_reset_token(engine: Engine, raw_token: str) -> ServiceResult[dict[s
                 "Liên kết đặt lại mật khẩu không hợp lệ hoặc đã được sử dụng",
             )
 
-        if row["EXPIRES_AT"] < now:
+        expires_at = row["EXPIRES_AT"]
+        if isinstance(expires_at, datetime) and expires_at.tzinfo is not None:
+            expires_at = expires_at.astimezone(timezone.utc).replace(tzinfo=None)
+        if expires_at < now:
             return ServiceResult.fail(
                 ErrorCode.VALIDATION_ERROR,
                 "Liên kết đặt lại mật khẩu đã hết hạn (quá 20 phút)",
@@ -237,7 +240,22 @@ def perform_password_reset(
     token_hash = hashlib.sha256(raw_token.strip().encode("utf-8")).hexdigest()
 
     with engine.begin() as conn:
-        # 1. Cập nhật mật khẩu và thu hồi phiên đăng nhập cũ
+        # 1. Đánh dấu token đã được sử dụng một cách nguyên tử (single-use TOCTOU guard)
+        tok_res = conn.execute(
+            update(recon_password_reset_token)
+            .where(
+                recon_password_reset_token.c.TOKEN_HASH == token_hash,
+                recon_password_reset_token.c.IS_USED == "N",
+            )
+            .values(IS_USED="Y")
+        )
+        if int(tok_res.rowcount or 0) != 1:
+            return ServiceResult.fail(
+                ErrorCode.VALIDATION_ERROR,
+                "Liên kết đặt lại mật khẩu không hợp lệ hoặc đã được sử dụng",
+            )
+
+        # 2. Cập nhật mật khẩu và thu hồi phiên đăng nhập cũ
         conn.execute(
             update(recon_user)
             .where(recon_user.c.ID == user_id)
@@ -250,13 +268,6 @@ def perform_password_reset(
                 PW_CHANGED_AT=now,
                 UPDATED_AT=now,
             )
-        )
-
-        # 2. Đánh dấu token đã được sử dụng
-        conn.execute(
-            update(recon_password_reset_token)
-            .where(recon_password_reset_token.c.TOKEN_HASH == token_hash)
-            .values(IS_USED="Y")
         )
 
         # 3. Ghi vết kiểm toán an toàn

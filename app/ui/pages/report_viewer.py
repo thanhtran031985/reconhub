@@ -44,7 +44,11 @@ from app.ui.components.report_widgets import (
     render_result_table,
     values_from_param_inputs,
 )
-from app.ui.components.saved_view_toolbar import saved_view_toolbar
+from app.ui.components.saved_view_toolbar import (
+    register_saved_view_callbacks,
+    saved_view_modals,
+    saved_view_toolbar,
+)
 from app.ui.components.semantic_visuals import render_semantic_visual
 
 __all__ = [
@@ -806,98 +810,10 @@ def layout(report_id: str | int | None = 1, **kwargs: Any) -> Any:
                 centered=True,
                 styles={"body": {"overflowX": "hidden"}},
             ),
-            dmc.Modal(
-                id="viewer-save-view-modal",
-                title=dmc.Group(
-                    [
-                        DashIconify(icon="lucide:layout-grid", width=18),
-                        dmc.Text("Lưu Template / View mới", fw=600, size="sm"),
-                    ],
-                    gap="xs",
-                ),
-                children=dmc.Stack(
-                    [
-                        dmc.TextInput(
-                            id="viewer-new-view-name",
-                            label="Tên Template / View",
-                            placeholder="Nhập tên template (vd: Xem nhanh, Theo dõi hóa đơn...)",
-                            withAsterisk=True,
-                            size="sm",
-                        ),
-                        dmc.Checkbox(
-                            id="viewer-new-view-default",
-                            label="Đặt làm giao diện mặc định khi mở báo cáo",
-                            size="sm",
-                        ),
-                        dmc.Group(
-                            [
-                                dmc.Button(
-                                    "Hủy",
-                                    id="viewer-cancel-save-view-btn",
-                                    variant="subtle",
-                                    color="gray",
-                                    size="xs",
-                                ),
-                                dmc.Button(
-                                    "Lưu Template",
-                                    id="viewer-confirm-save-view-btn",
-                                    color="primary",
-                                    size="xs",
-                                ),
-                            ],
-                            justify="flex-end",
-                            gap="xs",
-                            mt="sm",
-                        ),
-                    ],
-                    gap="md",
-                ),
-                opened=False,
-                size="sm",
-                centered=True,
-            ),
-            dmc.Modal(
-                id="viewer-delete-view-modal",
-                title=dmc.Group(
-                    [
-                        DashIconify(icon="lucide:trash-2", width=18),
-                        dmc.Text("Xóa Template / View", fw=600, size="sm", c="red"),
-                    ],
-                    gap="xs",
-                ),
-                children=dmc.Stack(
-                    [
-                        dmc.Text(
-                            "Bạn có chắc chắn muốn xóa Template / View này? Thao tác này không thể hoàn tác.",
-                            size="sm",
-                            c="dimmed",
-                        ),
-                        dmc.Group(
-                            [
-                                dmc.Button(
-                                    "Hủy",
-                                    id="viewer-cancel-delete-view-btn",
-                                    variant="subtle",
-                                    color="gray",
-                                    size="xs",
-                                ),
-                                dmc.Button(
-                                    "Xóa Template",
-                                    id="viewer-confirm-delete-view-btn",
-                                    color="red",
-                                    size="xs",
-                                ),
-                            ],
-                            justify="flex-end",
-                            gap="xs",
-                            mt="sm",
-                        ),
-                    ],
-                    gap="md",
-                ),
-                opened=False,
-                size="sm",
-                centered=True,
+            *saved_view_modals(
+                "viewer",
+                default_checkbox_label="Đặt làm giao diện mặc định khi mở báo cáo",
+                placeholder="Nhập tên template (vd: Xem nhanh, Theo dõi hóa đơn...)",
             ),
         ],
         className="viewer-page-root",
@@ -2631,163 +2547,8 @@ clientside_callback(
     Input("viewer-result-container", "children"),
 )
 
-clientside_callback(
-    """
-    function(n_clicks) {
-        if (n_clicks && window.viewerTabulator) {
-            window.viewerTabulator.saveCurrentView();
-        }
-        return "";
-    }
-    """,
-    Output("viewer-grid-notification", "children", allow_duplicate=True),
-    Input("viewer-tv-save-view", "n_clicks"),
-    prevent_initial_call=True,
-)
-
-clientside_callback(
-    """
-    function(n_clicks) {
-        var nu = window.dash_clientside.no_update;
-        if (!n_clicks) return [nu, nu, nu, nu];
-        return [true, "", null, false];
-    }
-    """,
-    Output("viewer-save-view-modal", "opened"),
-    Output("viewer-new-view-name", "value"),
-    Output("viewer-new-view-name", "error"),
-    Output("viewer-new-view-default", "checked"),
-    Input("viewer-tv-save-as-view", "n_clicks"),
-    prevent_initial_call=True,
-)
-
-clientside_callback(
-    """
-    function(n_clicks) {
-        if (!n_clicks) return window.dash_clientside.no_update;
-        return false;
-    }
-    """,
-    Output("viewer-save-view-modal", "opened", allow_duplicate=True),
-    Input("viewer-cancel-save-view-btn", "n_clicks"),
-    prevent_initial_call=True,
-)
-
-clientside_callback(
-    """
-    function(n_clicks, name, isDefault) {
-        var nu = window.dash_clientside.no_update;
-        if (!n_clicks) return [nu, nu];
-        var vName = (name || "").trim();
-        if (!vName) {
-            return [true, "Vui lòng nhập tên cho Template / View."];
-        }
-        if (window.viewerTabulator && window.viewerTabulator.saveNewView) {
-            window.viewerTabulator.saveNewView(vName, !!isDefault);
-        }
-        return [false, null];
-    }
-    """,
-    Output("viewer-save-view-modal", "opened", allow_duplicate=True),
-    Output("viewer-new-view-name", "error", allow_duplicate=True),
-    Input("viewer-confirm-save-view-btn", "n_clicks"),
-    State("viewer-new-view-name", "value"),
-    State("viewer-new-view-default", "checked"),
-    prevent_initial_call=True,
-)
-
-clientside_callback(
-    """
-    function(n_clicks, viewId) {
-        if (n_clicks && window.viewerTabulator) {
-            window.viewerTabulator.setDefaultView(viewId || "default");
-        }
-        return "";
-    }
-    """,
-    Output("viewer-grid-notification", "children", allow_duplicate=True),
-    Input("viewer-tv-set-default", "n_clicks"),
-    State("viewer-view-select", "value"),
-    prevent_initial_call=True,
-)
-
-clientside_callback(
-    """
-    function(n_clicks) {
-        if (n_clicks && window.viewerTabulator) {
-            window.viewerTabulator.resetToDefault();
-        }
-        return "";
-    }
-    """,
-    Output("viewer-grid-notification", "children", allow_duplicate=True),
-    Input("viewer-tv-reset-default", "n_clicks"),
-    prevent_initial_call=True,
-)
-
-clientside_callback(
-    """
-    function(n_clicks, viewId) {
-        if (!n_clicks) return window.dash_clientside.no_update;
-        var activeId = (window.viewerTabulator && window.viewerTabulator.activeViewId)
-            ? window.viewerTabulator.activeViewId
-            : viewId;
-        if (!activeId || activeId === "default") {
-            if (window.viewerTabulator && window.viewerTabulator.showStatusNotification) {
-                window.viewerTabulator.showStatusNotification("Không thể xóa View mặc định hệ thống.");
-            }
-            return false;
-        }
-        return true;
-    }
-    """,
-    Output("viewer-delete-view-modal", "opened"),
-    Input("viewer-tv-delete-view", "n_clicks"),
-    State("viewer-view-select", "value"),
-    prevent_initial_call=True,
-)
-
-clientside_callback(
-    """
-    function(n_clicks) {
-        if (!n_clicks) return window.dash_clientside.no_update;
-        return false;
-    }
-    """,
-    Output("viewer-delete-view-modal", "opened", allow_duplicate=True),
-    Input("viewer-cancel-delete-view-btn", "n_clicks"),
-    prevent_initial_call=True,
-)
-
-clientside_callback(
-    """
-    function(n_clicks, viewId) {
-        if (!n_clicks) return window.dash_clientside.no_update;
-        var activeId = (window.viewerTabulator && window.viewerTabulator.activeViewId)
-            ? window.viewerTabulator.activeViewId
-            : viewId;
-        if (window.viewerTabulator && window.viewerTabulator.deleteView) {
-            window.viewerTabulator.deleteView(activeId);
-        }
-        return false;
-    }
-    """,
-    Output("viewer-delete-view-modal", "opened", allow_duplicate=True),
-    Input("viewer-confirm-delete-view-btn", "n_clicks"),
-    State("viewer-view-select", "value"),
-    prevent_initial_call=True,
-)
-
-clientside_callback(
-    """
-    function(viewId) {
-        if (viewId && window.viewerTabulator) {
-            window.viewerTabulator.applyView(viewId);
-        }
-        return "";
-    }
-    """,
-    Output("viewer-grid-notification", "children", allow_duplicate=True),
-    Input("viewer-view-select", "value"),
-    prevent_initial_call=True,
+register_saved_view_callbacks(
+    "viewer",
+    "window.viewerTabulator",
+    btn_prefix="viewer-tv",
 )

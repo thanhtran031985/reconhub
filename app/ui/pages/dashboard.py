@@ -18,7 +18,8 @@ from app.ui.components.empty_state import empty_state
 from app.ui.components.kpi_card import kpi_card
 from app.ui.components.page_header import page_header
 from app.ui.components.status_chip import status_chip
-from app.ui.formatters import format_bytes
+from app.ui.formatters import format_bytes, format_date_range
+from app.ui.formatters import format_short_dt as format_short_dt
 from app.ui.layout.shell import first_nav_href
 from app.ui.layout_cache import cached_layout
 
@@ -28,26 +29,6 @@ except Exception:
     pass
 
 MENU_CODE = "dashboard"
-
-
-def format_short_dt(iso_str: str | None) -> str:
-    """Định dạng ngày giờ ngắn gọn DD/MM HH:mm."""
-    if not iso_str:
-        return "—"
-    try:
-        dt = datetime.fromisoformat(iso_str)
-        return dt.strftime("%d/%m %H:%M")
-    except Exception:
-        return str(iso_str)
-
-
-def format_date_range(p_from: str | None, p_to: str | None) -> str:
-    """Định dạng khoảng ngày giờ: 01/02 00:00 → 05/02 23:59."""
-    f_str = format_short_dt(p_from)
-    t_str = format_short_dt(p_to)
-    if f_str == "—" and t_str == "—":
-        return "—"
-    return f"{f_str} → {t_str}"
 
 
 def fetch_dashboard_stats(ctx: Ctx) -> dict[str, Any]:

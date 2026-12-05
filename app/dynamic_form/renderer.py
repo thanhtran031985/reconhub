@@ -10,6 +10,7 @@ from sqlalchemy import inspect
 
 import app.db.engine as db_engine
 from app.core.context import Ctx
+from app.db.metadata import metadata as app_metadata
 from app.dynamic_form import repository as repo
 from app.dynamic_form.coercion import (
     CoercionError,
@@ -464,6 +465,11 @@ def _resolve_core_columns(entity_code: str, core_columns: set[str] | None = None
     try:
         entity = repo.get_entity(entity_code)
         if entity is not None and entity.table_name:
+            target = entity.table_name.strip().upper()
+            for tname, tbl in app_metadata.tables.items():
+                if tname.upper() == target:
+                    resolved |= {c.name.upper() for c in tbl.columns}
+                    return resolved
             engine = db_engine.get_recon_engine()
             with engine.connect() as conn:
                 resolved |= {c["name"].upper() for c in inspect(conn).get_columns(entity.table_name)}

@@ -13,7 +13,7 @@ Quy tắc (spec 11 mục 2.2):
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import Connection, Engine, select
@@ -21,19 +21,22 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.audit import write_audit_log
 from app.core.context import Ctx
+from app.core.time import utc_now_naive
 from app.db.engine import get_recon_engine
 from app.db.metadata import recon_app_setting, recon_menu, recon_menu_group
 from app.services import service
-from app.services.perm import requires_menu
+from app.services.perm import engine_cache_key, register_cache_clear_hook, requires_menu
 from app.ui import menus as menus_mod
 
 _LOCK_TTL = timedelta(seconds=60)
 _LOCK_KEY = "MENU_SYNC_LOCK"
 _REVISION_KEY = "PERM_REVISION"
+_MENU_TABLE_READY: dict[str, bool] = {}
+register_cache_clear_hook(_MENU_TABLE_READY.clear)
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return utc_now_naive()
 
 
 def _parse_lock(value: str | None) -> datetime | None:
@@ -50,10 +53,13 @@ def sync_from_code(engine: Engine | None = None) -> dict[str, Any]:
     engine = engine or get_recon_engine()
     now = _now()
 
-    from sqlalchemy import inspect as _inspect
+    cache_key = engine_cache_key(engine)
+    if not _MENU_TABLE_READY.get(cache_key):
+        from sqlalchemy import inspect as _inspect
 
-    if "RECON_MENU" not in _inspect(engine).get_table_names():
-        return {"changed": False, "skipped": True, "reason": "tables-missing"}
+        if "RECON_MENU" not in _inspect(engine).get_table_names():
+            return {"changed": False, "skipped": True, "reason": "tables-missing"}
+        _MENU_TABLE_READY[cache_key] = True
 
     # Giữ khóa trong transaction riêng: process nào thua cuộc đua insert
     # (UNIQUE constraint) thì bỏ qua, process thắng sẽ đồng bộ xong và
@@ -110,22 +116,23 @@ def _sync_locked(engine: Engine, now: datetime) -> dict[str, Any]:
 
         code_groups = {g.code: g for g in menus_mod.GROUPS}
         db_groups = {row["CODE"]: row for row in conn.execute(select(recon_menu_group)).mappings().all()}
+        groups_to_insert: list[dict[str, Any]] = []
         for group in menus_mod.GROUPS:
             row = db_groups.get(group.code)
             if row is None:
-                conn.execute(
-                    recon_menu_group.insert().values(
-                        CODE=group.code,
-                        SOURCE_LABEL=group.label,
-                        SOURCE_ORDER=group.order,
-                        DISPLAY_LABEL=None,
-                        DISPLAY_ORDER=None,
-                        IS_REMOVED="N",
-                        SYNCED_AT=now,
-                        UPDATED_BY="system",
-                        UPDATED_AT=now,
-                        ROW_VERSION=1,
-                    )
+                groups_to_insert.append(
+                    {
+                        "CODE": group.code,
+                        "SOURCE_LABEL": group.label,
+                        "SOURCE_ORDER": group.order,
+                        "DISPLAY_LABEL": None,
+                        "DISPLAY_ORDER": None,
+                        "IS_REMOVED": "N",
+                        "SYNCED_AT": now,
+                        "UPDATED_BY": "system",
+                        "UPDATED_AT": now,
+                        "ROW_VERSION": 1,
+                    }
                 )
                 added += 1
                 added_groups += 1
@@ -144,42 +151,48 @@ def _sync_locked(engine: Engine, now: datetime) -> dict[str, Any]:
                     )
                 )
                 updated += 1
-        for code, row in db_groups.items():
-            if code not in code_groups and row["IS_REMOVED"] != "Y":
-                conn.execute(
-                    recon_menu_group.update()
-                    .where(recon_menu_group.c.CODE == code)
-                    .values(IS_REMOVED="Y", SYNCED_AT=now, UPDATED_BY="system", UPDATED_AT=now)
-                )
-                removed += 1
+        if groups_to_insert:
+            conn.execute(recon_menu_group.insert(), groups_to_insert)
+
+        removed_group_codes = [
+            code for code, row in db_groups.items() if code not in code_groups and row["IS_REMOVED"] != "Y"
+        ]
+        if removed_group_codes:
+            conn.execute(
+                recon_menu_group.update()
+                .where(recon_menu_group.c.CODE.in_(removed_group_codes))
+                .values(IS_REMOVED="Y", SYNCED_AT=now, UPDATED_BY="system", UPDATED_AT=now)
+            )
+            removed += len(removed_group_codes)
 
         db_menus = {row["CODE"]: row for row in conn.execute(select(recon_menu)).mappings().all()}
+        menus_to_insert: list[dict[str, Any]] = []
         for menu in menus_mod.MENUS:
             row = db_menus.get(menu.code)
             if row is None:
-                conn.execute(
-                    recon_menu.insert().values(
-                        CODE=menu.code,
-                        PATH=menu.path,
-                        ICON=menu.icon,
-                        SOURCE_LABEL=menu.label,
-                        SOURCE_GROUP=menu.group,
-                        SOURCE_ORDER=menu.order,
-                        DISPLAY_LABEL=None,
-                        DISPLAY_GROUP=None,
-                        DISPLAY_ORDER=None,
-                        IS_HIDEABLE=menu.hideable,
-                        IS_HIDDEN="N",
-                        HIDDEN_REASON=None,
-                        HIDDEN_BY=None,
-                        HIDDEN_AT=None,
-                        IS_NEW="Y",
-                        IS_REMOVED="N",
-                        SYNCED_AT=now,
-                        UPDATED_BY="system",
-                        UPDATED_AT=now,
-                        ROW_VERSION=1,
-                    )
+                menus_to_insert.append(
+                    {
+                        "CODE": menu.code,
+                        "PATH": menu.path,
+                        "ICON": menu.icon,
+                        "SOURCE_LABEL": menu.label,
+                        "SOURCE_GROUP": menu.group,
+                        "SOURCE_ORDER": menu.order,
+                        "DISPLAY_LABEL": None,
+                        "DISPLAY_GROUP": None,
+                        "DISPLAY_ORDER": None,
+                        "IS_HIDEABLE": menu.hideable,
+                        "IS_HIDDEN": "N",
+                        "HIDDEN_REASON": None,
+                        "HIDDEN_BY": None,
+                        "HIDDEN_AT": None,
+                        "IS_NEW": "Y",
+                        "IS_REMOVED": "N",
+                        "SYNCED_AT": now,
+                        "UPDATED_BY": "system",
+                        "UPDATED_AT": now,
+                        "ROW_VERSION": 1,
+                    }
                 )
                 added += 1
                 added_menus += 1
@@ -214,15 +227,20 @@ def _sync_locked(engine: Engine, now: datetime) -> dict[str, Any]:
                     restored += 1
                 else:
                     updated += 1
+        if menus_to_insert:
+            conn.execute(recon_menu.insert(), menus_to_insert)
+
         code_menu_codes = {m.code for m in menus_mod.MENUS}
-        for code, row in db_menus.items():
-            if code not in code_menu_codes and row["IS_REMOVED"] != "Y":
-                conn.execute(
-                    recon_menu.update()
-                    .where(recon_menu.c.CODE == code)
-                    .values(IS_REMOVED="Y", SYNCED_AT=now, UPDATED_BY="system", UPDATED_AT=now)
-                )
-                removed += 1
+        removed_menu_codes = [
+            code for code, row in db_menus.items() if code not in code_menu_codes and row["IS_REMOVED"] != "Y"
+        ]
+        if removed_menu_codes:
+            conn.execute(
+                recon_menu.update()
+                .where(recon_menu.c.CODE.in_(removed_menu_codes))
+                .values(IS_REMOVED="Y", SYNCED_AT=now, UPDATED_BY="system", UPDATED_AT=now)
+            )
+            removed += len(removed_menu_codes)
 
         changed = added > 0 or updated > 0 or removed > 0 or restored > 0
         revision = None

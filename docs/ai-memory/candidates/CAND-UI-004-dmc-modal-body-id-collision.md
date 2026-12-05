@@ -28,8 +28,11 @@ root_cause_categories:
 
 source_incidents:
   - 113-semantic-viewer-sql-chart-layout
+  - 118-codebase-audit-and-optimization
 
-compared_lessons: []
+compared_lessons:
+  - UI-001
+  - CAND-CSS-001
 created_at: "2026-12-03"
 next_review_date: "2027-03-03"
 created_by: ai-proposed
@@ -41,14 +44,14 @@ created_by: ai-proposed
 Mantine v8 (`dash-mantine-components` 2.x) tự động gán thuộc tính `id="<modal-id>-body"` (cũng như `-header`, `-title`, `-content`) cho phần thân nội bộ của `dmc.Modal`. Nếu ứng dụng tiếp tục đặt `html.Div(id="<modal-id>-body")` làm `children` của Modal đó, DOM sẽ có 2 phần tử trùng ID, làm callback/CSS target nhầm vào wrapper ngoài hoặc phát sinh vùng cuộn kép.
 
 ## Current evidence
-- Trong `app/ui/pages/report_viewer.py` (task `113-semantic-viewer-sql-chart-layout`), `#viewer-chart-modal` từng dùng `html.Div(id="viewer-chart-modal-body")` cùng với `maxHeight: 72vh; overflowY: auto`, gây trùng ID slot của Mantine Modal và làm Modal Chart luôn hiện thanh cuộn.
-- Đã sửa thống nhất sang hậu tố `-content` (`viewer-chart-modal-content`, `viewer-matrix-modal-content`, `viewer-kpi-modal-content`) và được kiểm chứng bằng unit test `test_chart_modal_no_inner_scroll_wrapper_for_single_chart` trong `tests/unit/test_report_viewer_semantic.py` và E2E `tests/e2e/test_report_studio_e2e.py`.
+- Trong `app/ui/pages/report_viewer.py` (task `113-semantic-viewer-sql-chart-layout`), `#viewer-chart-modal` từng dùng `html.Div(id="viewer-chart-modal-body")` cùng với `maxHeight: 72vh; overflowY: auto`, gây trùng ID slot của Mantine Modal và làm Modal Chart luôn hiện thanh cuộn. Đã sửa thống nhất sang hậu tố `-content` (`viewer-chart-modal-content`, `viewer-matrix-modal-content`, `viewer-kpi-modal-content`) và được kiểm chứng bằng unit test `test_chart_modal_no_inner_scroll_wrapper_for_single_chart` trong `tests/unit/test_report_viewer_semantic.py` và E2E `tests/e2e/test_report_studio_e2e.py`.
+- Trong task `118-codebase-audit-and-optimization`, quét AST toàn bộ `app/ui/` phát hiện và sửa triệt để thêm 8 chỗ trùng ID slot nội bộ của `dmc.Modal` (`studio_params_modal.py`, `menus.py`, `report_model_studio.py`, `report_studio.py`, `roles.py`, `sso_flow.py`), đồng thời bổ sung automated AST regression guard `tests/unit/test_ui_hygiene_guards.py::test_cand_ui_004_no_modal_or_drawer_slot_id_collisions`.
 
 ## Missing evidence
-- Cần kiểm tra các Modal khác trong hệ thống và phê duyệt kích hoạt từ người dùng/maintainer để nâng lên `UI-004` (`active`).
+- Đã có đủ bằng chứng nhiều màn hình và AST regression guard tự động; chỉ chờ người dùng/maintainer phê duyệt kích hoạt lên `UI-004` (`active`).
 
 ## Promotion conditions
-- Rà soát hoặc thêm guard không trùng hậu tố `-body` trên các `dmc.Modal` khác trong `app/ui/`.
+- Đã hoàn tất AST guard `tests/unit/test_ui_hygiene_guards.py::test_cand_ui_004_no_modal_or_drawer_slot_id_collisions` trên toàn bộ `app/ui/` và `app/dynamic_form/`.
 - Duyệt kích hoạt thành `UI-004` (`active`).
 
 ## Proposed prevention checklist

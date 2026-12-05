@@ -1,67 +1,102 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Generator
+from typing import Any, Generator
 
 import pytest
-from sqlalchemy import Engine, create_engine, text
+from sqlalchemy import Engine, create_engine, select, text
 
 from app.core.config import get_settings
+from app.core.time import utc_now_naive
+from app.db.engine import dispose_db_engines, register_sqlite_datetime_adapters
+from app.db.helpers import pk_from_insert
+from app.db.metadata import recon_role, recon_role_menu, recon_user_role
+
+register_sqlite_datetime_adapters()
 
 
-def _seed_perm_rows(conn, assignments, now, role_ids: dict[str, int]) -> None:
-    """Chèn vai trò/menu/gán vai trò trên một connection sẵn có."""
+def _seed_perm_rows(conn: Any, assignments: dict[int, list[str]] | None, now: Any, role_ids: dict[str, int]) -> None:
+    """Chèn vai trò/menu/gán vai trò trên một connection sẵn có (gộp truy vấn lô)."""
     from app.ui.menus import ROLE_MENUS_SEED
 
-    for code, is_system in [
+    seed_roles = [
         ("ADMIN", "Y"),
         ("TEMPLATE_OWNER", "N"),
         ("OPERATOR", "N"),
         ("VIEWER", "N"),
-    ]:
-        existing = conn.execute(
-            text("SELECT ID FROM RECON_ROLE WHERE CODE = :code"), {"code": code}
-        ).scalar_one_or_none()
-        if existing is not None:
-            role_ids[code] = int(existing)
+    ]
+    existing_roles = {
+        str(code): int(rid)
+        for code, rid in conn.execute(
+            select(recon_role.c.CODE, recon_role.c.ID).where(
+                recon_role.c.CODE.in_([c for c, _ in seed_roles])
+            )
+        ).all()
+    }
+    for code, is_system in seed_roles:
+        if code in existing_roles:
+            role_ids[code] = existing_roles[code]
             continue
         res = conn.execute(
-            text(
-                "INSERT INTO RECON_ROLE (CODE, NAME, IS_SYSTEM, IS_ACTIVE, "
-                "CREATED_BY, CREATED_AT, UPDATED_BY, UPDATED_AT, ROW_VERSION) "
-                "VALUES (:code, :code, :sys, 'Y', 'SEED', :now, 'SEED', :now, 1)"
-            ),
-            {"code": code, "sys": is_system, "now": now},
+            recon_role.insert().values(
+                CODE=code,
+                NAME=code,
+                IS_SYSTEM=is_system,
+                IS_ACTIVE="Y",
+                CREATED_BY="SEED",
+                CREATED_AT=now,
+                UPDATED_BY="SEED",
+                UPDATED_AT=now,
+                ROW_VERSION=1,
+            )
         )
-        role_ids[code] = int(res.lastrowid)
-    for role_code, menus in ROLE_MENUS_SEED.items():
-        for menu in menus:
-            granted = conn.execute(
-                text("SELECT 1 FROM RECON_ROLE_MENU WHERE ROLE_ID = :rid AND MENU_CODE = :menu"),
-                {"rid": role_ids[role_code], "menu": menu},
-            ).scalar_one_or_none()
-            if granted is None:
-                conn.execute(
-                    text(
-                        "INSERT INTO RECON_ROLE_MENU (ROLE_ID, MENU_CODE, GRANTED_BY, GRANTED_AT) "
-                        "VALUES (:rid, :menu, 'SEED', :now)"
-                    ),
-                    {"rid": role_ids[role_code], "menu": menu, "now": now},
+        role_ids[code] = pk_from_insert(res)
+
+    existing_role_menus = {
+        (int(rid), str(mcode))
+        for rid, mcode in conn.execute(
+            select(recon_role_menu.c.ROLE_ID, recon_role_menu.c.MENU_CODE).where(
+                recon_role_menu.c.ROLE_ID.in_(list(role_ids.values()))
+            )
+        ).all()
+    }
+    rm_to_insert = [
+        {
+            "ROLE_ID": role_ids[role_code],
+            "MENU_CODE": menu,
+            "GRANTED_BY": "SEED",
+            "GRANTED_AT": now,
+        }
+        for role_code, menus in ROLE_MENUS_SEED.items()
+        for menu in menus
+        if (role_ids[role_code], menu) not in existing_role_menus
+    ]
+    if rm_to_insert:
+        conn.execute(recon_role_menu.insert(), rm_to_insert)
+
+    if assignments:
+        target_uids = [int(uid) for uid in assignments]
+        existing_user_roles = {
+            (int(uid), int(rid))
+            for uid, rid in conn.execute(
+                select(recon_user_role.c.USER_ID, recon_user_role.c.ROLE_ID).where(
+                    recon_user_role.c.USER_ID.in_(target_uids)
                 )
-    for user_id, roles in (assignments or {}).items():
-        for role_code in roles:
-            assigned = conn.execute(
-                text("SELECT 1 FROM RECON_USER_ROLE WHERE USER_ID = :uid AND ROLE_ID = :rid"),
-                {"uid": user_id, "rid": role_ids[role_code]},
-            ).scalar_one_or_none()
-            if assigned is None:
-                conn.execute(
-                    text(
-                        "INSERT INTO RECON_USER_ROLE (USER_ID, ROLE_ID, ASSIGNED_BY, ASSIGNED_AT, CREATED_AT) "
-                        "VALUES (:uid, :rid, 'SEED', :now, :now)"
-                    ),
-                    {"uid": user_id, "rid": role_ids[role_code], "now": now},
-                )
+            ).all()
+        }
+        ur_to_insert = [
+            {
+                "USER_ID": int(user_id),
+                "ROLE_ID": role_ids[role_code],
+                "ASSIGNED_BY": "SEED",
+                "ASSIGNED_AT": now,
+                "CREATED_AT": now,
+            }
+            for user_id, roles in assignments.items()
+            for role_code in roles
+            if (int(user_id), role_ids[role_code]) not in existing_user_roles
+        ]
+        if ur_to_insert:
+            conn.execute(recon_user_role.insert(), ur_to_insert)
 
 
 def seed_perm_basics(
@@ -82,14 +117,14 @@ def seed_perm_basics(
     from app.services.menu_sync import sync_from_code
     from app.services.perm import clear_perm_cache
 
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    now = utc_now_naive()
     role_ids: dict[str, int] = {}
     if conn is not None:
         _seed_perm_rows(conn, assignments, now, role_ids)
     else:
         sync_from_code(engine)
-        with engine.begin() as conn:
-            _seed_perm_rows(conn, assignments, now, role_ids)
+        with engine.begin() as tx_conn:
+            _seed_perm_rows(tx_conn, assignments, now, role_ids)
     clear_perm_cache()
     return role_ids
 
@@ -123,7 +158,9 @@ def _clear_settings_cache() -> Generator[None, None, None]:
     from app.core.config import get_settings
 
     get_settings.cache_clear()
+    dispose_db_engines()
     yield
+    dispose_db_engines()
     get_settings.cache_clear()
 
 

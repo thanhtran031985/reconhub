@@ -597,7 +597,7 @@ def layout(**kwargs: Any) -> Any:
                                                                 [
                                                                     dmc.Group(
                                                                         [
-                                                                            DashIconify(icon="lucide:layers", width=18, color="#1971c2"),
+                                                                            DashIconify(icon="lucide:layers", width=18, color="var(--primary)"),
                                                                             dmc.Text("Chức năng gửi email", fw=600, size="sm"),
                                                                         ],
                                                                         gap="xs",
@@ -617,7 +617,7 @@ def layout(**kwargs: Any) -> Any:
                                                                         [
                                                                             dmc.Group(
                                                                                 [
-                                                                                    DashIconify(icon="lucide:code", width=15, color="#495057"),
+                                                                                    DashIconify(icon="lucide:code", width=15, color="var(--ink-soft)"),
                                                                                     dmc.Text("Thẻ dữ liệu khả dụng:", fw=600, size="xs"),
                                                                                 ],
                                                                                 gap="xs",
@@ -645,7 +645,7 @@ def layout(**kwargs: Any) -> Any:
                                                                 [
                                                                     dmc.Group(
                                                                         [
-                                                                            DashIconify(icon="lucide:file-edit", width=18, color="#1971c2"),
+                                                                            DashIconify(icon="lucide:file-edit", width=18, color="var(--primary)"),
                                                                             html.Div(id="settings-tmpl-header-info"),
                                                                         ],
                                                                         gap="xs",
@@ -699,7 +699,7 @@ def layout(**kwargs: Any) -> Any:
                                                             p="md",
                                                             withBorder=True,
                                                             radius="sm",
-                                                            bg="#ffffff",
+                                                            bg="var(--surface)",
                                                             h="100%",
                                                         ),
                                                         span={"base": 12, "lg": 4.5},
@@ -711,7 +711,7 @@ def layout(**kwargs: Any) -> Any:
                                                                 [
                                                                     dmc.Group(
                                                                         [
-                                                                            DashIconify(icon="lucide:eye", width=18, color="#1971c2"),
+                                                                            DashIconify(icon="lucide:eye", width=18, color="var(--primary)"),
                                                                             dmc.Text("Xem trước thời gian thực (Live Preview)", size="sm", fw=600),
                                                                         ],
                                                                         gap="xs",
@@ -743,14 +743,14 @@ def layout(**kwargs: Any) -> Any:
                                                                                     "height": "480px",
                                                                                     "border": "none",
                                                                                     "borderRadius": "4px",
-                                                                                    "backgroundColor": "#ffffff",
+                                                                                    "backgroundColor": "var(--surface)",
                                                                                 },
                                                                             ),
                                                                         ],
                                                                         p="sm",
                                                                         withBorder=True,
                                                                         radius="sm",
-                                                                        bg="#ffffff",
+                                                                        bg="var(--surface)",
                                                                     ),
                                                                 ],
                                                                 gap="xs",
@@ -830,15 +830,15 @@ def handle_settings_save(
     max_concurrent: int | float | None,
     count_timeout: int | float | None,
     data_timeout: int | float | None,
-    telegram_token: str | None,
-    telegram_username: str | None,
-    smtp_host: str | None,
-    smtp_port: int | float | None,
-    smtp_security: str | None,
-    smtp_username: str | None,
-    smtp_password: str | None,
-    smtp_from_email: str | None,
-    smtp_from_name: str | None,
+    telegram_token: str | None = None,
+    telegram_username: str | None = None,
+    smtp_host: str | None = None,
+    smtp_port: int | float | None = None,
+    smtp_security: str | None = None,
+    smtp_username: str | None = None,
+    smtp_password: str | None = None,
+    smtp_from_email: str | None = None,
+    smtp_from_name: str | None = None,
     app_base_url: str | None = None,
 ) -> Any:
     """Lưu cài đặt dọn file + song song export + timeout báo cáo + Telegram + SMTP (task 52, 57, 71, 94, 96)."""

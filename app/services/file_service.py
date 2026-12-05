@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,14 +18,36 @@ from app.schemas.errors import ErrorCode, ServiceError
 from app.services import service
 from app.services.perm import effective_menus, is_admin, requires_menu
 
+_MAX_ZIP_ENTRIES = 5_000
+_MAX_UNCOMPRESSED_XLSX_BYTES = 1024 * 1024 * 1024  # 1 GiB
+
 
 def _validate_magic_bytes(ext: str, content: bytes) -> None:
-    """Xác thực magic bytes của file để ngăn chặn đổi phần mở rộng trái phép."""
+    """Xác thực magic bytes và cấu trúc kho nén để ngăn đổi phần mở rộng hoặc zip bomb."""
     if ext in (".xlsx", ".xlsm", ".xltx"):
         if not content.startswith(b"PK\x03\x04"):
             raise ServiceError(
                 ErrorCode.FILE_TYPE_NOT_ALLOWED,
                 "Nội dung file không khớp với định dạng Excel (.xlsx/.xlsm). File có thể đã bị đổi phần mở rộng hoặc bị hỏng.",
+            )
+        try:
+            with zipfile.ZipFile(io.BytesIO(content)) as zf:
+                infos = zf.infolist()
+        except zipfile.BadZipFile as exc:
+            raise ServiceError(
+                ErrorCode.FILE_TYPE_NOT_ALLOWED,
+                "Cấu trúc nén của file Excel (.xlsx/.xlsm) bị hỏng hoặc không hợp lệ.",
+            ) from exc
+        if len(infos) > _MAX_ZIP_ENTRIES:
+            raise ServiceError(
+                ErrorCode.FILE_TOO_LARGE,
+                "File Excel chứa quá nhiều thành phần nén bất thường (vượt ngưỡng an toàn).",
+            )
+        total_uncompressed = sum(max(int(info.file_size), 0) for info in infos)
+        if total_uncompressed > _MAX_UNCOMPRESSED_XLSX_BYTES:
+            raise ServiceError(
+                ErrorCode.FILE_TOO_LARGE,
+                "Tổng dung lượng giải nén của file Excel vượt quá ngưỡng an toàn 1 GB.",
             )
     elif ext == ".xls":
         if not content.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
