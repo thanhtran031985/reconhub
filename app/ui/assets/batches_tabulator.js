@@ -14,6 +14,9 @@
     var ctrl = {
         table: null,
         storageKey: "reconhub_batches_views",
+        dffPrefix: "batches",
+        colPickerPrefix: "batches",
+        pickerBaseCols: [],
         coreColumnDefs: null,
         actionsColumnDef: null,
         baseColumnDefs: null,
@@ -28,20 +31,36 @@
         },
 
         _buildBaseColumns: function() {
-            var cols = (this.coreColumnDefs || []).slice();
-            if (window.ReconTabulatorDFF) {
-                var visCols = window.ReconTabulatorDFF.getVisibleExtColumns("batches", this.allExtCols);
-                if (visCols.length > 0) {
-                    cols = cols.concat(window.ReconTabulatorDFF.buildExtColumnDefs(visCols, this._filterFn));
-                }
-                if (this.hasDff) {
-                    cols.push(window.ReconTabulatorDFF.buildDffOpenColumnDef("window.batchesTabulator"));
-                }
+            var coreList = Array.isArray(this.coreColumnDefs) ? this.coreColumnDefs : [];
+            if (!window.ReconTabulatorDFF) {
+                var rawCols = coreList.slice();
+                if (this.actionsColumnDef) rawCols.push(this.actionsColumnDef);
+                return rawCols;
             }
-            if (this.actionsColumnDef) {
-                cols.push(this.actionsColumnDef);
-            }
-            return cols;
+            return window.ReconTabulatorDFF.buildVisibleColumnDefs(
+                "batches",
+                coreList,
+                this.pickerBaseCols,
+                this.allExtCols,
+                {
+                    filterFn: this._filterFn,
+                    hasDff: this.hasDff,
+                    globalControllerExpr: "window.batchesTabulator",
+                    trailingActionDef: this.actionsColumnDef
+                }
+            );
+        },
+
+        _mergeLayout: function(rawLayout) {
+            return window.ReconTabulatorDFF
+                ? window.ReconTabulatorDFF.mergeControllerLayout(
+                    "batches",
+                    rawLayout,
+                    this.pickerBaseCols,
+                    this.allExtCols,
+                    { actionsPosition: "right", actionsWidth: 80, hasDff: this.hasDff }
+                )
+                : rawLayout;
         },
 
         getDefaultLayout: function() {
@@ -53,22 +72,25 @@
                 { field: "max_parallel_per_ds", width: 110 },
                 { field: "actions", width: 80 }
             ];
-            if (window.ReconTabulatorDFF) {
-                var visCols = window.ReconTabulatorDFF.getVisibleExtColumns("batches", this.allExtCols);
-                return window.ReconTabulatorDFF.mergeSavedLayoutWithExt(base, visCols, this.hasDff);
-            }
-            return base;
+            return this._mergeLayout(base);
         },
 
-        rebuildExtColumns: function() {
+        syncPickerColumnsBeforeApply: function() {
+            this.baseColumnDefs = this._buildBaseColumns();
+            if (window.ReconTabulatorDFF) {
+                window.ReconTabulatorDFF.mountColumnPicker(this, "batches", this.pickerBaseCols, this.allExtCols);
+            }
+        },
+
+        rebuildColumns: function() {
             if (!this.table || !this.coreColumnDefs) return;
             this.baseColumnDefs = this._buildBaseColumns();
             var currentLayout = this.getCurrentColumnLayout() || this.getDefaultLayout();
-            if (window.ReconTabulatorDFF) {
-                var visCols = window.ReconTabulatorDFF.getVisibleExtColumns("batches", this.allExtCols);
-                currentLayout = window.ReconTabulatorDFF.mergeSavedLayoutWithExt(currentLayout, visCols, this.hasDff);
-            }
-            this.applyLayoutDirectly(currentLayout);
+            this.applyLayoutDirectly(this._mergeLayout(currentLayout));
+        },
+
+        rebuildExtColumns: function() {
+            this.rebuildColumns();
         },
 
         triggerRowAction: function(action, rowId) {
@@ -178,6 +200,13 @@
                 }
             };
 
+            this.pickerBaseCols = [
+                { field: "code", label: "Mã bộ", width: 160 },
+                { field: "name", label: "Tên bộ đối soát", width: null },
+                { field: "status", label: "Trạng thái", width: 130 },
+                { field: "cnt_items", label: "Số mục", width: 85 },
+                { field: "max_parallel_per_ds", label: "Song song/DS", width: 110 }
+            ];
             this.baseColumnDefs = this._buildBaseColumns();
             if (this.table) {
                 try { this.table.destroy(); } catch (e) {}
@@ -203,7 +232,7 @@
             this.table.on("tableBuilt", function() {
                 try {
                     if (window.ReconTabulatorDFF) {
-                        window.ReconTabulatorDFF.mountExtColumnPicker(self, "batches", self.allExtCols);
+                        window.ReconTabulatorDFF.mountColumnPicker(self, "batches", self.pickerBaseCols, self.allExtCols);
                     }
                     var views = self.getViews();
                     var defaultView = views.find(function(v) { return v.isDefault; }) || views[0];
@@ -239,10 +268,7 @@
             var self = this;
             try {
                 var items = S.normalizeLayoutItems(layout);
-                if (window.ReconTabulatorDFF) {
-                    var visCols = window.ReconTabulatorDFF.getVisibleExtColumns("batches", self.allExtCols);
-                    items = window.ReconTabulatorDFF.mergeSavedLayoutWithExt(items, visCols, self.hasDff);
-                }
+                items = self._mergeLayout(items);
                 if (!items.length) return;
 
                 var reordered = S.reconcileColumns(this.baseColumnDefs, items, {
@@ -268,7 +294,7 @@
             if (this.table && this.coreColumnDefs) {
                 if (window.ReconTabulatorDFF) {
                     window.ReconTabulatorDFF.clearVisibilityOverrides("batches");
-                    window.ReconTabulatorDFF.mountExtColumnPicker(this, "batches", this.allExtCols);
+                    window.ReconTabulatorDFF.mountColumnPicker(this, "batches", this.pickerBaseCols, this.allExtCols);
                 }
                 this.baseColumnDefs = this._buildBaseColumns();
                 this.applyLayoutDirectly(this.getDefaultLayout());

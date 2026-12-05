@@ -666,13 +666,14 @@ def test_data_sources_dff_table_columns_modal_and_secret_safety(
     th_after = _collect_table_th_texts(table_comp_after)
     assert th_after[-4:] == ["Mức cam kết SLA", "Đơn vị quản trị", "Mở rộng", "Thao tác"]
     assert "Ghi chú nội bộ" not in th_after  # show_in_list=False ẩn mặc định trên cột bảng
-    assert "Cột mở rộng (2/3)" in table_after
+    assert "Ẩn/hiện cột (10/11)" in table_after
     assert "PLATINUM" in table_after
     assert "Khối Tài chính" in table_after
     assert "ds-dff-btn" in table_after
     assert secret_marker not in table_after
 
-    # 2b. Kiểm tra ẩn/hiện cột mở rộng lúc chạy (Cột mở rộng picker + ds-ext-vis-store)
+    # 2b. Kiểm tra ẩn/hiện toàn bộ cột lúc chạy (Ẩn/hiện cột picker + ds-ext-vis-store)
+    base_ds_fields = [str(c["field"]) for c in ds_page._BASE_TABLE_COLS]
     fake_picker_trig = SimpleNamespace(
         triggered=[{"prop_id": '{"index": 0, "type": "ds-ext-col-picker"}.value', "value": []}],
         triggered_id={"type": "ds-ext-col-picker", "index": 0},
@@ -682,18 +683,20 @@ def test_data_sources_dff_table_columns_modal_and_secret_safety(
     # Mount với đúng giá trị mặc định đang hiện -> PreventUpdate (không lặp vô hạn)
     with pytest.raises(PreventUpdate):
         ds_page.handle_ds_ext_col_vis_change(
-            [["ext__SLA_TIER", "ext__DEPT_UNIT"]],
+            [[*base_ds_fields, "ext__SLA_TIER", "ext__DEPT_UNIT"]],
             store_after,
             None,
         )
 
-    # Người dùng bật cả 3 cột (gồm cả INTERNAL_NOTE có show_in_list=False)
+    # Người dùng bật đủ 8 cột chuẩn + cả 3 cột EXT (gồm cả INTERNAL_NOTE có show_in_list=False)
     vis_all = ds_page.handle_ds_ext_col_vis_change(
-        [["ext__SLA_TIER", "ext__DEPT_UNIT", "ext__INTERNAL_NOTE"]],
+        [[*base_ds_fields, "ext__SLA_TIER", "ext__DEPT_UNIT", "ext__INTERNAL_NOTE"]],
         store_after,
         None,
     )
-    assert vis_all == {"ext__SLA_TIER": True, "ext__DEPT_UNIT": True, "ext__INTERNAL_NOTE": True}
+    assert vis_all["ext__SLA_TIER"] is True
+    assert vis_all["ext__DEPT_UNIT"] is True
+    assert vis_all["ext__INTERNAL_NOTE"] is True
     comp_all_3 = ds_page.update_sources_table(store_after, vis_all)
     assert _collect_table_th_texts(comp_all_3)[-5:] == [
         "Mức cam kết SLA",
@@ -702,17 +705,20 @@ def test_data_sources_dff_table_columns_modal_and_secret_safety(
         "Mở rộng",
         "Thao tác",
     ]
-    assert "Cột mở rộng (3/3)" in _dump(comp_all_3)
+    assert "Ẩn/hiện cột (11/11)" in _dump(comp_all_3)
 
-    # Người dùng ẩn toàn bộ cột EXT trên bảng -> cột độc lập "Mở rộng" vẫn giữ nguyên
+    # Người dùng bỏ chọn toàn bộ -> giữ tối thiểu cột chính 'Tên nguồn' (1/11), ẩn sạch cột EXT, cột 'Mở rộng' vẫn giữ nguyên
     vis_none = ds_page.handle_ds_ext_col_vis_change([[]], store_after, vis_all)
-    assert vis_none == {"ext__SLA_TIER": False, "ext__DEPT_UNIT": False, "ext__INTERNAL_NOTE": False}
+    assert vis_none["name"] is True
+    assert vis_none["ext__SLA_TIER"] is False
+    assert vis_none["ext__DEPT_UNIT"] is False
+    assert vis_none["ext__INTERNAL_NOTE"] is False
     comp_none = ds_page.update_sources_table(store_after, vis_none)
     th_none = _collect_table_th_texts(comp_none)
     assert "Mức cam kết SLA" not in th_none
     assert "Đơn vị quản trị" not in th_none
-    assert th_none[-2:] == ["Mở rộng", "Thao tác"]
-    assert "Cột mở rộng (0/3)" in _dump(comp_none)
+    assert th_none == ["Tên nguồn", "Mở rộng", "Thao tác"]
+    assert "Ẩn/hiện cột (1/11)" in _dump(comp_none)
     assert "ds-dff-btn" in _dump(comp_none)
 
     # 3. Guard mount-firing (Task 91 D4 / CAND-UI-005): n_clicks=None không mở modal
@@ -781,13 +787,11 @@ def test_data_sources_dff_table_columns_modal_and_secret_safety(
 def test_tabulator_js_files_integrate_recon_tabulator_dff() -> None:
     tmpl_js = Path("app/ui/assets/templates_tabulator.js").read_text(encoding="utf-8")
     assert "ReconTabulatorDFF" in tmpl_js
-    assert "buildExtColumnDefs" in tmpl_js
-    assert "buildDffOpenColumnDef" in tmpl_js
-    assert "getVisibleExtColumns" in tmpl_js
-    assert "mountExtColumnPicker" in tmpl_js
-    assert "rebuildExtColumns" in tmpl_js
+    assert "buildVisibleColumnDefs" in tmpl_js
+    assert "mountColumnPicker" in tmpl_js
+    assert "rebuildColumns" in tmpl_js
     assert 'clearVisibilityOverrides("tmpl")' in tmpl_js
-    assert "mergeSavedLayoutWithExt" in tmpl_js
+    assert "mergeControllerLayout" in tmpl_js
     assert 'f !== "actions" && f !== "dff_open"' in tmpl_js
     assert "dffActionButtonHtml" not in tmpl_js
     assert "dffMenuItem" not in tmpl_js
@@ -797,13 +801,11 @@ def test_tabulator_js_files_integrate_recon_tabulator_dff() -> None:
     assert "ReconTabulatorDFF" in batch_js
     assert "triggerRowAction" in batch_js
     assert "bdef-row-action-trigger" in batch_js
-    assert "buildExtColumnDefs" in batch_js
-    assert "buildDffOpenColumnDef" in batch_js
-    assert "getVisibleExtColumns" in batch_js
-    assert "mountExtColumnPicker" in batch_js
-    assert "rebuildExtColumns" in batch_js
+    assert "buildVisibleColumnDefs" in batch_js
+    assert "mountColumnPicker" in batch_js
+    assert "rebuildColumns" in batch_js
     assert 'clearVisibilityOverrides("batches")' in batch_js
-    assert "mergeSavedLayoutWithExt" in batch_js
+    assert "mergeControllerLayout" in batch_js
     assert 'f !== "actions" && f !== "dff_open"' in batch_js
     assert "dffActionButtonHtml" not in batch_js
     assert "dffMenuItem" not in batch_js

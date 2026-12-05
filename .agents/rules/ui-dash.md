@@ -35,6 +35,7 @@ Mẫu đối chiếu: designs/reference/preview-fluent.html (CHỈ ĐỌC). Mọ
 
 ### Mẫu bố cục
 - Command bar: dmc.Group gồm ô tìm kiếm, bộ lọc, nút Thêm / Xóa / Xuất; đặt ngay trên grid, trong một dmc.Paper withBorder.
+- Ẩn/hiện cột trên bảng danh sách (hiện tại và mọi màn hình phát sinh mới dùng `saved_view_toolbar` hoặc `table_column_picker` / `mountColumnPicker`): nút luôn mang nhãn `Ẩn/hiện cột (k/N)` (icon `lucide:columns-3`), cho phép bật/tắt toàn bộ cột dữ liệu kể cả khi chưa có trường mở rộng `EXT`; luôn ưu tiên nhóm `Cột trong bảng` hiển thị & sắp xếp trước, nhóm `Cột mở rộng` (`ext__*`) hiển thị & sắp xếp sau trong cả menu lẫn trên lưới; giữ cố định cột `Thao tác` / `Hành động` và `Mở rộng` (`dff_open`).
 - Màn danh sách: grid chiếm hết chiều cao còn lại.
 - Màn cấu hình (tham số & LOV, cột, menu, phân quyền, template, Data Source): MASTER–DETAIL. Trái = grid/danh sách (flex 1); phải = panel thuộc tính độ rộng cố định theo token, nền phụ, viền trái, cuộn độc lập. Chọn dòng → chi tiết hiện ngay bên phải; không mở Modal để sửa.
 - Màn xem báo cáo / chạy Run: bộ lọc gọn một hàng (dmc.SimpleGrid tự co cột) + nút chạy; grid kết quả chiếm phần còn lại.

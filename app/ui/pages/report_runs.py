@@ -32,7 +32,6 @@ from app.services.report_export import (
 from app.services.report_run import list_report_runs, list_run_creators
 from app.ui.components.alert_box import alert_box
 from app.ui.components.command_bar import command_bar
-from app.ui.components.data_grid import data_grid
 from app.ui.components.notification import notify_error, notify_success
 from app.ui.components.page_header import page_header
 from app.ui.components.saved_view_toolbar import (
@@ -140,16 +139,28 @@ _RUN_STATUS_OPTIONS: list[dict[str, str]] = [
 ]
 
 
+def _fmt_export_file_label(latest: dict[str, Any] | None) -> str:
+    if not latest:
+        return "—"
+    st = str(latest.get("status") or "").upper()
+    if st == "DONE":
+        return "Tải file"
+    if st == "RUNNING":
+        return f"Đang xuất {int(latest.get('progress_pct') or 0)}%"
+    if st == "QUEUED":
+        return "Đang chờ"
+    if st == "FAILED":
+        return "Lỗi"
+    if st == "CANCELLED":
+        return "Đã hủy"
+    return st
+
+
 def _runs_row_data(
     runs: list[dict[str, Any]],
     exports_by_run: dict[int, list[dict[str, Any]]],
 ) -> list[dict[str, Any]]:
-    """1 run → 1 dòng rowData cho AG Grid (task 55).
-
-    Các trường hiển thị đã format sẵn như bảng cũ (dấu phẩy, DD/MM/YYYY);
-    `_export` là export mới nhất để renderer File/nút bấm đọc; `_report_id`
-    để renderer link "Chạy lại" ghép URL.
-    """
+    """1 run → 1 dòng dữ liệu chuẩn hóa cho Tabulator Interactive Grid (/report-runs)."""
     rows: list[dict[str, Any]] = []
     for run in runs:
         run_id = int(run["id"])
@@ -169,6 +180,7 @@ def _runs_row_data(
                 "started": format_datetime(run.get("created_at")),
                 "finished": format_datetime(run.get("finished_at")),
                 "duration": _fmt_duration(run.get("created_at"), run.get("finished_at")),
+                "file": _fmt_export_file_label(latest),
                 "_export": (
                     {
                         "id": int(latest["id"]),
@@ -185,47 +197,21 @@ def _runs_row_data(
 
 
 def _runs_grid_column_defs(can_delete: bool) -> list[dict[str, Any]]:
-    """columnDefs cho grid Lịch sử (task 55).
-
-    ``field`` của cột File/Hành động là `_export` (dict export mới nhất):
-    AG Grid chỉ vẽ lại cell khi giá trị của cột đổi — field "file" không
-    có trong rowData nên cell không bao giờ đổi (task 55: đã kiểm chứng
-    live, tick cập nhật rowData mà cell File vẫn "Đang chờ").
-    Task 57: 5 cột nút riêng (cancel/retry/delete/rerun/rerun_link) gom
-    thành 1 cột "Hành động" (renderer reconRunsActionsCell: nút DMC có
-    icon, bấm gọi setData(action) → Dash đọc qua cellRendererData;
-    "Chạy lại" chuyển trang trực tiếp bằng JS). Nút Xóa chỉ hiện khi
-    can_delete (qua cellRendererParams). Width cột Hành động: 340 khi
-    có Xóa (tối đa 4 nút: Thử lại+Xóa+Xuất lại+Chạy lại), 280 khi không.
-    Cột Báo cáo/Tham số dùng flex để tổng chiều rộng vừa khung 1440px
-    (nút hành động ở cuối vẫn thấy được, không phải cuộn ngang).
-    Task 56: Tham số về cuối (sau Hành động); Bắt đầu/Kết thúc 140px
-    (đủ "11/11/2026 13:09:56" ở font 12), Nhóm 80, Trạng thái 90.
-    """
-    base: dict[str, Any] = {"sortable": False, "filter": False, "resizable": True}
-    cols: list[dict[str, Any]] = [
-        {"field": "run", "headerName": "Run", "width": 60, **base},
-        {"field": "report", "headerName": "Báo cáo", "flex": 1, "minWidth": 130, **base},
-        {"field": "category", "headerName": "Nhóm", "width": 80, **base},
-        {"field": "runner", "headerName": "Người chạy", "width": 70, **base},
-        {"field": "rows", "headerName": "Dòng", "width": 60, "cellStyle": {"textAlign": "right"}, **base},
-        {"field": "status", "headerName": "Trạng thái", "width": 90, "cellRenderer": "reconRunsStatusCell", **base},
-        {"field": "started", "headerName": "Bắt đầu", "width": 140, **base},
-        {"field": "finished", "headerName": "Kết thúc", "width": 140, **base},
-        {"field": "duration", "headerName": "Tổng", "width": 70, "cellStyle": {"textAlign": "right"}, **base},
-        {"field": "_export", "colId": "file", "headerName": "File", "width": 110, "cellRenderer": "reconRunsFileCell", **base},
-        {
-            "field": "_export",
-            "colId": "actions",
-            "headerName": "Hành động",
-            "width": 340 if can_delete else 280,
-            "cellRenderer": "reconRunsActionsCell",
-            "cellRendererParams": {"canDelete": can_delete},
-            **base,
-        },
-        {"field": "params", "headerName": "Tham số", "flex": 2, "minWidth": 140, **base},
+    """Metadata danh sách cột của Tabulator Lịch sử báo cáo (đồng bộ với report_runs_views.js)."""
+    return [
+        {"field": "actions", "colId": "actions", "headerName": "Thao tác", "width": 115, "canDelete": can_delete},
+        {"field": "run", "colId": "run", "headerName": "Run", "width": 80},
+        {"field": "report", "colId": "report", "headerName": "Báo cáo", "minWidth": 130, "flex": 1},
+        {"field": "category", "colId": "category", "headerName": "Nhóm", "width": 105},
+        {"field": "runner", "colId": "runner", "headerName": "Người chạy", "width": 105},
+        {"field": "rows", "colId": "rows", "headerName": "Dòng", "width": 85},
+        {"field": "status", "colId": "status", "headerName": "Trạng thái", "width": 120},
+        {"field": "started", "colId": "started", "headerName": "Bắt đầu", "width": 145},
+        {"field": "finished", "colId": "finished", "headerName": "Kết thúc", "width": 145},
+        {"field": "duration", "colId": "duration", "headerName": "Tổng", "width": 85},
+        {"field": "file", "colId": "file", "headerName": "File", "width": 120},
+        {"field": "params", "colId": "params", "headerName": "Tham số", "minWidth": 130, "flex": 2},
     ]
-    return cols
 
 
 def _filters_to_kwargs(
@@ -310,17 +296,20 @@ def _runner_options(ctx: Any) -> list[dict[str, str]]:
 
 
 def render_report_runs_view_toolbar() -> Any:
-    """Thanh công cụ Quản lý Template / Saved Views cho AG Grid Lịch sử báo cáo."""
+    """Thanh công cụ Quản lý Template / Saved Views cho Tabulator Lịch sử báo cáo."""
     return saved_view_toolbar("rruns")
 
 
 def _build_report_runs_layout(can_delete: bool) -> Any:
-    """Dựng khung Skeleton-first cho màn Lịch sử báo cáo (không query DB nặng)."""
+    """Dựng khung Skeleton-first cho màn Lịch sử báo cáo dùng Tabulator Interactive Grid."""
     creators: list[dict[str, str]] = [{"label": "Tất cả người chạy", "value": "all"}]
     return dmc.Box(
         [
             dcc.Store(id="report-runs-page-store", data=1),
             dcc.Store(id="report-runs-refresh-store", data=0),
+            dcc.Store(id="report-runs-rows-store", data=None),
+            dcc.Store(id="rruns-can-delete-store", data=can_delete),
+            dcc.Store(id="rruns-row-action-trigger", data=None),
             dcc.Store(id="rruns-view-init-trigger", data=1),
             html.Div(id="rruns-view-init-dummy", style={"display": "none"}),
             # Task 53: vân tay dữ liệu đang hiện — tick tự động chỉ vẽ lại
@@ -401,26 +390,26 @@ def _build_report_runs_layout(can_delete: bool) -> Any:
                 ],
             ),
             render_report_runs_view_toolbar(),
-            # Task 55: AG Grid thay dmc.Table — tick chỉ đưa rowData mới,
-            # grid tự diff theo getRowId và cập nhật dòng đổi tại chỗ
-            # (không vẽ lại toàn bảng, không spinner, giữ vị trí cuộn).
-            # Bỏ dcc.Loading quanh bảng (task 52) vì lý do đó.
-            data_grid(
-                id="report-runs-grid",
-                columnDefs=_runs_grid_column_defs(can_delete=can_delete),
-                rowData=None,
-                getRowId="params.data.id.toString()",
-                # Task 61: grid truyền overlayNoRowsTemplate là chuỗi tĩnh
-                # qua dashGridOptions; dash-ag-grid 35.3.1 chặn chuỗi ở vị
-                # trí hàm khi thiếu cờ này (console.error mỗi lần mở trang).
-                dangerously_allow_code=True,
-                # Task 56: class rh-runs-grid → font 12px (pattern task 40).
-                className="ag-theme-quartz-auto-dark rh-runs-grid",
-                dashGridOptions={
-                    "overlayLoadingTemplate": "Đang tải lịch sử báo cáo...",
-                    "overlayNoRowsTemplate": "Chưa có run nào. Chạy một báo cáo ở Trung tâm báo cáo để xem lịch sử tại đây.",
+            dmc.Paper(
+                html.Div(
+                    html.Div(
+                        "Chưa có run nào. Chạy một báo cáo ở Trung tâm báo cáo để xem lịch sử tại đây.",
+                        style={"display": "none"},
+                    ),
+                    id="report-runs-grid",
+                    className="tabulator-fluent-wrapper rh-runs-grid",
+                    style={"flex": 1, "minHeight": 0, "width": "100%", "height": "100%"},
+                ),
+                withBorder=True,
+                radius="sm",
+                p=0,
+                style={
+                    "flex": 1,
+                    "minHeight": 0,
+                    "display": "flex",
+                    "flexDirection": "column",
+                    "overflow": "hidden",
                 },
-                container_style={"flex": 1, "minHeight": 0},
             ),
             dmc.Group(
                 [
@@ -540,7 +529,7 @@ def _resolve_runs_swr_state(
 
 
 @callback(
-    Output("report-runs-grid", "rowData", allow_duplicate=True),
+    Output("report-runs-rows-store", "data", allow_duplicate=True),
     Output("report-runs-pagination", "total", allow_duplicate=True),
     Output("report-runs-total-text", "children", allow_duplicate=True),
     Output("report-runs-pagination", "value"),
@@ -721,8 +710,8 @@ _RENDERER_ACTIONS: dict[str, str] = {
 @callback(
     Output("report-runs-alert", "children", allow_duplicate=True),
     Output("report-runs-refresh-store", "data"),
-    Input("report-runs-grid", "cellRendererData"),
-    State("report-runs-grid", "rowData"),
+    Input("rruns-row-action-trigger", "data"),
+    State("report-runs-rows-store", "data"),
     State("report-runs-refresh-store", "data"),
     prevent_initial_call=True,
 )
@@ -731,21 +720,16 @@ def handle_renderer_action(
     row_data: list[dict[str, Any]] | None,
     refresh: int | None,
 ) -> tuple[Any, Any]:
-    """Bấm nút trong cột Hành động (task 57) → hành động export.
-
-    Renderer DMC gọi props.setData(action) → Dash nhận cellRendererData
-    {"value": action, "colId": "actions", "rowId": run_id, "timestamp"}
-    (spike ~/workspace/spike-aggrid-dmc/ đã chứng minh). "Chạy lại"
-    không qua đây (renderer chuyển trang trực tiếp bằng JS). Guard theo
-    trạng thái export để bấm vào nút không còn phù hợp thì im lặng.
-    """
+    """Bấm nút trong cột Thao tác trên Tabulator (/report-runs) → thực thi hành động export."""
     if not isinstance(data, dict):
         raise PreventUpdate
-    kind = _RENDERER_ACTIONS.get(str(data.get("value") or ""))
+    raw_action = data.get("action") if data.get("action") is not None else data.get("value")
+    kind = _RENDERER_ACTIONS.get(str(raw_action or ""))
     if kind is None:
         raise PreventUpdate
+    raw_id = data.get("id") if data.get("id") is not None else data.get("rowId")
     try:
-        run_id = int(data.get("rowId") or 0)
+        run_id = int(raw_id or 0)
     except (TypeError, ValueError):
         raise PreventUpdate from None
     ctx = get_current_ctx()
@@ -768,24 +752,35 @@ def handle_renderer_action(
     return _do_export_action(ctx, kind, int(export_id), refresh)
 
 
-# Clientside callbacks cho Saved Views / Templates trên AG Grid Lịch sử báo cáo
+# Clientside callback nạp lazy Tabulator & cập nhật dữ liệu cho bảng Lịch sử báo cáo
 clientside_callback(
     """
-    function(trigger) {
-        if (!trigger) return "";
-        function initViews() {
-            if (window.reportRunsViews && window.reportRunsViews.init) {
-                window.reportRunsViews.init();
+    function(rows, canDelete) {
+        if (!Array.isArray(rows)) return "";
+        function mountOrUpdate() {
+            var el = document.getElementById("report-runs-grid");
+            if (el && window.reportRunsViews && typeof window.reportRunsViews.initOrUpdate === "function") {
+                var runFn = function() {
+                    window.reportRunsViews.initOrUpdate("report-runs-grid", rows, !!canDelete);
+                };
+                if (window.reconLazy && typeof window.reconLazy.ensureTabulator === "function") {
+                    window.reconLazy.ensureTabulator().then(runFn).catch(function(err) {
+                        console.error("[report-runs] Không tải được Tabulator:", err);
+                    });
+                } else {
+                    runFn();
+                }
             } else {
-                setTimeout(initViews, 100);
+                setTimeout(mountOrUpdate, 80);
             }
         }
-        setTimeout(initViews, 50);
+        setTimeout(mountOrUpdate, 20);
         return "";
     }
     """,
     Output("rruns-view-init-dummy", "children"),
-    Input("rruns-view-init-trigger", "data"),
+    Input("report-runs-rows-store", "data"),
+    State("rruns-can-delete-store", "data"),
 )
 
 register_saved_view_callbacks("rruns", "window.reportRunsViews")
@@ -825,12 +820,12 @@ clientside_callback(
         ];
     }
     """,
-    Output("report-runs-grid", "rowData", allow_duplicate=True),
+    Output("report-runs-rows-store", "data", allow_duplicate=True),
     Output("report-runs-pagination", "total", allow_duplicate=True),
     Output("report-runs-total-text", "children", allow_duplicate=True),
     Output("report-runs-fingerprint", "data", allow_duplicate=True),
     Input("report-runs-swr-store", "data"),
-    State("report-runs-grid", "rowData"),
+    State("report-runs-rows-store", "data"),
     State("app-shell-mode", "data"),
     State("report-runs-pagination", "value"),
     State("report-runs-page-size", "value"),
@@ -881,7 +876,7 @@ clientside_callback(
     """,
     Output("report-runs-swr-store", "data"),
     Input("report-runs-fingerprint", "data"),
-    State("report-runs-grid", "rowData"),
+    State("report-runs-rows-store", "data"),
     State("report-runs-pagination", "total"),
     State("report-runs-total-text", "children"),
     State("report-runs-pagination", "value"),

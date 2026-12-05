@@ -15,8 +15,13 @@
 
     function mergeExtLayout(instance, rawLayout) {
         if (window.ReconTabulatorDFF) {
-            var visCols = window.ReconTabulatorDFF.getVisibleExtColumns(instance.dffPrefix, instance.allExtCols);
-            return window.ReconTabulatorDFF.mergeSavedLayoutWithExt(rawLayout, visCols, instance.hasDff);
+            return window.ReconTabulatorDFF.mergeControllerLayout(
+                instance.dffPrefix,
+                rawLayout,
+                instance.pickerBaseCols,
+                instance.allExtCols,
+                { actionsPosition: "left", actionsWidth: 110, hasDff: instance.hasDff }
+            );
         }
         return rawLayout;
     }
@@ -35,6 +40,8 @@
         table: null,
         storageKey: "reconhub_report_studio_views",
         dffPrefix: "rs",
+        colPickerPrefix: "rs",
+        pickerBaseCols: [],
         coreColumnDefs: null,
         baseColumnDefs: null,
         activeViewId: null,
@@ -69,24 +76,38 @@
         },
 
         _syncBaseColumnDefs: function() {
-            var cols = Array.isArray(this.coreColumnDefs) ? this.coreColumnDefs.slice() : [];
-            if (window.ReconTabulatorDFF) {
-                var visCols = window.ReconTabulatorDFF.getVisibleExtColumns(this.dffPrefix, this.allExtCols);
-                if (visCols.length > 0) {
-                    cols = cols.concat(window.ReconTabulatorDFF.buildExtColumnDefs(visCols, this._headerFilterFn));
-                }
-                if (this.hasDff) {
-                    cols.push(window.ReconTabulatorDFF.buildDffOpenColumnDef("window.reportStudioTabulator"));
-                }
-            }
-            this.baseColumnDefs = cols;
+            var coreList = Array.isArray(this.coreColumnDefs) ? this.coreColumnDefs : [];
+            this.baseColumnDefs = window.ReconTabulatorDFF
+                ? window.ReconTabulatorDFF.buildVisibleColumnDefs(
+                    this.dffPrefix,
+                    coreList,
+                    this.pickerBaseCols,
+                    this.allExtCols,
+                    {
+                        filterFn: this._headerFilterFn,
+                        hasDff: this.hasDff,
+                        globalControllerExpr: "window.reportStudioTabulator"
+                    }
+                )
+                : coreList.slice();
         },
 
-        rebuildExtColumns: function() {
+        syncPickerColumnsBeforeApply: function() {
+            this._syncBaseColumnDefs();
+            if (window.ReconTabulatorDFF) {
+                window.ReconTabulatorDFF.mountColumnPicker(this, this.dffPrefix, this.pickerBaseCols, this.allExtCols);
+            }
+        },
+
+        rebuildColumns: function() {
             if (!this.table) return;
             this._syncBaseColumnDefs();
             var currentLayout = this.getCurrentColumnLayout() || this._getBaseDefaultLayout();
             this.applyLayoutDirectly(mergeExtLayout(this, currentLayout));
+        },
+
+        rebuildExtColumns: function() {
+            this.rebuildColumns();
         },
 
         closeFloatingMenu: function() {
@@ -264,9 +285,17 @@
                 }
             ];
 
+            this.pickerBaseCols = [
+                { field: "code", label: "Mã báo cáo", width: 155 },
+                { field: "name", label: "Tên báo cáo", width: null },
+                { field: "model_code", label: "Semantic Model", width: 150 },
+                { field: "version_label", label: "Phiên bản", width: 90 },
+                { field: "visual_count", label: "Visual", width: 80 },
+                { field: "status", label: "Trạng thái", width: 130 }
+            ];
             this._syncBaseColumnDefs();
             if (window.ReconTabulatorDFF) {
-                window.ReconTabulatorDFF.mountExtColumnPicker(this, this.dffPrefix, this.allExtCols);
+                window.ReconTabulatorDFF.mountColumnPicker(this, this.dffPrefix, this.pickerBaseCols, this.allExtCols);
             }
 
             if (this.table) {
@@ -324,7 +353,7 @@
                         self.applyLayoutDirectly(mergeExtLayout(self, targetView.layout));
                     }
                     if (window.ReconTabulatorDFF) {
-                        window.ReconTabulatorDFF.mountExtColumnPicker(self, self.dffPrefix, self.allExtCols);
+                        window.ReconTabulatorDFF.mountColumnPicker(self, self.dffPrefix, self.pickerBaseCols, self.allExtCols);
                     }
                     self.refreshToolbarUI(self.activeViewId);
 
@@ -397,7 +426,7 @@
         resetToDefault: function() {
             if (window.ReconTabulatorDFF) {
                 window.ReconTabulatorDFF.clearVisibilityOverrides(this.dffPrefix);
-                window.ReconTabulatorDFF.mountExtColumnPicker(this, this.dffPrefix, this.allExtCols);
+                window.ReconTabulatorDFF.mountColumnPicker(this, this.dffPrefix, this.pickerBaseCols, this.allExtCols);
             }
             this._syncBaseColumnDefs();
             if (this.table && this.baseColumnDefs) {

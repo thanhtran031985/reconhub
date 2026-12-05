@@ -2322,3 +2322,45 @@ tr.menus-drop-into > td {
 .df-bool-control.df-bool-size-lg {
   min-height: 50px;
 }
+
+/* Global Floating Menu & Column Visibility Picker ('Ẩn/hiện cột') — dùng chung cho cả Tabulator và AG Grid (/report-runs) */
+.tab-floating-menu {
+  position: fixed;
+  z-index: 9999;
+  min-width: 175px;
+  background: var(--mantine-color-body, var(--surface, #FFFFFF));
+  border: 1px solid var(--mantine-color-default-border, var(--line, #E2E8F0));
+  border-radius: 6px;
+  box-shadow: 0 4px 16px rgba(15, 23, 42, 0.16);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.tab-floating-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-family: inherit;
+  color: var(--mantine-color-text, var(--ink, #1E293B));
+  cursor: pointer;
+}
+
+.tab-floating-menu-item:hover {
+  background-color: var(--mantine-color-default-hover, var(--surface-2, #F1F5F9));
+}
+
+.tab-floating-menu-divider {
+  height: 1px;
+  background-color: var(--mantine-color-default-border, var(--line, #E2E8F0));
+  margin: 3px 4px;
+}
+

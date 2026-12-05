@@ -15,6 +15,9 @@
     var ctrl = {
         table: null,
         storageKey: "reconhub_templates_views",
+        dffPrefix: "tmpl",
+        colPickerPrefix: "tmpl",
+        pickerBaseCols: [],
         coreColumnDefs: null,
         baseColumnDefs: null,
         activeViewId: null,
@@ -31,17 +34,32 @@
         },
 
         _buildBaseColumns: function() {
-            var cols = (this.coreColumnDefs || []).slice();
-            if (window.ReconTabulatorDFF) {
-                var visCols = window.ReconTabulatorDFF.getVisibleExtColumns("tmpl", this.allExtCols);
-                if (visCols.length > 0) {
-                    cols = cols.concat(window.ReconTabulatorDFF.buildExtColumnDefs(visCols, this._filterFn));
-                }
-                if (this.hasDff) {
-                    cols.push(window.ReconTabulatorDFF.buildDffOpenColumnDef("window.templatesTabulator"));
-                }
-            }
-            return cols;
+            var coreList = Array.isArray(this.coreColumnDefs) ? this.coreColumnDefs : [];
+            return window.ReconTabulatorDFF
+                ? window.ReconTabulatorDFF.buildVisibleColumnDefs(
+                    "tmpl",
+                    coreList,
+                    this.pickerBaseCols,
+                    this.allExtCols,
+                    {
+                        filterFn: this._filterFn,
+                        hasDff: this.hasDff,
+                        globalControllerExpr: "window.templatesTabulator"
+                    }
+                )
+                : coreList.slice();
+        },
+
+        _mergeLayout: function(rawLayout) {
+            return window.ReconTabulatorDFF
+                ? window.ReconTabulatorDFF.mergeControllerLayout(
+                    "tmpl",
+                    rawLayout,
+                    this.pickerBaseCols,
+                    this.allExtCols,
+                    { actionsPosition: "left", actionsWidth: 110, hasDff: this.hasDff }
+                )
+                : rawLayout;
         },
 
         getDefaultLayout: function() {
@@ -56,22 +74,25 @@
                 { field: "status", width: 130 },
                 { field: "last_run_text", width: 145 }
             ];
-            if (window.ReconTabulatorDFF) {
-                var visCols = window.ReconTabulatorDFF.getVisibleExtColumns("tmpl", this.allExtCols);
-                return window.ReconTabulatorDFF.mergeSavedLayoutWithExt(base, visCols, this.hasDff);
-            }
-            return base;
+            return this._mergeLayout(base);
         },
 
-        rebuildExtColumns: function() {
+        syncPickerColumnsBeforeApply: function() {
+            this.baseColumnDefs = this._buildBaseColumns();
+            if (window.ReconTabulatorDFF) {
+                window.ReconTabulatorDFF.mountColumnPicker(this, "tmpl", this.pickerBaseCols, this.allExtCols);
+            }
+        },
+
+        rebuildColumns: function() {
             if (!this.table || !this.coreColumnDefs) return;
             this.baseColumnDefs = this._buildBaseColumns();
             var currentLayout = this.getCurrentColumnLayout() || this.getDefaultLayout();
-            if (window.ReconTabulatorDFF) {
-                var visCols = window.ReconTabulatorDFF.getVisibleExtColumns("tmpl", this.allExtCols);
-                currentLayout = window.ReconTabulatorDFF.mergeSavedLayoutWithExt(currentLayout, visCols, this.hasDff);
-            }
-            this.applyLayoutDirectly(currentLayout);
+            this.applyLayoutDirectly(this._mergeLayout(currentLayout));
+        },
+
+        rebuildExtColumns: function() {
+            this.rebuildColumns();
         },
 
         closeFloatingMenu: function() {
@@ -306,6 +327,16 @@
                 }
             ];
 
+            this.pickerBaseCols = [
+                { field: "code", label: "Mã template", width: 155 },
+                { field: "name", label: "Tên & Nhận diện file", width: null },
+                { field: "field_count", label: "Số trường", width: 105 },
+                { field: "profiles_text", label: "Profiles", width: 170 },
+                { field: "current_version", label: "Phiên bản", width: 100 },
+                { field: "owner", label: "Chủ sở hữu", width: 110 },
+                { field: "status", label: "Trạng thái", width: 130 },
+                { field: "last_run_text", label: "Run gần nhất", width: 145 }
+            ];
             this.baseColumnDefs = this._buildBaseColumns();
             if (this.table) {
                 try { this.table.destroy(); } catch (e) {}
@@ -349,7 +380,7 @@
             this.table.on("tableBuilt", function() {
                 try {
                     if (window.ReconTabulatorDFF) {
-                        window.ReconTabulatorDFF.mountExtColumnPicker(self, "tmpl", self.allExtCols);
+                        window.ReconTabulatorDFF.mountColumnPicker(self, "tmpl", self.pickerBaseCols, self.allExtCols);
                     }
                     var views = self.getViews();
                     var targetView = self.activeViewId
@@ -404,10 +435,7 @@
             var self = this;
             try {
                 var items = S.normalizeLayoutItems(layout);
-                if (window.ReconTabulatorDFF) {
-                    var visCols = window.ReconTabulatorDFF.getVisibleExtColumns("tmpl", self.allExtCols);
-                    items = window.ReconTabulatorDFF.mergeSavedLayoutWithExt(items, visCols, self.hasDff);
-                }
+                items = self._mergeLayout(items);
                 if (!items.length) return;
 
                 var reordered = S.reconcileColumns(this.baseColumnDefs, items, {
@@ -433,7 +461,7 @@
             if (this.table && this.coreColumnDefs) {
                 if (window.ReconTabulatorDFF) {
                     window.ReconTabulatorDFF.clearVisibilityOverrides("tmpl");
-                    window.ReconTabulatorDFF.mountExtColumnPicker(this, "tmpl", this.allExtCols);
+                    window.ReconTabulatorDFF.mountColumnPicker(this, "tmpl", this.pickerBaseCols, this.allExtCols);
                 }
                 this.baseColumnDefs = this._buildBaseColumns();
                 this.applyLayoutDirectly(this.getDefaultLayout());

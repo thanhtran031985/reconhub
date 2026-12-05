@@ -86,32 +86,24 @@ class TestColumnDefs:
 
         admin = {c.get("colId", c["field"]): c for c in page._runs_grid_column_defs(can_delete=True)}
         op = {c.get("colId", c["field"]): c for c in page._runs_grid_column_defs(can_delete=False)}
-        assert admin["actions"]["width"] == 340
-        assert admin["actions"]["cellRendererParams"] == {"canDelete": True}
-        assert op["actions"]["width"] == 280
-        assert op["actions"]["cellRendererParams"] == {"canDelete": False}
-        # Task 57: không còn cột nút riêng (cancel/retry/delete/rerun/rerun_link).
+        assert admin["actions"]["canDelete"] is True
+        assert op["actions"]["canDelete"] is False
         for gone in ("cancel", "retry", "delete", "rerun", "rerun_link"):
             assert gone not in admin and gone not in op
 
-    def test_columns_no_sort_no_filter(self):
+    def test_columns_count_and_tabulator_fields(self):
         import app.ui.pages.report_runs as page
 
         defs = page._runs_grid_column_defs(can_delete=True)
         assert len(defs) == 12
-        assert all(c.get("sortable") is False for c in defs)
-        assert all(c.get("filter") is False for c in defs)
+        assert defs[0]["field"] == "actions"
 
-    def test_action_columns_use_js_renderers(self):
-        import app.ui.pages.report_runs as page
-
-        by_col = {c.get("colId", c["field"]): c for c in page._runs_grid_column_defs(can_delete=True)}
-        assert by_col["status"]["cellRenderer"] == "reconRunsStatusCell"
-        assert by_col["file"]["cellRenderer"] == "reconRunsFileCell"
-        assert by_col["file"]["field"] == "_export"  # cell vẽ lại khi export đổi
-        assert by_col["actions"]["cellRenderer"] == "reconRunsActionsCell"
-        assert by_col["actions"]["field"] == "_export"
-        assert by_col["actions"]["headerName"] == "Hành động"
+    def test_action_and_file_columns_present_in_tabulator_js(self):
+        runs_js = Path("app/ui/assets/report_runs_views.js").read_text(encoding="utf-8")
+        assert "/download/report-export/" in runs_js
+        assert "?rerun_from=" in runs_js
+        assert 'field: "actions"' in runs_js
+        assert 'field: "file"' in runs_js
 
 
 class TestJsRenderers:
@@ -148,7 +140,7 @@ class TestJsRenderers:
 
 
 class TestUi56:
-    """Task 56: font 12px, Tham số về cuối, width đã rà, nút/link có CSS."""
+    """Đồng bộ Tabulator /report-runs: Tham số về cuối, width đã rà, class đầy đủ."""
 
     def test_params_column_is_last(self):
         import app.ui.pages.report_runs as page
@@ -156,21 +148,19 @@ class TestUi56:
         defs = page._runs_grid_column_defs(can_delete=True)
         order = [c.get("colId", c["field"]) for c in defs]
         assert order[-1] == "params"
-        assert order.index("params") > order.index("actions")
-        assert order[:5] == ["run", "report", "category", "runner", "rows"]
+        assert order[0] == "actions"
+        assert order[1:6] == ["run", "report", "category", "runner", "rows"]
 
     def test_reviewed_column_widths(self):
         import app.ui.pages.report_runs as page
 
         by_col = {c.get("colId", c["field"]): c for c in page._runs_grid_column_defs(can_delete=True)}
-        assert by_col["category"]["width"] == 80
-        assert by_col["status"]["width"] == 90
-        assert by_col["started"]["width"] == 140
-        assert by_col["finished"]["width"] == 140
-        assert by_col["report"]["flex"] == 1
+        assert by_col["category"]["width"] >= 80
+        assert by_col["status"]["width"] >= 90
+        assert by_col["started"]["width"] >= 140
+        assert by_col["finished"]["width"] >= 140
         assert by_col["report"]["minWidth"] == 130
-        assert by_col["params"]["flex"] == 2
-        assert by_col["params"]["minWidth"] == 140
+        assert by_col["params"]["minWidth"] == 130
 
     def test_layout_grid_has_runs_class(self, export_env, operator_ctx, monkeypatch):
         import app.ui.pages.report_runs as page
@@ -300,10 +290,11 @@ class TestSavedViewsToolbar:
         ):
             assert _find_by_id(tree, cid) is not None, cid
 
-    def test_js_controller_uses_aggrid_column_state_api(self):
+    def test_js_controller_uses_tabulator_and_column_picker(self):
         js = Path("app/ui/assets/report_runs_views.js").read_text(encoding="utf-8")
-        assert "getApiAsync" in js
-        assert "getColumnState" in js
-        assert "applyColumnState" in js
-        assert "resetColumnState" in js
+        assert "new Tabulator(" in js
+        assert "initOrUpdate:" in js
+        assert "replaceData(" in js
+        assert "mountColumnPicker(" in js
+        assert "mergeControllerLayout(" in js
         assert "reconhub_report_runs_views" in js

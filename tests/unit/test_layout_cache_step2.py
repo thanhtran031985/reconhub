@@ -148,8 +148,10 @@ def test_report_runs_layout_is_skeleton_first_and_cached(step2_env, monkeypatch)
     tree1 = page.layout()
     assert not any("RECON_REPORT_RUN" in q or "RECON_RPT_EXPORT" in q for q in queries), queries
     grid = _find_by_id(tree1, "report-runs-grid")
+    rows_store = _find_by_id(tree1, "report-runs-rows-store")
     assert grid is not None
-    assert grid.rowData is None
+    assert rows_store is not None
+    assert rows_store.data is None
 
     # Lần gọi thứ 2 trả từ Server Layout Cache
     queries.clear()

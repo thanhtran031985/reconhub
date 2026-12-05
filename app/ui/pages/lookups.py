@@ -56,9 +56,11 @@ from app.services.perm import is_admin, page_gate
 from app.ui.components.alert_box import alert_box
 from app.ui.components.button import button_primary, button_subtle
 from app.ui.components.dff_column_picker import (
+    combine_picker_columns,
+    default_visibility_map,
     dff_open_cell_button,
-    dff_table_column_picker,
-    resolve_visible_ext_cols,
+    resolve_visible_table_cols,
+    table_column_picker,
     values_to_visibility_map,
 )
 from app.ui.components.dff_modal import (
@@ -103,6 +105,14 @@ COMMON_ICONS = [
 
 # Các nhóm cố định (closed policy): không cho thêm/xóa mã hệ thống
 CLOSED_POLICY_TYPES = {"ISSUE_STATUS", "DISCREPANCY_TYPE"}
+LK_CODE_COL_QUICK_TYPE = "lk-code-col-vis-quick"
+_BASE_TABLE_COLS: list[dict[str, Any]] = [
+    {"field": "stt", "label": "STT"},
+    {"field": "lookup_code", "label": "Mã Code", "primary": True},
+    {"field": "meaning_badge", "label": "Nhãn hiển thị / Badge"},
+    {"field": "display_order", "label": "Thứ tự"},
+    {"field": "is_active", "label": "Trạng thái"},
+]
 
 
 def _service_message(res: Any) -> str | None:
@@ -526,15 +536,22 @@ def render_code_table(
         page_codes,
         raw_ext_key="ext_attrs",
     )
-    visible_ext_cols = resolve_visible_ext_cols(all_ext_col_specs, ext_vis_map)
+    visible_base_cols, visible_ext_cols = resolve_visible_table_cols(
+        _BASE_TABLE_COLS,
+        all_ext_col_specs,
+        ext_vis_map,
+    )
     has_code_dff = bool(all_ext_col_specs) or has_published_ext_fields("LOOKUP_CODE")
 
+    base_th_by_field: dict[str, Any] = {
+        "stt": dmc.TableTh("STT", style={"width": "44px", **th_style}),
+        "lookup_code": dmc.TableTh("Mã Code", style={"minWidth": "140px", **th_style}),
+        "meaning_badge": dmc.TableTh("Nhãn hiển thị / Badge", style={"minWidth": "220px", **th_style}),
+        "display_order": dmc.TableTh("Thứ tự", style={"width": "70px", **th_style}),
+        "is_active": dmc.TableTh("Trạng thái", style={"width": "110px", **th_style}),
+    }
     headers: list[Any] = [
-        dmc.TableTh("STT", style={"width": "44px", **th_style}),
-        dmc.TableTh("Mã Code", style={"minWidth": "140px", **th_style}),
-        dmc.TableTh("Nhãn hiển thị / Badge", style={"minWidth": "220px", **th_style}),
-        dmc.TableTh("Thứ tự", style={"width": "70px", **th_style}),
-        dmc.TableTh("Trạng thái", style={"width": "110px", **th_style}),
+        *[base_th_by_field[str(bc["field"])] for bc in visible_base_cols],
         *[
             dmc.TableTh(col["label"], style={"minWidth": "120px", **th_style})
             for col in visible_ext_cols
@@ -648,41 +665,45 @@ def render_code_table(
             else []
         )
 
+        base_cells_by_field: dict[str, Any] = {
+            "stt": dmc.TableTd(str(i), style={"textAlign": "center", "color": "var(--ink-soft)"}),
+            "lookup_code": dmc.TableTd(
+                dmc.Group(
+                    gap="xs",
+                    children=[
+                        dmc.Text(code, size="xs", className="rh-code mono", fw=600),
+                        dmc.Badge("Hệ thống", size="xs", color="gray", variant="outline") if is_sys else None,
+                    ],
+                )
+            ),
+            "meaning_badge": dmc.TableTd(badge_preview),
+            "display_order": dmc.TableTd(str(order), style={"textAlign": "center"}),
+            "is_active": dmc.TableTd(
+                dmc.Group(
+                    gap="xs",
+                    justify="center",
+                    children=[
+                        dmc.Switch(
+                            id={"type": "lookups-toggle-code-switch", "index": f"{lookup_type}|{code}"},
+                            checked=is_active,
+                            size="md",
+                            disabled=is_sys or not can_edit,
+                            **{
+                                "aria-label": f"Mã hệ thống, không thể tắt mã {code}"
+                                if is_sys
+                                else f"Bật hoặc tắt mã {code}"
+                            },
+                        ),
+                    ],
+                ),
+                style={"textAlign": "center"},
+            ),
+        }
+
         rows.append(
             dmc.TableTr(
                 [
-                    dmc.TableTd(str(i), style={"textAlign": "center", "color": "var(--ink-soft)"}),
-                    dmc.TableTd(
-                        dmc.Group(
-                            gap="xs",
-                            children=[
-                                dmc.Text(code, size="xs", className="rh-code mono", fw=600),
-                                dmc.Badge("Hệ thống", size="xs", color="gray", variant="outline") if is_sys else None,
-                            ],
-                        )
-                    ),
-                    dmc.TableTd(badge_preview),
-                    dmc.TableTd(str(order), style={"textAlign": "center"}),
-                    dmc.TableTd(
-                        dmc.Group(
-                            gap="xs",
-                            justify="center",
-                            children=[
-                                dmc.Switch(
-                                    id={"type": "lookups-toggle-code-switch", "index": f"{lookup_type}|{code}"},
-                                    checked=is_active,
-                                    size="md",
-                                    disabled=is_sys or not can_edit,
-                                    **{
-                                        "aria-label": f"Mã hệ thống, không thể tắt mã {code}"
-                                        if is_sys
-                                        else f"Bật hoặc tắt mã {code}"
-                                    },
-                                ),
-                            ],
-                        ),
-                        style={"textAlign": "center"},
-                    ),
+                    *[base_cells_by_field[str(bc["field"])] for bc in visible_base_cols],
                     *ext_cells,
                     *dff_open_cells,
                     dmc.TableTd(action_btns),
@@ -1157,10 +1178,12 @@ def layout(**kwargs: Any) -> Any:
                                                         ),
                                                         html.Div(
                                                             id="lookups-code-ext-picker-slot",
-                                                            children=dff_table_column_picker(
+                                                            children=table_column_picker(
                                                                 LK_CODE_EXT_PICKER_ID,
-                                                                get_all_published_ext_columns("LOOKUP_CODE"),
-                                                                None,
+                                                                base_cols=_BASE_TABLE_COLS,
+                                                                ext_cols=get_all_published_ext_columns("LOOKUP_CODE"),
+                                                                stored_map=None,
+                                                                quick_action_type=LK_CODE_COL_QUICK_TYPE,
                                                             ),
                                                         ),
                                                     ],
@@ -2026,16 +2049,36 @@ def cb_update_code_ext_vis_store(
     values_list: list[list[str] | None] | None,
     current_map: dict[str, bool] | None,
 ) -> dict[str, bool]:
-    """Lưu cấu hình ẩn/hiện cột mở rộng của bảng Lookup Code vào localStorage."""
-    all_cols = get_all_published_ext_columns("LOOKUP_CODE")
-    if not all_cols or not values_list:
+    """Lưu cấu hình ẩn/hiện toàn bộ cột của bảng Lookup Code vào localStorage."""
+    if not values_list:
         raise dash.exceptions.PreventUpdate
+    ext_cols = get_all_published_ext_columns("LOOKUP_CODE")
+    all_cols = combine_picker_columns(_BASE_TABLE_COLS, ext_cols)
     new_map = values_to_visibility_map(all_cols, values_list[0])
-    cur_visible = [str(c["field"]) for c in resolve_visible_ext_cols(all_cols, current_map)]
+    vis_b, vis_e = resolve_visible_table_cols(_BASE_TABLE_COLS, ext_cols, current_map)
+    cur_visible = [str(c["field"]) for c in [*vis_b, *vis_e]]
     effective_cur_map = values_to_visibility_map(all_cols, cur_visible)
     if new_map == effective_cur_map:
         raise dash.exceptions.PreventUpdate
     return new_map
+
+
+@callback(
+    Output("lookups-code-ext-vis-store", "data", allow_duplicate=True),
+    Input({"type": LK_CODE_COL_QUICK_TYPE, "action": dash.ALL}, "n_clicks"),
+    prevent_initial_call=True,
+)
+def cb_code_col_vis_quick_action(clicks: list[int | None]) -> dict[str, bool]:
+    """Xử lý nút Hiện tất cả / Mặc định trên menu Ẩn/hiện cột bảng Lookup Code."""
+    if not dash.callback_context.triggered or not any(c for c in (clicks or [])):
+        raise dash.exceptions.PreventUpdate
+    trig = dash.ctx.triggered_id
+    if not isinstance(trig, dict) or trig.get("type") != LK_CODE_COL_QUICK_TYPE:
+        raise dash.exceptions.PreventUpdate
+    ext_cols = get_all_published_ext_columns("LOOKUP_CODE")
+    if trig.get("action") == "show_all":
+        return {str(c["field"]): True for c in combine_picker_columns(_BASE_TABLE_COLS, ext_cols)}
+    return default_visibility_map(_BASE_TABLE_COLS, ext_cols)
 
 
 @callback(
@@ -2048,9 +2091,11 @@ def cb_sync_code_ext_picker_slot(
     ext_vis_map: dict[str, bool] | None,
     _refresh: int | None,
 ) -> Any:
-    """Cập nhật nhãn nút Cột mở rộng (k/N) theo danh sách cột đang hiển thị."""
-    return dff_table_column_picker(
+    """Cập nhật nhãn nút Ẩn/hiện cột (k/N) theo danh sách cột đang hiển thị."""
+    return table_column_picker(
         LK_CODE_EXT_PICKER_ID,
-        get_all_published_ext_columns("LOOKUP_CODE"),
-        ext_vis_map,
+        base_cols=_BASE_TABLE_COLS,
+        ext_cols=get_all_published_ext_columns("LOOKUP_CODE"),
+        stored_map=ext_vis_map,
+        quick_action_type=LK_CODE_COL_QUICK_TYPE,
     )

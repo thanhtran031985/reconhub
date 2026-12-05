@@ -214,7 +214,7 @@ window.ReconTabulatorShared = {
             }
         });
 
-        for (var k in colMap) {
+                for (var k in colMap) {
             if (Object.prototype.hasOwnProperty.call(colMap, k)) {
                 var remCol = colMap[k];
                 if (growField && k === growField) {
@@ -223,6 +223,18 @@ window.ReconTabulatorShared = {
                     remCol.widthGrow = 3;
                 }
                 reordered.push(remCol);
+            }
+        }
+
+        if (growField && !reordered.some(function(c) { return !!c.widthGrow; })) {
+            for (var gi = 0; gi < reordered.length; gi++) {
+                var cand = reordered[gi];
+                if (cand && cand.field && cand.field !== "actions" && cand.field !== "dff_open" && canRestoreWidth(cand.field)) {
+                    cand.minWidth = Math.max(cand.minWidth || 80, 80);
+                    delete cand.width;
+                    cand.widthGrow = 2;
+                    break;
+                }
             }
         }
         return reordered;
@@ -358,6 +370,9 @@ window.ReconTabulatorShared = {
                 var target = views.find(function(v) { return v.id === activeId; });
                 if (target) {
                     target[layoutProp] = layout;
+                    if (this.colPickerPrefix && window.ReconTabulatorDFF) {
+                        target.colVis = Object.assign({}, window.ReconTabulatorDFF.getVisibilityMap(this.colPickerPrefix));
+                    }
                     this.saveViews(views);
                     this.showStatusNotification("Đã lưu vị trí và độ rộng cột vào View: '" + target.name + "'");
                 } else {
@@ -387,6 +402,9 @@ window.ReconTabulatorShared = {
                     isDefault: !!setAsDefault
                 };
                 entry[layoutProp] = layout;
+                if (this.colPickerPrefix && window.ReconTabulatorDFF) {
+                    entry.colVis = Object.assign({}, window.ReconTabulatorDFF.getVisibilityMap(this.colPickerPrefix));
+                }
                 views.push(entry);
 
                 this.saveViews(views);
@@ -404,6 +422,30 @@ window.ReconTabulatorShared = {
                 var target = views.find(function(v) { return v.id === viewId; });
 
                 if (target) {
+                    if (this.colPickerPrefix && window.ReconTabulatorDFF) {
+                        if (target.colVis && typeof target.colVis === "object") {
+                            window.ReconTabulatorDFF.setVisibilityMap(this.colPickerPrefix, target.colVis);
+                        } else if (viewId === "default" || layoutProp === "columnState") {
+                            window.ReconTabulatorDFF.clearVisibilityOverrides(this.colPickerPrefix);
+                        } else if (Array.isArray(target[layoutProp]) && Array.isArray(this.pickerBaseCols)) {
+                            var inLegacy = {};
+                            target[layoutProp].forEach(function(it) {
+                                var fn = typeof it === "string" ? it : (it && it.field ? String(it.field) : "");
+                                if (fn) inLegacy[fn] = true;
+                            });
+                            var inferredVis = {};
+                            this.pickerBaseCols.forEach(function(bc) {
+                                if (bc && bc.field) inferredVis[String(bc.field)] = !!inLegacy[String(bc.field)];
+                            });
+                            (this.allExtCols || []).forEach(function(ec) {
+                                if (ec && ec.field) inferredVis[String(ec.field)] = !!inLegacy[String(ec.field)];
+                            });
+                            window.ReconTabulatorDFF.setVisibilityMap(this.colPickerPrefix, inferredVis);
+                        }
+                        if (typeof this.syncPickerColumnsBeforeApply === "function") {
+                            this.syncPickerColumnsBeforeApply();
+                        }
+                    }
                     var targetLayout = target[layoutProp];
                     if (typeof cfg.prepareViewLayout === "function") {
                         targetLayout = cfg.prepareViewLayout(this, targetLayout, target);

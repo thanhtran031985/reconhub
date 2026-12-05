@@ -11,12 +11,19 @@
         table: null,
         modalTable: null,
         storageKey: "reconhub_viewer_views_default",
+        colPickerPrefix: "viewer",
+        pickerBaseCols: [],
+        allCoreColumnDefs: null,
         baseColumnDefs: null,
         activeViewId: "default",
         resizeObserver: null,
         modalResizeObserver: null,
         _building: false,
         _lastSortSig: "",
+
+        _visStorageKey: function() {
+            return "viewer:" + String(this.storageKey || "reconhub_viewer_views_default");
+        },
 
         _escapeHtml: function(value) {
             return S.escapeHtml(value);
@@ -30,12 +37,51 @@
         },
 
         getDefaultLayout: function() {
-            if (!Array.isArray(this.baseColumnDefs)) return [];
-            return this.baseColumnDefs.map(function(c) {
+            var base = (this.pickerBaseCols || []).map(function(c) {
                 return { field: c.field, width: c.width || null };
-            }).filter(function(item) {
-                return !!item.field;
             });
+            return this._mergeLayout(base);
+        },
+
+        _mergeLayout: function(rawLayout) {
+            return window.ReconTabulatorDFF
+                ? window.ReconTabulatorDFF.mergeControllerLayout(
+                    this._visStorageKey(),
+                    rawLayout,
+                    this.pickerBaseCols,
+                    [],
+                    { actionsPosition: "none", hasDff: false }
+                )
+                : rawLayout;
+        },
+
+        _syncBaseColumnDefs: function() {
+            var allDefs = Array.isArray(this.allCoreColumnDefs) ? this.allCoreColumnDefs : [];
+            this.baseColumnDefs = window.ReconTabulatorDFF
+                ? window.ReconTabulatorDFF.buildVisibleColumnDefs(
+                    this._visStorageKey(),
+                    allDefs,
+                    this.pickerBaseCols,
+                    [],
+                    { hasDff: false }
+                )
+                : allDefs.slice();
+        },
+
+        syncPickerColumnsBeforeApply: function() {
+            this._syncBaseColumnDefs();
+            if (window.ReconTabulatorDFF) {
+                window.ReconTabulatorDFF.mountColumnPicker(this, "viewer", this.pickerBaseCols, [], {
+                    storagePrefix: this._visStorageKey()
+                });
+            }
+        },
+
+        rebuildColumns: function() {
+            if (!this.table || !this.allCoreColumnDefs) return;
+            this._syncBaseColumnDefs();
+            var currentLayout = this.getCurrentColumnLayout() || this.getDefaultLayout();
+            this.applyLayoutDirectly(this._mergeLayout(currentLayout));
         },
 
         _defaultLayoutFromBase: function() {
@@ -151,9 +197,17 @@
             }
 
             this.storageKey = payload.storage_key || "reconhub_viewer_views_default";
+            this.colPickerPrefix = this._visStorageKey();
             this._lastSortSig = this._sortSig(incomingSorts);
             this._building = true;
-            this.baseColumnDefs = colDefs;
+            this.allCoreColumnDefs = colDefs;
+            this.pickerBaseCols = colsSpec
+                .filter(function(c) { return c && c.field; })
+                .map(function(c) {
+                    var f = String(c.field);
+                    return { field: f, label: String(c.title || f), width: null };
+                });
+            this._syncBaseColumnDefs();
 
             if (this.table) {
                 try { this.table.destroy(); } catch (e) {}
@@ -185,6 +239,11 @@
 
             this.table.on("tableBuilt", function() {
                 try {
+                    if (window.ReconTabulatorDFF) {
+                        window.ReconTabulatorDFF.mountColumnPicker(self, "viewer", self.pickerBaseCols, [], {
+                            storagePrefix: self._visStorageKey()
+                        });
+                    }
                     var views = self.getViews();
                     var defaultView = views.find(function(v) { return v.isDefault; }) || views[0];
                     if (defaultView) {
@@ -245,6 +304,7 @@
             var self = this;
             try {
                 var items = S.normalizeLayoutItems(layout);
+                items = self._mergeLayout(items);
                 if (!items.length) return;
                 var reordered = S.reconcileColumns(this.baseColumnDefs, items, {
                     growField: null,
@@ -259,7 +319,14 @@
         },
 
         resetToDefault: function() {
-            if (this.table && this.baseColumnDefs) {
+            if (this.table && this.allCoreColumnDefs) {
+                if (window.ReconTabulatorDFF) {
+                    window.ReconTabulatorDFF.clearVisibilityOverrides(this._visStorageKey());
+                    window.ReconTabulatorDFF.mountColumnPicker(this, "viewer", this.pickerBaseCols, [], {
+                        storagePrefix: this._visStorageKey()
+                    });
+                }
+                this._syncBaseColumnDefs();
                 this.applyLayoutDirectly(this.getDefaultLayout());
                 this.showStatusNotification("Đã khôi phục vị trí cột mặc định.");
             }

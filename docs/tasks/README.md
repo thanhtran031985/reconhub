@@ -63,6 +63,7 @@ Bảng tổng các task, chia theo giai đoạn GĐ0–GĐ3 (docs/PRD.md Phần 
 | 116 | [116-dynamic-form-report-lovs](116-dynamic-form-report-lovs/task.md) — Gắn Dynamic Form (Pilot) vào màn hình Thư viện LOV (`/report-lovs`) | ✅ | 111, 115 | feat/116-dynamic-form-report-lovs |
 | 117 | [117-dynamic-form-cau-hinh](117-dynamic-form-cau-hinh/task.md) — Mở rộng Dynamic Form (DFF) toàn bộ nhóm CẤU HÌNH | ✅ | 115, 116 | feat/117-dynamic-form-cau-hinh |
 | 118 | [118-codebase-audit-and-optimization](118-codebase-audit-and-optimization/task.md) — Rà soát toàn diện & Tối ưu mã nguồn ReconHub (Bảo mật, Hiệu năng SQLite/Oracle, DRY Python/JS, UI & Test Hygiene) | ✅ | 112, 115, 116, 117 | feat/118-codebase-audit-and-optimization |
+| 119 | [119-table-column-visibility](119-table-column-visibility/task.md) — Ẩn/hiện toàn bộ cột trên bảng (ưu tiên cột bảng trước, cột mở rộng sau) | ✅ | 101, 110, 117, 118 | feat/119-table-column-visibility |
 
 Thiết kế: 11 màn (designs/components/Screen01–Screen11), 13 thành phần, Gallery. Giao diện dựng bằng Dash Mantine Components.
 

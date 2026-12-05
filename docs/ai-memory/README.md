@@ -25,7 +25,7 @@ Kho tri thức kỹ thuật có kiểm soát của dự án ReconHub (Git-native
 | ID | Area | Scope/Trigger | Summary | Severity | Last verified |
 |---|---|---|---|---|---|
 | [UI-001](lessons/UI-001-avoid-duplicate-dash-page-registration.md) | Python | `app/ui/pages/**` | Không import trực tiếp giữa các module trang Dash trong app/ui/pages | High | 2026-12-05 |
-| [UI-006](lessons/UI-006-dff-table-standalone-column-and-runtime-picker.md) | Python | `app/dynamic_form/**`, `app/ui/components/dff_*.py` | Tách cột Mở rộng độc lập, bật/tắt cột DFF lúc chạy và dựng đủ 100% trường EXT trong Modal | Medium | 2026-12-05 |
+| [UI-006](lessons/UI-006-dff-table-standalone-column-and-runtime-picker.md) | Python | `app/dynamic_form/**`, `app/ui/components/dff_*.py` | Cột Mở rộng độc lập, nút Ẩn/hiện cột toàn diện (cột bảng trước, cột mở rộng sau) và Modal đủ 100% trường EXT | Medium | 2026-12-05 |
 <!-- LESSON_INDEX_END -->
 
 ## 5. Candidate & draft lessons (chờ thêm bằng chứng hoặc duyệt kích hoạt)

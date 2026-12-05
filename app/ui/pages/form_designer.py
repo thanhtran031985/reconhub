@@ -873,7 +873,7 @@ def _render_field_properties(
             dmc.Switch(
                 id={"type": "fd-field-prop-chk", "prop": "show_list"},
                 label="Mặc định hiện cột trên bảng",
-                description="Người dùng vẫn có thể ẩn/hiện lại trực tiếp ở nút Cột mở rộng trên bảng",
+                description="Người dùng vẫn có thể ẩn/hiện lại trực tiếp ở nút Ẩn/hiện cột trên bảng",
                 checked=bool(field.show_in_list),
                 size="xs",
                 disabled=field.storage != "EXT",

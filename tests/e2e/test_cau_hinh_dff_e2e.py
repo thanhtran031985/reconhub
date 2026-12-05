@@ -554,13 +554,15 @@ def test_cau_hinh_dff_end_to_end_playwright(live_cau_hinh_dff_server: dict[str, 
         assert "Thông tin mở rộng" not in rs_float_menu.inner_text()
         page.keyboard.press("Escape")
 
-        # Kiểm chứng bộ chọn 'Cột mở rộng (1/2)' -> bấm 'Ẩn tất cả' -> (0/2), cột Mở rộng vẫn giữ nguyên
+        # Kiểm chứng bộ chọn 'Ẩn/hiện cột (7/8)' (6 cột chuẩn + 1/2 cột EXT) -> bấm 'Ẩn cột phụ' -> (1/8), cột Mở rộng vẫn giữ nguyên
         rs_picker_btn = page.locator("#rs-ext-cols-btn")
         rs_picker_btn.wait_for(state="visible", timeout=10000)
-        expect(rs_picker_btn).to_contain_text("Cột mở rộng (1/2)")
+        expect(rs_picker_btn).to_contain_text("Ẩn/hiện cột (7/8)")
         rs_picker_btn.click()
+        picker_menu_txt = page.locator("#rh-dff-ext-col-picker-menu").inner_text()
+        assert picker_menu_txt.index("Cột trong bảng") < picker_menu_txt.index("Cột mở rộng")
         page.locator("#rh-dff-ext-col-picker-menu [data-dff-vis-all='hide']").click()
-        expect(rs_picker_btn).to_contain_text("Cột mở rộng (0/2)")
+        expect(rs_picker_btn).to_contain_text("Ẩn/hiện cột (1/8)")
         assert (
             page.locator("#rs-tabulator-table .tabulator-col-title")
             .filter(has_text="Đơn vị chủ quản")
@@ -591,22 +593,42 @@ def test_cau_hinh_dff_end_to_end_playwright(live_cau_hinh_dff_server: dict[str, 
         rs_ext_in.wait_for(state="hidden", timeout=10000)
         page.get_by_text("Đã lưu thông tin mở rộng").first.wait_for(state="visible", timeout=10000)
 
-        # Bật 'Hiện tất cả' trên 'Cột mở rộng' -> (2/2) -> cả 2 cột và dữ liệu xuất hiện tức thì trên bảng
+        # Bật 'Hiện tất cả' trên 'Ẩn/hiện cột' -> (8/8) -> đủ 6 cột chuẩn + 2 cột EXT xuất hiện tức thì
         page.locator("#rs-ext-cols-btn").click()
         page.locator("#rh-dff-ext-col-picker-menu [data-dff-vis-all='show']").click()
-        expect(page.locator("#rs-ext-cols-btn")).to_contain_text("Cột mở rộng (2/2)")
+        expect(page.locator("#rs-ext-cols-btn")).to_contain_text("Ẩn/hiện cột (8/8)")
         page.locator("#rs-tabulator-table .tabulator-cell").filter(
             has_text="Khối Tài chính"
         ).first.wait_for(state="visible", timeout=10000)
         page.locator("#rs-tabulator-table .tabulator-cell").filter(
             has_text="Đối chiếu quý 4"
         ).first.wait_for(state="visible", timeout=10000)
+
+        # Tắt cột chuẩn 'Semantic Model' rồi bật lại -> cột chuẩn vẫn phải nằm TRƯỚC cột mở rộng 'Đơn vị chủ quản'
+        page.locator("#rh-dff-ext-col-picker-menu input[data-col-field='model_code']").uncheck()
+        expect(page.locator("#rs-ext-cols-btn")).to_contain_text("Ẩn/hiện cột (7/8)")
+        assert (
+            page.locator("#rs-tabulator-table .tabulator-col-title")
+            .filter(has_text="Semantic Model")
+            .count()
+            == 0
+        )
+        page.locator("#rh-dff-ext-col-picker-menu input[data-col-field='model_code']").check()
+        expect(page.locator("#rs-ext-cols-btn")).to_contain_text("Ẩn/hiện cột (8/8)")
+        rs_titles = [
+            t.strip()
+            for t in page.locator("#rs-tabulator-table .tabulator-col-title").all_inner_texts()
+            if t.strip()
+        ]
+        assert rs_titles.index("Semantic Model") < rs_titles.index("Đơn vị chủ quản")
+        assert rs_titles.index("Trạng thái") < rs_titles.index("Đơn vị chủ quản")
+
         page.keyboard.press("Escape")
         page.screenshot(path=str(shot_dir / "dff_report_studio_quick_view.png"))
 
-        # Bấm 'Khôi phục gốc' -> quay về mặc định Form Designer (1/2)
+        # Bấm 'Khôi phục gốc' -> quay về mặc định Form Designer (7/8: 6 cột chuẩn + 1/2 cột EXT)
         page.locator("#rs-btn-reset-default").click()
-        expect(page.locator("#rs-ext-cols-btn")).to_contain_text("Cột mở rộng (1/2)", timeout=10000)
+        expect(page.locator("#rs-ext-cols-btn")).to_contain_text("Ẩn/hiện cột (7/8)", timeout=10000)
 
         page.reload(wait_until="networkidle")
         page.locator("#rs-tabulator-table .tabulator-cell").filter(
@@ -648,17 +670,36 @@ def test_cau_hinh_dff_end_to_end_playwright(live_cau_hinh_dff_server: dict[str, 
         ds_tier_in.wait_for(state="hidden", timeout=10000)
         page.locator("td").filter(has_text="GOLD").first.wait_for(state="visible", timeout=10000)
 
-        # Mở menu 'Cột mở rộng (1/2)' trên /data-sources -> bật thêm cột 'Đầu mối ứng cứu SLA' -> hiện tức thì trên bảng
-        ds_picker_btn = page.get_by_role("button", name="Cột mở rộng (1/2)").first
+        # Mở menu 'Ẩn/hiện cột (9/10)' trên /data-sources -> ẩn cột chuẩn 'Schema', bật 'Đầu mối ứng cứu SLA',
+        # rồi bật lại 'Schema' -> cột chuẩn 'Schema' vẫn nằm TRƯỚC 'Mức SLA' & 'Đầu mối ứng cứu SLA'
+        ds_picker_btn = page.get_by_role("button", name="Ẩn/hiện cột (9/10)").first
         ds_picker_btn.wait_for(state="visible", timeout=10000)
         ds_picker_btn.click()
-        page.locator("input[type='checkbox'][value='ext__SLA_ESCALATION']").first.check(force=True)
+        ds_schema_chk = page.locator("input[type='checkbox'][value='schema']").first
+        ds_schema_chk.wait_for(state="visible", timeout=10000)
+        ds_schema_chk.click()
+        expect(page.locator("th").filter(has_text="Schema")).to_have_count(0, timeout=10000)
+
+        ds_esc_chk = page.locator("input[type='checkbox'][value='ext__SLA_ESCALATION']").first
+        if not ds_esc_chk.is_visible():
+            page.get_by_role("button", name="Ẩn/hiện cột (8/10)").first.click()
+            ds_esc_chk.wait_for(state="visible", timeout=10000)
+        ds_esc_chk.click()
         page.locator("th").filter(has_text="Đầu mối ứng cứu SLA").first.wait_for(
             state="visible", timeout=10000
         )
         page.locator("td").filter(has_text="Trực vận hành 24/7").first.wait_for(
             state="visible", timeout=10000
         )
+
+        if not ds_schema_chk.is_visible():
+            page.get_by_role("button", name="Ẩn/hiện cột (9/10)").first.click()
+            ds_schema_chk.wait_for(state="visible", timeout=10000)
+        ds_schema_chk.click()
+        page.locator("th").filter(has_text="Schema").first.wait_for(state="visible", timeout=10000)
+        ds_th_texts = [t.strip() for t in page.locator("th").all_inner_texts() if t.strip()]
+        assert ds_th_texts.index("Schema") < ds_th_texts.index("Mức SLA")
+        assert ds_th_texts.index("Sử dụng") < ds_th_texts.index("Mức SLA")
         page.keyboard.press("Escape")
 
         # 5. /templates: Tabulator cột 'Mở rộng' độc lập + cột xem nhanh + Modal DFF
@@ -695,7 +736,7 @@ def test_cau_hinh_dff_end_to_end_playwright(live_cau_hinh_dff_server: dict[str, 
         page.locator("#lookups-code-table th").filter(has_text="Mở rộng").first.wait_for(
             state="visible", timeout=10000
         )
-        page.get_by_role("button", name="Cột mở rộng (1/1)").first.wait_for(
+        page.get_by_role("button", name="Ẩn/hiện cột (6/6)").first.wait_for(
             state="visible", timeout=10000
         )
         open_code_dff_btn = page.locator(
@@ -756,6 +797,32 @@ def test_cau_hinh_dff_end_to_end_playwright(live_cau_hinh_dff_server: dict[str, 
             state="visible", timeout=10000
         )
         page.screenshot(path=str(shot_dir / "dff_mail_template_studio_tab.png"))
+
+        # Kiểm chứng mở thẳng /report-runs (đã chuyển hẳn sang Tabulator đồng bộ với các trang còn lại):
+        # bấm nút 'Ẩn/hiện cột (11/11)' hiện popup trong khung nhìn, tắt cột 'Nhóm' và khôi phục gốc
+        page.goto(f"{base_url}/report-runs", wait_until="networkidle")
+        page.locator("#report-runs-grid .tabulator-col-title").filter(has_text="Nhóm").first.wait_for(
+            state="visible", timeout=15000
+        )
+        rruns_picker_btn = page.locator("#rruns-ext-cols-btn")
+        rruns_picker_btn.wait_for(state="visible", timeout=15000)
+        expect(rruns_picker_btn).to_contain_text("Ẩn/hiện cột (11/11)")
+        rruns_picker_btn.click()
+        rruns_menu = page.locator("#rh-dff-ext-col-picker-menu")
+        rruns_menu.wait_for(state="visible", timeout=5000)
+        menu_box = rruns_menu.bounding_box()
+        assert menu_box is not None and 0 <= menu_box["y"] < 850, f"Menu nằm ngoài màn hình: {menu_box}"
+        page.locator("#rh-dff-ext-col-picker-menu input[data-col-field='category']").uncheck()
+        expect(rruns_picker_btn).to_contain_text("Ẩn/hiện cột (10/11)")
+        expect(page.locator("#report-runs-grid .tabulator-col-title").filter(has_text="Nhóm")).to_have_count(
+            0, timeout=10000
+        )
+        page.keyboard.press("Escape")
+        page.locator("#rruns-btn-reset-default").click()
+        expect(rruns_picker_btn).to_contain_text("Ẩn/hiện cột (11/11)", timeout=10000)
+        page.locator("#report-runs-grid .tabulator-col-title").filter(has_text="Nhóm").first.wait_for(
+            state="visible", timeout=10000
+        )
 
         # Kiểm tra Dark mode & 1366x768 không tràn ngang
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")

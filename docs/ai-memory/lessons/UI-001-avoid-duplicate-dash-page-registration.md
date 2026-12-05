@@ -3,70 +3,60 @@ id: UI-001
 title: Không import trực tiếp giữa các module trang Dash trong app/ui/pages
 status: active
 severity: high
-
 scope:
   paths:
-    - app/ui/pages/**
+  - app/ui/pages/**
   symbols:
-    - dash.register_page
+  - dash.register_page
   excluded_paths:
-    - tests/**
-
+  - tests/**
 technologies:
-  - python
-  - dash
-  - dash-mantine-components
-
+- python
+- dash
+- dash-mantine-components
 error_signatures:
-  - duplicate page registration
-  - duplicate paths
-  - Duplicate paths found in page_registry
-
+- duplicate page registration
+- duplicate paths
+- Duplicate paths found in page_registry
 root_cause_categories:
-  - circular-import
-  - page-imported-from-another-page
-
+- circular-import
+- page-imported-from-another-page
 provenance:
   source_type: incident
   source_ref: INC-20261202-001
   discovered_in_branch: feat/66-queue-health-tab
   discovered_in_commit: ef2c38e
   created_by: ai-proposed-human-approved
-
 evidence:
-  - type: code
-    ref: app/ui/pages/queue_health.py
-  - type: code
-    ref: app/ui/components/lov_helpers.py
-  - type: code
-    ref: app/ui/formatters.py
-  - type: test
-    ref: tests/unit/test_page_registry_guard.py
-  - type: commit
-    ref: 2d188b4
-
+- type: code
+  ref: app/ui/pages/queue_health.py
+- type: code
+  ref: app/ui/components/lov_helpers.py
+- type: code
+  ref: app/ui/formatters.py
+- type: test
+  ref: tests/unit/test_page_registry_guard.py
+- type: commit
+  ref: 2d188b4
 validity:
-  last_verified_date: "2026-12-05"
-  last_verified_branch: feat/118-codebase-audit-and-optimization
-  last_verified_commit: 2d188b4
+  last_verified_date: '2026-12-05'
+  last_verified_branch: feat/119-table-column-visibility
+  last_verified_commit: 2909677
   expires_after_days: 180
   revalidate_when:
-    - app/ui/app.py
-    - app/ui/pages/**
-
+  - app/ui/app.py
+  - app/ui/pages/**
 usage:
-  retrieved_count: 0
+  retrieved_count: 1
   applied_count: 1
   prevented_issue_count: 1
   failed_application_count: 0
-  last_retrieved: "2026-12-02"
-  last_applied: "2026-12-02"
+  last_retrieved: '2026-12-05'
+  last_applied: '2026-12-02'
   last_result: prevented_issue
-
 automation:
   regression_guard: tests/unit/test_page_registry_guard.py
   ci_required: true
-
 lifecycle:
   supersedes: []
   superseded_by: null

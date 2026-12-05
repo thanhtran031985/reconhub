@@ -73,9 +73,11 @@ from app.ui.components.alert_box import alert_box
 from app.ui.components.button import button_danger, button_primary, button_subtle
 from app.ui.components.code_block import code_block
 from app.ui.components.dff_column_picker import (
+    combine_picker_columns,
+    default_visibility_map,
     dff_open_cell_button,
-    dff_table_column_picker,
-    resolve_visible_ext_cols,
+    resolve_visible_table_cols,
+    table_column_picker,
     values_to_visibility_map,
 )
 from app.ui.components.dff_modal import dff_modal_shell, register_dff_modal_callbacks
@@ -100,6 +102,17 @@ except Exception:
 MENU_CODE = "data_source"
 DS_DFF_FORM_KEY = "ds-dff"
 DS_DFF_OPEN_TRIGGER = "ds-dff-open-trigger"
+DS_COL_QUICK_TYPE = "ds-col-vis-quick"
+_BASE_TABLE_COLS: list[dict[str, Any]] = [
+    {"field": "is_active", "label": "Kích hoạt", "min_w": 90},
+    {"field": "name", "label": "Tên nguồn", "min_w": 160, "primary": True},
+    {"field": "env", "label": "Môi trường", "min_w": 110},
+    {"field": "host_service", "label": "Máy chủ (Host:Port/Service)", "min_w": 240},
+    {"field": "username", "label": "User", "min_w": 120},
+    {"field": "schema", "label": "Schema", "min_w": 120},
+    {"field": "last_check", "label": "Kiểm tra gần nhất", "min_w": 160},
+    {"field": "template_count", "label": "Sử dụng", "min_w": 110},
+]
 
 
 def _enrich_ds_items(
@@ -146,7 +159,11 @@ def render_data_sources_table(
     else:
         all_ext_cols = [c for c in ext_cols if isinstance(c, dict) and c.get("field")]
 
-    active_ext_cols = resolve_visible_ext_cols(all_ext_cols, ext_vis_map)
+    active_base_cols, active_ext_cols = resolve_visible_table_cols(
+        _BASE_TABLE_COLS,
+        all_ext_cols,
+        ext_vis_map,
+    )
     has_any_dff = bool(all_ext_cols) or any(bool(it.get("has_dff")) for it in items)
 
     td_style = {"whiteSpace": "nowrap", "verticalAlign": "middle"}
@@ -247,26 +264,36 @@ def render_data_sources_table(
                 )
             )
 
+        base_cells_by_field: dict[str, Any] = {
+            "is_active": dmc.TableTd(
+                dmc.Center(
+                    dmc.Switch(
+                        id={"type": "ds-active-switch", "index": ds_id},
+                        checked=is_active,
+                        size="sm",
+                        color="blue",
+                    )
+                ),
+                style=td_center_style,
+            ),
+            "name": dmc.TableTd(dmc.Text(name, fw=600, size="sm"), style=td_style),
+            "env": dmc.TableTd(status_chip(env, size="xs"), style=td_style),
+            "host_service": dmc.TableTd(
+                dmc.Text(f"{host}:{port}/{service}", className="rh-code", size="xs"),
+                style=td_style,
+            ),
+            "username": dmc.TableTd(dmc.Text(user, size="sm"), style=td_style),
+            "schema": dmc.TableTd(dmc.Text(schema, className="rh-code", size="xs"), style=td_style),
+            "last_check": dmc.TableTd(check_badge, style=td_style),
+            "template_count": dmc.TableTd(
+                dmc.Badge(f"{tmpl_count} template", variant="light", color="gray", size="xs"),
+                style=td_style,
+            ),
+        }
+
         row = dmc.TableTr(
             [
-                dmc.TableTd(
-                    dmc.Center(
-                        dmc.Switch(
-                            id={"type": "ds-active-switch", "index": ds_id},
-                            checked=is_active,
-                            size="sm",
-                            color="blue",
-                        )
-                    ),
-                    style=td_center_style,
-                ),
-                dmc.TableTd(dmc.Text(name, fw=600, size="sm"), style=td_style),
-                dmc.TableTd(status_chip(env, size="xs"), style=td_style),
-                dmc.TableTd(dmc.Text(f"{host}:{port}/{service}", className="rh-code", size="xs"), style=td_style),
-                dmc.TableTd(dmc.Text(user, size="sm"), style=td_style),
-                dmc.TableTd(dmc.Text(schema, className="rh-code", size="xs"), style=td_style),
-                dmc.TableTd(check_badge, style=td_style),
-                dmc.TableTd(dmc.Badge(f"{tmpl_count} template", variant="light", color="gray", size="xs"), style=td_style),
+                *[base_cells_by_field[str(bc["field"])] for bc in active_base_cols],
                 *ext_cells,
                 *dff_open_cells,
                 dmc.TableTd(
@@ -289,6 +316,13 @@ def render_data_sources_table(
         "whiteSpace": "nowrap",
         "textAlign": "center",
     }
+    base_headers = [
+        dmc.TableTh(
+            str(col["label"]),
+            style={"minWidth": f"{int(col.get('min_w', 110))}px", **th_style},
+        )
+        for col in active_base_cols
+    ]
     ext_headers = [
         dmc.TableTh(str(col.get("label") or col.get("code") or ""), style={"minWidth": "130px", **th_style})
         for col in active_ext_cols
@@ -299,34 +333,32 @@ def render_data_sources_table(
         else []
     )
     headers = [
-        dmc.TableTh("Kích hoạt", style={"minWidth": "90px", **th_style}),
-        dmc.TableTh("Tên nguồn", style={"minWidth": "160px", **th_style}),
-        dmc.TableTh("Môi trường", style={"minWidth": "110px", **th_style}),
-        dmc.TableTh("Máy chủ (Host:Port/Service)", style={"minWidth": "240px", **th_style}),
-        dmc.TableTh("User", style={"minWidth": "120px", **th_style}),
-        dmc.TableTh("Schema", style={"minWidth": "120px", **th_style}),
-        dmc.TableTh("Kiểm tra gần nhất", style={"minWidth": "160px", **th_style}),
-        dmc.TableTh("Sử dụng", style={"minWidth": "110px", **th_style}),
+        *base_headers,
         *ext_headers,
         *dff_open_headers,
         dmc.TableTh("Thao tác", style={"minWidth": "100px", **th_style}),
     ]
 
-    picker_node = dff_table_column_picker(
+    picker_node = table_column_picker(
         {"type": "ds-ext-col-picker", "index": 0},
-        all_ext_cols,
-        ext_vis_map,
+        base_cols=_BASE_TABLE_COLS,
+        ext_cols=all_ext_cols,
+        stored_map=ext_vis_map,
+        quick_action_type=DS_COL_QUICK_TYPE,
     )
-    toolbar_node = (
-        dmc.Group([picker_node], justify="flex-end", style={"flexShrink": 0})
-        if all_ext_cols
-        else picker_node
+    toolbar_node = dmc.Group([picker_node], justify="flex-end", style={"flexShrink": 0})
+    computed_min_w = max(
+        480,
+        sum(int(c.get("min_w", 110)) for c in active_base_cols)
+        + 130 * len(active_ext_cols)
+        + (84 if has_any_dff else 0)
+        + 100,
     )
 
     card_node = dmc.Card(
         [
             dmc.TableScrollContainer(
-                minWidth=1180,
+                minWidth=computed_min_w,
                 style={"flex": 1, "minHeight": 0, "overflowY": "auto"},
                 children=dmc.Table(
                     [
@@ -355,7 +387,7 @@ def render_data_sources_table(
             "display": "flex",
             "flexDirection": "column",
             "overflow": "hidden",
-            "gap": "6px" if all_ext_cols else "0px",
+            "gap": "6px",
         },
     )
 
@@ -3216,13 +3248,38 @@ def handle_ds_ext_col_vis_change(
     all_ext_cols = [
         c for c in ((store_data or {}).get("ext_cols") or []) if isinstance(c, dict) and c.get("field")
     ]
-    if not all_ext_cols:
-        raise dash.exceptions.PreventUpdate
+    combined = combine_picker_columns(_BASE_TABLE_COLS, all_ext_cols)
     selected = [str(v) for v in (picker_values[0] or [])]
-    current_visible = [str(c["field"]) for c in resolve_visible_ext_cols(all_ext_cols, current_vis_map)]
-    if set(selected) == set(current_visible):
+    vis_b, vis_e = resolve_visible_table_cols(_BASE_TABLE_COLS, all_ext_cols, current_vis_map)
+    current_visible = [str(c["field"]) for c in [*vis_b, *vis_e]]
+    new_map = values_to_visibility_map(combined, selected)
+    effective_cur_map = values_to_visibility_map(combined, current_visible)
+    if new_map == effective_cur_map:
         raise dash.exceptions.PreventUpdate
-    return values_to_visibility_map(all_ext_cols, selected)
+    return new_map
+
+
+@callback(
+    Output("ds-ext-vis-store", "data", allow_duplicate=True),
+    Input({"type": DS_COL_QUICK_TYPE, "action": ALL}, "n_clicks"),
+    State("ds-store-list", "data"),
+    prevent_initial_call=True,
+)
+def handle_ds_col_vis_quick_action(
+    clicks: list[int | None],
+    store_data: dict[str, Any] | None,
+) -> dict[str, bool]:
+    if not dash.callback_context.triggered or not any(c for c in (clicks or [])):
+        raise dash.exceptions.PreventUpdate
+    trig = dash.ctx.triggered_id
+    if not isinstance(trig, dict) or trig.get("type") != DS_COL_QUICK_TYPE:
+        raise dash.exceptions.PreventUpdate
+    all_ext_cols = [
+        c for c in ((store_data or {}).get("ext_cols") or []) if isinstance(c, dict) and c.get("field")
+    ]
+    if trig.get("action") == "show_all":
+        return {str(c["field"]): True for c in combine_picker_columns(_BASE_TABLE_COLS, all_ext_cols)}
+    return default_visibility_map(_BASE_TABLE_COLS, all_ext_cols)
 
 
 @callback(

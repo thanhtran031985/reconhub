@@ -986,7 +986,7 @@ def test_round2_ux_column_picker_live_show_in_list_and_clean_section_headers(
     assert [c["field"] for c in resolve_visible_ext_cols(sample_cols, vmap)] == ["ext__F9"]
 
     pop_picker = dff_table_column_picker("ds-dff-col-chk", sample_cols, vmap)
-    assert "Cột mở rộng (1/2)" in str(pop_picker)
+    assert "Ẩn/hiện cột (1/2)" in str(pop_picker)
 
     cell_btn = dff_open_cell_button({"type": "ds-dff-open", "id": 5})
     assert "Nhập / xem thông tin mở rộng" in str(cell_btn)

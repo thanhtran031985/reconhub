@@ -48,4 +48,4 @@ class TestFitOneScreen:
         assert rows[0]["_report_id"] == 5
         defs = page._runs_grid_column_defs(can_delete=True)
         by_col = {c.get("colId", c["field"]): c for c in defs}
-        assert by_col["actions"]["cellRenderer"] == "reconRunsActionsCell"
+        assert "actions" in by_col

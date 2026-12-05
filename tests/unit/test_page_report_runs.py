@@ -103,10 +103,11 @@ class TestRunsTable:
         assert rows[0]["_export"] == {"id": exp.data["id"], "status": "DONE", "progress_pct": 0}
         assert rows[0]["_report_id"] == run["report_id"]
         assert rows[0]["rows"] == "3"
+        assert rows[0]["file"] == "Tải file"
         defs = page._runs_grid_column_defs(can_delete=True)
         by_col = {c.get("colId", c["field"]): c for c in defs}
-        assert by_col["file"]["cellRenderer"] == "reconRunsFileCell"
-        assert by_col["actions"]["cellRenderer"] == "reconRunsActionsCell"
+        assert "file" in by_col
+        assert "actions" in by_col
         assert "view" not in by_col  # Task 43: bỏ nút Xem
 
     def test_no_file_when_no_done_export(self, export_env, operator_ctx):
@@ -134,7 +135,7 @@ class TestRerun:
         # trong JS (dùng _report_id + id của dòng).
         defs = page._runs_grid_column_defs(can_delete=True)
         by_col = {c.get("colId", c["field"]): c for c in defs}
-        assert by_col["actions"]["cellRenderer"] == "reconRunsActionsCell"
+        assert "actions" in by_col
         rows = page._runs_row_data(
             [{"id": orig["id"], "report_id": orig["report_id"], "report_code": "X",
               "created_by": "operator", "row_count": 3, "status": "DONE",

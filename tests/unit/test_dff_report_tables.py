@@ -551,13 +551,11 @@ def test_report_tabulator_js_dff_wiring() -> None:
         js = (REPO / rel_path).read_text(encoding="utf-8")
         for token in (
             "ReconTabulatorDFF",
-            "buildExtColumnDefs",
-            "buildDffOpenColumnDef",
-            "getVisibleExtColumns",
-            "mountExtColumnPicker",
+            "buildVisibleColumnDefs",
+            "mountColumnPicker",
             "clearVisibilityOverrides",
-            "rebuildExtColumns",
-            "mergeSavedLayoutWithExt",
+            "rebuildColumns",
+            "mergeControllerLayout",
             'f !== "actions" && f !== "dff_open"',
             prefix,
             ctrl_expr,

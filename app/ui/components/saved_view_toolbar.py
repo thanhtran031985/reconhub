@@ -23,7 +23,9 @@ def saved_view_toolbar(
     notification_id: str | None = None,
     select_w: int = 220,
 ) -> Any:
-    """Dựng thanh công cụ Saved Views chuẩn Fluent Compact với border mờ cho các nút phụ."""
+    """Dựng thanh công cụ Saved Views chuẩn Fluent Compact kèm slot #<prefix>-ext-cols-slot
+    cho nút 'Ẩn/hiện cột (k/N)' (bắt buộc gắn ReconTabulatorDFF.mountColumnPicker trên mọi màn hình).
+    """
     sel_id = select_id or f"{prefix}-view-select"
     bp = btn_prefix or f"{prefix}-btn"
     notif_id = notification_id or f"{prefix}-grid-notification"

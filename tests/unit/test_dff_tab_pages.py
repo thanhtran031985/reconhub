@@ -494,24 +494,23 @@ def test_lookups_lookup_code_composite_pk_modal_and_show_in_list_columns(
     assert "12" in refreshed_dump
     assert "Đối chiếu sổ phụ ngay" not in refreshed_dump
 
-    # 7. Runtime Column Picker ("Cột mở rộng (k/N)"): bật thêm INTERNAL_GUIDE ngay trên bảng mà không cần Unpublish
+    # 7. Runtime Column Picker ("Ẩn/hiện cột (k/N)"): bật/tắt cả 5 cột chuẩn + 3 cột EXT ngay trên bảng
+    base_lk_fields = [str(c["field"]) for c in page._BASE_TABLE_COLS]
     picker_init_dump = _dump(page.cb_sync_code_ext_picker_slot(None, 1))
-    assert "Cột mở rộng (2/3)" in picker_init_dump
+    assert "Ẩn/hiện cột (7/8)" in picker_init_dump
 
     with pytest.raises(dash.exceptions.PreventUpdate):
-        page.cb_update_code_ext_vis_store([["ext__SLA_HOURS", "ext__SLA_TEAM"]], None)
+        page.cb_update_code_ext_vis_store([[*base_lk_fields, "ext__SLA_HOURS", "ext__SLA_TEAM"]], None)
 
     vis_all = page.cb_update_code_ext_vis_store(
-        [["ext__SLA_HOURS", "ext__SLA_TEAM", "ext__INTERNAL_GUIDE"]],
+        [[*base_lk_fields, "ext__SLA_HOURS", "ext__SLA_TEAM", "ext__INTERNAL_GUIDE"]],
         None,
     )
-    assert vis_all == {
-        "ext__SLA_HOURS": True,
-        "ext__SLA_TEAM": True,
-        "ext__INTERNAL_GUIDE": True,
-    }
+    assert vis_all["ext__SLA_HOURS"] is True
+    assert vis_all["ext__SLA_TEAM"] is True
+    assert vis_all["ext__INTERNAL_GUIDE"] is True
     picker_all_dump = _dump(page.cb_sync_code_ext_picker_slot(vis_all, 2))
-    assert "Cột mở rộng (3/3)" in picker_all_dump
+    assert "Ẩn/hiện cột (8/8)" in picker_all_dump
 
     all_cols_table_dump = _dump(
         page.render_code_table(admin, lookup_type="ISSUE_STATUS", ext_vis_map=vis_all)
@@ -519,15 +518,14 @@ def test_lookups_lookup_code_composite_pk_modal_and_show_in_list_columns(
     assert "Hướng dẫn nội bộ ẩn trên bảng" in all_cols_table_dump
     assert "Đối chiếu sổ phụ ngay" in all_cols_table_dump
 
-    # Ẩn toàn bộ cột EXT (0/3): cột "Mở rộng" vẫn hiển thị và Modal vẫn đầy đủ 100% 3 trường EXT
+    # Bỏ chọn toàn bộ -> giữ tối thiểu cột chính 'Mã Code' (1/8), ẩn hết cột EXT, cột "Mở rộng" vẫn hiển thị và Modal vẫn đủ 100% 3 trường EXT
     vis_none = page.cb_update_code_ext_vis_store([[]], vis_all)
-    assert vis_none == {
-        "ext__SLA_HOURS": False,
-        "ext__SLA_TEAM": False,
-        "ext__INTERNAL_GUIDE": False,
-    }
+    assert vis_none["lookup_code"] is True
+    assert vis_none["ext__SLA_HOURS"] is False
+    assert vis_none["ext__SLA_TEAM"] is False
+    assert vis_none["ext__INTERNAL_GUIDE"] is False
     picker_none_dump = _dump(page.cb_sync_code_ext_picker_slot(vis_none, 3))
-    assert "Cột mở rộng (0/3)" in picker_none_dump
+    assert "Ẩn/hiện cột (1/8)" in picker_none_dump
 
     none_cols_tbl = page.render_code_table(admin, lookup_type="ISSUE_STATUS", ext_vis_map=vis_none)
     none_ths = [getattr(c, "children", None) for c in _walk(none_cols_tbl) if type(c).__name__ == "TableTh"]

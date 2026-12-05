@@ -164,10 +164,11 @@ class TestRunsTable43:
         # test_history_aggrid55 cho nội dung JS).
         rows = page._runs_row_data(runs, exports)
         assert rows[0]["_export"] == {"id": exp.data["id"], "status": "DONE", "progress_pct": 0}
+        assert rows[0]["file"] == "Tải file"
         defs = page._runs_grid_column_defs(can_delete=True)
         by_col = {c.get("colId", c["field"]): c for c in defs}
-        assert by_col["file"]["cellRenderer"] == "reconRunsFileCell"
-        assert by_col["actions"]["cellRenderer"] == "reconRunsActionsCell"
+        assert "file" in by_col
+        assert "actions" in by_col
         assert "view" not in by_col  # bỏ nút Xem
 
     def test_layout_has_filters_and_page_size(self, export_env, operator_ctx, monkeypatch):

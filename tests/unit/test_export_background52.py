@@ -170,10 +170,11 @@ class TestReportRunsExportStatus:
             [_hist_run()], {19: [{"id": 7, "status": "QUEUED", "progress_pct": 0}]}
         )
         assert rows[0]["_export"] == {"id": 7, "status": "QUEUED", "progress_pct": 0}
+        assert rows[0]["file"] == "Đang chờ"
         defs = page._runs_grid_column_defs(can_delete=True)
         by_col = {c.get("colId", c["field"]): c for c in defs}
-        assert by_col["actions"]["cellRenderer"] == "reconRunsActionsCell"
-        assert by_col["file"]["cellRenderer"] == "reconRunsFileCell"
+        assert "actions" in by_col
+        assert "file" in by_col
 
     def test_running_shows_pct_and_cancel(self):
         import app.ui.pages.report_runs as page
@@ -191,9 +192,10 @@ class TestReportRunsExportStatus:
             [_hist_run()], {19: [{"id": 7, "status": "FAILED", "progress_pct": 0}]}
         )
         assert rows[0]["_export"] == {"id": 7, "status": "FAILED", "progress_pct": 0}
+        assert rows[0]["file"] == "Lỗi"
         defs = page._runs_grid_column_defs(can_delete=True)
         by_col = {c.get("colId", c["field"]): c for c in defs}
-        assert by_col["actions"]["cellRenderer"] == "reconRunsActionsCell"
+        assert "actions" in by_col
 
     def test_cancelled_shows_cancelled(self):
         import app.ui.pages.report_runs as page
@@ -307,10 +309,9 @@ class TestRerunAndExport:
         """Bảng Lịch sử có nút 'Xuất lại' (khác 'Chạy lại' mở viewer)."""
         import app.ui.pages.report_runs as page
 
-        # Task 57: nút là renderer JS trong cột Hành động — assert
-        # columnDefs + nội dung JS (xem test_history_aggrid55).
+        # Task 119: nút Xuất lại là action trong cột Thao tác trên Tabulator
         by_col = {c.get("colId", c["field"]): c for c in page._runs_grid_column_defs(can_delete=True)}
-        assert by_col["actions"]["cellRenderer"] == "reconRunsActionsCell"
+        assert "actions" in by_col
 
     def test_rerun_button_handler(self, export_env, operator_ctx, monkeypatch):
         """Bấm 'Xuất lại' trong Lịch sử: run mới + export QUEUED + tải lại bảng."""
@@ -483,10 +484,8 @@ class TestHistoryDeleteButton:
         # cellRendererParams canDelete + width cột (340 có Xóa, 280 không).
         admin = {c.get("colId", c["field"]): c for c in page._runs_grid_column_defs(can_delete=True)}
         op = {c.get("colId", c["field"]): c for c in page._runs_grid_column_defs(can_delete=False)}
-        assert admin["actions"]["cellRendererParams"] == {"canDelete": True}
-        assert admin["actions"]["width"] == 340
-        assert op["actions"]["cellRendererParams"] == {"canDelete": False}
-        assert op["actions"]["width"] == 280
+        assert admin["actions"]["canDelete"] is True
+        assert op["actions"]["canDelete"] is False
 
     def test_delete_handler(self, export_env, admin_ctx, monkeypatch):
         import app.ui.pages.report_runs as page
