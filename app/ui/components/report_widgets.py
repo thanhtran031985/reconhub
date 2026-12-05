@@ -14,7 +14,8 @@ import dash_mantine_components as dmc
 from dash import html
 
 from app.core.context import Ctx
-from app.services.report_param import resolve_lov, resolve_lov_payload
+from app.schemas.errors import ErrorCode
+from app.services.report_param import resolve_lov, resolve_lov_local_cached, resolve_lov_payload
 from app.ui.components.data_grid import data_grid
 from app.ui.components.empty_state import empty_state
 
@@ -58,8 +59,14 @@ def _format_cell(value: Any, column: dict[str, Any]) -> str:
     return str(value)
 
 
-def _lov_options(ctx: Ctx, version_id: int, param: dict[str, Any]) -> list[dict[str, str]]:
-    """Options cho SELECT/MULTI_SELECT từ LOV (STATIC/LOOKUP/SQL không dep)."""
+def _lov_options(
+    ctx: Ctx,
+    version_id: int,
+    param: dict[str, Any],
+    *,
+    local_only: bool = False,
+) -> list[dict[str, str]]:
+    """Options cho SELECT/MULTI_SELECT từ LOV (local_only=True: chỉ đọc cache/nội bộ, không gọi DB nguồn)."""
     lov = param.get("lov") or {}
     lov_type = lov.get("lov_type", "NONE")
     if lov_type == "STATIC":
@@ -79,12 +86,29 @@ def _lov_options(ctx: Ctx, version_id: int, param: dict[str, Any]) -> list[dict[
                 opts.append({"label": str(item[1]), "value": str(item[0])})
         return opts
     if lov_type in ("SQL", "LOOKUP", "SHARED"):
+        if local_only:
+            try:
+                res_loc = resolve_lov_local_cached(ctx, lov)
+            except Exception:
+                return []
+            if res_loc.ok and isinstance(res_loc.data, dict):
+                raw_opts = res_loc.data.get("options") or []
+                return [
+                    {"label": str(o.get("label", o.get("value"))), "value": str(o.get("value"))}
+                    for o in raw_opts
+                    if isinstance(o, dict)
+                ]
+            return []
         try:
             res = resolve_lov(ctx, version_id, int(param["id"]))
         except Exception:
             res = None
         if res is not None and res.ok and isinstance(res.data, list):
             return [{"label": str(o.get("label", o.get("value"))), "value": str(o.get("value"))} for o in res.data]
+        # Chỉ fallback sang resolve_lov_payload khi param nháp chưa lưu DB (NOT_FOUND);
+        # không gọi lặp lần 2 nếu nguồn Oracle đang lỗi kết nối/timeout.
+        if res is not None and res.code != ErrorCode.NOT_FOUND:
+            return []
         try:
             res_fb = resolve_lov_payload(ctx, lov)
         except Exception:

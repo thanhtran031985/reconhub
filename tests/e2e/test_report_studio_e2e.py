@@ -86,6 +86,14 @@ def _seed_source_db(src_path: Path) -> None:
                 "AMOUNT NUMERIC NOT NULL)"
             )
         )
+        conn.execute(
+            text(
+                "CREATE TABLE DIM_CHANNEL ("
+                "CHANNEL_CODE TEXT PRIMARY KEY, "
+                "CHANNEL_NAME TEXT NOT NULL)"
+            )
+        )
+        conn.execute(text("INSERT INTO DIM_CHANNEL VALUES ('HN', 'Kênh Miền Bắc'), ('HCM', 'Kênh Miền Nam')"))
         conn.execute(text("INSERT INTO DIM_CUSTOMER VALUES (1, 'Cong ty A', 'HN'), (2, 'Cong ty B', 'HCM')"))
         conn.execute(
             text(
@@ -304,33 +312,20 @@ def _verify_active_viewer_param(app_db: Path) -> int:
 
 
 def _select_visual(page: Page, code: str, title: str, shot_dir: Path | None = None) -> None:
-    """Bấm card visual theo mã rồi đợi panel phải hiện đúng tiêu đề.
-
-    Click theo data-visual-code (không click giữa card vì điểm giữa có
-    thể rơi vào nút hành động trong card), đồng bộ bằng giá trị ô tiêu
-    đề để chắc chắn selection đã áp trước khi đổi loại/tiêu đề.
-    """
-    card = page.locator(f".rs-visual-card-body[data-visual-code='{code}']")
+    """Bấm tab visual trên Report Canvas theo mã rồi đợi panel phải hiện đúng tiêu đề."""
+    tab = page.locator(f".rs-canvas-tab[data-visual-tab='{code}']")
     try:
-        # Nới timeout: render 3 card dưới tải CPU nặng có thể chậm.
-        card.click(timeout=30000)
+        tab.click(timeout=30000)
+        page.locator(f".rs-visual-card-body[data-visual-code='{code}']").wait_for(state="visible", timeout=10000)
     except Exception:
         diag = page.evaluate(
             """(code) => {
-                const el = document.querySelector(`.rs-visual-card[data-visual-code='${code}']`);
+                const el = document.querySelector(`.rs-canvas-tab[data-visual-tab='${code}']`);
                 if (!el) return {found: false};
                 const r = el.getBoundingClientRect();
-                const cx = r.x + r.width / 2, cy = r.y + r.height / 2;
-                const chain = [];
-                let node = document.elementFromPoint(cx, cy);
-                while (node && chain.length < 6) {
-                    chain.push(node.tagName + '#' + (node.id || '') + '.' + String(node.className).split(' ')[0]);
-                    node = node.parentElement;
-                }
                 return {found: true, x: Math.round(r.x), y: Math.round(r.y),
                     w: Math.round(r.width), h: Math.round(r.height),
-                    visible: !!(r.width && r.height) && getComputedStyle(el).visibility !== 'hidden',
-                    hitChain: chain};
+                    visible: !!(r.width && r.height) && getComputedStyle(el).visibility !== 'hidden'};
             }""",
             code,
         )
@@ -554,9 +549,10 @@ def test_report_studio_playwright_e2e(live_report_studio_server: dict[str, Any])
         page.locator("#rs-set-title").fill("Bảng doanh thu")
         page.wait_for_timeout(400)
 
-        # 9. Nhân bản V_001 -> V_003, đổi sang KPI (rớt CUSTOMER_NAME -> modal xác nhận)
+        # 9. Chuyển về tab V_001 rồi nhân bản V_001 -> V_003, đổi sang KPI (rớt CUSTOMER_NAME -> modal xác nhận)
+        _select_visual(page, "V_001", "Biểu đồ doanh thu", shot_dir)
         page.locator("button[aria-label='Nhân bản visual V_001']").click()
-        page.wait_for_function("() => document.querySelectorAll('.rs-visual-card').length === 3", timeout=10000)
+        page.wait_for_function("() => document.querySelectorAll('.rs-canvas-tab').length === 3", timeout=10000)
         _select_visual(page, "V_003", "Biểu đồ doanh thu (bản sao)", shot_dir)
         _select_dmc_option(page, "#rs-set-type", "KPI")
         page.wait_for_selector("#rs-type-confirm-body", timeout=15000)
@@ -569,6 +565,9 @@ def test_report_studio_playwright_e2e(live_report_studio_server: dict[str, Any])
             "() => document.querySelector('#rs-header-hint').innerText.includes('Tổng doanh thu')",
             timeout=5000,
         )
+        ov_design_1440 = _overflow(page)
+        assert ov_design_1440["sw"] <= ov_design_1440["iw"], f"Tràn ngang Studio Design 1440: {ov_design_1440}"
+        assert ov_design_1440["sh"] <= ov_design_1440["ih"], f"Tràn dọc Studio Design 1440: {ov_design_1440}"
         page.screenshot(path=str(shot_dir / "studio_design_1440.png"))
 
         # 9b. Lưu nháp + thêm Bộ lọc báo cáo trực tiếp ở tab Bộ lọc báo cáo để kiểm tra ngay trong Xem trước.
@@ -586,9 +585,11 @@ def test_report_studio_playwright_e2e(live_report_studio_server: dict[str, Any])
             timeout=10000,
         )
 
-        # 10. Xem trước mặc định: dựng ngay Table theo cột đã chọn (chưa nạp data) + Bộ lọc báo cáo đã chọn
+        # 10. Xem trước theo từng Tab: mở tab V_002 (Table) kiểm tra cột dựng sẵn (chưa nạp data) + Bộ lọc báo cáo
         page.locator("#rs-preview-btn").click()
         page.wait_for_selector("button[aria-label='Nạp dữ liệu thử']", timeout=10000)
+        assert page.locator(".rs-canvas-tab").count() == 3
+        page.locator(".rs-canvas-tab[data-visual-tab='V_002']").click()
         page.wait_for_function(
             "() => document.querySelector('#rs-canvas-body').innerText.includes('CUSTOMER_NAME') "
             "&& document.querySelector('#rs-canvas-body').innerText.includes('TOTAL_REV') "
@@ -598,19 +599,21 @@ def test_report_studio_playwright_e2e(live_report_studio_server: dict[str, Any])
         assert page.locator("input[aria-label='Khách hàng']:visible").is_visible()
         page.screenshot(path=str(shot_dir / "studio_preview_schema_1440.png"))
 
-        # Bấm Nạp dữ liệu thử -> mới tải Cong ty A/B và 400,000
+        # Bấm Nạp dữ liệu thử -> tab V_002 tải Cong ty A/B, chuyển sang tab V_003 thấy KPI 400,000
         page.locator("button[aria-label='Nạp dữ liệu thử']").click()
         page.wait_for_function(
             "() => document.querySelector('#rs-canvas-body').innerText.includes('Cong ty A')",
             timeout=15000,
         )
+        page.locator(".rs-canvas-tab[data-visual-tab='V_003']").click()
         page.wait_for_function(
             "() => document.querySelector('#rs-canvas-body').innerText.includes('400,000')",
             timeout=15000,
         )
         page.screenshot(path=str(shot_dir / "studio_preview_1440.png"))
 
-        # Lọc theo Bộ lọc báo cáo đã cấu hình rồi bấm Nạp dữ liệu thử
+        # Quay về tab V_002 lọc theo Bộ lọc báo cáo đã cấu hình rồi bấm Nạp dữ liệu thử
+        page.locator(".rs-canvas-tab[data-visual-tab='V_002']").click()
         page.locator("input[aria-label='Khách hàng']:visible").fill("Cong ty A")
         page.locator("button[aria-label='Nạp dữ liệu thử']").click()
         page.wait_for_function(
@@ -625,14 +628,16 @@ def test_report_studio_playwright_e2e(live_report_studio_server: dict[str, Any])
             timeout=15000,
         )
 
-        # 11. Quay lại thiết kế -> kiểm tra chip + nút lọc Đang dùng -> Kiểm tra -> Phát hành
+        # 11. Quay lại thiết kế -> kiểm tra chip + nút lọc Đang dùng (clientside) -> Kiểm tra -> Phát hành
         page.locator("#rs-preview-btn").click()
         page.wait_for_function(
-            "() => document.querySelectorAll('.rs-visual-card').length === 3",
+            "() => document.querySelectorAll('.rs-canvas-tab').length === 3",
             timeout=10000,
         )
-        assert page.locator(".rs-field-chip").first.is_visible()
-        assert page.locator(".rs-role-tag").first.is_visible()
+        _select_visual(page, "V_002", "Bảng doanh thu", shot_dir)
+        assert page.locator(".rs-visual-card-body[data-visual-code='V_001']").is_hidden()
+        assert page.locator(".rs-field-chip:visible").first.is_visible()
+        assert page.locator(".rs-role-tag:visible").first.is_visible()
         page.locator("#rs-fields-usage-seg label:has-text('Đã kéo')").click()
         page.wait_for_function(
             "() => document.querySelector('#rs-fields-body').innerText.includes('TOTAL_REV') "
@@ -786,6 +791,62 @@ def test_report_studio_playwright_e2e(live_report_studio_server: dict[str, Any])
         ov_mob_studio = _overflow(page)
         assert ov_mob_studio["sw"] <= ov_mob_studio["iw"], f"Tràn ngang mobile Studio: {ov_mob_studio}"
         page.screenshot(path=str(shot_dir / "studio_mobile_390.png"))
+
+        # 16b. Chỉnh lại Model (thêm bảng DIM_CHANNEL -> phát hành v2) rồi bấm nút Đồng bộ Model trên Report Studio
+        from app.core.context import Ctx
+        from app.services.semantic_model import (
+            add_table_to_draft,
+            get_model_version_detail,
+            list_models,
+            open_or_create_draft,
+            update_table_props,
+        )
+        from app.services.semantic_model_validate import publish_model_version, upsert_relationship
+
+        owner_ctx = Ctx(user_id=2, username="e2e_owner", full_name="E2E Owner", roles=["TEMPLATE_OWNER"])
+        models_res = list_models(owner_ctx, query="E2E_SALES_MODEL")
+        assert models_res.ok and models_res.data
+        model_id = int(models_res.data[0]["id"])
+        m_draft = open_or_create_draft(owner_ctx, model_id)
+        assert m_draft.ok, m_draft.message
+        m_v2_id = int(m_draft.data["version"]["id"])
+        add_ch = add_table_to_draft(owner_ctx, m_v2_id, {"source_object": "DIM_CHANNEL"})
+        assert add_ch.ok, add_ch.message
+        assert update_table_props(owner_ctx, int(add_ch.data["id"]), {"table_role": "DIMENSION"}).ok
+        m2_detail = get_model_version_detail(owner_ctx, m_v2_id).data
+        cust_tbl = next(t for t in m2_detail["tables"] if t["alias"] == "DIM_CUSTOMER")
+        assert upsert_relationship(
+            owner_ctx,
+            m_v2_id,
+            {
+                "name": "REL_CUST_CHANNEL",
+                "from_table_id": int(cust_tbl["id"]),
+                "from_column": "REGION",
+                "to_table_id": int(add_ch.data["id"]),
+                "to_column": "CHANNEL_CODE",
+                "cardinality": "MANY_TO_ONE",
+                "join_type": "LEFT_OUTER",
+            },
+        ).ok
+        assert publish_model_version(owner_ctx, m_v2_id, {"change_note": "Phát hành E2E v2 thêm DIM_CHANNEL"}).ok
+
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.goto(f"{studio_url}", wait_until="networkidle")
+        page.wait_for_selector("#rs-new-draft-btn", timeout=15000)
+        page.locator("#rs-new-draft-btn").click()
+        page.wait_for_selector("#rs-sync-model-btn:not([disabled])", timeout=15000)
+        assert "Đồng bộ v2" in page.locator("#rs-sync-model-btn").inner_text()
+        assert "CHANNEL_NAME" not in page.locator("#rs-fields-body").inner_text()
+        page.locator("#rs-sync-model-btn").click()
+        page.wait_for_function(
+            "() => document.querySelector('#rs-fields-body').innerText.includes('CHANNEL_NAME')",
+            timeout=15000,
+        )
+        assert page.locator(".rs-canvas-tab").count() == 3
+        ov_synced = _overflow(page)
+        assert ov_synced["sw"] <= ov_synced["iw"], f"Tràn ngang Studio Synced 1440: {ov_synced}"
+        assert ov_synced["sh"] <= ov_synced["ih"], f"Tràn dọc Studio Synced 1440: {ov_synced}"
+        page.screenshot(path=str(shot_dir / "studio_synced_v2_1440.png"))
 
         # 17. /data-model có bảng RECON_RPT_VISUAL*
         page.set_viewport_size({"width": 1440, "height": 900})

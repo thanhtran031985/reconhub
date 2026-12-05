@@ -81,3 +81,8 @@ def toast_success(message: str, title: str = "Thành công") -> dict[str, Any]:
 def toast_error(message: str, title: str = "Lỗi") -> dict[str, Any]:
     """Dict toast lỗi cho sendNotifications (xem _toast_dict)."""
     return _toast_dict(message, title, "red", "lucide:alert-circle", 6000)
+
+
+def toast_warning(message: str, title: str = "Cảnh báo") -> dict[str, Any]:
+    """Dict toast cảnh báo cho sendNotifications (xem _toast_dict)."""
+    return _toast_dict(message, title, "orange", "lucide:alert-triangle", 5000)

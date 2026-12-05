@@ -1246,10 +1246,59 @@ tr.menus-drop-into > td {
 }
 
 .rs-canvas-scroll {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  padding: var(--mantine-spacing-xs) var(--mantine-spacing-sm);
+}
+
+.rs-canvas-stack {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  gap: var(--mantine-spacing-xs);
+  overflow: hidden;
+}
+
+.rs-canvas-tabs {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  border: 1px solid var(--line, #E0E0E0);
+  border-radius: 6px;
+  background-color: var(--surface, #FFFFFF);
+}
+
+.rs-canvas-tabs-list {
+  flex-shrink: 0;
+  background-color: var(--surface-2, #FAFAFA);
+  padding: 4px 6px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  flex-wrap: nowrap;
+}
+
+.rs-canvas-tab {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 10px;
+  white-space: nowrap;
+}
+
+.rs-canvas-tab.rs-drag-over {
+  background-color: var(--primary-soft, #EBF3FC);
+}
+
+.rs-canvas-tab-panel {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  overflow-x: hidden;
+  overflow-x: clip;
   padding: var(--mantine-spacing-sm);
 }
 
@@ -1428,6 +1477,70 @@ tr.menus-drop-into > td {
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
+}
+
+.rs-field-row-inner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.rs-field-text-col {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  flex: 1;
+  min-width: 0;
+}
+
+.rs-field-title-line {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.rs-field-title {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  flex: 1;
+  min-width: 0;
+}
+
+.rs-field-row.rs-field-active-dim .rs-field-title,
+.rs-field-row.rs-field-active-meas .rs-field-title,
+.rs-field-row.rs-match .rs-field-title {
+  font-weight: 600;
+}
+
+.rs-field-sub {
+  font-size: 11px;
+  line-height: 1.2;
+  color: var(--mantine-color-dimmed, #868E96);
+}
+
+.rs-field-group-header {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 8px 10px 2px;
+  margin: 0;
+}
+
+.rs-field-group-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px 8px;
+}
+
+.rs-fields-client-empty {
+  padding: 20px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--mantine-color-dimmed, #868E96);
 }
 
 .rs-used-filter-btn {

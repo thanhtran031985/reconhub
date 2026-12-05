@@ -483,3 +483,152 @@ def test_well_change_idx_zero_updates_axis_and_preview_card_has_sql_btn(monkeypa
     )
     assert dirty2 is True
     assert updated_detail2["visuals"][0]["fields"][0]["sort_direction"] == "ASC"
+
+
+def test_preview_toggle_never_blocks_on_unreachable_sql_lov_and_uses_stale_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hồi quy /report-studio/16: bấm nút Xem trước phải mở ngay (0 kết nối tới DB nguồn Oracle),
+    dùng lại cache LOV SQL đã lưu (kể cả hết hạn) để không treo 60–120s khi mất VPN."""
+    from datetime import timedelta
+
+    import app.ui.pages.report_studio as studio
+    from app.db.metadata import recon_rpt_lov_cache
+    from app.services.menu_sync import sync_from_code
+    from app.services.perm import clear_perm_cache
+    from app.services.report_param import _lov_cache_key
+    from app.services.shared_lov import create_shared_lov
+    from tests.conftest import seed_perm_basics
+
+    db_file = tmp_path / "studio_prev_sql_lov.db"
+    db_url = f"sqlite:///{db_file.as_posix()}"
+    monkeypatch.setenv("RECON_DB_URL", db_url)
+    monkeypatch.setenv("RECON_SECRET_KEY", "test-secret-studio-prev-sql-123456")
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+    engine = create_engine(db_url)
+    metadata.create_all(engine)
+
+    import app.services.report_param  # noqa: F401
+    import app.services.shared_lov  # noqa: F401
+
+    for mod_path in (
+        "app.db.engine",
+        "app.services.perm",
+        "app.services.menu_sync",
+        "app.services.report_param",
+    ):
+        monkeypatch.setattr(f"{mod_path}.get_recon_engine", lambda: engine)
+
+    sync_from_code(engine)
+    now = _now()
+    with engine.begin() as conn:
+        conn.execute(
+            recon_user.insert().values(
+                ID=2,
+                USERNAME="owner",
+                FULL_NAME="Owner",
+                PASSWORD_HASH="x",
+                IS_ACTIVE="Y",
+                MUST_CHANGE_PW="N",
+                FAILED_COUNT=0,
+                SESSION_VERSION=1,
+                CREATED_BY="seed",
+                CREATED_AT=now,
+                UPDATED_AT=now,
+                ROW_VERSION=1,
+            )
+        )
+        res_ds = conn.execute(
+            recon_data_source.insert().values(
+                NAME="ORA_VPN",
+                ENV="DEV",
+                PURPOSE="SOURCE",
+                DB_TYPE="ORACLE",
+                HOST="10.255.255.1",
+                PORT=1521,
+                SERVICE_NAME="ORCL",
+                USERNAME="ro",
+                PASSWORD_ENC=encrypt_secret("s"),
+                CALL_TIMEOUT_S=30,
+                MAX_ROWS=1000,
+                IS_ACTIVE="Y",
+                IS_CURRENT_METADATA="N",
+                CREATED_BY="owner",
+                CREATED_AT=now,
+                UPDATED_AT=now,
+            )
+        )
+        ds_id = int(res_ds.inserted_primary_key[0])
+
+    seed_perm_basics(engine, {2: ["ADMIN", "TEMPLATE_OWNER"]})
+    clear_perm_cache()
+    owner = Ctx(user_id=2, username="owner", full_name="Owner", roles=[Role.ADMIN, Role.TEMPLATE_OWNER])
+    monkeypatch.setattr(studio, "get_current_ctx", lambda: owner)
+
+    sql_txt = "SELECT ORG_CODE AS VALUE, ORG_NAME AS LABEL FROM dataraw.dim_operating_unit"
+    r_lov = create_shared_lov(
+        owner,
+        {
+            "code": "LOV_OPERATING_UNIT",
+            "name": "Danh sách Operating Unit",
+            "lov_type": "SQL",
+            "data_source_id": ds_id,
+            "sql_text": sql_txt,
+            "cache_seconds": 300,
+        },
+    )
+    assert r_lov.ok, r_lov.message
+    sid = int(r_lov.data["id"])
+
+    # Ghi sẵn cache đã HẾT HẠN (mô phỏng đúng dữ liệu thật của /report-studio/16)
+    ckey = _lov_cache_key(ds_id, sql_txt, {})
+    with engine.begin() as conn:
+        conn.execute(
+            recon_rpt_lov_cache.insert().values(
+                CACHE_KEY=ckey,
+                PAYLOAD_JSON=[{"value": "BDP", "label": "Cảng BDP"}],
+                ROW_COUNT=1,
+                EXPIRES_AT=now - timedelta(hours=1),
+                CREATED_AT=now - timedelta(hours=2),
+            )
+        )
+
+    oracle_calls: list[int] = []
+
+    def _forbid_oracle_conn(*_args, **_kwargs):
+        oracle_calls.append(1)
+        raise RuntimeError("Bấm Xem trước KHÔNG được mở kết nối DB nguồn đồng bộ")
+
+    monkeypatch.setattr("app.services.report_source.open_source_connection", _forbid_oracle_conn)
+    monkeypatch.setattr("app.services.source_conn.open_source_connection", _forbid_oracle_conn)
+
+    detail = _sample_detail()
+    detail["params"] = [
+        {
+            "id": 154,
+            "code": "P_ORG_CODE",
+            "label": "Org Code",
+            "data_type": "STRING",
+            "control_type": "SELECT",
+            "required": False,
+            "default_type": "FIRST_LOV",
+            "default_value": None,
+            "display_row": 1,
+            "display_order": 10,
+            "grid_span": 6,
+            "filter_column": "ORG_CODE",
+            "filter_operator": "=",
+            "is_visible": True,
+            "lov": {"lov_type": "SHARED", "shared_lov_id": sid},
+        }
+    ]
+
+    new_preview, _canvas, _hdr, fbar, _pdata = studio.handle_preview_toggle(1, detail, False, None, False)
+    assert oracle_calls == [], f"handle_preview_toggle đã gọi Oracle {len(oracle_calls)} lần"
+    assert new_preview is True
+    fbar_dump = _dump(fbar)
+    assert "Org Code" in fbar_dump
+    assert "Cảng BDP" in fbar_dump
+    engine.dispose()

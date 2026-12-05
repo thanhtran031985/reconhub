@@ -44,6 +44,7 @@ def open_source_connection(ds_id: int) -> oracledb.Connection:
             user=username,
             password=plain_password,
             dsn=dsn,
+            tcp_connect_timeout=5.0,
         )
         ora_conn.call_timeout = call_timeout_s * 1000
         # Thiết lập NLS_DATE_FORMAT và NLS_TIMESTAMP_FORMAT chuẩn ISO để tránh ORA-01861

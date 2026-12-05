@@ -15,6 +15,7 @@ nâng cấp báo cáo sang model version mới là việc riêng, xem decisions.
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any
 
@@ -36,17 +37,21 @@ from app.db.metadata import (
     recon_rpt_visual,
     recon_rpt_visual_field,
 )
+from app.engine.catalog import invalidate_catalog_cache
 from app.engine.semantic_planner import resolve_semantic_plan
 from app.engine.sql_guard import check_report_sql
 from app.schemas.errors import ErrorCode, ServiceError
 from app.schemas.report_studio import (
     StudioCloneDTO,
     StudioDraftSaveDTO,
+    StudioModelSyncDTO,
     StudioParamsSaveDTO,
     StudioPublishDTO,
     StudioReportCreateDTO,
+    StudioSyncVisualDTO,
     StudioVisualDTO,
 )
+from app.schemas.semantic_model import allowed_aggregations_for
 from app.schemas.semantic_query import SemanticQueryIntent
 from app.services import service
 from app.services.lookup import get_db_column_mappings
@@ -68,7 +73,13 @@ from app.services.report_template import (
     _version_dict,
 )
 from app.services.semantic_model import _pk_from_insert, load_version_bundle
-from app.services.semantic_query import _intent_from_payload, _load_plan, execute_semantic_preview
+from app.services.semantic_query import (
+    _intent_from_payload,
+    _load_plan,
+    execute_semantic_preview,
+    invalidate_semantic_query_cache,
+    load_bundle_cached,
+)
 
 # Giới hạn pivot Matrix ở server (hàng x cột) — vượt thì cắt + báo truncated.
 _MATRIX_MAX_ROWS = 50
@@ -247,7 +258,7 @@ def _load_visuals(conn: Connection, version_id: int) -> list[dict[str, Any]]:
 def _draft_detail(
     conn: Connection, report_row: Any, template_row: Any, version_row: Any
 ) -> dict[str, Any]:
-    bundle = load_version_bundle(conn, int(version_row["MODEL_VERSION_ID"]))
+    bundle = load_bundle_cached(conn, int(version_row["MODEL_VERSION_ID"]))
     return {
         "report": _report_dict(report_row),
         "template": {
@@ -268,7 +279,10 @@ def _draft_detail(
 
 
 def _validate_visuals_against_bundle(
-    visuals: list[StudioVisualDTO], bundle: dict[str, Any]
+    visuals: Sequence[StudioVisualDTO | StudioSyncVisualDTO],
+    bundle: dict[str, Any],
+    *,
+    require_complete: bool = True,
 ) -> None:
     """Mọi field/measure phải thuộc bundle, đang hiển thị, đúng vai trò well."""
     fields_by_id: dict[int, dict[str, Any]] = {}
@@ -295,42 +309,43 @@ def _validate_visuals_against_bundle(
                     f"Visual {vis.visual_type} không dùng well {f.well_role}.",
                 )
             by_role.setdefault(f.well_role, []).append(f)
-        if vis.visual_type == "MATRIX":
-            for role in ("ROWS", "COLUMNS", "VALUES"):
-                if len(by_role.get(role, [])) != 1:
+        if require_complete:
+            if vis.visual_type == "MATRIX":
+                for role in ("ROWS", "COLUMNS", "VALUES"):
+                    if len(by_role.get(role, [])) != 1:
+                        raise ServiceError(
+                            ErrorCode.VALIDATION_ERROR,
+                            "Visual MATRIX cần đúng một trường ở mỗi well ROWS, COLUMNS, VALUES.",
+                        )
+            elif vis.visual_type == "KPI":
+                if len(by_role.get("VALUE", [])) != 1:
+                    raise ServiceError(
+                        ErrorCode.VALIDATION_ERROR, "Visual KPI cần đúng một measure ở well VALUE."
+                    )
+            elif vis.visual_type in ("BAR", "LINE", "AREA"):
+                if not by_role.get("X") or not by_role.get("Y"):
                     raise ServiceError(
                         ErrorCode.VALIDATION_ERROR,
-                        "Visual MATRIX cần đúng một trường ở mỗi well ROWS, COLUMNS, VALUES.",
+                        f"Visual {vis.visual_type} cần ít nhất một trường X và một measure Y.",
                     )
-        elif vis.visual_type == "KPI":
-            if len(by_role.get("VALUE", [])) != 1:
-                raise ServiceError(
-                    ErrorCode.VALIDATION_ERROR, "Visual KPI cần đúng một measure ở well VALUE."
-                )
-        elif vis.visual_type in ("BAR", "LINE", "AREA"):
-            if not by_role.get("X") or not by_role.get("Y"):
-                raise ServiceError(
-                    ErrorCode.VALIDATION_ERROR,
-                    f"Visual {vis.visual_type} cần ít nhất một trường X và một measure Y.",
-                )
-        elif vis.visual_type in ("PIE", "DONUT"):
-            if len(by_role.get("X", [])) < 1 or len(by_role.get("Y", [])) != 1:
-                raise ServiceError(
-                    ErrorCode.VALIDATION_ERROR,
-                    f"Visual {vis.visual_type} cần ít nhất một trường X và đúng một measure Y.",
-                )
-        elif vis.visual_type == "TREEMAP":
-            if not (1 <= len(by_role.get("X", [])) <= 2) or len(by_role.get("Y", [])) != 1:
-                raise ServiceError(
-                    ErrorCode.VALIDATION_ERROR,
-                    "Visual TREEMAP cần 1–2 trường X (cấp phân nhóm) và đúng một measure Y.",
-                )
-        elif vis.visual_type == "COMBO":
-            if not by_role.get("X") or not by_role.get("Y") or not by_role.get("Y2"):
-                raise ServiceError(
-                    ErrorCode.VALIDATION_ERROR,
-                    "Visual COMBO cần ít nhất một trường X, một measure Y (cột) và một measure Y2 (đường).",
-                )
+            elif vis.visual_type in ("PIE", "DONUT"):
+                if len(by_role.get("X", [])) < 1 or len(by_role.get("Y", [])) != 1:
+                    raise ServiceError(
+                        ErrorCode.VALIDATION_ERROR,
+                        f"Visual {vis.visual_type} cần ít nhất một trường X và đúng một measure Y.",
+                    )
+            elif vis.visual_type == "TREEMAP":
+                if not (1 <= len(by_role.get("X", [])) <= 2) or len(by_role.get("Y", [])) != 1:
+                    raise ServiceError(
+                        ErrorCode.VALIDATION_ERROR,
+                        "Visual TREEMAP cần 1–2 trường X (cấp phân nhóm) và đúng một measure Y.",
+                    )
+            elif vis.visual_type == "COMBO":
+                if not by_role.get("X") or not by_role.get("Y") or not by_role.get("Y2"):
+                    raise ServiceError(
+                        ErrorCode.VALIDATION_ERROR,
+                        "Visual COMBO cần ít nhất một trường X, một measure Y (cột) và một measure Y2 (đường).",
+                    )
         for f in vis.fields:
             if f.field_id is not None:
                 field = fields_by_id.get(int(f.field_id))
@@ -383,7 +398,10 @@ def _validate_visuals_against_bundle(
 
 
 def _insert_visuals(
-    conn: Connection, version_id: int, visuals: list[StudioVisualDTO], now: datetime
+    conn: Connection,
+    version_id: int,
+    visuals: Sequence[StudioVisualDTO | StudioSyncVisualDTO],
+    now: datetime,
 ) -> None:
     for vis in visuals:
         res = conn.execute(
@@ -999,7 +1017,7 @@ def build_visual_run_intent(
     """
     version_row = _load_studio_version(conn, version_id)
     model_version_id = int(version_row["MODEL_VERSION_ID"])
-    bundle = load_version_bundle(conn, model_version_id)
+    bundle = load_bundle_cached(conn, model_version_id)
     visual = load_visual_by_id(conn, visual_id)
     if int(visual["version_id"]) != int(version_id):
         raise ServiceError(
@@ -1300,6 +1318,35 @@ def create_studio_report(ctx: Ctx, payload: dict[str, Any]) -> dict[str, Any]:
 
 @service
 @requires_menu("report_studio")
+def get_studio_designer_detail(ctx: Ctx, report_id: int) -> dict[str, Any]:
+    """Đọc trọn gói chi tiết Designer theo report_id trong 1 kết nối DB duy nhất.
+
+    Tránh phải quét toàn bảng qua list_studio_reports + mở nhiều kết nối NullPool.
+    """
+    engine = get_recon_engine()
+    admin = is_admin(ctx, engine)
+    with engine.connect() as conn:
+        report_row = load_report_row(conn, int(report_id), admin=admin)
+        template_row = _load_template_of_report(conn, int(report_id))
+        version_row = (
+            conn.execute(
+                select(recon_rpt_tpl_ver)
+                .where(
+                    recon_rpt_tpl_ver.c.TEMPLATE_ID == int(template_row["ID"]),
+                    recon_rpt_tpl_ver.c.SOURCE_TYPE == "SEMANTIC_MODEL",
+                )
+                .order_by(recon_rpt_tpl_ver.c.VERSION_NO.desc())
+            )
+            .mappings()
+            .first()
+        )
+        if version_row is None or version_row["MODEL_VERSION_ID"] is None:
+            raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy phiên bản báo cáo Studio.")
+        return _draft_detail(conn, report_row, template_row, version_row)
+
+
+@service
+@requires_menu("report_studio")
 def get_studio_draft(ctx: Ctx, version_id: int) -> dict[str, Any]:
     """Chi tiết bản nháp: version + model bundle + visuals + params."""
     engine = get_recon_engine()
@@ -1436,7 +1483,7 @@ def save_studio_draft(ctx: Ctx, version_id: int, payload: dict[str, Any]) -> dic
                 ErrorCode.STALE_DATA,
                 "Bản nháp đã bị thay đổi bởi người khác. Tải lại trước khi lưu.",
             )
-        bundle = load_version_bundle(conn, int(version_row["MODEL_VERSION_ID"]))
+        bundle = load_bundle_cached(conn, int(version_row["MODEL_VERSION_ID"]))
         _validate_visuals_against_bundle(dto.visuals, bundle)
         now = _now()
         _delete_visuals(conn, version_id)
@@ -1524,7 +1571,7 @@ def validate_studio_report(ctx: Ctx, version_id: int) -> dict[str, Any]:
                 ErrorCode.VALIDATION_ERROR,
                 "Chỉ kiểm tra được bản nháp (DRAFT/DRY_RUN_OK).",
             )
-        bundle = load_version_bundle(conn, int(version_row["MODEL_VERSION_ID"]))
+        bundle = load_bundle_cached(conn, int(version_row["MODEL_VERSION_ID"]))
         visuals = _load_visuals(conn, version_id)
         errors, warnings = _validate_visual_intents(visuals, bundle)
         now = _now()
@@ -1589,7 +1636,7 @@ def publish_studio_report(
                     "Chỉ phát hành được bản nháp đã kiểm tra (DRY_RUN_OK). "
                     "Hãy bấm Kiểm tra trước.",
                 )
-            bundle = load_version_bundle(conn, int(version_row["MODEL_VERSION_ID"]))
+            bundle = load_bundle_cached(conn, int(version_row["MODEL_VERSION_ID"]))
             visuals = _load_visuals(conn, version_id)
             errors, _warnings = _validate_visual_intents(visuals, bundle)
             if errors:
@@ -1811,7 +1858,7 @@ def preview_studio_visual(
     engine = get_recon_engine()
     with engine.connect() as conn:
         version_row = _load_studio_version(conn, version_id)
-        bundle = load_version_bundle(conn, int(version_row["MODEL_VERSION_ID"]))
+        bundle = load_bundle_cached(conn, int(version_row["MODEL_VERSION_ID"]))
         if visual is not None:
             try:
                 dto = StudioVisualDTO(**visual)
@@ -1902,7 +1949,7 @@ def get_studio_visual_sql(
     engine = get_recon_engine()
     with engine.connect() as conn:
         version_row = _load_studio_version(conn, version_id)
-        bundle = load_version_bundle(conn, int(version_row["MODEL_VERSION_ID"]))
+        bundle = load_bundle_cached(conn, int(version_row["MODEL_VERSION_ID"]))
         if visual is not None:
             try:
                 dto = StudioVisualDTO(**visual)
@@ -1953,3 +2000,329 @@ def get_studio_visual_sql(
         "rls_applied": bool(plan.rls_applied),
         "warnings": list(plan.warnings),
     }
+
+
+def _visible_field_keys(bundle: dict[str, Any]) -> set[tuple[str, str]]:
+    out: set[tuple[str, str]] = set()
+    for tbl in bundle.get("tables") or []:
+        if tbl.get("is_hidden"):
+            continue
+        alias = str(tbl.get("alias") or tbl.get("source_object") or "").upper()
+        for f in tbl.get("fields") or []:
+            if f.get("is_visible") and str(f.get("field_role") or "").upper() != "HIDDEN":
+                out.add((alias, str(f.get("field_code") or "").upper()))
+    return out
+
+
+def remap_visuals_to_bundle(
+    visuals: Sequence[dict[str, Any]],
+    old_bundle: dict[str, Any],
+    new_bundle: dict[str, Any],
+) -> tuple[list[StudioSyncVisualDTO], list[str]]:
+    """Ánh xạ danh sách visual (kể cả visual đang dựng dở + bộ lọc visual) sang phiên bản Model mới.
+
+    Ưu tiên khớp theo (TABLE_ALIAS, FIELD_CODE), dự phòng (SOURCE_OWNER, SOURCE_OBJECT, SOURCE_COLUMN)
+    hoặc (SOURCE_OBJECT, SOURCE_COLUMN); Measure khớp theo CODE. Trường đã xóa/ẩn hoặc đổi kiểu không
+    tương thích được gỡ gọn và trả về trong ``dropped_fields``.
+    """
+    old_fields: dict[int, tuple[str, str, str, str, str]] = {}
+    for tbl in old_bundle.get("tables") or []:
+        t_alias = str(tbl.get("alias") or "").upper()
+        t_owner = str(tbl.get("source_owner") or "").upper()
+        t_obj = str(tbl.get("source_object") or "").upper()
+        for fld in tbl.get("fields") or []:
+            old_fields[int(fld["id"])] = (
+                t_alias,
+                str(fld.get("field_code") or "").upper(),
+                t_owner,
+                t_obj,
+                str(fld.get("source_column") or "").upper(),
+            )
+    old_measures = {
+        int(m["id"]): str(m.get("code") or "").upper() for m in (old_bundle.get("measures") or [])
+    }
+
+    new_by_alias_code: dict[tuple[str, str], dict[str, Any]] = {}
+    new_by_owner_obj_col: dict[tuple[str, str, str], dict[str, Any]] = {}
+    new_by_obj_col: dict[tuple[str, str], dict[str, Any]] = {}
+    new_by_id: dict[int, dict[str, Any]] = {}
+    for tbl in new_bundle.get("tables") or []:
+        if tbl.get("is_hidden"):
+            continue
+        t_alias = str(tbl.get("alias") or "").upper()
+        t_owner = str(tbl.get("source_owner") or "").upper()
+        t_obj = str(tbl.get("source_object") or "").upper()
+        for fld in tbl.get("fields") or []:
+            if not fld.get("is_visible") or str(fld.get("field_role") or "").upper() == "HIDDEN":
+                continue
+            new_by_id[int(fld["id"])] = fld
+            new_by_alias_code[(t_alias, str(fld.get("field_code") or "").upper())] = fld
+            new_by_owner_obj_col[(t_owner, t_obj, str(fld.get("source_column") or "").upper())] = fld
+            new_by_obj_col.setdefault((t_obj, str(fld.get("source_column") or "").upper()), fld)
+
+    new_measures_by_code = {
+        str(m.get("code") or "").upper(): m for m in (new_bundle.get("measures") or [])
+    }
+    new_measures_by_id = {int(m["id"]): m for m in (new_bundle.get("measures") or [])}
+    same_version = int(old_bundle["version"]["id"]) == int(new_bundle["version"]["id"])
+
+    def _resolve_field(old_fid: int) -> tuple[dict[str, Any] | None, str]:
+        if same_version and old_fid in new_by_id:
+            f_cur = new_by_id[old_fid]
+            return f_cur, str(f_cur.get("field_code") or f"#{old_fid}")
+        sig = old_fields.get(old_fid)
+        if sig is None:
+            if old_fid in new_by_id:
+                f_cur = new_by_id[old_fid]
+                return f_cur, str(f_cur.get("field_code") or f"#{old_fid}")
+            return None, f"Field #{old_fid}"
+        alias_u, fcode_u, owner_u, obj_u, col_u = sig
+        label = f"{alias_u}.{fcode_u}" if alias_u else fcode_u
+        matched = (
+            new_by_alias_code.get((alias_u, fcode_u))
+            or new_by_owner_obj_col.get((owner_u, obj_u, col_u))
+            or new_by_obj_col.get((obj_u, col_u))
+        )
+        return matched, label
+
+    dropped: list[str] = []
+    out_dtos: list[StudioSyncVisualDTO] = []
+
+    for raw_vis in visuals:
+        remapped_fields: list[dict[str, Any]] = []
+        for f in raw_vis.get("fields") or []:
+            role = str(f.get("well_role") or "X")
+            agg = str(f.get("aggregation") or "NONE")
+            dpart = f.get("date_part")
+            if f.get("field_id") is not None:
+                target_fld, label = _resolve_field(int(f["field_id"]))
+                if target_fld is None:
+                    if label not in dropped:
+                        dropped.append(label)
+                    continue
+                dtype = str(target_fld.get("data_type") or "STRING").upper()
+                if role in _MEASURE_WELLS and agg not in allowed_aggregations_for(dtype):
+                    if label not in dropped:
+                        dropped.append(label)
+                    continue
+                if dpart is not None and dtype not in ("DATE", "DATETIME"):
+                    dpart = None
+                remapped_fields.append(
+                    {
+                        "well_role": role,
+                        "field_id": int(target_fld["id"]),
+                        "measure_id": None,
+                        "aggregation": agg if role in _MEASURE_WELLS else "NONE",
+                        "date_part": dpart,
+                        "alias": f.get("alias"),
+                        "label_override": f.get("label_override"),
+                        "format_mask": f.get("format_mask"),
+                        "alignment": f.get("alignment"),
+                        "sort_direction": f.get("sort_direction"),
+                        "display_order": (len(remapped_fields) + 1) * 10,
+                    }
+                )
+            elif f.get("measure_id") is not None:
+                old_mid = int(f["measure_id"])
+                target_meas: dict[str, Any] | None
+                if same_version and old_mid in new_measures_by_id:
+                    cur_meas = new_measures_by_id[old_mid]
+                    target_meas = cur_meas
+                    mlabel = str(cur_meas.get("code") or f"Measure #{old_mid}")
+                else:
+                    mcode = old_measures.get(old_mid)
+                    mlabel = mcode or f"Measure #{old_mid}"
+                    target_meas = new_measures_by_code.get(mcode) if mcode else new_measures_by_id.get(old_mid)
+                if target_meas is None:
+                    if mlabel not in dropped:
+                        dropped.append(mlabel)
+                    continue
+                remapped_fields.append(
+                    {
+                        "well_role": role,
+                        "field_id": None,
+                        "measure_id": int(target_meas["id"]),
+                        "aggregation": "NONE",
+                        "date_part": None,
+                        "alias": f.get("alias"),
+                        "label_override": f.get("label_override"),
+                        "format_mask": f.get("format_mask"),
+                        "alignment": f.get("alignment"),
+                        "sort_direction": f.get("sort_direction"),
+                        "display_order": (len(remapped_fields) + 1) * 10,
+                    }
+                )
+
+        cfg = dict(raw_vis.get("config") or {})
+        if isinstance(cfg.get("filters"), list):
+            kept_filters: list[dict[str, Any]] = []
+            for flt in cfg["filters"]:
+                if not isinstance(flt, dict) or flt.get("field_id") is None:
+                    continue
+                tfld, flabel = _resolve_field(int(flt["field_id"]))
+                if tfld is None:
+                    if flabel not in dropped:
+                        dropped.append(flabel)
+                    continue
+                kept_filters.append({**flt, "field_id": int(tfld["id"])})
+            cfg["filters"] = kept_filters
+
+        out_dtos.append(
+            StudioSyncVisualDTO(
+                code=str(raw_vis["code"]),
+                title=str(raw_vis["title"]),
+                visual_type=raw_vis["visual_type"],
+                display_order=int(raw_vis.get("display_order") or 0),
+                grid_span=raw_vis.get("grid_span") or 12,
+                height_size=raw_vis.get("height_size") or "M",
+                config=cfg,
+                fields=remapped_fields,  # type: ignore[arg-type]
+            )
+        )
+    return out_dtos, dropped
+
+
+@service
+@requires_menu("report_studio")
+def sync_studio_draft_model(
+    ctx: Ctx,
+    version_id: int,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Đồng bộ trường/chỉ số mới nhất từ phiên bản ACTIVE của Semantic Model vào bản nháp báo cáo.
+
+    - Nếu Model đã phát hành phiên bản ACTIVE mới hơn phiên bản đang pin: nâng cấp
+      ``MODEL_VERSION_ID`` của bản nháp, tự remap ``field_id``/``measure_id``/``config.filters``
+      theo mã định danh ổn định, lưu xuống DB kèm ``RECON_AUDIT_LOG`` trong cùng giao dịch.
+    - Nếu bản nháp đang ở đúng phiên bản ACTIVE mới nhất: vẫn làm mới cache bundle từ DB và
+      trả kèm ``unpublished_model_version_no`` nếu Model đang có bản nháp chưa phát hành.
+    """
+    dto = StudioModelSyncDTO(**(payload or {}))
+    invalidate_catalog_cache()
+    invalidate_semantic_query_cache()
+    engine = get_recon_engine()
+    admin = is_admin(ctx, engine)
+    now = _now()
+    with engine.begin() as conn:
+        version_row = _load_studio_version(conn, version_id)
+        if str(version_row["STATUS"]) not in _EDITABLE_STATUSES:
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR,
+                "Chỉ đồng bộ được trường Model trên bản nháp (DRAFT/DRY_RUN_OK). Hãy tạo bản nháp mới trước.",
+            )
+        if dto.row_version is not None and int(version_row["ROW_VERSION"]) != dto.row_version:
+            raise ServiceError(
+                ErrorCode.STALE_DATA,
+                "Bản nháp đã bị thay đổi bởi phiên khác. Vui lòng tải lại trước khi đồng bộ.",
+            )
+
+        old_model_ver_id = int(version_row["MODEL_VERSION_ID"])
+        old_bundle = load_version_bundle(conn, old_model_ver_id)
+        model_id = int(old_bundle["model"]["id"])
+        model_row = (
+            conn.execute(select(recon_rpt_model).where(recon_rpt_model.c.ID == model_id))
+            .mappings()
+            .first()
+        )
+        if model_row is None:
+            raise ServiceError(ErrorCode.MODEL_NOT_FOUND, "Không tìm thấy Semantic Model của báo cáo.")
+        active_ver_id = (
+            int(model_row["ACTIVE_VERSION_ID"]) if model_row["ACTIVE_VERSION_ID"] is not None else None
+        )
+        if active_ver_id is None:
+            raise ServiceError(
+                ErrorCode.MODEL_VERSION_LOCKED,
+                "Mô hình dữ liệu chưa có phiên bản phát hành (ACTIVE).",
+            )
+
+        draft_ver_no = conn.execute(
+            select(func.max(recon_rpt_model_ver.c.VERSION_NO)).where(
+                recon_rpt_model_ver.c.MODEL_ID == model_id,
+                recon_rpt_model_ver.c.STATUS.in_(("DRAFT", "VALIDATED")),
+            )
+        ).scalar_one_or_none()
+        unpublished_vno = int(draft_ver_no) if draft_ver_no is not None else None
+
+        new_bundle = (
+            old_bundle if active_ver_id == old_model_ver_id else load_version_bundle(conn, active_ver_id)
+        )
+        old_fkeys = _visible_field_keys(old_bundle)
+        new_fkeys = _visible_field_keys(new_bundle)
+        added_fields_count = len(new_fkeys - old_fkeys)
+        old_mcodes = {str(m["code"]).upper() for m in (old_bundle.get("measures") or [])}
+        new_mcodes = {str(m["code"]).upper() for m in (new_bundle.get("measures") or [])}
+        added_measures_count = len(new_mcodes - old_mcodes)
+
+        raw_visuals = (
+            [v.model_dump() for v in dto.visuals]
+            if dto.visuals is not None
+            else _load_visuals(conn, version_id)
+        )
+        remapped_dtos, dropped_fields = remap_visuals_to_bundle(raw_visuals, old_bundle, new_bundle)
+        _validate_visuals_against_bundle(remapped_dtos, new_bundle, require_complete=False)
+
+        upgraded = active_ver_id != old_model_ver_id
+        if upgraded or dto.visuals is not None or dropped_fields:
+            if upgraded or dropped_fields:
+                _delete_visuals(conn, version_id)
+                _insert_visuals(conn, version_id, remapped_dtos, now)
+                if dto.params is not None:
+                    _replace_params(conn, version_id, dto.params, ctx.username, now)
+                new_rv = int(version_row["ROW_VERSION"]) + 1
+                conn.execute(
+                    recon_rpt_tpl_ver.update()
+                    .where(recon_rpt_tpl_ver.c.ID == version_id)
+                    .values(
+                        MODEL_VERSION_ID=active_ver_id,
+                        DATA_SOURCE_ID=int(new_bundle["model"]["data_source_id"]),
+                        STATUS="DRAFT",
+                        UPDATED_BY=ctx.username,
+                        UPDATED_AT=now,
+                        ROW_VERSION=new_rv,
+                    )
+                )
+                write_audit_log(
+                    conn,
+                    "RECON_RPT_TPL_VER",
+                    version_id,
+                    "SYNC_STUDIO_MODEL",
+                    ctx.username,
+                    old_data={"model_version_id": old_model_ver_id},
+                    new_data={
+                        "model_version_id": active_ver_id,
+                        "added_fields_count": added_fields_count,
+                        "added_measures_count": added_measures_count,
+                        "dropped_fields": dropped_fields,
+                    },
+                    now=now,
+                )
+
+        template_row = (
+            conn.execute(
+                select(recon_report_template).where(
+                    recon_report_template.c.ID == int(version_row["TEMPLATE_ID"])
+                )
+            )
+            .mappings()
+            .first()
+        )
+        assert template_row is not None
+        report_row = load_report_row(conn, int(template_row["REPORT_ID"]), admin=admin)
+        fresh_ver = _load_studio_version(conn, version_id)
+        detail = _draft_detail(conn, report_row, template_row, fresh_ver)
+        if not upgraded and not dropped_fields and dto.visuals is not None:
+            detail["visuals"] = [v.model_dump() for v in remapped_dtos]
+
+    return {
+        "upgraded": upgraded,
+        "old_model_version_id": old_model_ver_id,
+        "new_model_version_id": active_ver_id,
+        "old_model_version_no": int(old_bundle["version"]["version_no"]),
+        "new_model_version_no": int(new_bundle["version"]["version_no"]),
+        "added_fields_count": added_fields_count,
+        "added_measures_count": added_measures_count,
+        "dropped_fields": dropped_fields,
+        "unpublished_model_version_no": unpublished_vno,
+        "detail": detail,
+    }
+

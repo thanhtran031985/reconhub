@@ -106,3 +106,25 @@ class StudioCloneDTO(BaseModel):
 
     code: str = Field(pattern=_CODE_RE)
     name: str = Field(min_length=1, max_length=200)
+
+
+class StudioSyncVisualDTO(BaseModel):
+    """Visual trong bản nháp khi đồng bộ Model (cho phép visual trống hoặc đang dựng dở)."""
+
+    code: str = Field(pattern=_CODE_RE)
+    title: str = Field(min_length=1, max_length=200)
+    visual_type: VisualType
+    display_order: int = Field(default=0, ge=0)
+    grid_span: Literal[3, 4, 6, 8, 12] = 12
+    height_size: Literal["S", "M", "L"] = "M"
+    config: dict[str, Any] = Field(default_factory=dict)
+    fields: list[StudioVisualFieldDTO] = Field(default_factory=list)
+
+
+class StudioModelSyncDTO(BaseModel):
+    """Payload đồng bộ trường từ phiên bản Semantic Model ACTIVE mới nhất vào bản nháp."""
+
+    row_version: int | None = Field(default=None, ge=1)
+    visuals: list[StudioSyncVisualDTO] | None = None
+    params: list[dict[str, Any]] | None = None
+

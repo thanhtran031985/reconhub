@@ -31,7 +31,7 @@ from sqlalchemy import create_engine, select
 from app.core.config import get_settings
 from app.core.context import Ctx, Role, require_role
 from app.db.engine import get_recon_engine
-from app.db.metadata import recon_data_source, recon_rpt_model_ver
+from app.db.metadata import recon_data_source, recon_rpt_model, recon_rpt_model_ver
 from app.engine.semantic_planner import resolve_semantic_plan
 from app.engine.semantic_sql import compile_semantic_query
 from app.engine.sql_guard import check_report_sql
@@ -69,13 +69,27 @@ def _engine_cache_key(conn: Any) -> str:
     return "default"
 
 
-def _load_bundle_cached(conn: Any, version_id: int) -> dict[str, Any]:
-    """Đọc bundle version ACTIVE qua cache bất biến (an toàn đa luồng + LRU).
+def peek_bundle_cached(version_id: int, engine: Any | None = None) -> dict[str, Any] | None:
+    """Đọc nhanh bundle đã cache trong RAM cho UI Designer (không mở kết nối DB)."""
+    eng = engine if engine is not None else get_recon_engine()
+    url = getattr(eng, "url", None)
+    ekey = str(url.render_as_string(hide_password=True)) if url is not None and hasattr(url, "render_as_string") else "default"
+    cache_key = (ekey, int(version_id))
+    with _CACHE_LOCK:
+        cached = _VERSION_CACHE.get(cache_key)
+        if cached is None:
+            return None
+        _VERSION_CACHE.move_to_end(cache_key)
+        return copy.deepcopy(cached)
 
-    Nội dung version ACTIVE là bất biến, nhưng TRẠNG THÁI thì không: publish
-    version mới sẽ chuyển version cũ sang ARCHIVED. Đọc lại STATUS mỗi lần
-    (1 SELECT theo khóa chính) để ``resolve_semantic_plan`` không chạy nhầm
-    version đã bị khóa chỉ vì bundle còn nằm trong cache.
+
+def load_bundle_cached(conn: Any, version_id: int) -> dict[str, Any]:
+    """Đọc bundle version bất biến qua cache LRU (an toàn đa luồng).
+
+    Nội dung tables/fields/measures của version đã phát hành là bất biến, nhưng
+    STATUS của version và ACTIVE_VERSION_ID của model có thể đổi khi phát hành
+    phiên bản mới — cập nhật bằng 1 truy vấn PK nhẹ để planner chặn đúng
+    MODEL_VERSION_LOCKED và Report Studio nhận biết ngay bản model ACTIVE mới.
     """
     cache_key = (_engine_cache_key(conn), int(version_id))
     with _CACHE_LOCK:
@@ -95,12 +109,43 @@ def _load_bundle_cached(conn: Any, version_id: int) -> dict[str, Any]:
                 _VERSION_CACHE.popitem(last=False)
         return copy.deepcopy(bundle)
 
-    status = conn.execute(
-        select(recon_rpt_model_ver.c.STATUS).where(recon_rpt_model_ver.c.ID == int(version_id))
-    ).scalar_one_or_none()
-    if status is not None:
-        cached_copy["version"]["status"] = str(status)
+    live_row = (
+        conn.execute(
+            select(
+                recon_rpt_model_ver.c.STATUS,
+                recon_rpt_model.c.ACTIVE_VERSION_ID,
+            )
+            .join(recon_rpt_model, recon_rpt_model.c.ID == recon_rpt_model_ver.c.MODEL_ID)
+            .where(recon_rpt_model_ver.c.ID == int(version_id))
+        )
+        .mappings()
+        .first()
+    )
+    if live_row is not None:
+        cached_copy["version"]["status"] = str(live_row["STATUS"])
+        new_active_id = (
+            int(live_row["ACTIVE_VERSION_ID"]) if live_row["ACTIVE_VERSION_ID"] is not None else None
+        )
+        if new_active_id != cached_copy["model"].get("active_version_id"):
+            cached_copy["model"]["active_version_id"] = new_active_id
+            if new_active_id is None:
+                cached_copy["model"]["active_version_no"] = None
+            elif new_active_id == int(version_id):
+                cached_copy["model"]["active_version_no"] = int(cached_copy["version"]["version_no"])
+            else:
+                av_no = conn.execute(
+                    select(recon_rpt_model_ver.c.VERSION_NO).where(
+                        recon_rpt_model_ver.c.ID == new_active_id
+                    )
+                ).scalar_one_or_none()
+                cached_copy["model"]["active_version_no"] = int(av_no) if av_no is not None else None
+            with _CACHE_LOCK:
+                if cache_key in _VERSION_CACHE:
+                    _VERSION_CACHE[cache_key] = copy.deepcopy(cached_copy)
     return cached_copy
+
+
+_load_bundle_cached = load_bundle_cached
 
 
 def _intent_from_payload(intent_payload: dict[str, Any] | SemanticQueryIntent) -> SemanticQueryIntent:

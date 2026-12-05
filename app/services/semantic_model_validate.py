@@ -800,6 +800,10 @@ def publish_model_version(ctx: Ctx, version_id: int, payload: dict[str, Any]) ->
             )
             updated_model = conn.execute(select(recon_rpt_model).where(recon_rpt_model.c.ID == model_id)).mappings().one()
             ds_map = _ds_summary_map(conn, {int(updated_model["DATA_SOURCE_ID"])})
-            return _build_model_response(conn, updated_model, ds_map)
+            res_out = _build_model_response(conn, updated_model, ds_map)
+        from app.services.semantic_query import invalidate_semantic_query_cache
+
+        invalidate_semantic_query_cache()
+        return res_out
     finally:
         _release_publish_lock(engine)

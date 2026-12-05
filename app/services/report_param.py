@@ -848,7 +848,10 @@ def _lov_cache_key(
     return f"{base}:{dep_hash}"
 
 
-def _read_lov_cache(conn: Connection, cache_key: str) -> list[dict[str, Any]] | None:
+def _read_lov_cache(
+    conn: Connection, cache_key: str, *, allow_stale: bool = False
+) -> tuple[list[dict[str, Any]] | None, bool]:
+    """Đọc cache LOV SQL. Trả (options, is_fresh)."""
     row = (
         conn.execute(
             select(recon_rpt_lov_cache).where(
@@ -859,11 +862,12 @@ def _read_lov_cache(conn: Connection, cache_key: str) -> list[dict[str, Any]] | 
         .first()
     )
     if row is None:
-        return None
-    if row["EXPIRES_AT"] <= _now():
-        return None
+        return None, False
+    is_fresh = bool(row["EXPIRES_AT"] > _now())
+    if not is_fresh and not allow_stale:
+        return None, False
     payload = row["PAYLOAD_JSON"]
-    return list(payload) if isinstance(payload, list) else None
+    return (list(payload) if isinstance(payload, list) else None), is_fresh
 
 
 def _write_lov_cache(
@@ -1037,8 +1041,8 @@ def _resolve_lov_options(
         cache_key = _lov_cache_key(ds_id, sql_text, dep_values)
         if cache_seconds > 0:
             with engine.connect() as conn:
-                cached = _read_lov_cache(conn, cache_key)
-            if cached is not None:
+                cached, is_fresh = _read_lov_cache(conn, cache_key)
+            if cached is not None and is_fresh:
                 return cached
         described = describe_report_sql(ds_id, sql_text, timeout)
         names = [str(c["name"]).upper() for c in described["columns"]]
@@ -1092,6 +1096,99 @@ def resolve_lov(
         if param is None:
             raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy tham số.")
     return _resolve_lov_options(engine, ver, param, dep_values or {})
+
+
+def _resolve_lov_local_only(
+    engine: Engine,
+    lov_payload: dict[str, Any],
+    dep_values: dict[str, Any],
+) -> tuple[list[dict[str, Any]], bool]:
+    """Đọc options LOV chỉ từ DB nội bộ RECON_APP (0 kết nối tới DB nguồn từ xa).
+
+    Trả (options, needs_remote):
+    - STATIC / LOOKUP: trả đầy đủ ngay, needs_remote=False.
+    - SHARED: giải tham chiếu từ RECON_RPT_SHARED_LOV rồi đệ quy.
+    - SQL: đọc RECON_RPT_LOV_CACHE (chấp nhận cả bản hết hạn làm giá trị hiển thị
+      tức thì); needs_remote=True khi chưa có cache hoặc cache đã hết hạn.
+    """
+    lov = dict(lov_payload or {})
+    lov_type = str(lov.get("lov_type") or "NONE")
+    if lov_type == "NONE":
+        return [], False
+    if lov_type == "SHARED":
+        shared_id = lov.get("shared_lov_id")
+        if shared_id is None:
+            return [], False
+        with engine.connect() as conn:
+            srow = (
+                conn.execute(
+                    select(recon_rpt_shared_lov).where(
+                        recon_rpt_shared_lov.c.ID == int(shared_id)
+                    )
+                )
+                .mappings()
+                .first()
+            )
+        if srow is None or srow["IS_ACTIVE"] != "Y":
+            return [], False
+        return _resolve_lov_local_only(
+            engine,
+            {
+                "lov_type": str(srow["LOV_TYPE"]),
+                "data_source_id": srow["DATA_SOURCE_ID"],
+                "sql_text": srow["SQL_TEXT"],
+                "lookup_type": srow["LOOKUP_TYPE"],
+                "static_json": srow["STATIC_JSON"],
+                "cache_seconds": int(srow["CACHE_SECONDS"]),
+                "max_rows": int(srow["MAX_ROWS"]),
+            },
+            dep_values,
+        )
+    if lov_type == "STATIC":
+        items = lov.get("static_json") or []
+        return [{"value": i["value"], "label": i["label"]} for i in items if isinstance(i, dict)], False
+    if lov_type == "LOOKUP":
+        with engine.connect() as conn:
+            rows = (
+                conn.execute(
+                    select(recon_lookup_code)
+                    .where(
+                        recon_lookup_code.c.LOOKUP_TYPE == lov.get("lookup_type"),
+                        recon_lookup_code.c.IS_ACTIVE == "Y",
+                    )
+                    .order_by(
+                        recon_lookup_code.c.DISPLAY_ORDER,
+                        recon_lookup_code.c.LOOKUP_CODE,
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        return [{"value": str(r["LOOKUP_CODE"]), "label": str(r["MEANING"])} for r in rows], False
+    if lov_type == "SQL":
+        ds_id = lov.get("data_source_id")
+        sql_text = str(lov.get("sql_text") or "")
+        if ds_id is None or not sql_text.strip():
+            return [], False
+        cache_key = _lov_cache_key(int(ds_id), sql_text, dep_values)
+        with engine.connect() as conn:
+            cached, is_fresh = _read_lov_cache(conn, cache_key, allow_stale=True)
+        return (cached or []), (not is_fresh)
+    return [], False
+
+
+@service
+@requires_menu("report_center", "report_studio", "report_admin", "report_lov", any_of=True)
+def resolve_lov_local_cached(
+    ctx: Ctx,
+    lov_payload: dict[str, Any],
+    dep_values: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Đọc nhanh options LOV từ RECON_APP + cache cục bộ (không kết nối Oracle nguồn)."""
+    _ = ctx
+    engine = get_recon_engine()
+    options, needs_remote = _resolve_lov_local_only(engine, lov_payload, dep_values or {})
+    return {"options": options, "needs_remote": needs_remote}
 
 
 @service

@@ -856,8 +856,7 @@ def test_settings_panel_controls(rs_ui_env) -> None:
 
 
 def test_canvas_visuals_full_width(rs_ui_env) -> None:
-    """Follow-up 109f mục 1: mọi visual trên canvas luôn full width 12/12,
-    kể cả khi GRID_SPAN lưu trong DB là 6."""
+    """Report Canvas hiển thị mỗi visual thành 1 Tab full width (không chia cột 6/12, không xếp chồng cuộn dọc)."""
     import app.ui.pages.report_studio as studio
 
     _, _, _, bundle, created = rs_ui_env
@@ -868,15 +867,18 @@ def test_canvas_visuals_full_width(rs_ui_env) -> None:
         _ui_visual("V_002", "KPI", [_ui_well("VALUE", rev_sum)], grid_span=6),
     ]
     detail = _ui_detail(bundle, created, visuals)
-    canvas = studio.render_canvas_panel(detail)
+    canvas = studio.render_canvas_panel(detail, selection={"visual_code": "V_002"})
     dump = _dump(canvas)
     assert "rs-visual-move-up" in dump
     assert "rs-visual-move-down" in dump
     assert "rs-visual-duplicate" in dump
     assert "rs-visual-delete" in dump
-    assert "GridCol" in dump
-    cols = _ui_find_all(canvas, "GridCol")
-    assert sorted(c.span for c in cols) == [12, 12]
+    assert "rs-canvas-tabs" in dump
+    tabs = _ui_find_all(canvas, "Tabs")
+    assert any(getattr(t, "id", None) == "rs-canvas-tabs" and getattr(t, "value", None) == "V_002" for t in tabs)
+    tabs_list = _ui_find_all(canvas, "TabsList")
+    assert len(tabs_list) == 1
+    assert [getattr(th, "value", None) for th in tabs_list[0].children] == ["V_001", "V_002"]
     assert "6/12 cột" not in dump
 
 
@@ -2243,5 +2245,233 @@ def test_handle_validate_shows_notification_never_opens_drawer(
     assert drawer_open is False
     assert isinstance(notif, list) and len(notif) == 1
     assert notif[0]["color"] in ("teal", "red")
+
+
+def test_sync_studio_draft_model_upgrades_and_remaps_visuals_and_filters(
+    rs_ui_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Khi Semantic Model phát hành phiên bản mới (thêm bảng/cột/measure, ẩn cột cũ),
+    nút Đồng bộ Model nâng cấp bản nháp báo cáo sang version ACTIVE mới, remap field_id/measure_id
+    và bộ lọc visual, giữ nguyên cả visual đang dựng dở."""
+    import app.ui.pages.report_studio as studio
+    from app.services.report_studio import (
+        get_studio_draft,
+        open_or_create_studio_draft,
+        save_studio_draft,
+        sync_studio_draft_model,
+    )
+    from app.services.semantic_model import (
+        add_table_to_draft,
+        get_model_version_detail,
+        open_or_create_draft,
+        update_field_props,
+        update_table_props,
+        upsert_measure,
+    )
+    from app.services.semantic_model_validate import publish_model_version, upsert_relationship
+
+    engine, ds_id, _ver_id, bundle_v1, created = rs_ui_env
+    # Tạo thêm bảng mới DIM_CHANNEL trên nguồn SQLite để nạp vào Model v2
+    with engine.connect() as conn:
+        src_path = conn.execute(
+            text("SELECT FILE_PATH FROM RECON_DATA_SOURCE WHERE ID = :id"), {"id": ds_id}
+        ).scalar_one()
+    src_eng = create_engine(f"sqlite:///{Path(src_path).as_posix()}")
+    with src_eng.begin() as sconn:
+        sconn.execute(
+            text("CREATE TABLE DIM_CHANNEL (CHANNEL_CODE TEXT PRIMARY KEY, CHANNEL_NAME TEXT NOT NULL)")
+        )
+        sconn.execute(text("ALTER TABLE FACT_SALES ADD COLUMN CHANNEL_CODE TEXT"))
+    src_eng.dispose()
+    invalidate_catalog_cache()
+
+    report_id = int(created["report"]["id"])
+    opened = open_or_create_studio_draft(_owner(), report_id)
+    assert opened.ok
+    vid = int(opened.data["version"]["id"])
+    rv = int(opened.data["version"]["row_version"])
+    cust_v1 = _ui_field_id(bundle_v1, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    seg_v1 = _ui_field_id(bundle_v1, "DIM_CUSTOMER", "SEGMENT")
+    rev_v1 = _ui_measure_id(bundle_v1, "REV_SUM")
+    vis_saved = _ui_visual(
+        "V_001",
+        "TABLE",
+        [_ui_well("X", cust_v1, label_override="Tên KH"), _ui_well("X", seg_v1), _ui_well("Y", None, rev_v1)],
+        config={"filters": [{"field_id": seg_v1, "operator": "=", "value": "VIP"}, {"field_id": cust_v1, "operator": "=", "value": "A"}]},
+    )
+    assert save_studio_draft(_owner(), vid, {"row_version": rv, "visuals": [vis_saved]}).ok
+
+    # Nâng cấp Model lên v2 ACTIVE: thêm DIM_CHANNEL, ẩn SEGMENT, thêm measure QTY_SUM
+    model_id = int(bundle_v1["model"]["id"])
+    m_draft = open_or_create_draft(_owner(), model_id)
+    assert m_draft.ok
+    m_v2_id = int(m_draft.data["version"]["id"])
+    add_ch = add_table_to_draft(_owner(), m_v2_id, {"source_object": "DIM_CHANNEL"})
+    assert add_ch.ok, add_ch.message
+    assert update_table_props(_owner(), int(add_ch.data["id"]), {"table_role": "DIMENSION"}).ok
+    detail_m2 = get_model_version_detail(_owner(), m_v2_id).data
+    fact_m2 = next(t for t in detail_m2["tables"] if t["alias"] == "FACT_SALES")
+    cust_m2_tbl = next(t for t in detail_m2["tables"] if t["alias"] == "DIM_CUSTOMER")
+    assert upsert_relationship(
+        _owner(),
+        m_v2_id,
+        {
+            "name": "CUST_CHANNEL",
+            "from_table_id": int(cust_m2_tbl["id"]),
+            "from_column": "ORG_CODE",
+            "to_table_id": int(add_ch.data["id"]),
+            "to_column": "CHANNEL_CODE",
+            "cardinality": "MANY_TO_ONE",
+            "join_type": "LEFT_OUTER",
+        },
+    ).ok
+    seg_m2 = _ui_field_id(detail_m2, "DIM_CUSTOMER", "SEGMENT")
+    qty_m2 = _ui_field_id(detail_m2, "FACT_SALES", "QTY")
+    assert update_field_props(_owner(), seg_m2, {"is_visible": False}).ok
+    assert upsert_measure(
+        _owner(),
+        m_v2_id,
+        {
+            "code": "QTY_SUM",
+            "name": "Tổng số lượng",
+            "table_id": int(fact_m2["id"]),
+            "measure_type": "SIMPLE",
+            "base_field_id": qty_m2,
+            "aggregation": "SUM",
+        },
+    ).ok
+    pub2 = publish_model_version(_owner(), m_v2_id, {"change_note": "Model v2 thêm DIM_CHANNEL"})
+    assert pub2.ok, pub2.message
+
+    # Viewer không có quyền đồng bộ
+    denied = sync_studio_draft_model(_viewer(), vid)
+    assert not denied.ok
+
+    # Trước khi sync: nút đồng bộ báo có bản mới v1 -> v2
+    stale_draft = get_studio_draft(_owner(), vid).data
+    sync_ctrl_dump = _dump(studio.render_sync_model_control(stale_draft, is_editable=True))
+    assert "rs-sync-model-btn" in sync_ctrl_dump
+    assert "v2" in sync_ctrl_dump
+
+    # Giả lập trên Canvas đang có thêm 1 visual BAR dựng dở (chỉ mới gắn X=cust_v1, chưa có Y)
+    unsaved_bar = _ui_visual("V_002", "BAR", [_ui_well("X", cust_v1)], display_order=20)
+    stale_draft["visuals"] = [*stale_draft["visuals"], unsaved_bar]
+
+    monkeypatch.setattr(studio, "get_current_ctx", _owner)
+    synced_res = sync_studio_draft_model(
+        _owner(),
+        vid,
+        {
+            "row_version": stale_draft["version"]["row_version"],
+            "visuals": [studio._visual_payload_from_store(v) for v in stale_draft["visuals"]],
+        },
+    )
+    assert synced_res.ok, synced_res.message
+    sdata = synced_res.data
+    assert sdata["upgraded"] is True
+    assert int(sdata["detail"]["version"]["model_version_id"]) == m_v2_id
+    assert any("SEGMENT" in d for d in sdata["dropped_fields"])
+    assert sdata["added_fields_count"] >= 2
+
+    new_bundle = sdata["detail"]["model"]
+    cust_v2 = _ui_field_id(new_bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    rev_v2 = _ui_measure_id(new_bundle, "REV_SUM")
+    assert cust_v2 != cust_v1
+    assert rev_v2 != rev_v1
+
+    v1_after = next(v for v in sdata["detail"]["visuals"] if v["code"] == "V_001")
+    assert [f["field_id"] for f in v1_after["fields"] if f["field_id"] is not None] == [cust_v2]
+    assert v1_after["fields"][0]["label_override"] == "Tên KH"
+    assert [f["measure_id"] for f in v1_after["fields"] if f["measure_id"] is not None] == [rev_v2]
+    # Filter SEGMENT bị gỡ, filter CUSTOMER_NAME được remap sang cust_v2
+    assert v1_after["config"]["filters"] == [{"field_id": cust_v2, "operator": "=", "value": "A"}]
+
+    # Visual dựng dở V_002 vẫn được giữ nguyên và remap sang cust_v2
+    v2_after = next(v for v in sdata["detail"]["visuals"] if v["code"] == "V_002")
+    assert v2_after["fields"][0]["field_id"] == cust_v2
+
+    # Panel trái nay hiện trường mới CHANNEL_NAME và measure mới QTY_SUM
+    fpanel_dump = _dump(studio.render_fields_panel(new_bundle))
+    assert "CHANNEL_NAME" in fpanel_dump
+    assert "QTY_SUM" in fpanel_dump
+
+    # Mở thêm bản nháp Model v3 nhưng CHƯA phát hành -> bấm sync lần nữa báo rõ đang có nháp v3
+    m_draft3 = open_or_create_draft(_owner(), model_id)
+    assert m_draft3.ok
+    synced_again = sync_studio_draft_model(_owner(), vid)
+    assert synced_again.ok
+    assert synced_again.data["upgraded"] is False
+    assert synced_again.data["unpublished_model_version_no"] == 3
+
+
+def test_canvas_tabs_in_design_and_preview_and_tab_switch(rs_ui_env) -> None:
+    """Report Canvas chuyển mỗi vùng Table/Chart thành 1 Tab ở cả Thiết kế lẫn Xem trước;
+    đổi tab cập nhật selection và panel Thiết lập mà không vẽ lại Canvas."""
+    import dash
+
+    import app.ui.pages.report_studio as studio
+
+    _, _, _, bundle, created = rs_ui_env
+    cust = _ui_field_id(bundle, "DIM_CUSTOMER", "CUSTOMER_NAME")
+    rev_sum = _ui_measure_id(bundle, "REV_SUM")
+    vis_tbl = _ui_visual("V_001", "TABLE", [_ui_well("X", cust), _ui_well("Y", measure_id=rev_sum)], title="Bảng chi tiết", display_order=10)
+    vis_bar = _ui_visual("V_002", "BAR", [_ui_well("X", cust), _ui_well("Y", measure_id=rev_sum)], title="Biểu đồ cột", display_order=20)
+    detail = _ui_detail(bundle, created, [vis_tbl, vis_bar])
+
+    # Chế độ Xem trước cũng dùng rs-canvas-tabs và giữ đúng tab đang chọn
+    prev_canvas = studio.render_canvas_panel(detail, preview_mode=True, selection={"visual_code": "V_002"})
+    tabs = [t for t in _ui_find_all(prev_canvas, "Tabs") if getattr(t, "id", None) == "rs-canvas-tabs"]
+    assert len(tabs) == 1 and tabs[0].value == "V_002"
+    panels = [c for c in tabs[0].children if type(c).__name__ == "TabsPanel"]
+    assert [getattr(p, "value", None) for p in panels] == ["V_001", "V_002"]
+
+    # Đổi tab trên Canvas -> đổi selection + render settings, không vẽ lại canvas
+    sel_out, settings_out = studio.handle_canvas_tab_change("V_002", detail, {"visual_code": "V_001"})
+    assert sel_out == {"visual_code": "V_002"}
+    assert settings_out is not dash.no_update
+    assert "Biểu đồ cột" in _dump(settings_out)
+
+
+def test_designer_lightweight_draft_store_and_bundle_cache(
+    rs_ui_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Layout tách model sang rs-model-store để rs-draft-store nhẹ, và load_bundle_cached cache metadata model."""
+    import app.ui.pages.report_studio as studio
+    from app.services.semantic_query import invalidate_semantic_query_cache, load_bundle_cached
+
+    engine, _, ver_id, _, created = rs_ui_env
+    monkeypatch.setattr(studio, "get_current_ctx", _owner)
+    root = studio.layout(report_id=str(created["report"]["id"]))
+    stores = {getattr(s, "id", None): getattr(s, "data", None) for s in _ui_find_all(root, "Store")}
+    assert "rs-model-store" in stores and isinstance(stores["rs-model-store"], dict)
+    assert "tables" in stores["rs-model-store"]
+    assert "rs-draft-store" in stores and isinstance(stores["rs-draft-store"], dict)
+    assert "model" not in stores["rs-draft-store"]
+
+    # Callback vẫn chạy đúng khi truyền draft nhẹ không có khóa 'model'
+    light_draft = stores["rs-draft-store"]
+    out_save = studio.handle_save_draft(1, light_draft, None, [], [], [])
+    assert out_save[3][0]["color"] == "teal"
+    assert "model" not in out_save[0]
+
+    # Kiểm chứng load_bundle_cached: lần 2 không đọc lại bảng RECON_RPT_MODEL_FIELD
+    invalidate_semantic_query_cache()
+    queries: list[str] = []
+    from sqlalchemy import event
+
+    def _before_exec(conn, cursor, statement, parameters, context, executemany):
+        queries.append(str(statement))
+
+    event.listen(engine, "before_cursor_execute", _before_exec)
+    try:
+        with engine.connect() as conn:
+            b1 = load_bundle_cached(conn, ver_id)
+            queries.clear()
+            b2 = load_bundle_cached(conn, ver_id)
+        assert b1["version"]["id"] == b2["version"]["id"]
+        assert not any("RECON_RPT_MODEL_FIELD" in q.upper() for q in queries)
+    finally:
+        event.remove(engine, "before_cursor_execute", _before_exec)
+
 
 
