@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import copy
 import json
+import time
 from typing import Any
 
 import dash
@@ -30,6 +31,14 @@ from dash.exceptions import PreventUpdate
 from dash_iconify import DashIconify
 
 from app.core.session import get_current_ctx
+from app.dynamic_form.dff_service import (
+    can_write_dff_entity,
+    get_published_ext_fields,
+    has_published_ext_fields,
+    load_dff_record_for_modal,
+)
+from app.dynamic_form.ids import df_save_btn_id, df_saved_signal_id
+from app.dynamic_form.renderer import build_ext_form
 from app.engine.mail_event_registry import (
     get_sample_payload,
     list_event_definitions,
@@ -55,10 +64,12 @@ from app.services.mail_template_studio import (
 from app.services.mail_template_studio import (
     test_send_template as exec_test_send_template,
 )
-from app.services.perm import page_gate
+from app.services.perm import is_admin, page_gate
 from app.ui.components.alert_box import alert_box
+from app.ui.components.button import button_primary
+from app.ui.components.dff_tab import dff_designer_button, extract_df_inputs_to_dict
 from app.ui.components.empty_state import empty_state
-from app.ui.components.notification import notify_error, notify_success
+from app.ui.components.notification import notify_error, notify_success, toast_success
 
 try:
     dash.register_page(  # type: ignore[no-untyped-call]
@@ -70,6 +81,7 @@ except Exception:
     pass
 
 MENU_CODE = "mail_template_studio"
+MAIL_TPL_FORM_KEY = "MAIL_TPL_DF"
 
 COMPONENT_TYPES: list[tuple[str, str, str]] = [
     ("header", "lucide:heading", "Tiêu đề (Header)"),
@@ -908,6 +920,133 @@ def _render_tokens_badges(variables: Any) -> Any:
     )
 
 
+def render_mail_dff_workspace(
+    ctx: Any,
+    template_id: int | None,
+) -> tuple[list[Any], dict[str, str], Any]:
+    """Dựng danh sách Tab và nội dung Tab Thông tin mở rộng cho MAIL_TEMPLATE."""
+    tabs_list: list[Any] = [
+        dmc.TabsTab(
+            "Thiết kế mẫu email",
+            value="designer",
+            leftSection=DashIconify(icon="lucide:layout-template", width=14),
+        )
+    ]
+    pub_ext = get_published_ext_fields("MAIL_TEMPLATE")
+    if pub_ext is None:
+        return tabs_list, {"display": "none"}, html.Div()
+
+    placed_ext, _, _ = pub_ext
+    is_adm = bool(ctx and is_admin(ctx))
+
+    if not template_id:
+        tabs_list.append(
+            dmc.TabsTab(
+                "Thông tin mở rộng",
+                value="ext",
+                leftSection=DashIconify(icon="lucide:puzzle", width=14),
+            )
+        )
+        return (
+            tabs_list,
+            {},
+            dmc.Paper(
+                empty_state(
+                    title="Chưa chọn mẫu email",
+                    description="Tạo hoặc chọn một mẫu email ở thanh công cụ phía trên để nhập thông tin mở rộng.",
+                    icon="lucide:mail",
+                ),
+                withBorder=True,
+                radius="sm",
+                p="md",
+            ),
+        )
+
+    loaded = load_dff_record_for_modal("MAIL_TEMPLATE", int(template_id))
+    if loaded is None:
+        tabs_list.append(
+            dmc.TabsTab(
+                "Thông tin mở rộng",
+                value="ext",
+                leftSection=DashIconify(icon="lucide:puzzle", width=14),
+            )
+        )
+        return (
+            tabs_list,
+            {},
+            dmc.Paper(
+                empty_state(
+                    title="Không tìm thấy mẫu email",
+                    description="Vui lòng chọn lại mẫu email từ danh sách.",
+                    icon="lucide:alert-circle",
+                ),
+                withBorder=True,
+                radius="sm",
+                p="md",
+            ),
+        )
+
+    core_ctx, ext_dict, rec_title = loaded
+    filled_cnt = sum(1 for f in placed_ext if ext_dict.get(f.field_code) not in (None, "", []))
+    ext_badge = (
+        dmc.Badge(str(filled_cnt), size="xs", color="teal", variant="light", tt="none")
+        if filled_cnt > 0
+        else None
+    )
+    tabs_list.append(
+        dmc.TabsTab(
+            "Thông tin mở rộng",
+            value="ext",
+            leftSection=DashIconify(icon="lucide:puzzle", width=14),
+            rightSection=ext_badge,
+        )
+    )
+    built = build_ext_form(
+        "MAIL_TEMPLATE",
+        "edit",
+        ext_dict,
+        ctx,
+        form_key=MAIL_TPL_FORM_KEY,
+        record_id=int(template_id),
+        context_values=core_ctx,
+        ext_only=True,
+    )
+    can_write = can_write_dff_entity(ctx, "MAIL_TEMPLATE")
+    header_actions: list[Any] = []
+    designer_btn = dff_designer_button("MAIL_TEMPLATE", is_adm)
+    if designer_btn is not None:
+        header_actions.append(designer_btn)
+    header_actions.append(
+        button_primary(
+            "Lưu thông tin mở rộng",
+            id=df_save_btn_id(MAIL_TPL_FORM_KEY),
+            icon="lucide:save",
+            size="xs",
+            disabled=not can_write,
+        )
+    )
+    panel_ui = dmc.Paper(
+        dmc.Stack(
+            [
+                dmc.Group(
+                    [
+                        dmc.Text(f"Thông tin mở rộng — {rec_title}", fw=600, size="sm"),
+                        dmc.Group(header_actions, gap="xs", align="center"),
+                    ],
+                    justify="space-between",
+                    align="center",
+                ),
+                built[0] if built else html.Div(),
+            ],
+            gap="sm",
+        ),
+        withBorder=True,
+        radius="sm",
+        p="md",
+    )
+    return tabs_list, {}, panel_ui
+
+
 def layout(**kwargs: Any) -> Any:
     """Giao diện Master-Detail 3 Panel của Mail Template Studio."""
     ctx = get_current_ctx()
@@ -985,6 +1124,8 @@ def layout(**kwargs: Any) -> Any:
         }
         for t in templates
     ]
+    is_adm = is_admin(ctx)
+    tabs_list_init, tabs_style_init, ext_panel_init = render_mail_dff_workspace(ctx, selected_tmpl_id)
 
     return dmc.Box(
         [
@@ -992,8 +1133,10 @@ def layout(**kwargs: Any) -> Any:
             dcc.Store(id="mail-studio-state", data=init_state),
             dcc.Store(id="mail-studio-sync-trigger", data=1),
             dcc.Store(id="mail-studio-reorder-store"),
+            dcc.Store(id=df_saved_signal_id(MAIL_TPL_FORM_KEY), data=None),
             dcc.Download(id="mail-studio-download"),
             html.Div(id="mail-studio-notifications"),
+            dmc.NotificationContainer(id="mail-studio-dff-notif", position="top-right", zIndex=9999),
 
             # Top Command Bar
             dmc.Paper(
@@ -1088,6 +1231,7 @@ def layout(**kwargs: Any) -> Any:
                                     n_clicks=0,
                                     **{"aria-label": "Tải Design JSON"},
                                 ),
+                                dff_designer_button("MAIL_TEMPLATE", is_adm),
                             ],
                             gap="xs",
                         ),
@@ -1101,8 +1245,20 @@ def layout(**kwargs: Any) -> Any:
                 mb="xs",
             ),
 
-            # Bố cục 3 Panel
-            dmc.Grid(
+            # Workspace Tabs (Thiết kế mẫu email & Thông tin mở rộng DFF)
+            dmc.Tabs(
+                id="mail-studio-workspace-tabs",
+                value="designer",
+                children=[
+                    dmc.TabsList(
+                        tabs_list_init,
+                        id="mail-studio-workspace-tabs-list",
+                        mb="xs",
+                        style=tabs_style_init,
+                    ),
+                    dmc.TabsPanel(
+                        value="designer",
+                        children=dmc.Grid(
                 [
                     # 1. Panel Trái: Thư viện component & Tokens
                     dmc.GridCol(
@@ -1799,6 +1955,14 @@ def layout(**kwargs: Any) -> Any:
                     ),
                 ],
                 gutter="xs",
+            ),
+                    ),
+                    dmc.TabsPanel(
+                        value="ext",
+                        id="mail-studio-dff-panel",
+                        children=ext_panel_init,
+                    ),
+                ],
             ),
 
             # Modal Tạo mới
@@ -2679,33 +2843,58 @@ def handle_validate(n_clicks: int | None, state: dict[str, Any] | None) -> tuple
     Output("mail-studio-badge-status", "children", allow_duplicate=True),
     Output("mail-studio-badge-status", "color", allow_duplicate=True),
     Output("mail-studio-state", "data", allow_duplicate=True),
+    Output({"type": "df-error", "form": MAIL_TPL_FORM_KEY, "field": ALL}, "children", allow_duplicate=True),
+    Output("mail-studio-workspace-tabs", "value", allow_duplicate=True),
+    Output(df_saved_signal_id(MAIL_TPL_FORM_KEY), "data", allow_duplicate=True),
     Input("mail-studio-btn-save-draft", "n_clicks"),
     State("mail-studio-state", "data"),
     State("mail-studio-page-select", "value"),
+    State({"type": "df-input", "form": MAIL_TPL_FORM_KEY, "field": ALL}, "value"),
+    State({"type": "df-input", "form": MAIL_TPL_FORM_KEY, "field": ALL}, "id"),
+    State({"type": "df-bool", "form": MAIL_TPL_FORM_KEY, "field": ALL}, "checked"),
+    State({"type": "df-bool", "form": MAIL_TPL_FORM_KEY, "field": ALL}, "id"),
+    State({"type": "df-error", "form": MAIL_TPL_FORM_KEY, "field": ALL}, "id"),
     prevent_initial_call=True,
 )
 def handle_save_draft(
     n_clicks: int | None,
     state: dict[str, Any] | None,
     page_select: str | None = None,
+    df_input_values: list[Any] | None = None,
+    df_input_ids: list[dict[str, str]] | None = None,
+    df_bool_values: list[Any] | None = None,
+    df_bool_ids: list[dict[str, str]] | None = None,
+    df_error_ids: list[dict[str, str]] | None = None,
 ) -> Any:
-    """Lưu bản nháp version hiện tại (tự động clone sang draft mới nếu đang ở Active)."""
+    """Lưu bản nháp version hiện tại kèm EXT_ATTRS trên template master nếu có."""
     if not state or not n_clicks:
         raise PreventUpdate
 
+    err_ids_list = list(df_error_ids or [])
+    clear_errs = ["" for _ in err_ids_list]
+
     ctx = get_current_ctx()
     if not ctx:
-        return notify_error("Chưa đăng nhập"), no_update, no_update, no_update
+        return notify_error("Chưa đăng nhập"), no_update, no_update, no_update, clear_errs, no_update, no_update
 
     tmpl_id = state.get("template_id")
     if not tmpl_id:
-        return notify_error("Chưa chọn mẫu email để lưu"), no_update, no_update, no_update
+        return notify_error("Chưa chọn mẫu email để lưu"), no_update, no_update, no_update, clear_errs, no_update, no_update
 
     v_id = state.get("version_id")
     subject = state.get("subject", "")
     preheader = state.get("preheader", "")
     design = state.get("design_json", {})
     page_code = page_select or state.get("menu_code")
+
+    ext_payload: dict[str, Any] | None = None
+    if has_published_ext_fields("MAIL_TEMPLATE"):
+        ext_payload = extract_df_inputs_to_dict(
+            df_input_ids,
+            df_input_values,
+            df_bool_ids,
+            df_bool_values,
+        )
 
     save_res = save_draft_version(
         ctx,
@@ -2715,10 +2904,34 @@ def handle_save_draft(
         preheader=preheader,
         design_json=design,
         page_code=page_code,
+        ext_attrs=ext_payload,
     )
 
     if not save_res.ok:
-        return notify_error(save_res.message or "Lưu bản nháp thất bại"), no_update, no_update, no_update
+        f_errs = (save_res.details or {}).get("field_errors") if isinstance(save_res.details, dict) else {}
+        if isinstance(f_errs, dict) and f_errs:
+            err_children = [
+                f_errs.get(eid["field"], "") if isinstance(eid, dict) else ""
+                for eid in err_ids_list
+            ]
+            return (
+                notify_error(save_res.message or "Dữ liệu mở rộng chưa hợp lệ"),
+                no_update,
+                no_update,
+                no_update,
+                err_children,
+                "ext",
+                no_update,
+            )
+        return (
+            notify_error(save_res.message or "Lưu bản nháp thất bại"),
+            no_update,
+            no_update,
+            no_update,
+            clear_errs,
+            no_update,
+            no_update,
+        )
 
     save_data = save_res.data if isinstance(save_res.data, dict) else {}
     cur_v = save_data.get("current_version", {})
@@ -2735,12 +2948,26 @@ def handle_save_draft(
 
     badge_text = f"v{new_v_no} · {new_status}"
     badge_color = "green" if new_status == "ACTIVE" else "orange"
+    signal: Any = (
+        {
+            "entity_code": "MAIL_TEMPLATE",
+            "record_id": tmpl_id,
+            "mode": "edit",
+            "source": "draft",
+            "ts": time.time(),
+        }
+        if ext_payload is not None
+        else no_update
+    )
 
     return (
-        notify_success(f"Đã lưu bản nháp v{new_v_no} ({new_status}) thành công!"),
+        notify_success(f"Đã lưu bản nháp v{new_v_no} ({new_status}) thành công."),
         badge_text,
         badge_color,
         st,
+        clear_errs,
+        no_update,
+        signal,
     )
 
 
@@ -3002,3 +3229,39 @@ def handle_switch_template(
     badge_color = "green" if status == "ACTIVE" else "orange"
 
     return st, (sync_cnt or 0) + 1, subject, preheader, badge_text, badge_color, menu_code
+
+
+@callback(
+    Output("mail-studio-workspace-tabs-list", "children"),
+    Output("mail-studio-workspace-tabs-list", "style"),
+    Output("mail-studio-dff-panel", "children"),
+    Output("mail-studio-workspace-tabs", "value", allow_duplicate=True),
+    Output("mail-studio-dff-notif", "sendNotifications", allow_duplicate=True),
+    Input("mail-studio-template-select", "value"),
+    Input(df_saved_signal_id(MAIL_TPL_FORM_KEY), "data"),
+    State("mail-studio-workspace-tabs", "value"),
+    prevent_initial_call=True,
+)
+def cb_sync_mail_dff_tab(
+    tmpl_id_str: str | None,
+    saved_signal: dict[str, Any] | None,
+    current_tab: str | None,
+) -> tuple[list[Any], dict[str, str], Any, Any, Any]:
+    """Đồng bộ Tab Thông tin mở rộng khi đổi mẫu email hoặc lưu DFF."""
+    ctx = get_current_ctx()
+    if ctx is None:
+        raise PreventUpdate
+    trig = dash.ctx.triggered_id
+    if trig == df_saved_signal_id(MAIL_TPL_FORM_KEY) and not saved_signal:
+        raise PreventUpdate
+
+    tmpl_id = int(tmpl_id_str) if tmpl_id_str and str(tmpl_id_str).isdigit() else None
+    tabs_list, tabs_style, panel_ui = render_mail_dff_workspace(ctx, tmpl_id)
+    has_ext_tab = len(tabs_list) > 1
+    next_tab: Any = "designer" if (current_tab == "ext" and not has_ext_tab) else no_update
+    toast_out: Any = (
+        [toast_success("Đã lưu thông tin mở rộng mẫu email")]
+        if (trig == df_saved_signal_id(MAIL_TPL_FORM_KEY) and isinstance(saved_signal, dict) and saved_signal.get("source") != "draft")
+        else no_update
+    )
+    return tabs_list, tabs_style, panel_ui, next_tab, toast_out

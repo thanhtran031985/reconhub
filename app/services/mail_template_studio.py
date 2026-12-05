@@ -54,6 +54,12 @@ def _format_dt(dt: datetime | None) -> str | None:
     return dt.strftime("%d/%m/%Y %H:%M:%S") if dt else None
 
 
+def _parse_tpl_ext_attrs(raw_val: Any) -> dict[str, Any]:
+    from app.dynamic_form.dff_service import parse_ext_json
+
+    return parse_ext_json(raw_val)
+
+
 def _make_default_design_for_event(event_code: str) -> dict[str, Any]:
     """Tạo cấu hình Design JSON ban đầu tương thích với từng sự kiện."""
     event = get_event_definition(event_code)
@@ -366,6 +372,7 @@ def list_mail_templates(
                 t.c.EVENT_CODE,
                 t.c.CURRENT_ACTIVE_VERSION_ID,
                 t.c.IS_ACTIVE,
+                t.c.EXT_ATTRS,
                 t.c.UPDATED_BY,
                 t.c.UPDATED_AT,
                 v.c.VERSION_NO.label("ACTIVE_VERSION_NO"),
@@ -408,6 +415,7 @@ def list_mail_templates(
                 "active_version_no": r.ACTIVE_VERSION_NO,
                 "active_status": r.ACTIVE_STATUS or "NO_ACTIVE",
                 "is_active": r.IS_ACTIVE,
+                "ext_attrs": _parse_tpl_ext_attrs(r.EXT_ATTRS),
                 "versions_count": counts.get(r.ID, 0),
                 "updated_by": r.UPDATED_BY,
                 "updated_at": _format_dt(r.UPDATED_AT),
@@ -521,6 +529,7 @@ def _get_mail_template_detail(
             "event_label": event.label if event else t_row.EVENT_CODE,
             "current_active_version_id": t_row.CURRENT_ACTIVE_VERSION_ID,
             "is_active": t_row.IS_ACTIVE,
+            "ext_attrs": _parse_tpl_ext_attrs(getattr(t_row, "EXT_ATTRS", None)),
             "updated_by": t_row.UPDATED_BY,
             "updated_at": _format_dt(t_row.UPDATED_AT),
         },
@@ -669,8 +678,9 @@ def save_draft_version(
     preheader: str,
     design_json: dict[str, Any],
     page_code: str | None = None,
+    ext_attrs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Lưu bản nháp thiết kế.
+    """Lưu bản nháp thiết kế (kèm EXT_ATTRS trên template master nếu được truyền vào).
 
     Nếu version đang chọn là ACTIVE: tự động nhân bản thành DRAFT v(N+1).
     Nếu version đang chọn là DRAFT: ghi đè cập nhật trực tiếp.
@@ -704,6 +714,37 @@ def save_draft_version(
                 .where(t.c.ID == template_id)
                 .values(MENU_CODE=page_code, EVENT_CODE=event_code, UPDATED_BY=ctx.username, UPDATED_AT=now)
             )
+
+        merged_ext: dict[str, Any] | None = None
+        if ext_attrs is not None:
+            from app.dynamic_form.dff_service import (
+                parse_ext_json,
+                validate_and_coerce_ext_payload,
+            )
+
+            core_ctx = {
+                "CODE": t_row.CODE,
+                "NAME": t_row.NAME,
+                "MENU_CODE": menu_code,
+                "EVENT_CODE": event_code,
+                "IS_ACTIVE": t_row.IS_ACTIVE,
+                "DESCRIPTION": t_row.DESCRIPTION or "",
+            }
+            ok_ext, coerced_ext, ext_errors, _ext_ver = validate_and_coerce_ext_payload(
+                ctx,
+                "MAIL_TEMPLATE",
+                ext_attrs,
+                core_context=core_ctx,
+                existing_ext=parse_ext_json(getattr(t_row, "EXT_ATTRS", None)),
+                mode="edit",
+            )
+            if not ok_ext:
+                raise ServiceError(
+                    ErrorCode.VALIDATION_ERROR,
+                    "Dữ liệu mở rộng chưa hợp lệ. Vui lòng kiểm tra lại.",
+                    details={"field_errors": ext_errors},
+                )
+            merged_ext = coerced_ext
 
         # Chạy validation
         val_errors = validate_design(design_json, event_code, subject=subj, name=t_row.NAME, menu_code=menu_code)
@@ -769,8 +810,19 @@ def save_draft_version(
                 ).scalar_one()
             action_name = "CLONE_MAIL_TEMPLATE_VERSION"
 
-        # Cập nhật thời gian sửa đổi trên master template
-        conn.execute(update(t).where(t.c.ID == template_id).values(UPDATED_BY=ctx.username, UPDATED_AT=now))
+        # Cập nhật thời gian sửa đổi (và EXT_ATTRS nếu có) trên master template
+        master_upd: dict[str, Any] = {"UPDATED_BY": ctx.username, "UPDATED_AT": now}
+        if merged_ext is not None:
+            master_upd["EXT_ATTRS"] = json.dumps(merged_ext, ensure_ascii=False)
+        conn.execute(update(t).where(t.c.ID == template_id).values(**master_upd))
+
+        audit_new_data: dict[str, Any] = {
+            "template_id": template_id,
+            "version_id": saved_version_id,
+            "validation_errors_count": len(val_errors),
+        }
+        if merged_ext is not None:
+            audit_new_data["ext_attrs"] = merged_ext
 
         write_audit_log(
             conn=conn,
@@ -778,11 +830,7 @@ def save_draft_version(
             entity_id=t_row.CODE,
             action=action_name,
             actor=ctx.username,
-            new_data={
-                "template_id": template_id,
-                "version_id": saved_version_id,
-                "validation_errors_count": len(val_errors),
-            },
+            new_data=audit_new_data,
         )
 
     return _get_mail_template_detail(ctx, template_id, saved_version_id)

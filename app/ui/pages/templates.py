@@ -10,9 +10,15 @@ import dash_mantine_components as dmc
 from dash import ALL, Input, Output, State, callback, clientside_callback, dcc, html
 from dash.exceptions import PreventUpdate
 from dash_iconify import DashIconify
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.session import get_current_ctx
 from app.db.engine import get_recon_engine
+from app.dynamic_form.dff_service import (
+    enrich_rows_with_ext_columns,
+    get_dff_fingerprint_meta,
+)
+from app.dynamic_form.ids import df_saved_signal_id
 from app.services.perm import is_admin, page_gate
 from app.services.template import (
     archive_template,
@@ -31,6 +37,8 @@ from app.services.template_export_import import (
 )
 from app.ui.components.alert_box import alert_box
 from app.ui.components.button import button_danger, button_primary, button_subtle
+from app.ui.components.dff_modal import dff_modal_shell, register_dff_modal_callbacks
+from app.ui.components.dff_tab import dff_designer_button
 from app.ui.components.empty_state import empty_state
 from app.ui.components.file_drop import file_drop
 from app.ui.components.modal_confirm import modal_confirm
@@ -50,6 +58,8 @@ except Exception:
     pass
 
 MENU_CODE = "template"
+TMPL_DFF_FORM_KEY = "tmpl-dff"
+TMPL_DFF_OPEN_TRIGGER = "tmpl-dff-open-trigger"
 
 
 def render_tabulator_toolbar() -> Any:
@@ -123,6 +133,7 @@ def render_templates_content(
             {
                 "id": id_val,
                 "action_index": action_index,
+                "dff_record_id": id_val if id_val > 0 else action_index,
                 "code": code_val,
                 "template_id": str(it.get("template_id") or code_val),
                 "name": str(it.get("name") or ""),
@@ -136,8 +147,18 @@ def render_templates_content(
                 "status": str(it.get("status") or "ACTIVE"),
                 "last_run": last_run,
                 "last_run_text": last_run_text,
+                "ext_attrs": it.get("ext_attrs"),
             }
         )
+
+    try:
+        enriched_items, ext_cols = enrich_rows_with_ext_columns(
+            get_current_ctx(),
+            "TEMPLATE",
+            enriched_items,
+        )
+    except SQLAlchemyError:
+        ext_cols = []
 
     return dmc.Box(
         [
@@ -152,7 +173,7 @@ def render_templates_content(
             ),
             dcc.Store(
                 id="tmpl-tabulator-ready-data",
-                data={"items": enriched_items, "is_admin": bool(is_admin)},
+                data={"items": enriched_items, "is_admin": bool(is_admin), "ext_cols": ext_cols},
             ),
             html.Div(id="tmpl-tabulator-dummy-output", style={"display": "none"}),
         ],
@@ -166,7 +187,7 @@ def render_templates_content(
     )
 
 
-def _build_templates_layout() -> Any:
+def _build_templates_layout(is_adm: bool = False) -> Any:
     export_menu = dmc.Menu(
         [
             dmc.MenuTarget(
@@ -208,7 +229,7 @@ def _build_templates_layout() -> Any:
         withArrow=True,
     )
 
-    header_actions = [
+    header_actions: list[Any] = [
         dmc.ActionIcon(
             DashIconify(icon="lucide:refresh-cw", width=14),
             id="tmpl-refresh-btn",
@@ -217,14 +238,21 @@ def _build_templates_layout() -> Any:
             size="sm",
             **{"aria-label": "Làm mới danh sách"},
         ),
-        export_menu,
-        button_subtle("Import JSON", id="tmpl-import-btn", icon="lucide:upload", size="xs"),
-        dmc.Anchor(
-            button_primary("Đăng ký template", icon="lucide:plus", size="xs"),
-            href="/templates/new",
-            underline=False,
-        ),
     ]
+    designer_btn = dff_designer_button("TEMPLATE", is_adm)
+    if designer_btn is not None:
+        header_actions.append(designer_btn)
+    header_actions.extend(
+        [
+            export_menu,
+            button_subtle("Import JSON", id="tmpl-import-btn", icon="lucide:upload", size="xs"),
+            dmc.Anchor(
+                button_primary("Đăng ký template", icon="lucide:plus", size="xs"),
+                href="/templates/new",
+                underline=False,
+            ),
+        ]
+    )
 
     header_node = page_header(
         title="Danh sách template",
@@ -517,6 +545,7 @@ def _build_templates_layout() -> Any:
                 danger=True,
             ),
             dcc.Store(id="tmpl-delete-target-id"),
+            dff_modal_shell(TMPL_DFF_FORM_KEY, TMPL_DFF_OPEN_TRIGGER),
         ],
         style={
             "height": "100%",
@@ -541,10 +570,12 @@ def layout() -> Any:
             ],
             p="md",
         )
+    is_adm = is_admin(ctx) if ctx else False
+    dff_meta = get_dff_fingerprint_meta("TEMPLATE")
     return cached_layout(
         get_recon_engine(),
-        ("templates",),
-        _build_templates_layout,
+        ("templates", is_adm, dff_meta),
+        lambda: _build_templates_layout(is_adm),
     )
 
 
@@ -553,7 +584,8 @@ def _templates_store_payload(ctx: Any, items: list[dict[str, Any]] | None) -> di
     safe_items = items if isinstance(items, list) else []
     is_adm = is_admin(ctx) if ctx else False
     uid = getattr(ctx, "user_id", None) if ctx else None
-    fp = compute_fingerprint({"is_admin": is_adm, "items": safe_items})
+    dff_meta = get_dff_fingerprint_meta("TEMPLATE")
+    fp = compute_fingerprint({"is_admin": is_adm, "dff": dff_meta, "items": safe_items})
     return {
         "items": safe_items,
         "error": None,
@@ -629,7 +661,12 @@ clientside_callback(
             var container = document.getElementById("tmpl-tabulator-table");
             if (container && window.templatesTabulator && window.templatesTabulator.init) {
                 var initFn = function() {
-                    window.templatesTabulator.init("tmpl-tabulator-table", data.items, !!data.is_admin);
+                    window.templatesTabulator.init(
+                        "tmpl-tabulator-table",
+                        data.items,
+                        !!data.is_admin,
+                        data.ext_cols || []
+                    );
                 };
                 if (window.reconLazy && typeof window.reconLazy.ensureTabulator === "function") {
                     window.reconLazy.ensureTabulator().then(initFn).catch(function(err) {
@@ -1285,3 +1322,23 @@ def handle_email_modal_actions(
         )
 
     raise PreventUpdate
+
+
+register_dff_modal_callbacks(
+    TMPL_DFF_FORM_KEY,
+    "TEMPLATE",
+    TMPL_DFF_OPEN_TRIGGER,
+    row_action_trigger_id="tmpl-row-action-trigger",
+)
+
+
+@callback(
+    Output("tmpl-store-list", "data", allow_duplicate=True),
+    Input(df_saved_signal_id(TMPL_DFF_FORM_KEY), "data"),
+    prevent_initial_call=True,
+)
+def refresh_templates_after_dff_save(saved_signal: Any) -> Any:
+    if not saved_signal:
+        raise PreventUpdate
+    return load_templates_data()
+

@@ -18,9 +18,14 @@ from dash_iconify import DashIconify
 
 from app.core.context import Ctx
 from app.core.session import get_current_ctx
+from app.dynamic_form.dff_service import (
+    enrich_rows_with_ext_columns,
+    get_all_published_ext_columns,
+)
+from app.dynamic_form.ids import df_saved_signal_id
 from app.schemas.errors import ServiceError
 from app.schemas.report_studio import StudioCloneDTO, StudioReportCreateDTO
-from app.services.perm import page_gate
+from app.services.perm import is_admin, page_gate
 from app.services.report_center_export import (
     export_reports_list_docx,
     export_reports_list_excel,
@@ -38,6 +43,8 @@ from app.services.report_studio import (
 from app.services.semantic_model import diff_model_versions, get_model, impact_analysis, list_models
 from app.ui.components.alert_box import alert_box
 from app.ui.components.button import button_primary, button_subtle
+from app.ui.components.dff_modal import dff_modal_shell, register_dff_modal_callbacks
+from app.ui.components.dff_tab import dff_designer_button
 from app.ui.components.drawer import drawer_right
 from app.ui.components.empty_state import empty_state
 from app.ui.components.error_state import error_state
@@ -57,6 +64,9 @@ except Exception:
     pass
 
 MENU_CODE = "report_studio"
+DFF_ENTITY_CODE = "REPORT_STUDIO"
+DFF_FORM_KEY = "rs-dff"
+DFF_OPEN_TRIGGER_ID = "rs-dff-open-trigger"
 
 STATUS_LABELS: dict[str, str] = {
     "DRAFT": "Bản nháp",
@@ -113,8 +123,11 @@ def filter_studio_reports(
     return out
 
 
-def studio_reports_to_grid_rows(reports: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Chuẩn hóa danh sách báo cáo Studio sang dữ liệu dòng cho Tabulator."""
+def studio_reports_to_grid_rows(
+    reports: list[dict[str, Any]],
+    ctx: Ctx | None = None,
+) -> list[dict[str, Any]]:
+    """Chuẩn hóa danh sách báo cáo Studio sang dữ liệu dòng cho Tabulator (kèm cột mở rộng DFF)."""
     rows: list[dict[str, Any]] = []
     for r in reports:
         status = str(r.get("version_status") or "DRAFT").upper()
@@ -133,9 +146,11 @@ def studio_reports_to_grid_rows(reports: list[dict[str, Any]]) -> list[dict[str,
                 "status_label": STATUS_LABELS.get(status, status),
                 "is_archived": not bool(r.get("is_active", True)),
                 "can_publish": status == "DRY_RUN_OK",
+                "ext_attrs": r.get("ext_attrs"),
             }
         )
-    return rows
+    enriched_rows, _ = enrich_rows_with_ext_columns(ctx, DFF_ENTITY_CODE, rows)
+    return enriched_rows
 
 
 def _render_tabulator_content(rows: list[dict[str, Any]]) -> Any:
@@ -144,6 +159,7 @@ def _render_tabulator_content(rows: list[dict[str, Any]]) -> Any:
         {"label": code, "value": code}
         for code in sorted({str(r.get("model_code") or "") for r in rows} - {""})
     ]
+    ext_columns = get_all_published_ext_columns(DFF_ENTITY_CODE)
     return dmc.Box(
         [
             saved_view_toolbar("rs", mb="xs"),
@@ -157,7 +173,11 @@ def _render_tabulator_content(rows: list[dict[str, Any]]) -> Any:
             ),
             dcc.Store(
                 id="rs-tabulator-ready-data",
-                data={"items": rows, "model_options": model_options},
+                data={
+                    "items": rows,
+                    "model_options": model_options,
+                    "ext_columns": ext_columns,
+                },
             ),
             html.Div(id="rs-tabulator-dummy-output", style={"display": "none"}),
         ],
@@ -344,7 +364,7 @@ def submit_create_studio_report(
     if not res.ok or not res.data:
         return None, res.message or "Không thể tạo báo cáo.", None, None
     list_res = list_studio_reports(ctx)
-    rows = studio_reports_to_grid_rows(list_res.data or []) if list_res.ok else None
+    rows = studio_reports_to_grid_rows(list_res.data or [], ctx=ctx) if list_res.ok else None
     new_id = int(res.data["report"]["id"])
     return new_id, None, rows, toast_success(f"Đã tạo báo cáo {dto.code}.")
 
@@ -376,7 +396,7 @@ def submit_clone_studio_report(
     if not res.ok or not res.data:
         return res.message or "Không thể nhân bản báo cáo.", None, None
     list_res = list_studio_reports(ctx)
-    rows = studio_reports_to_grid_rows(list_res.data or []) if list_res.ok else None
+    rows = studio_reports_to_grid_rows(list_res.data or [], ctx=ctx) if list_res.ok else None
     return None, rows, toast_success(f"Đã nhân bản sang báo cáo {dto.code}.")
 
 
@@ -393,7 +413,7 @@ def confirm_archive_studio_report(
     if not res.ok:
         return None, None, res.message or "Không thể lưu trữ báo cáo."
     list_res = list_studio_reports(ctx)
-    rows = studio_reports_to_grid_rows(list_res.data or []) if list_res.ok else None
+    rows = studio_reports_to_grid_rows(list_res.data or [], ctx=ctx) if list_res.ok else None
     code = (res.data or {}).get("code") or f"#{report_id}"
     return rows, toast_success(f"Đã chuyển báo cáo {code} sang trạng thái Lưu trữ."), None
 
@@ -560,7 +580,7 @@ def layout() -> Any:
     except ServiceError as exc:
         initial_err = exc.message
 
-    initial_rows = studio_reports_to_grid_rows(initial_reports)
+    initial_rows = studio_reports_to_grid_rows(initial_reports, ctx=ctx)
 
     clone_modal = dmc.Modal(
         id="rs-center-clone-modal",
@@ -902,23 +922,28 @@ def layout() -> Any:
                 title="Report Studio",
                 subtitle="Thiết kế báo cáo từ Semantic Model (Table, Matrix, KPI, Bar, Line).",
                 actions=[
-                    dmc.ActionIcon(
-                        DashIconify(icon="lucide:refresh-cw", width=14),
-                        id="rs-center-refresh-btn",
-                        variant="subtle",
-                        color="gray",
-                        size="sm",
-                        **{"aria-label": "Làm mới danh sách"},
-                    ),
-                    export_menu,
-                    button_primary(
-                        "Tạo báo cáo",
-                        id="rs-center-create-btn",
-                        icon="lucide:plus",
-                        size="xs",
-                        radius="xl",
-                        **{"aria-label": "Tạo báo cáo Studio mới"},  # type: ignore[arg-type]
-                    ),
+                    act
+                    for act in (
+                        dff_designer_button(DFF_ENTITY_CODE, is_admin(ctx)),
+                        dmc.ActionIcon(
+                            DashIconify(icon="lucide:refresh-cw", width=14),
+                            id="rs-center-refresh-btn",
+                            variant="subtle",
+                            color="gray",
+                            size="sm",
+                            **{"aria-label": "Làm mới danh sách"},
+                        ),
+                        export_menu,
+                        button_primary(
+                            "Tạo báo cáo",
+                            id="rs-center-create-btn",
+                            icon="lucide:plus",
+                            size="xs",
+                            radius="xl",
+                            **{"aria-label": "Tạo báo cáo Studio mới"},  # type: ignore[arg-type]
+                        ),
+                    )
+                    if act is not None
                 ],
                 mb=0,
             ),
@@ -941,6 +966,7 @@ def layout() -> Any:
             save_view_modal,
             delete_view_modal,
             email_modal,
+            dff_modal_shell(DFF_FORM_KEY, DFF_OPEN_TRIGGER_ID),
         ],
         id="rs-center-page",
         className="rs-center-page",
@@ -979,11 +1005,14 @@ def handle_center_refresh_or_retry(
     res = list_studio_reports(ctx)
     if res.ok:
         reports = list(res.data or [])
-        return reports, render_studio_reports_body(studio_reports_to_grid_rows(reports))
+        return reports, render_studio_reports_body(studio_reports_to_grid_rows(reports, ctx=ctx))
     err_msg = res.message or "Không tải được danh sách báo cáo."
     return (
         dash.no_update,
-        render_studio_reports_body(studio_reports_to_grid_rows(list(cached_reports or [])), error_msg=err_msg),
+        render_studio_reports_body(
+            studio_reports_to_grid_rows(list(cached_reports or []), ctx=ctx),
+            error_msg=err_msg,
+        ),
     )
 
 
@@ -1155,7 +1184,7 @@ def handle_clone_submit(
     if err or ctx is None:
         return True, alert_box(message=err or "Không thể nhân bản.", tone="crit"), dash.no_update, dash.no_update, dash.no_update
     reports = list_studio_reports(ctx).data or []
-    return False, None, reports, render_studio_reports_body(studio_reports_to_grid_rows(reports)), [toast] if toast else dash.no_update
+    return False, None, reports, render_studio_reports_body(studio_reports_to_grid_rows(reports, ctx=ctx)), [toast] if toast else dash.no_update
 
 
 @callback(
@@ -1183,7 +1212,7 @@ def handle_archive_confirm(
     if err or ctx is None:
         return False, dash.no_update, dash.no_update, [toast_error(err or "Không thể lưu trữ báo cáo.")]
     reports = list_studio_reports(ctx).data or []
-    return False, reports, render_studio_reports_body(studio_reports_to_grid_rows(reports)), [toast] if toast else dash.no_update
+    return False, reports, render_studio_reports_body(studio_reports_to_grid_rows(reports, ctx=ctx)), [toast] if toast else dash.no_update
 
 
 @callback(
@@ -1220,9 +1249,37 @@ def handle_publish_submit(
         False,
         None,
         reports,
-        render_studio_reports_body(studio_reports_to_grid_rows(reports)),
+        render_studio_reports_body(studio_reports_to_grid_rows(reports, ctx=ctx)),
         [toast_success("Đã phát hành báo cáo Studio.")],
     )
+
+
+register_dff_modal_callbacks(
+    DFF_FORM_KEY,
+    DFF_ENTITY_CODE,
+    DFF_OPEN_TRIGGER_ID,
+    row_action_trigger_id="rs-row-action-trigger",
+)
+
+
+@callback(
+    Output("rs-center-reports-store", "data", allow_duplicate=True),
+    Output("rs-center-body", "children", allow_duplicate=True),
+    Input(df_saved_signal_id(DFF_FORM_KEY), "data"),
+    prevent_initial_call=True,
+)
+def handle_dff_saved_refresh(saved_signal: dict[str, Any] | None) -> tuple[Any, Any]:
+    """Làm mới danh sách và cột xem nhanh sau khi lưu Thông tin mở rộng."""
+    if not saved_signal:
+        raise PreventUpdate
+    ctx = get_current_ctx()
+    if ctx is None:
+        raise PreventUpdate
+    res = list_studio_reports(ctx)
+    if not res.ok:
+        raise PreventUpdate
+    reports = list(res.data or [])
+    return reports, render_studio_reports_body(studio_reports_to_grid_rows(reports, ctx=ctx))
 
 
 # Clientside callbacks cho Tabulator Interactive Grid & Saved Views
@@ -1234,7 +1291,13 @@ clientside_callback(
             var container = document.getElementById("rs-tabulator-table");
             if (container && window.reportStudioTabulator && window.reportStudioTabulator.init) {
                 var initFn = function() {
-                    window.reportStudioTabulator.init("rs-tabulator-table", data.items, false, data.model_options || []);
+                    window.reportStudioTabulator.init(
+                        "rs-tabulator-table",
+                        data.items,
+                        false,
+                        data.model_options || [],
+                        data.ext_columns || []
+                    );
                 };
                 if (window.reconLazy && typeof window.reconLazy.ensureTabulator === "function") {
                     window.reconLazy.ensureTabulator().then(initFn).catch(function(err) {

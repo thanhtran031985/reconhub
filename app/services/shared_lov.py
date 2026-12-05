@@ -1171,19 +1171,9 @@ def normalize_lov_core_context(context_values: dict[str, Any] | None) -> dict[st
 
 def has_published_lov_ext_fields() -> bool:
     """Kiểm tra entity LOV đã publish và có ít nhất 1 trường EXT đang hoạt động gắn trên layout hay chưa."""
-    from app.dynamic_form import repository as df_repo
-    from app.dynamic_form.renderer import extract_ext_form_spec
+    from app.dynamic_form.dff_service import has_published_ext_fields
 
-    pub = df_repo.get_published("LOV")
-    if pub is None:
-        return False
-    fields, layout = pub
-    ext_fields, _ = extract_ext_form_spec(
-        fields,
-        layout.layout_json,
-        core_columns=set(SHARED_LOV_CORE_COLUMNS),
-    )
-    return len(ext_fields) > 0
+    return has_published_ext_fields("LOV")
 
 
 @service
@@ -1197,23 +1187,9 @@ def validate_shared_lov_ext_fields(
     context_values: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Kiểm tra & hợp nhất dữ liệu các trường EXT (DFF) của Shared LOV theo metadata PUBLISHED."""
-    from app.dynamic_form import repository as df_repo
-    from app.dynamic_form.coercion import CoercionError, coerce_bool_with_format, coerce_value
-    from app.dynamic_form.lov_helper import resolve_lov_options_by_code
-    from app.dynamic_form.renderer import extract_ext_form_spec
-    from app.dynamic_form.rules import evaluate_readonly_map, evaluate_visibility_map
-    from app.dynamic_form.validation import validate_field_value
+    from app.dynamic_form.dff_service import has_published_ext_fields, validate_and_coerce_ext_payload
 
-    pub = df_repo.get_published("LOV")
-    if pub is None:
-        return {}
-    fields, layout = pub
-    ext_fields, _ = extract_ext_form_spec(
-        fields,
-        layout.layout_json,
-        core_columns=set(SHARED_LOV_CORE_COLUMNS),
-    )
-    if not ext_fields:
+    if not has_published_ext_fields("LOV"):
         return {}
 
     existing_ext: dict[str, Any] = {}
@@ -1225,78 +1201,20 @@ def validate_shared_lov_ext_fields(
             ).scalar_one_or_none()
             existing_ext = _parse_ext_attrs(raw_ext_col)
 
-    role_codes = {r.value if hasattr(r, "value") else str(r) for r in ctx.roles}
-    ext_by_code = {f.field_code: f for f in ext_fields}
-    ext_codes = set(ext_by_code.keys())
-    locked_codes: set[str] = {
-        f.field_code
-        for f in ext_fields
-        if f.readonly
-        or (mode == "edit" and f.immutable_on_edit)
-        or any(f.role_rules.get(rc) in ("HIDDEN", "READONLY") for rc in role_codes)
-    }
-
-    submitted = dict(raw_ext_values or {})
-    eval_values: dict[str, Any] = normalize_lov_core_context(context_values)
-    eval_values.update(existing_ext)
-    if mode == "new":
-        for f in ext_fields:
-            if f.field_code in locked_codes and f.field_code not in eval_values and f.default_value not in (None, ""):
-                try:
-                    eval_values[f.field_code] = coerce_value(f.data_type, f.default_value, f.format_json)
-                except CoercionError:
-                    eval_values[f.field_code] = f.default_value
-    for k, v in submitted.items():
-        if k in ext_codes and k not in locked_codes:
-            f_meta = ext_by_code[k]
-            if f_meta.data_type == "BOOL" and isinstance(v, bool):
-                eval_values[k] = coerce_bool_with_format(v, f_meta.format_json)
-            else:
-                eval_values[k] = v
-
-    if "LOV_TYPE" in eval_values:
-        active_all = [f for f in fields if f.status == "ACTIVE"]
-        vis_map = evaluate_visibility_map(active_all, eval_values)
-    else:
-        vis_map = evaluate_visibility_map(ext_fields, eval_values)
-    ro_map = evaluate_readonly_map(ext_fields, eval_values, mode=mode)
-
-    field_errors: dict[str, str] = {}
-    ext_updates: dict[str, Any] = {}
-    for f in ext_fields:
-        fc = f.field_code
-        is_vis = vis_map.get(fc, True)
-        is_ro = ro_map.get(fc, False)
-        role_hidden = any(f.role_rules.get(rc) == "HIDDEN" for rc in role_codes)
-        role_ro = any(f.role_rules.get(rc) == "READONLY" for rc in role_codes)
-        if not is_vis or is_ro or role_hidden or role_ro:
-            continue
-
-        raw_val = submitted.get(fc)
-        try:
-            coerced = coerce_value(f.data_type, raw_val, f.format_json)
-        except CoercionError as exc:
-            field_errors[fc] = str(exc)
-            continue
-
-        lov_vals: set[str] | None = None
-        if f.data_type in ("LOV", "MULTI_LOV") and f.lov_code:
-            opts = resolve_lov_options_by_code(ctx, f.lov_code)
-            lov_vals = {o["value"] for o in opts}
-        err_msg = validate_field_value(f, coerced, lov_values=lov_vals)
-        if err_msg:
-            field_errors[fc] = err_msg
-            continue
-        ext_updates[fc] = coerced
-
-    if field_errors:
+    core_ctx = normalize_lov_core_context(context_values)
+    ok, merged_ext, field_errors, _ = validate_and_coerce_ext_payload(
+        ctx,
+        "LOV",
+        raw_ext_values,
+        core_context=core_ctx,
+        existing_ext=existing_ext,
+        mode=mode,
+    )
+    if not ok:
         first_msg = next(iter(field_errors.values()))
         raise ServiceError(
             ErrorCode.VALIDATION_ERROR,
             first_msg,
             details={"field_errors": field_errors},
         )
-
-    merged_ext = dict(existing_ext)
-    merged_ext.update(ext_updates)
     return merged_ext

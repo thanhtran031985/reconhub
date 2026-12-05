@@ -236,6 +236,7 @@ def add_field(fields: list[FieldMeta], entity_code: str) -> tuple[list[FieldMeta
             label=f"Trường {n}",
             data_type="TEXT",
             storage="EXT",
+            show_in_list=True,
             status="ACTIVE",
         )
     )

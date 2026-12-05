@@ -7,7 +7,9 @@ description: Rà soát và đóng một task: kiểm từng mục "Chấp nhận
 
 1. Đọc mục "Chấp nhận khi" trong `docs/tasks/NN-slug/task.md`.
 2. Chạy `uv run poe typecheck`, `uv run poe lint`, `uv run poe test`, `uv run poe security-check`, `uv run poe memory-check`; task có giao diện chạy `uv run poe e2e`; task có phần Oracle nhắc người dùng chạy `uv run poe test-oracle` qua VPN và dán kết quả.
-3. Rà soát **Project Learning Memory** theo 12 mục bắt buộc (chi tiết: `.agents/skills/bai-hoc/SKILL.md`):
+3. Chạy rà soát chất lượng bắt buộc theo `.agents/skills/ponytail-review/SKILL.md` trên toàn bộ diff của task (đọc cả caller/callee liên quan, kiểm tra đúng logic, an toàn/RBAC/XSS/secret, chịu tải/0 N+1, đủ test, tốc độ và gọn nhẹ/không lặp mã):
+   - Nếu còn bất kỳ mục **Must fix** hoặc **Should fix** nào: sửa dứt điểm và chạy lại mục 2 cho tới khi đạt `Must fix = 0`, `Should fix = 0`, `Verdict: Ship.`.
+4. Rà soát **Project Learning Memory** theo 12 mục bắt buộc (chi tiết: `.agents/skills/bai-hoc/SKILL.md`):
    1. Task có phát sinh defect hoặc giả định sai không?
    2. Symptom và error signature đã được ghi nhận chưa?
    3. Root cause đã được xác minh bằng bằng chứng chưa?
@@ -26,6 +28,6 @@ description: Rà soát và đóng một task: kiểm từng mục "Chấp nhận
    - `Existing lesson updated: <lesson-id>.`
    - `New lesson created: <lesson-id>.`
    - `Lesson kept as draft pending verification: <lesson-id>.`
-4. Báo bảng: Mục | Đạt/Chưa đạt | Bằng chứng (kèm kết luận bài học ở mục 3).
-5. Tất cả đạt và người dùng đồng ý: đổi ✅ trong README và progress, chạy `uv run poe tasks-dashboard`, đề xuất commit `NN-slug: done`, nhắc merge nhánh.
-6. Chưa đạt: liệt kê việc còn thiếu, không đổi trạng thái.
+5. Báo bảng: Mục | Đạt/Chưa đạt | Bằng chứng (gồm dòng kết luận `ponytail-review` ở mục 3 và kết luận bài học ở mục 4).
+6. Tất cả đạt và người dùng đồng ý: đổi ✅ trong README và progress, chạy `uv run poe tasks-dashboard`, đề xuất commit `NN-slug: done`, nhắc merge nhánh.
+7. Chưa đạt: liệt kê việc còn thiếu, không đổi trạng thái.

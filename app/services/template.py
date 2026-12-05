@@ -211,6 +211,7 @@ def list_templates(
                     "file_pattern": file_pattern_val,
                     "data_source_id": data_source_id,
                     "last_run": last_run_dict,
+                    "ext_attrs": r["EXT_ATTRS"],
                 }
             )
         return result
@@ -300,6 +301,7 @@ def get_template(
             "version_status": str(target_ver_row["STATUS"]),
             "dry_run_ok": target_ver_row["DRY_RUN_OK"],
             "versions": versions_list,
+            "ext_attrs": tmpl["EXT_ATTRS"],
         }
 
 
@@ -629,6 +631,7 @@ def clone_template(
                 OWNER=ctx.username,
                 STATUS="DRAFT",
                 CURRENT_VERSION=1,
+                EXT_ATTRS=src_tmpl["EXT_ATTRS"],
                 CREATED_AT=now,
                 UPDATED_AT=now,
                 ROW_VERSION=1,

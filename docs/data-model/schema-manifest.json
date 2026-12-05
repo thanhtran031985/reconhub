@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-04T13:21:09.421560+00:00",
+  "generated_at": "2026-12-04T23:50:56.948433+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -267,6 +267,15 @@
           "nullable": false,
           "primary_key": false,
           "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "EXT_ATTRS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
           "unique": false
         }
       ],
@@ -1494,6 +1503,15 @@
           "nullable": false,
           "primary_key": false,
           "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "EXT_ATTRS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
           "unique": false
         }
       ],
@@ -2974,6 +2992,15 @@
           "primary_key": false,
           "type": "VARCHAR(1)",
           "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "EXT_ATTRS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
         }
       ],
       "description": "Mã danh mục dùng chung",
@@ -3045,6 +3072,15 @@
           "nullable": false,
           "primary_key": false,
           "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "EXT_ATTRS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
           "unique": false
         }
       ],
@@ -3242,6 +3278,15 @@
           "nullable": false,
           "primary_key": false,
           "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "EXT_ATTRS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
           "unique": false
         }
       ],
@@ -4479,6 +4524,15 @@
           "nullable": false,
           "primary_key": false,
           "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "EXT_ATTRS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
           "unique": false
         }
       ],
@@ -5826,6 +5880,15 @@
           "nullable": false,
           "primary_key": false,
           "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "EXT_ATTRS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
           "unique": false
         }
       ],
@@ -9050,6 +9113,15 @@
           "primary_key": false,
           "type": "INTEGER",
           "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "EXT_ATTRS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
         }
       ],
       "description": "Template đối soát",
@@ -9597,6 +9669,6 @@
       "unique_constraints": []
     }
   ],
-  "version": "0024_shared_lov_ext_attrs",
+  "version": "0025_cau_hinh_ext_attrs",
   "warnings": []
 }

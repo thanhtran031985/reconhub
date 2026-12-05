@@ -13,6 +13,7 @@ import dash_mantine_components as dmc
 from dash import ALL, Input, Output, State, callback, dcc, html
 from dash_iconify import DashIconify
 from sqlalchemy import desc, select
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.session import get_current_ctx
 from app.db.engine import get_recon_engine
@@ -21,6 +22,8 @@ from app.db.metadata import (
     recon_metadata_migration,
     recon_purge_log,
 )
+from app.dynamic_form.dff_service import enrich_rows_with_ext_columns
+from app.dynamic_form.ids import df_saved_signal_id
 from app.schemas.run import PurgeFilter
 from app.services.data_source import (
     activate_data_source,
@@ -68,6 +71,14 @@ from app.services.temp_data import preview, purge_filter, usage
 from app.ui.components.alert_box import alert_box
 from app.ui.components.button import button_danger, button_primary, button_subtle
 from app.ui.components.code_block import code_block
+from app.ui.components.dff_column_picker import (
+    dff_open_cell_button,
+    dff_table_column_picker,
+    resolve_visible_ext_cols,
+    values_to_visibility_map,
+)
+from app.ui.components.dff_modal import dff_modal_shell, register_dff_modal_callbacks
+from app.ui.components.dff_tab import dff_designer_button
 from app.ui.components.drawer import drawer_right
 from app.ui.components.empty_state import empty_state
 from app.ui.components.kpi_card import kpi_card
@@ -86,12 +97,32 @@ except Exception:
     pass
 
 MENU_CODE = "data_source"
+DS_DFF_FORM_KEY = "ds-dff"
+DS_DFF_OPEN_TRIGGER = "ds-dff-open-trigger"
+
+
+def _enrich_ds_items(
+    ctx: Any,
+    items: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    safe_rows: list[dict[str, Any]] = []
+    for raw in items or []:
+        row = dict(raw)
+        for sec_key in ("PASSWORD_ENC", "password_enc", "password"):
+            row.pop(sec_key, None)
+        safe_rows.append(row)
+    try:
+        return enrich_rows_with_ext_columns(ctx, "DATA_SOURCE", safe_rows)
+    except SQLAlchemyError:
+        return safe_rows, []
 
 
 def render_data_sources_table(
     items: list[dict[str, Any]] | None,
     loading: bool = False,
     error: str | None = None,
+    ext_cols: list[dict[str, Any]] | None = None,
+    ext_vis_map: dict[str, bool] | None = None,
 ) -> Any:
     """Bảng danh sách nguồn dữ liệu đối soát."""
     if loading:
@@ -108,6 +139,14 @@ def render_data_sources_table(
             description="Đăng ký kết nối Oracle để thực hiện truy vấn và đối soát dữ liệu.",
             action=button_primary("Thêm nguồn đối soát", id="ds-add-btn-empty", icon="lucide:plus"),
         )
+
+    if ext_cols is None:
+        items, all_ext_cols = _enrich_ds_items(get_current_ctx(), items)
+    else:
+        all_ext_cols = [c for c in ext_cols if isinstance(c, dict) and c.get("field")]
+
+    active_ext_cols = resolve_visible_ext_cols(all_ext_cols, ext_vis_map)
+    has_any_dff = bool(all_ext_cols) or any(bool(it.get("has_dff")) for it in items)
 
     td_style = {"whiteSpace": "nowrap", "verticalAlign": "middle"}
     td_center_style = {"textAlign": "center", "verticalAlign": "middle", "whiteSpace": "nowrap"}
@@ -158,6 +197,55 @@ def render_data_sources_table(
         else:
             check_badge = dmc.Text("—", size="xs", c="dimmed")
 
+        ext_cells: list[Any] = []
+        for col in active_ext_cols:
+            raw_ext_val = it.get(str(col.get("field") or ""))
+            ext_text = str(raw_ext_val).strip() if raw_ext_val is not None else ""
+            dtype_up = str(col.get("data_type") or "TEXT").upper()
+            ext_td_style = (
+                td_right_style
+                if dtype_up == "NUMBER"
+                else (td_center_style if dtype_up in ("DATE", "BOOL") else td_style)
+            )
+            ext_cells.append(
+                dmc.TableTd(
+                    dmc.Text(ext_text, size="xs") if ext_text else dmc.Text("—", size="xs", c="dimmed"),
+                    style=ext_td_style,
+                )
+            )
+
+        action_buttons: list[Any] = [
+            dmc.Tooltip(
+                label="Kiểm tra kết nối",
+                children=dmc.ActionIcon(
+                    DashIconify(icon="lucide:activity", width=16),
+                    id={"type": "ds-test-btn", "index": ds_id},
+                    variant="subtle",
+                    color="primary",
+                ),
+            ),
+            dmc.Tooltip(
+                label="Sửa cấu hình",
+                children=dmc.ActionIcon(
+                    DashIconify(icon="lucide:edit-3", width=16),
+                    id={"type": "ds-edit-btn", "index": ds_id},
+                    variant="subtle",
+                    color="gray",
+                ),
+            ),
+        ]
+
+        dff_open_cells: list[Any] = []
+        if has_any_dff:
+            dff_open_cells.append(
+                dmc.TableTd(
+                    dff_open_cell_button({"type": "ds-dff-btn", "index": ds_id})
+                    if (bool(it.get("has_dff")) and ds_id is not None)
+                    else dmc.Text("—", size="xs", c="dimmed"),
+                    style=td_center_style,
+                )
+            )
+
         row = dmc.TableTr(
             [
                 dmc.TableTd(
@@ -178,28 +266,11 @@ def render_data_sources_table(
                 dmc.TableTd(dmc.Text(schema, className="rh-code", size="xs"), style=td_style),
                 dmc.TableTd(check_badge, style=td_style),
                 dmc.TableTd(dmc.Badge(f"{tmpl_count} template", variant="light", color="gray", size="xs"), style=td_style),
+                *ext_cells,
+                *dff_open_cells,
                 dmc.TableTd(
                     dmc.Group(
-                        [
-                            dmc.Tooltip(
-                                label="Kiểm tra kết nối",
-                                children=dmc.ActionIcon(
-                                    DashIconify(icon="lucide:activity", width=16),
-                                    id={"type": "ds-test-btn", "index": ds_id},
-                                    variant="subtle",
-                                    color="primary",
-                                ),
-                            ),
-                            dmc.Tooltip(
-                                label="Sửa cấu hình",
-                                children=dmc.ActionIcon(
-                                    DashIconify(icon="lucide:edit-3", width=16),
-                                    id={"type": "ds-edit-btn", "index": ds_id},
-                                    variant="subtle",
-                                    color="gray",
-                                ),
-                            ),
-                        ],
+                        action_buttons,
                         gap="xs",
                         justify="flex-end",
                     ),
@@ -217,6 +288,15 @@ def render_data_sources_table(
         "whiteSpace": "nowrap",
         "textAlign": "center",
     }
+    ext_headers = [
+        dmc.TableTh(str(col.get("label") or col.get("code") or ""), style={"minWidth": "130px", **th_style})
+        for col in active_ext_cols
+    ]
+    dff_open_headers = (
+        [dmc.TableTh("Mở rộng", style={"width": "84px", "minWidth": "84px", **th_style})]
+        if has_any_dff
+        else []
+    )
     headers = [
         dmc.TableTh("Kích hoạt", style={"minWidth": "90px", **th_style}),
         dmc.TableTh("Tên nguồn", style={"minWidth": "160px", **th_style}),
@@ -226,10 +306,23 @@ def render_data_sources_table(
         dmc.TableTh("Schema", style={"minWidth": "120px", **th_style}),
         dmc.TableTh("Kiểm tra gần nhất", style={"minWidth": "160px", **th_style}),
         dmc.TableTh("Sử dụng", style={"minWidth": "110px", **th_style}),
+        *ext_headers,
+        *dff_open_headers,
         dmc.TableTh("Thao tác", style={"minWidth": "100px", **th_style}),
     ]
 
-    return dmc.Card(
+    picker_node = dff_table_column_picker(
+        {"type": "ds-ext-col-picker", "index": 0},
+        all_ext_cols,
+        ext_vis_map,
+    )
+    toolbar_node = (
+        dmc.Group([picker_node], justify="flex-end", style={"flexShrink": 0})
+        if all_ext_cols
+        else picker_node
+    )
+
+    card_node = dmc.Card(
         [
             dmc.TableScrollContainer(
                 minWidth=1180,
@@ -251,6 +344,18 @@ def render_data_sources_table(
         radius="sm",
         padding=0,
         style={"flex": 1, "minHeight": 0, "display": "flex", "flexDirection": "column"},
+    )
+
+    return html.Div(
+        [toolbar_node, card_node],
+        style={
+            "flex": 1,
+            "minHeight": 0,
+            "display": "flex",
+            "flexDirection": "column",
+            "overflow": "hidden",
+            "gap": "6px" if all_ext_cols else "0px",
+        },
     )
 
 
@@ -663,6 +768,7 @@ def layout() -> Any:
         },
         children=[
             dcc.Store(id="ds-store-list"),
+            dcc.Store(id="ds-ext-vis-store", storage_type="local"),
             dcc.Store(id="ds-store-storage"),
             dcc.Store(id="ds-active-trigger"),
             # Header
@@ -677,6 +783,7 @@ def layout() -> Any:
                         color="gray",
                         size="sm",
                     ),
+                    dff_designer_button("DATA_SOURCE", True),
                     button_primary("Thêm nguồn đối soát", id="ds-add-btn", icon="lucide:plus", size="xs"),
                 ],
                 style={"marginBottom": "8px"},
@@ -1008,6 +1115,7 @@ def layout() -> Any:
             dcc.Interval(id="ds-mig-fake-tick", interval=400, n_intervals=0, disabled=True),
             dcc.Interval(id="ds-mig-real-tick", interval=1500, n_intervals=0, disabled=True),
             dcc.Store(id="ds-purge-preview-store"),
+            dff_modal_shell(DS_DFF_FORM_KEY, DS_DFF_OPEN_TRIGGER),
         ],
     )
 
@@ -1034,7 +1142,8 @@ def load_sources_data(*args: Any) -> Any:
             raw_items.append(item.model_dump(mode="json"))
         elif isinstance(item, dict):
             raw_items.append(dict(item))
-    return {"items": raw_items, "error": None}
+    enriched_items, ext_cols = _enrich_ds_items(ctx, raw_items)
+    return {"items": enriched_items, "ext_cols": ext_cols, "error": None}
 
 
 @callback(
@@ -1115,14 +1224,17 @@ def handle_ds_active_toggle(checked_values: list[bool], id_list: list[dict[str, 
 @callback(
     Output("ds-sources-content", "children"),
     Input("ds-store-list", "data"),
+    Input("ds-ext-vis-store", "data"),
 )
-def update_sources_table(store_data: Any) -> Any:
+def update_sources_table(store_data: Any, ext_vis_map: Any = None) -> Any:
     if not store_data:
         return render_data_sources_table(items=None, loading=True)
     return render_data_sources_table(
         items=store_data.get("items"),
         loading=False,
         error=store_data.get("error"),
+        ext_cols=store_data.get("ext_cols"),
+        ext_vis_map=ext_vis_map if isinstance(ext_vis_map, dict) else None,
     )
 
 
@@ -1617,7 +1729,9 @@ def handle_table_test_connection(n_clicks: list[Any]) -> Any:
                 test_data_source(ctx, int(ds_id))
                 refreshed = list_data_sources(ctx, purpose="SOURCE")
                 if refreshed.ok and refreshed.data:
-                    return {"items": [item.model_dump(mode="json") for item in refreshed.data], "error": None}
+                    raw_refreshed = [item.model_dump(mode="json") for item in refreshed.data]
+                    enriched_items, ext_cols = _enrich_ds_items(ctx, raw_refreshed)
+                    return {"items": enriched_items, "ext_cols": ext_cols, "error": None}
     except Exception:
         pass
     return dash.no_update
@@ -2982,3 +3096,65 @@ def handle_delete_sqlite(n_clicks: Any, input_val: str | None) -> tuple[bool, An
         f"Đã xóa file SQLite cũ '{f_name}', giải phóng {format_bytes(res.data.get('bytes_freed', 0))}.",
         tone="ok",
     )
+
+
+register_dff_modal_callbacks(DS_DFF_FORM_KEY, "DATA_SOURCE", DS_DFF_OPEN_TRIGGER)
+
+
+@callback(
+    Output(DS_DFF_OPEN_TRIGGER, "data"),
+    Input({"type": "ds-dff-btn", "index": ALL}, "n_clicks"),
+    prevent_initial_call=True,
+)
+def handle_open_ds_dff_modal(n_clicks: list[Any]) -> dict[str, Any]:
+    ctx_dash = dash.callback_context
+    if not ctx_dash.triggered or not any(c for c in (n_clicks or []) if c):
+        raise dash.exceptions.PreventUpdate
+    trigger = ctx_dash.triggered[0]
+    if not trigger.get("value"):
+        raise dash.exceptions.PreventUpdate
+    triggered_id = dash.ctx.triggered_id
+    if not isinstance(triggered_id, dict) or triggered_id.get("type") != "ds-dff-btn":
+        raise dash.exceptions.PreventUpdate
+    ds_id = triggered_id.get("index")
+    if ds_id is None:
+        raise dash.exceptions.PreventUpdate
+    return {"record_id": int(ds_id), "ts": time.time()}
+
+
+@callback(
+    Output("ds-ext-vis-store", "data"),
+    Input({"type": "ds-ext-col-picker", "index": ALL}, "value"),
+    State("ds-store-list", "data"),
+    State("ds-ext-vis-store", "data"),
+    prevent_initial_call=True,
+)
+def handle_ds_ext_col_vis_change(
+    picker_values: list[list[str] | None],
+    store_data: dict[str, Any] | None,
+    current_vis_map: dict[str, bool] | None,
+) -> dict[str, bool]:
+    if not dash.callback_context.triggered or not picker_values:
+        raise dash.exceptions.PreventUpdate
+    all_ext_cols = [
+        c for c in ((store_data or {}).get("ext_cols") or []) if isinstance(c, dict) and c.get("field")
+    ]
+    if not all_ext_cols:
+        raise dash.exceptions.PreventUpdate
+    selected = [str(v) for v in (picker_values[0] or [])]
+    current_visible = [str(c["field"]) for c in resolve_visible_ext_cols(all_ext_cols, current_vis_map)]
+    if set(selected) == set(current_visible):
+        raise dash.exceptions.PreventUpdate
+    return values_to_visibility_map(all_ext_cols, selected)
+
+
+@callback(
+    Output("ds-store-list", "data", allow_duplicate=True),
+    Input(df_saved_signal_id(DS_DFF_FORM_KEY), "data"),
+    prevent_initial_call=True,
+)
+def refresh_sources_after_dff_save(saved_signal: Any) -> Any:
+    if not saved_signal:
+        raise dash.exceptions.PreventUpdate
+    return load_sources_data()
+

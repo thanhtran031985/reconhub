@@ -13,10 +13,15 @@ from dash_iconify import DashIconify
 
 from app.core.context import Ctx
 from app.core.session import get_current_ctx
+from app.dynamic_form.dff_service import (
+    enrich_rows_with_ext_columns,
+    get_all_published_ext_columns,
+)
+from app.dynamic_form.ids import df_saved_signal_id
 from app.schemas.errors import ServiceError
 from app.schemas.semantic_model import ModelCloneDTO, ModelCreateDTO
 from app.services.data_source import options_data_sources
-from app.services.perm import page_gate
+from app.services.perm import is_admin, page_gate
 from app.services.report_center_export import (
     export_models_list_docx,
     export_models_list_excel,
@@ -33,6 +38,8 @@ from app.services.semantic_model import (
 )
 from app.ui.components.alert_box import alert_box
 from app.ui.components.button import button_primary, button_subtle
+from app.ui.components.dff_modal import dff_modal_shell, register_dff_modal_callbacks
+from app.ui.components.dff_tab import dff_designer_button
 from app.ui.components.drawer import drawer_right
 from app.ui.components.empty_state import empty_state
 from app.ui.components.error_state import error_state
@@ -53,6 +60,9 @@ except Exception:
     pass
 
 MENU_CODE = "report_model"
+DFF_ENTITY_CODE = "REPORT_MODEL"
+DFF_FORM_KEY = "rm-dff"
+DFF_OPEN_TRIGGER_ID = "rm-dff-open-trigger"
 
 STATUS_LABELS: dict[str, str] = {
     "DRAFT": "Bản nháp",
@@ -105,8 +115,11 @@ def filter_models(
     return out
 
 
-def models_to_grid_rows(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Chuẩn hóa danh sách model sang dữ liệu dòng cho Tabulator."""
+def models_to_grid_rows(
+    models: list[dict[str, Any]],
+    ctx: Ctx | None = None,
+) -> list[dict[str, Any]]:
+    """Chuẩn hóa danh sách model sang dữ liệu dòng cho Tabulator (kèm cột mở rộng DFF)."""
     rows: list[dict[str, Any]] = []
     for m in models:
         ds = m.get("data_source") or {}
@@ -143,13 +156,16 @@ def models_to_grid_rows(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "updated_at": str(m.get("updated_at") or ""),
                 "updated_label": _fmt_dt(m.get("updated_at")),
                 "is_archived": bool(m.get("is_archived")),
+                "ext_attrs": m.get("ext_attrs"),
             }
         )
-    return rows
+    enriched_rows, _ = enrich_rows_with_ext_columns(ctx, DFF_ENTITY_CODE, rows)
+    return enriched_rows
 
 
 def _render_tabulator_content(rows: list[dict[str, Any]]) -> Any:
     """Nội dung lưới Tabulator (thanh Saved Views + bảng + Store dữ liệu)."""
+    ext_columns = get_all_published_ext_columns(DFF_ENTITY_CODE)
     return dmc.Box(
         [
             saved_view_toolbar("rm", mb="xs"),
@@ -163,7 +179,7 @@ def _render_tabulator_content(rows: list[dict[str, Any]]) -> Any:
             ),
             dcc.Store(
                 id="rm-tabulator-ready-data",
-                data={"items": rows},
+                data={"items": rows, "ext_columns": ext_columns},
             ),
             html.Div(id="rm-tabulator-dummy-output", style={"display": "none"}),
         ],
@@ -282,7 +298,7 @@ def submit_create_model(
         return None, res.message or "Không thể tạo mô hình.", None, None
 
     list_res = list_models(ctx, include_archived=True)
-    rows = models_to_grid_rows(list_res.data or []) if list_res.ok else None
+    rows = models_to_grid_rows(list_res.data or [], ctx=ctx) if list_res.ok else None
     new_id = int(res.data["id"])
     return new_id, None, rows, toast_success(f"Đã tạo mô hình {dto.code}.")
 
@@ -318,7 +334,7 @@ def submit_clone_model(
         return res.message or "Không thể nhân bản mô hình.", None, None
 
     list_res = list_models(ctx, include_archived=True)
-    rows = models_to_grid_rows(list_res.data or []) if list_res.ok else None
+    rows = models_to_grid_rows(list_res.data or [], ctx=ctx) if list_res.ok else None
     return None, rows, toast_success(f"Đã nhân bản sang mô hình {dto.code}.")
 
 
@@ -456,7 +472,7 @@ def confirm_archive_model(
     if not res.ok:
         return None, None, res.message or "Không thể lưu trữ mô hình."
     list_res = list_models(ctx, include_archived=True)
-    rows = models_to_grid_rows(list_res.data or []) if list_res.ok else None
+    rows = models_to_grid_rows(list_res.data or [], ctx=ctx) if list_res.ok else None
     code = (res.data or {}).get("code") or f"#{model_id}"
     return rows, toast_success(f"Đã chuyển mô hình {code} sang trạng thái Lưu trữ."), None
 
@@ -482,7 +498,7 @@ def layout() -> Any:
     except ServiceError as exc:
         initial_err = exc.message
 
-    initial_rows = models_to_grid_rows(initial_models)
+    initial_rows = models_to_grid_rows(initial_models, ctx=ctx)
 
     create_modal = dmc.Modal(
         id="rm-center-create-modal",
@@ -854,23 +870,28 @@ def layout() -> Any:
                 title="Mô hình báo cáo",
                 subtitle="Thiết kế Semantic Model (Fact, Dimension, Relationship, Measure).",
                 actions=[
-                    dmc.ActionIcon(
-                        DashIconify(icon="lucide:refresh-cw", width=14),
-                        id="rm-center-refresh-btn",
-                        variant="subtle",
-                        color="gray",
-                        size="sm",
-                        **{"aria-label": "Làm mới danh sách"},
-                    ),
-                    export_menu,
-                    button_primary(
-                        "Tạo mô hình",
-                        id="rm-center-create-btn",
-                        icon="lucide:plus",
-                        size="xs",
-                        radius="xl",
-                        **{"aria-label": "Tạo mô hình báo cáo mới"},  # type: ignore[arg-type]
-                    ),
+                    act
+                    for act in (
+                        dff_designer_button(DFF_ENTITY_CODE, is_admin(ctx)),
+                        dmc.ActionIcon(
+                            DashIconify(icon="lucide:refresh-cw", width=14),
+                            id="rm-center-refresh-btn",
+                            variant="subtle",
+                            color="gray",
+                            size="sm",
+                            **{"aria-label": "Làm mới danh sách"},
+                        ),
+                        export_menu,
+                        button_primary(
+                            "Tạo mô hình",
+                            id="rm-center-create-btn",
+                            icon="lucide:plus",
+                            size="xs",
+                            radius="xl",
+                            **{"aria-label": "Tạo mô hình báo cáo mới"},  # type: ignore[arg-type]
+                        ),
+                    )
+                    if act is not None
                 ],
                 mb=0,
             ),
@@ -892,6 +913,7 @@ def layout() -> Any:
             save_view_modal,
             delete_view_modal,
             email_modal,
+            dff_modal_shell(DFF_FORM_KEY, DFF_OPEN_TRIGGER_ID),
         ],
         id="rm-center-page",
         className="rm-center-page",
@@ -930,11 +952,11 @@ def handle_center_refresh_or_retry(
     res = list_models(ctx, include_archived=True)
     if res.ok:
         models = list(res.data or [])
-        return models, render_models_body(models_to_grid_rows(models))
+        return models, render_models_body(models_to_grid_rows(models, ctx=ctx))
     err_msg = res.message or "Không tải được danh sách mô hình."
     return (
         dash.no_update,
-        render_models_body(models_to_grid_rows(list(cached_models or [])), error_msg=err_msg),
+        render_models_body(models_to_grid_rows(list(cached_models or []), ctx=ctx), error_msg=err_msg),
     )
 
 
@@ -1091,7 +1113,7 @@ def handle_clone_submit(
     if err or ctx is None:
         return True, alert_box(message=err or "Không thể nhân bản.", tone="crit"), dash.no_update, dash.no_update, dash.no_update
     models = list_models(ctx, include_archived=True).data or []
-    return False, None, models, render_models_body(models_to_grid_rows(models)), [toast] if toast else dash.no_update
+    return False, None, models, render_models_body(models_to_grid_rows(models, ctx=ctx)), [toast] if toast else dash.no_update
 
 
 @callback(
@@ -1119,7 +1141,35 @@ def handle_archive_confirm(
     if err or ctx is None:
         return False, dash.no_update, dash.no_update, [toast_error(err or "Không thể lưu trữ mô hình.")]
     models = list_models(ctx, include_archived=True).data or []
-    return False, models, render_models_body(models_to_grid_rows(models)), [toast] if toast else dash.no_update
+    return False, models, render_models_body(models_to_grid_rows(models, ctx=ctx)), [toast] if toast else dash.no_update
+
+
+register_dff_modal_callbacks(
+    DFF_FORM_KEY,
+    DFF_ENTITY_CODE,
+    DFF_OPEN_TRIGGER_ID,
+    row_action_trigger_id="rm-row-action-trigger",
+)
+
+
+@callback(
+    Output("rm-center-models-store", "data", allow_duplicate=True),
+    Output("rm-center-body", "children", allow_duplicate=True),
+    Input(df_saved_signal_id(DFF_FORM_KEY), "data"),
+    prevent_initial_call=True,
+)
+def handle_dff_saved_refresh(saved_signal: dict[str, Any] | None) -> tuple[Any, Any]:
+    """Làm mới danh sách và cột xem nhanh sau khi lưu Thông tin mở rộng."""
+    if not saved_signal:
+        raise PreventUpdate
+    ctx = get_current_ctx()
+    if ctx is None:
+        raise PreventUpdate
+    res = list_models(ctx, include_archived=True)
+    if not res.ok:
+        raise PreventUpdate
+    models = list(res.data or [])
+    return models, render_models_body(models_to_grid_rows(models, ctx=ctx))
 
 
 # Clientside callbacks cho Tabulator Interactive Grid & Saved Views
@@ -1131,7 +1181,12 @@ clientside_callback(
             var container = document.getElementById("rm-tabulator-table");
             if (container && window.reportModelsTabulator && window.reportModelsTabulator.init) {
                 var initFn = function() {
-                    window.reportModelsTabulator.init("rm-tabulator-table", data.items, false);
+                    window.reportModelsTabulator.init(
+                        "rm-tabulator-table",
+                        data.items,
+                        false,
+                        data.ext_columns || []
+                    );
                 };
                 if (window.reconLazy && typeof window.reconLazy.ensureTabulator === "function") {
                     window.reconLazy.ensureTabulator().then(initFn).catch(function(err) {

@@ -346,6 +346,7 @@ def load_version_bundle(conn: Connection, version_id: int) -> dict[str, Any]:
             "active_version_no": active_vno,
             "is_archived": model["IS_ARCHIVED"] == "Y",
             "row_version": int(model["ROW_VERSION"]),
+            "ext_attrs": model.get("EXT_ATTRS"),
         },
         "version": _ver_summary(ver),
         "tables": tables,
@@ -431,6 +432,7 @@ def _build_model_response(conn: Connection, model_row: Any, ds_map: dict[int, di
         "updated_by": str(model_row["UPDATED_BY"]),
         "updated_at": model_row["UPDATED_AT"],
         "row_version": int(model_row["ROW_VERSION"]),
+        "ext_attrs": model_row.get("EXT_ATTRS"),
     }
 
 

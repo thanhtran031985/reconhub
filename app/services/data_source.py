@@ -52,6 +52,7 @@ def _build_ds_response(row: Any, template_count: int = 0) -> DataSourceResponse:
         created_by=str(row["CREATED_BY"]),
         created_at=row["CREATED_AT"],
         updated_at=row["UPDATED_AT"],
+        ext_attrs=row.get("EXT_ATTRS") if hasattr(row, "get") else row["EXT_ATTRS"],
     )
 
 

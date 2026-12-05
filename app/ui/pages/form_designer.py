@@ -15,6 +15,7 @@ import copy
 import json
 import re
 from typing import Any
+from urllib.parse import parse_qs
 
 import dash
 import dash_mantine_components as dmc
@@ -22,6 +23,7 @@ from dash import ALL, Input, Output, State, callback, dcc, html, no_update
 from dash import ctx as dash_ctx
 from dash.exceptions import PreventUpdate
 from dash_iconify import DashIconify
+from flask import has_request_context, request
 from sqlalchemy import inspect
 
 import app.db.engine as db_engine
@@ -53,7 +55,7 @@ from app.dynamic_form.lov_helper import list_active_lov_codes, list_lov_selector
 from app.dynamic_form.models import VALID_DATA_TYPES, EntityMeta, FieldMeta
 from app.dynamic_form.renderer import build_form_from_meta
 from app.dynamic_form.save_service import save_record
-from app.dynamic_form.seeds import DFF_ENTITIES, LOV_CORE_FIELD_CODES, ensure_lov_entity_seed
+from app.dynamic_form.seeds import DFF_CORE_FIELD_CODES, DFF_ENTITIES, ensure_all_dff_seeds
 from app.dynamic_form.validation import validate_config
 from app.services.perm import is_admin
 from app.ui.components.notification import toast_error, toast_success
@@ -88,12 +90,25 @@ _BOOL_PAIR_OPTIONS = [
 
 
 def _is_core_locked_field(entity_code: str | None, field_code: str | None) -> bool:
-    return bool(entity_code and field_code and entity_code in DFF_ENTITIES and field_code in LOV_CORE_FIELD_CODES)
+    if not entity_code or not field_code or entity_code not in DFF_ENTITIES:
+        return False
+    return field_code in DFF_CORE_FIELD_CODES.get(entity_code, frozenset())
 
 
 def _ensure_default_entity(actor: str) -> list[EntityMeta]:
-    ensure_lov_entity_seed(actor=actor)
+    ensure_all_dff_seeds(actor=actor)
     return repo.list_entities(active_only=False)
+
+
+def _resolve_requested_entity(entities: list[EntityMeta], requested_code: str | None) -> str:
+    valid_codes = {e.entity_code for e in entities}
+    if requested_code:
+        cand = str(requested_code).strip().upper()
+        if cand in valid_codes:
+            return cand
+    if "LOV" in valid_codes:
+        return "LOV"
+    return entities[0].entity_code if entities else "LOV"
 
 
 def _all_db_tables() -> list[str]:
@@ -120,7 +135,7 @@ def _table_pk_for(table_name: str) -> str:
         with engine.connect() as conn:
             pk = inspect(conn).get_pk_constraint(table_name)
             cols = pk.get("constrained_columns") or []
-            return str(cols[0]) if cols else "ID"
+            return ",".join(str(c) for c in cols) if cols else "ID"
     except Exception:
         return "ID"
 
@@ -217,7 +232,6 @@ def _render_palette(
 ) -> list[Any]:
     placed = set(placed_field_codes(layout_json))
     q = (search or "").strip().lower()
-    is_dff = entity_code in DFF_ENTITIES
     unplaced_items = []
     placed_items = []
 
@@ -231,7 +245,7 @@ def _render_palette(
             continue
 
         is_sel = f.field_code == selected_field
-        is_core_locked = is_dff and f.field_code in LOV_CORE_FIELD_CODES
+        is_core_locked = _is_core_locked_field(entity_code, f.field_code)
         storage_badge = (
             dmc.Badge(
                 "CORE",
@@ -247,6 +261,8 @@ def _render_palette(
             dmc.Badge(f.data_type, size="xs", variant="light", color="blue"),
             storage_badge,
         ]
+        if f.storage == "EXT" and f.show_in_list:
+            badges.append(dmc.Badge("Bảng", size="xs", variant="light", color="indigo", tt="none"))
         if f.required:
             badges.insert(0, dmc.Badge("Bắt buộc", size="xs", variant="light", color="red"))
 
@@ -320,7 +336,6 @@ def _render_canvas(
     if not tabs:
         return dmc.Text("Chưa có tab nào.", size="sm", c="dimmed")
 
-    is_dff = entity_code in DFF_ENTITIES
     safe_tab = min(max(0, active_tab), len(tabs) - 1)
     sel_kind = (selected_target or {}).get("kind")
     sel_field = (selected_target or {}).get("field")
@@ -375,18 +390,20 @@ def _render_canvas(
                 f = by_code.get(fc)
                 is_sel = sel_kind == "field" and fc == sel_field
                 req = bool(f and f.required)
-                is_core_locked = is_dff and fc in LOV_CORE_FIELD_CODES
+                is_core_locked = _is_core_locked_field(entity_code, fc)
                 label_node = _label_with_required(f.label if f else str(fc), req)
+                card_badges: list[Any] = []
+                if is_sel and f is not None:
+                    card_badges.append(dmc.Badge(f.data_type, size="xs", variant="light", color="blue", tt="none"))
+                if f is not None and f.storage == "EXT" and f.show_in_list:
+                    card_badges.append(dmc.Badge("Bảng", size="xs", variant="light", color="indigo", tt="none"))
                 title_row: Any = (
                     dmc.Group(
-                        [
-                            label_node,
-                            dmc.Badge(f.data_type, size="xs", variant="light", color="blue", tt="none"),
-                        ],
+                        [label_node, *card_badges],
                         gap=6,
                         wrap="nowrap",
                     )
-                    if (is_sel and f is not None)
+                    if card_badges
                     else label_node
                 )
                 meta_txt = f"{fc} · CORE · Form chuẩn" if is_core_locked else f"{fc} · {f.storage if f else '?'}"
@@ -784,6 +801,15 @@ def _render_field_properties(
                     dmc.Checkbox(id={"type": "fd-field-prop-chk", "prop": "imm"}, label="Khóa khi sửa", checked=field.immutable_on_edit, size="xs", disabled=is_locked),
                 ],
                 gap="xs",
+                wrap="wrap",
+            ),
+            dmc.Switch(
+                id={"type": "fd-field-prop-chk", "prop": "show_list"},
+                label="Mặc định hiện cột trên bảng",
+                description="Người dùng vẫn có thể ẩn/hiện lại trực tiếp ở nút Cột mở rộng trên bảng",
+                checked=bool(field.show_in_list),
+                size="xs",
+                disabled=field.storage != "EXT",
             ),
             dmc.Divider(label="Điều kiện hiển thị", labelPosition="left"),
             dmc.Select(
@@ -831,13 +857,21 @@ def _render_field_properties(
     )
 
 
-def layout(**_kwargs: Any) -> Any:
+def layout(**kwargs: Any) -> Any:
     ctx = get_current_ctx()
     if ctx is None or not is_admin(ctx):
-        return dmc.Alert("Chỉ Quản trị viên (Admin) mới được truy cập Form Designer.", color="red", m="md")
+        return html.Div(
+            [
+                dcc.Location(id="fd-url", refresh=False),
+                dmc.Alert("Chỉ Quản trị viên (Admin) mới được truy cập Form Designer.", color="red", m="md"),
+            ]
+        )
 
     entities = _ensure_default_entity(ctx.username)
-    first_code = entities[0].entity_code if entities else "LOV"
+    req_entity = kwargs.get("entity")
+    if not req_entity and has_request_context():
+        req_entity = request.args.get("entity")
+    first_code = _resolve_requested_entity(entities, str(req_entity) if req_entity else None)
     fields, draft_layout = repo.get_draft(first_code)
     pub = repo.get_published(first_code)
     pub_ver = pub[1].version if pub else None
@@ -845,6 +879,7 @@ def layout(**_kwargs: Any) -> Any:
 
     return html.Div(
         [
+            dcc.Location(id="fd-url", refresh=False),
             dmc.NotificationContainer(id="fd-notif", position="top-right", zIndex=9999),
             dcc.Store(id="fd-entity-store", data=first_code),
             dcc.Store(id="fd-fields-store", data=_fields_to_state(fields)),
@@ -1711,8 +1746,6 @@ def _update_field_properties(
     ctx = get_current_ctx()
     if ctx is None or not is_admin(ctx) or not entity_code or not dash_ctx.triggered or not isinstance(selected_target, dict) or selected_target.get("kind") != "field":
         raise PreventUpdate
-    if repo.get_published(entity_code) is not None:
-        raise PreventUpdate
     selected_field = selected_target.get("field")
     if not selected_field:
         raise PreventUpdate
@@ -1722,10 +1755,33 @@ def _update_field_properties(
         raise PreventUpdate
 
     fields = _fields_from_state(raw_fields or [], entity_code)
-    layout_data = copy.deepcopy(layout_json or default_layout())
     target = next((f for f in fields if f.field_code == selected_field), None)
     if target is None:
         raise PreventUpdate
+
+    if repo.get_published(entity_code) is not None:
+        trig_id = getattr(dash_ctx, "triggered_id", None)
+        if (
+            isinstance(trig_id, dict)
+            and trig_id.get("type") == "fd-field-prop-chk"
+            and trig_id.get("prop") == "show_list"
+            and target.storage == "EXT"
+            and "show_list" in cmap
+        ):
+            new_show = bool(cmap["show_list"])
+            if new_show == bool(target.show_in_list):
+                raise PreventUpdate
+            target.show_in_list = new_show
+            repo.update_field_show_in_list(entity_code, target.field_code, new_show, actor=ctx.username)
+            return (
+                _fields_to_state(fields),
+                no_update,
+                no_update,
+                [toast_success("Đã cập nhật mặc định hiển thị cột trên bảng.")],
+            )
+        raise PreventUpdate
+
+    layout_data = copy.deepcopy(layout_json or default_layout())
     before_snapshot = repo.field_to_dict(target)
 
     ever_published_codes = repo.list_ever_published_field_codes(entity_code)
@@ -1786,6 +1842,8 @@ def _update_field_properties(
     target.required = bool(cmap.get("req", target.required))
     target.readonly = bool(cmap.get("ro", target.readonly))
     target.immutable_on_edit = bool(cmap.get("imm", target.immutable_on_edit))
+    if target.storage == "EXT":
+        target.show_in_list = bool(cmap.get("show_list", target.show_in_list))
     if vis_field:
         op = vis_op or "eq"
         clean_vis_val = "" if op in ("empty", "not_empty") else ("" if vis_val is None else str(vis_val).strip())
@@ -1893,9 +1951,11 @@ def _handle_publish_toggle(
 def _build_dff_preview_layout(
     fields: list[FieldMeta],
     layout_json: dict[str, Any],
+    entity_code: str = "",
 ) -> dict[str, Any]:
     """Tách layout xem trước cho entity DFF thành 2 tab: Thông tin mở rộng (EXT) và Ngữ cảnh Form chuẩn (CORE)."""
     by_code = {f.field_code: f for f in fields}
+    core_codes = DFF_CORE_FIELD_CODES.get(entity_code, frozenset())
     ext_sections: list[dict[str, Any]] = []
     core_sections: list[dict[str, Any]] = []
 
@@ -1916,7 +1976,7 @@ def _build_dff_preview_layout(
                         f_obj.storage == "EXT"
                         and f_obj.status == "ACTIVE"
                         and not (f_obj.column_name and f_obj.column_name.strip())
-                        and fc not in LOV_CORE_FIELD_CODES
+                        and fc not in core_codes
                     ):
                         if tab_visible:
                             ext_cells.append(dict(cell))
@@ -1974,12 +2034,12 @@ def _open_preview_modal(
     fields = _fields_from_state(raw_fields or [], entity_code)
     base_layout = layout_json or default_layout()
     is_dff = entity_code in DFF_ENTITIES
-    preview_layout = _build_dff_preview_layout(fields, base_layout) if is_dff else base_layout
+    preview_layout = _build_dff_preview_layout(fields, base_layout, entity_code=entity_code) if is_dff else base_layout
     empty_msgs = (
         {
             "DFF_EXT": (
                 "Chưa có trường mở rộng (EXT) nào được gắn lên form. "
-                "Trên /report-lovs, tab 'Thông tin mở rộng' sẽ chỉ hiển thị khi có ít nhất 1 trường EXT."
+                "Trên màn hình nghiệp vụ, vùng 'Thông tin mở rộng' sẽ chỉ hiển thị khi có ít nhất 1 trường EXT."
             )
         }
         if is_dff
@@ -2086,3 +2146,51 @@ def _open_versions_modal(n_clicks: int | None, entity_code: str | None) -> tuple
         ]
     )
     return True, tbl
+
+
+@callback(
+    Output("fd-master-list", "children", allow_duplicate=True),
+    Output("fd-entity-store", "data", allow_duplicate=True),
+    Output("fd-fields-store", "data", allow_duplicate=True),
+    Output("fd-layout-store", "data", allow_duplicate=True),
+    Output("fd-active-tab-store", "data", allow_duplicate=True),
+    Output("fd-selected-target-store", "data", allow_duplicate=True),
+    Output("fd-unpublish-btn", "disabled", allow_duplicate=True),
+    Output("fd-publish-btn", "disabled", allow_duplicate=True),
+    Output("fd-add-field-btn", "disabled", allow_duplicate=True),
+    Input("fd-url", "search"),
+    State("fd-entity-store", "data"),
+    prevent_initial_call=True,
+)
+def _sync_entity_from_url_query(
+    url_search: str | None,
+    cur_entity: str | None,
+) -> tuple[Any, ...]:
+    ctx = get_current_ctx()
+    if ctx is None or not is_admin(ctx) or not url_search:
+        raise PreventUpdate
+    qs = parse_qs(url_search.lstrip("?"))
+    ent_list = qs.get("entity")
+    raw_ent = ent_list[0] if ent_list else None
+    if not raw_ent:
+        raise PreventUpdate
+    cand = str(raw_ent).strip().upper()
+    entities = repo.list_entities(active_only=False)
+    valid_codes = {e.entity_code for e in entities}
+    if cand not in valid_codes or cand == cur_entity:
+        raise PreventUpdate
+    master_children = _render_master_entities(entities, cand)
+    fields, draft_layout = repo.get_draft(cand)
+    is_locked = repo.get_published(cand) is not None
+    init_target = {"kind": "field", "field": fields[0].field_code} if fields else {"kind": "tab", "tab": 0}
+    return (
+        master_children,
+        cand,
+        _fields_to_state(fields),
+        draft_layout.layout_json,
+        0,
+        init_target,
+        not is_locked,
+        is_locked,
+        is_locked,
+    )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -59,6 +60,7 @@ class DataSourceResponse(BaseModel):
     created_by: str
     created_at: datetime
     updated_at: datetime
+    ext_attrs: str | dict[str, Any] | None = None
 
 
 class DataSourceOption(BaseModel):

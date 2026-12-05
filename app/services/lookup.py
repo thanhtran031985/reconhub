@@ -314,6 +314,13 @@ def _clear_cache() -> None:
     _col_mapping_cache.clear()
 
 
+def _parse_row_ext_attrs(d: dict[str, Any]) -> dict[str, Any]:
+    from app.dynamic_form.dff_service import parse_ext_json
+
+    raw = d.get("EXT_ATTRS") if "EXT_ATTRS" in d else d.get("ext_attrs")
+    return parse_ext_json(raw)
+
+
 def _row_to_type_dict(r: Any) -> dict[str, Any]:
     d = dict(r)
     return {
@@ -322,6 +329,7 @@ def _row_to_type_dict(r: Any) -> dict[str, Any]:
         "description": d.get("DESCRIPTION") or d.get("description"),
         "is_system": d.get("IS_SYSTEM") or d.get("is_system") or "N",
         "is_active": d.get("IS_ACTIVE") or d.get("is_active") or "Y",
+        "ext_attrs": _parse_row_ext_attrs(d),
     }
 
 
@@ -339,6 +347,7 @@ def _row_to_code_dict(r: Any) -> dict[str, Any]:
         "is_system": d.get("IS_SYSTEM") or d.get("is_system") or "N",
         "is_active": d.get("IS_ACTIVE") or d.get("is_active") or "Y",
         "code_count": None,
+        "ext_attrs": _parse_row_ext_attrs(d),
     }
 
 

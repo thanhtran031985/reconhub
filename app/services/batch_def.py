@@ -167,6 +167,7 @@ def _def_dict(row: RowMapping, cnt_items: int = 0) -> dict[str, Any]:
         "row_version": int(row["ROW_VERSION"]),
         "created_at": row["CREATED_AT"],
         "updated_at": row["UPDATED_AT"],
+        "ext_attrs": row.get("EXT_ATTRS"),
     }
 
 

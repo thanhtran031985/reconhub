@@ -356,6 +356,7 @@ recon_data_source = Table(
     Column("CREATED_BY", String(60), nullable=False),
     Column("CREATED_AT", DateTime, nullable=False),
     Column("UPDATED_AT", DateTime, nullable=False),
+    Column("EXT_ATTRS", Text, nullable=True),
     UniqueConstraint("NAME", "ENV", name="uq_recon_data_source_name_env"),
 )
 
@@ -373,6 +374,7 @@ recon_template = Table(
     Column("CREATED_AT", DateTime, nullable=False),
     Column("UPDATED_AT", DateTime, nullable=False),
     Column("ROW_VERSION", Integer, nullable=False, default=1),
+    Column("EXT_ATTRS", Text, nullable=True),
 )
 
 recon_template_version = Table(
@@ -547,6 +549,7 @@ recon_batch_def = Table(
     Column("MAX_PARALLEL_PER_DS", Integer, nullable=False, default=2),
     Column("OWNER_ID", BigInteger().with_variant(Integer, "sqlite"), ForeignKey("RECON_USER.ID"), nullable=False),
     *_audit_columns(),
+    Column("EXT_ATTRS", Text, nullable=True),
     CheckConstraint("STATUS IN ('DRAFT', 'ACTIVE', 'ARCHIVED')", name="ck_recon_batch_def_status"),
     CheckConstraint("MAX_PARALLEL_PER_DS BETWEEN 1 AND 4", name="ck_recon_batch_def_max_parallel"),
     Index("ix_recon_batch_def_status", "STATUS"),
@@ -823,6 +826,7 @@ recon_lookup_type = Table(
     Column("DESCRIPTION", String(500), nullable=True),
     Column("IS_SYSTEM", String(1), nullable=False, default="N"),
     Column("IS_ACTIVE", String(1), nullable=False, default="Y"),
+    Column("EXT_ATTRS", Text, nullable=True),
 )
 
 recon_lookup_code = Table(
@@ -838,6 +842,7 @@ recon_lookup_code = Table(
     Column("IS_DEFAULT", String(1), nullable=False, default="N"),
     Column("IS_SYSTEM", String(1), nullable=False, default="N"),
     Column("IS_ACTIVE", String(1), nullable=False, default="Y"),
+    Column("EXT_ATTRS", Text, nullable=True),
 )
 
 # 8. Xóa dữ liệu tạm và chuyển metadata
@@ -895,6 +900,7 @@ recon_report = Table(
     Column("UPDATED_BY", String(60), nullable=False),
     Column("UPDATED_AT", DateTime, nullable=False),
     Column("ROW_VERSION", Integer, nullable=False, default=1),
+    Column("EXT_ATTRS", Text, nullable=True),
 )
 
 recon_report_template = Table(
@@ -1242,6 +1248,7 @@ recon_mail_template = Table(
     Column("UPDATED_BY", String(60), nullable=False),
     Column("UPDATED_AT", DateTime, nullable=False),
     Column("ROW_VERSION", Integer, nullable=False, default=1),
+    Column("EXT_ATTRS", Text, nullable=True),
     Index("ix_recon_mail_template_event", "EVENT_CODE"),
     Index("ix_recon_mail_template_menu", "MENU_CODE"),
 )
@@ -1320,6 +1327,7 @@ recon_rpt_model = Table(
     Column("UPDATED_BY", String(60), nullable=False),
     Column("UPDATED_AT", DateTime, nullable=False),
     Column("ROW_VERSION", Integer, nullable=False, default=1),
+    Column("EXT_ATTRS", Text, nullable=True),
     UniqueConstraint("CODE", name="uq_recon_rpt_model_code"),
     CheckConstraint("IS_ARCHIVED IN ('Y', 'N')", name="ck_recon_rpt_model_archived"),
 )

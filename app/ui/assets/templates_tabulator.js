@@ -6,10 +6,14 @@
 window.templatesTabulator = {
     table: null,
     storageKey: "reconhub_templates_views",
+    coreColumnDefs: null,
     baseColumnDefs: null,
     activeViewId: null,
     resizeObserver: null,
     isAdmin: false,
+    allExtCols: [],
+    hasDff: false,
+    _filterFn: null,
     _container: null,
     _docClickBound: false,
 
@@ -22,8 +26,22 @@ window.templatesTabulator = {
             .replace(/'/g, "&#39;");
     },
 
+    _buildBaseColumns: function() {
+        var cols = (this.coreColumnDefs || []).slice();
+        if (window.ReconTabulatorDFF) {
+            var visCols = window.ReconTabulatorDFF.getVisibleExtColumns("tmpl", this.allExtCols);
+            if (visCols.length > 0) {
+                cols = cols.concat(window.ReconTabulatorDFF.buildExtColumnDefs(visCols, this._filterFn));
+            }
+            if (this.hasDff) {
+                cols.push(window.ReconTabulatorDFF.buildDffOpenColumnDef("window.templatesTabulator"));
+            }
+        }
+        return cols;
+    },
+
     getDefaultLayout: function() {
-        return [
+        var base = [
             { field: "actions", width: 110 },
             { field: "code", width: 155 },
             { field: "name", width: null },
@@ -34,6 +52,22 @@ window.templatesTabulator = {
             { field: "status", width: 130 },
             { field: "last_run_text", width: 145 }
         ];
+        if (window.ReconTabulatorDFF) {
+            var visCols = window.ReconTabulatorDFF.getVisibleExtColumns("tmpl", this.allExtCols);
+            return window.ReconTabulatorDFF.mergeSavedLayoutWithExt(base, visCols, this.hasDff);
+        }
+        return base;
+    },
+
+    rebuildExtColumns: function() {
+        if (!this.table || !this.coreColumnDefs) return;
+        this.baseColumnDefs = this._buildBaseColumns();
+        var currentLayout = this.getCurrentColumnLayout() || this.getDefaultLayout();
+        if (window.ReconTabulatorDFF) {
+            var visCols = window.ReconTabulatorDFF.getVisibleExtColumns("tmpl", this.allExtCols);
+            currentLayout = window.ReconTabulatorDFF.mergeSavedLayoutWithExt(currentLayout, visCols, this.hasDff);
+        }
+        this.applyLayoutDirectly(currentLayout);
     },
 
     closeFloatingMenu: function() {
@@ -149,7 +183,7 @@ window.templatesTabulator = {
     /**
      * Khởi tạo bảng Tabulator cho /templates
      */
-    init: function(containerId, rowData, isAdmin) {
+    init: function(containerId, rowData, isAdmin, extCols) {
         var container = document.getElementById(containerId);
         if (!container) return;
 
@@ -160,6 +194,8 @@ window.templatesTabulator = {
 
         var self = this;
         this.isAdmin = !!isAdmin;
+        this.allExtCols = Array.isArray(extCols) ? extCols : [];
+        this.hasDff = this.allExtCols.length > 0 || !!(Array.isArray(rowData) && rowData.some(function(r) { return r && r.has_dff; }));
         this._container = container;
         this.closeFloatingMenu();
 
@@ -197,7 +233,9 @@ window.templatesTabulator = {
             };
         }
 
-        this.baseColumnDefs = [
+        this._filterFn = createHeaderInputFilter;
+
+        this.coreColumnDefs = [
             {
                 title: "Thao tác",
                 field: "actions",
@@ -409,6 +447,8 @@ window.templatesTabulator = {
             }
         ];
 
+        this.baseColumnDefs = this._buildBaseColumns();
+
         if (this.table) {
             try {
                 this.table.destroy();
@@ -457,6 +497,9 @@ window.templatesTabulator = {
 
         this.table.on("tableBuilt", function() {
             try {
+                if (window.ReconTabulatorDFF) {
+                    window.ReconTabulatorDFF.mountExtColumnPicker(self, "tmpl", self.allExtCols);
+                }
                 var views = self.getViews();
                 var targetView = null;
                 if (self.activeViewId) {
@@ -476,7 +519,7 @@ window.templatesTabulator = {
                         self.resizeObserver.disconnect();
                     }
                     self.resizeObserver = new ResizeObserver(function() {
-                        if (self.table) {
+                        if (self.table && self.table.element && self.table.element.isConnected) {
                             self.table.redraw(true);
                         }
                     });
@@ -487,14 +530,28 @@ window.templatesTabulator = {
                 if (toggleBtn && !toggleBtn._rh_tmpl_tab_bound) {
                     toggleBtn._rh_tmpl_tab_bound = true;
                     toggleBtn.addEventListener("click", function() {
-                        setTimeout(function() { if (self.table) self.table.redraw(true); }, 50);
-                        setTimeout(function() { if (self.table) self.table.redraw(true); }, 150);
-                        setTimeout(function() { if (self.table) self.table.redraw(true); }, 350);
+                        setTimeout(function() {
+                            if (self.table && self.table.element && self.table.element.isConnected) {
+                                self.table.redraw(true);
+                            }
+                        }, 50);
+                        setTimeout(function() {
+                            if (self.table && self.table.element && self.table.element.isConnected) {
+                                self.table.redraw(true);
+                            }
+                        }, 150);
+                        setTimeout(function() {
+                            if (self.table && self.table.element && self.table.element.isConnected) {
+                                self.table.redraw(true);
+                            }
+                        }, 350);
                     });
                 }
 
                 setTimeout(function() {
-                    if (self.table) self.table.redraw(true);
+                    if (self.table && self.table.element && self.table.element.isConnected) {
+                        self.table.redraw(true);
+                    }
                 }, 100);
             } catch (err) {
                 console.warn("[templatesTabulator] Lỗi tableBuilt:", err);
@@ -569,6 +626,10 @@ window.templatesTabulator = {
                 }).filter(function(it) {
                     return it && it.field;
                 });
+                if (window.ReconTabulatorDFF) {
+                    var visCols = window.ReconTabulatorDFF.getVisibleExtColumns("tmpl", self.allExtCols);
+                    items = window.ReconTabulatorDFF.mergeSavedLayoutWithExt(items, visCols, self.hasDff);
+                }
             }
 
             if (items.length > 0) {
@@ -588,7 +649,7 @@ window.templatesTabulator = {
                             col.minWidth = 80;
                             delete col.width;
                             col.widthGrow = 3;
-                        } else if (f !== "actions") {
+                        } else if (f !== "actions" && f !== "dff_open") {
                             if (it.width && it.width > 30) {
                                 col.width = it.width;
                             }
@@ -610,10 +671,14 @@ window.templatesTabulator = {
 
                 this.table.setColumns(reordered);
                 setTimeout(function() {
-                    if (self.table) self.table.redraw(true);
+                    if (self.table && self.table.element && self.table.element.isConnected) {
+                        self.table.redraw(true);
+                    }
                 }, 50);
                 setTimeout(function() {
-                    if (self.table) self.table.redraw(true);
+                    if (self.table && self.table.element && self.table.element.isConnected) {
+                        self.table.redraw(true);
+                    }
                 }, 150);
             }
         } catch (err) {
@@ -738,7 +803,12 @@ window.templatesTabulator = {
     },
 
     resetToDefault: function() {
-        if (this.table && this.baseColumnDefs) {
+        if (this.table && this.coreColumnDefs) {
+            if (window.ReconTabulatorDFF) {
+                window.ReconTabulatorDFF.clearVisibilityOverrides("tmpl");
+                window.ReconTabulatorDFF.mountExtColumnPicker(this, "tmpl", this.allExtCols);
+            }
+            this.baseColumnDefs = this._buildBaseColumns();
             this.applyLayoutDirectly(this.getDefaultLayout());
             this.showStatusNotification("Đã khôi phục vị trí cột mặc định.");
         }

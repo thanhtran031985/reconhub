@@ -4,8 +4,10 @@ description: >
   Quality review of a change: is the logic right, is it safe, does it hold
   under real load, is risky code tested, is it fast enough, and is every line
   needed. Reads the connected code, not only the diff. Each finding is
-  explained in plain English. Use for "review this", "code review", "review
-  the last commit", "review my PR", "is this over-engineered", /ponytail-review.
+  explained in plain English. Invoked automatically during `lam-task` (planning
+  & per-step review) and `dong-task` (mandatory task closeout gate), as well as
+  for "review this", "code review", "review the last commit", "review my PR",
+  "is this over-engineered", /ponytail-review.
 ---
 
 <!-- Nguồn: https://github.com/dietrichgebert/ponytail (skills/ponytail-review/SKILL.md) -->

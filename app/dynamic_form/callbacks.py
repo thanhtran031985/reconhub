@@ -1,4 +1,4 @@
-"""Pattern-matching callbacks dùng chung cho mọi Dynamic Form (Task 115)."""
+"""Pattern-matching callbacks dùng chung cho mọi Dynamic Form (Task 115–117)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,11 @@ from dash import ALL, MATCH, ClientsideFunction, Input, Output, State, callback,
 from dash.exceptions import PreventUpdate
 
 from app.core.session import get_current_ctx
+from app.dynamic_form.dff_service import save_record_ext_only
+from app.dynamic_form.ids import extract_df_inputs_to_dict
 from app.dynamic_form.save_service import save_record
+from app.dynamic_form.seeds import DFF_ENTITIES
+from app.services.perm import is_admin
 
 # 1. Clientside Rules Engine: ẩn/hiện & readonly tức thì không qua server
 clientside_callback(
@@ -49,35 +53,46 @@ def _handle_dynamic_form_save(
     error_ids: list[dict[str, str]] | None,
     meta_store: dict[str, Any] | None,
 ) -> tuple[list[Any], Any, Any]:
-    """Lưu dữ liệu Dynamic Form qua GenericSaveService và phát df-saved-signal."""
+    """Lưu dữ liệu Dynamic Form (hoặc chỉ EXT_ATTRS cho DFF entities / ext_only=True) và phát df-saved-signal."""
     if not n_clicks or not meta_store:
         raise PreventUpdate
     ctx = get_current_ctx()
     if ctx is None:
         return [no_update] * len(error_ids or []), dmc.Alert("Phiên đăng nhập đã hết hạn.", color="red"), no_update
 
-    values: dict[str, Any] = {}
-    for id_obj, val in zip(input_ids or [], input_values or [], strict=False):
-        if id_obj and id_obj.get("field"):
-            values[id_obj["field"]] = val
-    for id_obj, val in zip(bool_ids or [], bool_values or [], strict=False):
-        if id_obj and id_obj.get("field"):
-            values[id_obj["field"]] = bool(val)
+    values = extract_df_inputs_to_dict(input_ids, input_values, bool_ids, bool_values)
 
-    entity_code = str(meta_store["entity_code"])
+    entity_code = str(meta_store.get("entity_code") or "").strip().upper()
+    if not entity_code:
+        raise PreventUpdate
     mode = meta_store.get("mode", "new")
     record_id = meta_store.get("record_id")
-    use_draft = bool(meta_store.get("use_draft", False))
+    use_draft = bool(meta_store.get("use_draft", False)) and is_admin(ctx)
+    ext_only = bool(meta_store.get("ext_only", False)) or (entity_code in DFF_ENTITIES)
 
-    res = save_record(
-        entity_code=entity_code,
-        mode="edit" if mode == "edit" else "new",
-        record_id=record_id,
-        values=values,
-        ctx=ctx,
-        dry_run=False,
-        use_draft=use_draft,
-    )
+    if ext_only:
+        if record_id is None or record_id == "":
+            return (
+                [no_update] * len(error_ids or []),
+                dmc.Alert("Thiếu mã bản ghi khi lưu thông tin mở rộng.", color="red", variant="light", mb="xs"),
+                no_update,
+            )
+        res = save_record_ext_only(
+            ctx=ctx,
+            entity_code=entity_code,
+            record_id=record_id,
+            values=values,
+        )
+    else:
+        res = save_record(
+            entity_code=entity_code,
+            mode="edit" if mode == "edit" else "new",
+            record_id=record_id,
+            values=values,
+            ctx=ctx,
+            dry_run=False,
+            use_draft=use_draft,
+        )
 
     err_list = [res.errors.get(eid["field"], "") if not res.ok else "" for eid in (error_ids or [])]
     if not res.ok:
@@ -89,6 +104,7 @@ def _handle_dynamic_form_save(
         "entity_code": entity_code,
         "record_id": res.record_id,
         "mode": mode,
+        "ext_only": ext_only,
         "message": res.message,
         "ts": time.time(),
     }

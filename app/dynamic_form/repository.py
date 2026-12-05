@@ -503,3 +503,58 @@ def unpublish(entity_code: str, actor: str) -> int | None:
         )
     clear_cache(entity_code)
     return ver
+
+
+def update_field_show_in_list(
+    entity_code: str,
+    field_code: str,
+    show_in_list: bool,
+    actor: str = "system",
+) -> None:
+    """Cập nhật cờ show_in_list trực tiếp trên cả bản nháp RECON_DF_FIELD và bản PUBLISHED (nếu có)."""
+    code = str(entity_code).strip().upper()
+    fc = str(field_code).strip()
+    flag = 1 if show_in_list else 0
+    now = _now()
+    engine = db_engine.get_recon_engine()
+    with engine.begin() as conn:
+        conn.execute(
+            update(recon_df_field)
+            .where(
+                recon_df_field.c.ENTITY_CODE == code,
+                recon_df_field.c.FIELD_CODE == fc,
+                recon_df_field.c.STORAGE == "EXT",
+            )
+            .values(SHOW_IN_LIST=flag, UPDATED_BY=actor, UPDATED_AT=now)
+        )
+        pub_row = conn.execute(
+            select(recon_df_layout.c.VERSION, recon_df_layout.c.FIELDS_JSON).where(
+                recon_df_layout.c.ENTITY_CODE == code,
+                recon_df_layout.c.STATUS == "PUBLISHED",
+            )
+        ).first()
+        if pub_row is not None and pub_row.FIELDS_JSON:
+            try:
+                parsed = json.loads(pub_row.FIELDS_JSON)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, list):
+                updated_snapshot = False
+                for item in parsed:
+                    if isinstance(item, dict) and str(item.get("field_code")) == fc and str(item.get("storage") or "EXT") == "EXT":
+                        item["show_in_list"] = bool(show_in_list)
+                        updated_snapshot = True
+                if updated_snapshot:
+                    conn.execute(
+                        update(recon_df_layout)
+                        .where(
+                            recon_df_layout.c.ENTITY_CODE == code,
+                            recon_df_layout.c.VERSION == int(pub_row.VERSION),
+                        )
+                        .values(
+                            FIELDS_JSON=json.dumps(parsed, ensure_ascii=False),
+                            UPDATED_BY=actor,
+                            UPDATED_AT=now,
+                        )
+                    )
+    clear_cache(code)

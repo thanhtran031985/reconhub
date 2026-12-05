@@ -22,6 +22,7 @@ Phân quyền: Chỉ ADMIN truy cập; VIEWER/OPERATOR thấy thông báo không
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 import dash
@@ -30,6 +31,16 @@ from dash import Input, Output, State, callback, dcc, html
 from dash_iconify import DashIconify
 
 from app.core.session import get_current_ctx
+from app.dynamic_form.dff_service import (
+    can_write_dff_entity,
+    enrich_rows_with_ext_columns,
+    get_all_published_ext_columns,
+    get_published_ext_fields,
+    has_published_ext_fields,
+    load_dff_record_for_modal,
+)
+from app.dynamic_form.ids import df_save_btn_id, df_saved_signal_id
+from app.dynamic_form.renderer import build_ext_form
 from app.services.lookup import (
     create_lookup_code,
     create_lookup_type,
@@ -41,12 +52,30 @@ from app.services.lookup import (
     update_lookup_code,
     update_lookup_type,
 )
-from app.services.perm import page_gate
+from app.services.perm import is_admin, page_gate
 from app.ui.components.alert_box import alert_box
 from app.ui.components.button import button_primary, button_subtle
+from app.ui.components.dff_column_picker import (
+    dff_open_cell_button,
+    dff_table_column_picker,
+    resolve_visible_ext_cols,
+    values_to_visibility_map,
+)
+from app.ui.components.dff_modal import (
+    df_modal_toast_id,
+    dff_modal_shell,
+    register_dff_modal_callbacks,
+)
+from app.ui.components.dff_tab import dff_designer_button
 from app.ui.components.empty_state import empty_state
 from app.ui.components.modal_confirm import modal_confirm
+from app.ui.components.notification import toast_success
 from app.ui.components.page_header import page_header
+
+LK_TYPE_FORM_KEY = "LK_TYPE_DF"
+LK_CODE_FORM_KEY = "LK_CODE_DF"
+LK_CODE_OPEN_STORE = "lookups-code-dff-open-store"
+LK_CODE_EXT_PICKER_ID = {"type": "lookups-code-ext-picker", "index": 0}
 
 # Màu sắc cho badge DMC (gồm "warn" là màu theme của app, dùng trong seed
 # cho mã DATA_INPUT; nếu thiếu, sửa mã đó sẽ thấy ô chọn màu trống).
@@ -283,6 +312,132 @@ def render_policy_alert(lookup_type: str | None) -> Any:
     )
 
 
+def render_type_dff_tab_state(
+    ctx: Any,
+    selected_type: str | None,
+) -> tuple[list[Any], dict[str, str], Any]:
+    """Dựng danh sách Tab và nội dung Tab Thông tin mở rộng cho LOOKUP_TYPE."""
+    tabs_list: list[Any] = [
+        dmc.TabsTab(
+            "Danh sách giá trị",
+            value="codes",
+            leftSection=DashIconify(icon="lucide:list", width=14),
+        )
+    ]
+    pub_ext = get_published_ext_fields("LOOKUP_TYPE")
+    if pub_ext is None:
+        return tabs_list, {"display": "none"}, html.Div()
+
+    placed_ext, _, _ = pub_ext
+    is_adm = bool(ctx and is_admin(ctx))
+
+    if not selected_type:
+        tabs_list.append(
+            dmc.TabsTab(
+                "Thông tin mở rộng",
+                value="ext",
+                leftSection=DashIconify(icon="lucide:puzzle", width=14),
+            )
+        )
+        empty_children: list[Any] = []
+        designer_btn = dff_designer_button("LOOKUP_TYPE", is_adm)
+        if designer_btn is not None:
+            empty_children.append(dmc.Group([designer_btn], justify="flex-end"))
+        empty_children.append(
+            empty_state(
+                title="Chọn loại danh mục",
+                description="Bấm vào một loại danh mục ở cột trái để xem và cập nhật thông tin mở rộng.",
+                icon="lucide:arrow-left",
+            )
+        )
+        return tabs_list, {}, dmc.Stack(empty_children, gap="xs", pt="xs")
+
+    loaded = load_dff_record_for_modal("LOOKUP_TYPE", selected_type)
+    if loaded is None:
+        tabs_list.append(
+            dmc.TabsTab(
+                "Thông tin mở rộng",
+                value="ext",
+                leftSection=DashIconify(icon="lucide:puzzle", width=14),
+            )
+        )
+        return (
+            tabs_list,
+            {},
+            empty_state(
+                title="Không tìm thấy loại danh mục",
+                description="Vui lòng chọn lại loại danh mục ở cột trái.",
+                icon="lucide:alert-circle",
+            ),
+        )
+
+    core_ctx, ext_dict, rec_title = loaded
+    filled_cnt = sum(1 for f in placed_ext if ext_dict.get(f.field_code) not in (None, "", []))
+    ext_badge = (
+        dmc.Badge(str(filled_cnt), size="xs", color="teal", variant="light", tt="none")
+        if filled_cnt > 0
+        else None
+    )
+    tabs_list.append(
+        dmc.TabsTab(
+            "Thông tin mở rộng",
+            value="ext",
+            leftSection=DashIconify(icon="lucide:puzzle", width=14),
+            rightSection=ext_badge,
+        )
+    )
+    built = build_ext_form(
+        "LOOKUP_TYPE",
+        "edit",
+        ext_dict,
+        ctx,
+        form_key=LK_TYPE_FORM_KEY,
+        record_id=selected_type,
+        context_values=core_ctx,
+        ext_only=True,
+    )
+    can_write = can_write_dff_entity(ctx, "LOOKUP_TYPE")
+    header_actions: list[Any] = []
+    designer_btn = dff_designer_button("LOOKUP_TYPE", is_adm)
+    if designer_btn is not None:
+        header_actions.append(designer_btn)
+    header_actions.append(
+        button_primary(
+            "Lưu thông tin mở rộng",
+            id=df_save_btn_id(LK_TYPE_FORM_KEY),
+            icon="lucide:save",
+            size="xs",
+            disabled=not can_write,
+        )
+    )
+    panel_ui = dmc.Stack(
+        [
+            dmc.Group(
+                [
+                    dmc.Text(f"Thông tin mở rộng — {rec_title}", fw=600, size="sm"),
+                    dmc.Group(header_actions, gap="xs", align="center"),
+                ],
+                justify="space-between",
+                align="center",
+            ),
+            built[0] if built else html.Div(),
+        ],
+        gap="sm",
+        pt="xs",
+    )
+    return tabs_list, {}, panel_ui
+
+
+def _hidden_code_pagination() -> Any:
+    return dmc.Pagination(
+        id="lookups-code-pagination",
+        total=1,
+        value=1,
+        size="xs",
+        style={"display": "none"},
+    )
+
+
 def render_code_table(
     ctx: Any,
     lookup_type: str | None,
@@ -291,19 +446,30 @@ def render_code_table(
     active_filter: str = "all",
     page: int = 1,
     page_size: int = 15,
+    ext_vis_map: dict[str, bool] | None = None,
 ) -> Any:
     """Render bảng Lookup Code ở cột phải kèm bộ lọc tìm kiếm & trạng thái, hỗ trợ phân trang."""
     if not lookup_type:
-        return empty_state(
-            title="Chọn loại danh mục",
-            description="Bấm vào một loại danh mục ở cột trái để xem và quản lý các giá trị.",
-            icon="lucide:arrow-left",
+        return html.Div(
+            [
+                empty_state(
+                    title="Chọn loại danh mục",
+                    description="Bấm vào một loại danh mục ở cột trái để xem và quản lý các giá trị.",
+                    icon="lucide:arrow-left",
+                ),
+                _hidden_code_pagination(),
+            ]
         )
 
     res = list_lookup_codes(ctx, lookup_type=lookup_type)
     err = _service_message(res)
     if err:
-        return _error_state("Không tải được danh sách mã", err, "lookups-code-retry-btn")
+        return html.Div(
+            [
+                _error_state("Không tải được danh sách mã", err, "lookups-code-retry-btn"),
+                _hidden_code_pagination(),
+            ]
+        )
     codes = res.data if res.data else []
 
     # Lọc theo search_query và active_filter
@@ -336,7 +502,8 @@ def render_code_table(
                         if (q or active_filter != "all")
                         else f"Bấm '+ Thêm giá trị' để tạo mã đầu tiên cho '{lookup_type}'."
                     ),
-                )
+                ),
+                _hidden_code_pagination(),
             ]
         )
 
@@ -347,24 +514,43 @@ def render_code_table(
         "zIndex": 1,
         "textAlign": "center",
     }
-    headers = [
-        dmc.TableTh("STT", style={"width": "44px", **th_style}),
-        dmc.TableTh("Mã Code", style={"minWidth": "140px", **th_style}),
-        dmc.TableTh("Nhãn hiển thị / Badge", style={"minWidth": "220px", **th_style}),
-        dmc.TableTh("Thứ tự", style={"width": "70px", **th_style}),
-        dmc.TableTh("Trạng thái", style={"width": "110px", **th_style}),
-        dmc.TableTh("Thao tác", style={"width": "90px", **th_style}),
-    ]
-
     total_items = len(filtered_codes)
     total_pages = max(1, (total_items + page_size - 1) // page_size)
     current_page = min(max(1, page), total_pages)
     start_idx = (current_page - 1) * page_size
     end_idx = min(start_idx + page_size, total_items)
     page_codes = filtered_codes[start_idx:end_idx]
+    enriched_page_codes, all_ext_col_specs = enrich_rows_with_ext_columns(
+        ctx,
+        "LOOKUP_CODE",
+        page_codes,
+        raw_ext_key="ext_attrs",
+    )
+    visible_ext_cols = resolve_visible_ext_cols(all_ext_col_specs, ext_vis_map)
+    has_code_dff = bool(all_ext_col_specs) or has_published_ext_fields("LOOKUP_CODE")
+
+    headers: list[Any] = [
+        dmc.TableTh("STT", style={"width": "44px", **th_style}),
+        dmc.TableTh("Mã Code", style={"minWidth": "140px", **th_style}),
+        dmc.TableTh("Nhãn hiển thị / Badge", style={"minWidth": "220px", **th_style}),
+        dmc.TableTh("Thứ tự", style={"width": "70px", **th_style}),
+        dmc.TableTh("Trạng thái", style={"width": "110px", **th_style}),
+        *[
+            dmc.TableTh(col["label"], style={"minWidth": "120px", **th_style})
+            for col in visible_ext_cols
+        ],
+    ]
+    if has_code_dff:
+        headers.append(
+            dmc.TableTh(
+                "Mở rộng",
+                style={"width": "84px", "whiteSpace": "nowrap", **th_style},
+            )
+        )
+    headers.append(dmc.TableTh("Thao tác", style={"width": "90px", **th_style}))
 
     rows = []
-    for idx, c in enumerate(page_codes):
+    for idx, c in enumerate(enriched_page_codes):
         i = start_idx + idx + 1
         code = c.get("lookup_code", "")
         meaning = c.get("meaning", "")
@@ -433,6 +619,35 @@ def render_code_table(
             ],
         )
 
+        ext_cells = []
+        for col in visible_ext_cols:
+            val_txt = str(c.get(col["field"]) or "")
+            ext_cells.append(
+                dmc.TableTd(
+                    val_txt if val_txt else "—",
+                    style={
+                        "textAlign": "center" if not val_txt else "left",
+                        "fontSize": "var(--mantine-font-size-xs)",
+                        "color": "var(--ink-soft)" if not val_txt else None,
+                    },
+                )
+            )
+
+        dff_open_cells = (
+            [
+                dmc.TableTd(
+                    dff_open_cell_button(
+                        {"type": "lookups-code-dff-btn", "index": f"{lookup_type}::{code}"}
+                    )
+                    if can_edit
+                    else "—",
+                    style={"textAlign": "center", "verticalAlign": "middle"},
+                )
+            ]
+            if has_code_dff
+            else []
+        )
+
         rows.append(
             dmc.TableTr(
                 [
@@ -468,6 +683,8 @@ def render_code_table(
                         ),
                         style={"textAlign": "center"},
                     ),
+                    *ext_cells,
+                    *dff_open_cells,
                     dmc.TableTd(action_btns),
                 ],
             )
@@ -740,6 +957,8 @@ def layout(**kwargs: Any) -> Any:
 
     type_list_ui, total_types_count = render_type_list(ctx, selected_type=None)
     code_table_ui = render_code_table(ctx, lookup_type=None)
+    is_adm = is_admin(ctx)
+    tabs_list_init, tabs_list_style_init, ext_panel_init = render_type_dff_tab_state(ctx, None)
 
     return html.Div(
         style={"height": "calc(100vh - 48px)", "display": "flex", "flexDirection": "column", "overflow": "hidden", "padding": "8px 12px"},
@@ -747,6 +966,9 @@ def layout(**kwargs: Any) -> Any:
             dcc.Store(id="lookups-selected-type-store", data=None),
             dcc.Store(id="lookups-refresh-store", data=0),
             dcc.Store(id="lookups-code-page-store", data=1),
+            dcc.Store(id="lookups-code-ext-vis-store", storage_type="local", data=None),
+            dcc.Store(id=df_saved_signal_id(LK_TYPE_FORM_KEY), data=None),
+            dff_modal_shell(LK_CODE_FORM_KEY, LK_CODE_OPEN_STORE),
             # Tiêu đề & mô tả màn hình
             page_header(
                 title="Danh mục hệ thống",
@@ -861,6 +1083,16 @@ def layout(**kwargs: Any) -> Any:
                                     dmc.Group(
                                         gap="xs",
                                         children=[
+                                            dff_designer_button(
+                                                "LOOKUP_TYPE",
+                                                is_adm,
+                                                label="Thiết kế form Loại",
+                                            ),
+                                            dff_designer_button(
+                                                "LOOKUP_CODE",
+                                                is_adm,
+                                                label="Thiết kế form Mã",
+                                            ),
                                             button_subtle(
                                                 "Sửa loại",
                                                 id="lookups-edit-type-btn",
@@ -879,46 +1111,75 @@ def layout(**kwargs: Any) -> Any:
                                     ),
                                 ],
                             ),
-                            # Alert policy
-                            html.Div(id="lookups-policy-alert-container", children=render_policy_alert(None)),
-                            # Toolbar: Tìm kiếm Code & Lọc trạng thái
-                            dmc.Group(
-                                align="flex-end",
-                                gap="xs",
-                                mb="xs",
-                                children=[
-                                    dmc.TextInput(
-                                        id="lookups-code-search-input",
-                                        placeholder="Tìm mã hoặc nhãn…",
-                                        leftSection=DashIconify(icon="lucide:search", width=14),
-                                        size="xs",
-                                        style={"flex": 1, "minWidth": "160px"},
-                                    ),
-                                    dmc.Select(
-                                        id="lookups-code-active-filter",
-                                        data=[
-                                            {"value": "all", "label": "Tất cả trạng thái"},
-                                            {"value": "Y", "label": "Đang dùng"},
-                                            {"value": "N", "label": "Ngừng dùng"},
-                                        ],
-                                        value="all",
-                                        size="xs",
-                                        style={"width": "150px"},
-                                    ),
-                                ],
-                            ),
-                            dmc.Divider(mb="xs"),
-                            # Bảng Code cuộn nội bộ
                             html.Div(
-                                id="lookups-code-table",
-                                children=code_table_ui,
-                                style={
-                                    "flex": 1,
-                                    "minHeight": 0,
-                                    "overflowY": "auto",
-                                    "display": "flex",
-                                    "flexDirection": "column",
-                                },
+                                style={"flex": 1, "minHeight": 0, "overflowY": "auto"},
+                                children=dmc.Tabs(
+                                    id="lookups-detail-tabs",
+                                    value="codes",
+                                    children=[
+                                        dmc.TabsList(
+                                            tabs_list_init,
+                                            id="lookups-detail-tabs-list",
+                                            mb="xs",
+                                            style=tabs_list_style_init,
+                                        ),
+                                        dmc.TabsPanel(
+                                            value="codes",
+                                            children=[
+                                                # Alert policy
+                                                html.Div(
+                                                    id="lookups-policy-alert-container",
+                                                    children=render_policy_alert(None),
+                                                ),
+                                                # Toolbar: Tìm kiếm Code & Lọc trạng thái
+                                                dmc.Group(
+                                                    align="flex-end",
+                                                    gap="xs",
+                                                    mb="xs",
+                                                    children=[
+                                                        dmc.TextInput(
+                                                            id="lookups-code-search-input",
+                                                            placeholder="Tìm mã hoặc nhãn…",
+                                                            leftSection=DashIconify(icon="lucide:search", width=14),
+                                                            size="xs",
+                                                            style={"flex": 1, "minWidth": "160px"},
+                                                        ),
+                                                        dmc.Select(
+                                                            id="lookups-code-active-filter",
+                                                            data=[
+                                                                {"value": "all", "label": "Tất cả trạng thái"},
+                                                                {"value": "Y", "label": "Đang dùng"},
+                                                                {"value": "N", "label": "Ngừng dùng"},
+                                                            ],
+                                                            value="all",
+                                                            size="xs",
+                                                            style={"width": "150px"},
+                                                        ),
+                                                        html.Div(
+                                                            id="lookups-code-ext-picker-slot",
+                                                            children=dff_table_column_picker(
+                                                                LK_CODE_EXT_PICKER_ID,
+                                                                get_all_published_ext_columns("LOOKUP_CODE"),
+                                                                None,
+                                                            ),
+                                                        ),
+                                                    ],
+                                                ),
+                                                dmc.Divider(mb="xs"),
+                                                # Bảng Code
+                                                html.Div(
+                                                    id="lookups-code-table",
+                                                    children=code_table_ui,
+                                                ),
+                                            ],
+                                        ),
+                                        dmc.TabsPanel(
+                                            value="ext",
+                                            id="lookups-type-ext-panel",
+                                            children=ext_panel_init,
+                                        ),
+                                    ],
+                                ),
                             ),
                         ],
                         withBorder=True,
@@ -999,6 +1260,7 @@ def handle_select_type(selected_type: str | None) -> tuple[Any, str | None]:
     Input("lookups-code-search-input", "value"),
     Input("lookups-code-active-filter", "value"),
     Input("lookups-code-page-store", "data"),
+    Input("lookups-code-ext-vis-store", "data"),
     State("lookups-selected-type-store", "data"),
     prevent_initial_call=True,
 )
@@ -1010,24 +1272,27 @@ def cb_master_detail_sync(
     active_filter: str | None,
     arg6: Any = None,
     arg7: Any = None,
+    arg8: Any = None,
 ) -> tuple[Any, str | None, str, str, dict[str, str], bool, bool, Any, Any, str]:
-    """Đồng bộ Master–Detail: chọn type, tìm kiếm, lọc trạng thái, phân trang, refresh."""
+    """Đồng bộ Master–Detail: chọn type, tìm kiếm, lọc trạng thái, phân trang, ẩn/hiện cột EXT, refresh."""
     ctx = get_current_ctx()
     ctx_dash = dash.callback_context
     triggered = ctx_dash.triggered[0]["prop_id"] if ctx_dash.triggered else ""
 
-    # Hỗ trợ cả 6 tham số (test Task 84: current_selected ở vị trí 6)
-    # lẫn 7 tham số Dash callback (code_page ở vị trí 6, current_selected ở vị trí 7)
+    # Hỗ trợ cả 6 tham số (test Task 84), 7 tham số và 8 tham số Dash callback
     selected_type: str | None = None
+    ext_vis_map: dict[str, bool] | None = None
     if isinstance(arg6, str):
         selected_type = arg6
         code_page = int(arg7 or 1) if isinstance(arg7, (int, str)) and str(arg7).isdigit() else 1
-    elif isinstance(arg6, int):
-        code_page = arg6
-        selected_type = arg7 if isinstance(arg7, str) else None
     else:
-        code_page = 1
-        selected_type = arg7 if isinstance(arg7, str) else None
+        code_page = arg6 if isinstance(arg6, int) else 1
+        if isinstance(arg7, str):
+            selected_type = arg7
+            ext_vis_map = arg8 if isinstance(arg8, dict) else None
+        else:
+            ext_vis_map = arg7 if isinstance(arg7, dict) else None
+            selected_type = arg8 if isinstance(arg8, str) else None
     # Guard: khi danh sách loại được render lại (tìm kiếm/refresh), Dash
     # có thể kích hoạt callback với n_clicks=0 của nút mới xuất hiện.
     # Chỉ coi là bấm chọn khi giá trị kích hoạt > 0.
@@ -1067,6 +1332,7 @@ def cb_master_detail_sync(
         active_filter=active_filter or "all",
         page=int(code_page or 1),
         page_size=15,
+        ext_vis_map=ext_vis_map,
     )
 
     policy_ui = render_policy_alert(selected_type)
@@ -1654,3 +1920,137 @@ def cb_delete_type_modal(
         return False, None, None
 
     raise dash.exceptions.PreventUpdate
+
+
+# --- DFF: Tab LOOKUP_TYPE & Modal LOOKUP_CODE ---
+
+register_dff_modal_callbacks(LK_CODE_FORM_KEY, "LOOKUP_CODE", LK_CODE_OPEN_STORE)
+
+
+@callback(
+    Output("lookups-detail-tabs-list", "children"),
+    Output("lookups-detail-tabs-list", "style"),
+    Output("lookups-type-ext-panel", "children"),
+    Output("lookups-detail-tabs", "value"),
+    Input("lookups-selected-type-store", "data"),
+    Input(df_saved_signal_id(LK_TYPE_FORM_KEY), "data"),
+    State("lookups-detail-tabs", "value"),
+    State({"type": "df-meta", "form": dash.ALL}, "data"),
+    prevent_initial_call=True,
+)
+def cb_sync_lookup_type_dff_tab(
+    selected_type: str | None,
+    type_saved_signal: dict[str, Any] | None,
+    current_tab: str | None = "codes",
+    meta_list: list[dict[str, Any] | None] | None = None,
+) -> tuple[list[Any], dict[str, str], Any, Any]:
+    """Đồng bộ Tab Thông tin mở rộng của LOOKUP_TYPE khi đổi loại hoặc lưu DFF của loại."""
+    trig = getattr(dash.ctx, "triggered_id", None)
+    if trig == df_saved_signal_id(LK_TYPE_FORM_KEY):
+        if not type_saved_signal:
+            raise dash.exceptions.PreventUpdate
+    elif trig == "lookups-selected-type-store" and selected_type:
+        mounted_record_id = next(
+            (
+                m.get("record_id")
+                for m in (meta_list or [])
+                if isinstance(m, dict) and m.get("form_key") == LK_TYPE_FORM_KEY
+            ),
+            None,
+        )
+        if mounted_record_id == selected_type:
+            raise dash.exceptions.PreventUpdate
+
+    ctx = get_current_ctx()
+    tabs_list, tabs_style, panel_ui = render_type_dff_tab_state(ctx, selected_type)
+    has_ext_tab = len(tabs_list) > 1
+    next_tab: Any = "codes" if (current_tab == "ext" and not has_ext_tab) else dash.no_update
+    return tabs_list, tabs_style, panel_ui, next_tab
+
+
+@callback(
+    Output(LK_CODE_OPEN_STORE, "data"),
+    Input({"type": "lookups-code-dff-btn", "index": dash.ALL}, "n_clicks"),
+    prevent_initial_call=True,
+)
+def cb_open_code_dff_modal(_clicks: list[int | None]) -> dict[str, Any]:
+    """Mở Modal DFF cho một dòng Lookup Code theo khóa ghép LOOKUP_TYPE::LOOKUP_CODE."""
+    ctx_dash = dash.callback_context
+    if not ctx_dash.triggered or not ctx_dash.triggered[0].get("value"):
+        raise dash.exceptions.PreventUpdate
+    triggered = ctx_dash.triggered[0]["prop_id"]
+    try:
+        id_dict = json.loads(triggered.split(".")[0])
+        record_id = str(id_dict.get("index") or "")
+    except Exception:
+        raise dash.exceptions.PreventUpdate from None
+    if not record_id:
+        raise dash.exceptions.PreventUpdate
+    return {"record_id": record_id, "ts": time.time()}
+
+
+@callback(
+    Output("lookups-refresh-store", "data", allow_duplicate=True),
+    Output(df_modal_toast_id(LK_CODE_FORM_KEY), "sendNotifications", allow_duplicate=True),
+    Input(df_saved_signal_id(LK_TYPE_FORM_KEY), "data"),
+    Input(df_saved_signal_id(LK_CODE_FORM_KEY), "data"),
+    State("lookups-refresh-store", "data"),
+    prevent_initial_call=True,
+)
+def cb_refresh_on_dff_saved(
+    type_signal: dict[str, Any] | None,
+    code_signal: dict[str, Any] | None,
+    current_refresh: int | None,
+) -> tuple[Any, Any]:
+    """Làm mới bảng và tab sau khi lưu thông tin mở rộng của Loại hoặc Mã."""
+    trig = dash.ctx.triggered_id
+    next_refresh = (current_refresh or 0) + 1
+    if trig == df_saved_signal_id(LK_TYPE_FORM_KEY):
+        if not type_signal:
+            raise dash.exceptions.PreventUpdate
+        return dash.no_update, [toast_success("Đã lưu thông tin mở rộng loại danh mục")]
+    if trig == df_saved_signal_id(LK_CODE_FORM_KEY):
+        if not code_signal:
+            raise dash.exceptions.PreventUpdate
+        return next_refresh, dash.no_update
+    raise dash.exceptions.PreventUpdate
+
+
+@callback(
+    Output("lookups-code-ext-vis-store", "data"),
+    Input({"type": "lookups-code-ext-picker", "index": dash.ALL}, "value"),
+    State("lookups-code-ext-vis-store", "data"),
+    prevent_initial_call=True,
+)
+def cb_update_code_ext_vis_store(
+    values_list: list[list[str] | None] | None,
+    current_map: dict[str, bool] | None,
+) -> dict[str, bool]:
+    """Lưu cấu hình ẩn/hiện cột mở rộng của bảng Lookup Code vào localStorage."""
+    all_cols = get_all_published_ext_columns("LOOKUP_CODE")
+    if not all_cols or not values_list:
+        raise dash.exceptions.PreventUpdate
+    new_map = values_to_visibility_map(all_cols, values_list[0])
+    cur_visible = [str(c["field"]) for c in resolve_visible_ext_cols(all_cols, current_map)]
+    effective_cur_map = values_to_visibility_map(all_cols, cur_visible)
+    if new_map == effective_cur_map:
+        raise dash.exceptions.PreventUpdate
+    return new_map
+
+
+@callback(
+    Output("lookups-code-ext-picker-slot", "children"),
+    Input("lookups-code-ext-vis-store", "data"),
+    Input("lookups-refresh-store", "data"),
+    prevent_initial_call=True,
+)
+def cb_sync_code_ext_picker_slot(
+    ext_vis_map: dict[str, bool] | None,
+    _refresh: int | None,
+) -> Any:
+    """Cập nhật nhãn nút Cột mở rộng (k/N) theo danh sách cột đang hiển thị."""
+    return dff_table_column_picker(
+        LK_CODE_EXT_PICKER_ID,
+        get_all_published_ext_columns("LOOKUP_CODE"),
+        ext_vis_map,
+    )

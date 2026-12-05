@@ -87,6 +87,7 @@ def saved_view_toolbar(
                             color="red",
                             style={"height": "28px", "fontSize": "12px", "border": _SOFT_RED_BORDER},
                         ),
+                        html.Span(id=f"{prefix}-ext-cols-slot"),
                     ],
                     gap="xs",
                     align="center",

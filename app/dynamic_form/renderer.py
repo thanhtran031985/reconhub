@@ -29,7 +29,7 @@ from app.dynamic_form.lov_helper import resolve_lov_options_by_code
 from app.dynamic_form.models import FieldMeta
 from app.dynamic_form.rules import evaluate_readonly_map, evaluate_visibility_map
 from app.dynamic_form.save_service import load_record_values
-from app.dynamic_form.seeds import DFF_ENTITIES, LOV_CORE_FIELD_CODES
+from app.dynamic_form.seeds import DFF_CORE_FIELD_CODES, DFF_ENTITIES
 
 
 def _resolve_lov_options(ctx: Ctx | None, lov_code: str | None) -> list[dict[str, str]]:
@@ -210,12 +210,13 @@ def extract_ext_form_spec(
         and not (f.column_name and f.column_name.strip())
         and f.field_code.upper() not in upper_core
     ]
-    ext_codes = {f.field_code for f in ext_fields}
-    if not ext_codes:
+    ext_by_code = {f.field_code: f for f in ext_fields}
+    if not ext_by_code:
         return [], {"tabs": []}
 
     filtered_tabs: list[dict[str, Any]] = []
-    placed_ext: set[str] = set()
+    placed_order: list[str] = []
+    placed_seen: set[str] = set()
     for tab in layout_json.get("tabs") or []:
         if tab.get("visible", True) is False:
             continue
@@ -223,17 +224,23 @@ def extract_ext_form_spec(
         for sec in tab.get("sections") or []:
             filtered_rows: list[list[dict[str, Any]]] = []
             for row in sec.get("rows") or []:
-                ext_cells = [cell for cell in row if str(cell.get("f") or "") in ext_codes]
+                ext_cells = [cell for cell in row if str(cell.get("f") or "") in ext_by_code]
                 if ext_cells:
                     for cell in ext_cells:
-                        placed_ext.add(str(cell["f"]))
+                        fc_str = str(cell["f"])
+                        if fc_str not in placed_seen:
+                            placed_seen.add(fc_str)
+                            placed_order.append(fc_str)
                     filtered_rows.append(ext_cells)
             if filtered_rows:
-                filtered_secs.append({**sec, "rows": filtered_rows})
+                sec_copy = {**sec, "rows": filtered_rows}
+                if str(sec.get("code") or "") == "SEC_GENERAL" or str(sec.get("label") or "").startswith("Ngữ cảnh "):
+                    sec_copy["show_title"] = False
+                filtered_secs.append(sec_copy)
         if filtered_secs:
             filtered_tabs.append({**tab, "sections": filtered_secs})
 
-    placed_fields = [f for f in ext_fields if f.field_code in placed_ext]
+    placed_fields = [ext_by_code[fc] for fc in placed_order]
     return placed_fields, {"tabs": filtered_tabs}
 
 
@@ -252,6 +259,7 @@ def build_form_from_meta(
     extra_slots: dict[str, Any] | None = None,
     context_values: dict[str, Any] | None = None,
     empty_tab_messages: dict[str, str] | None = None,
+    ext_only: bool = False,
 ) -> Any:
     """Dựng cây component DMC từ danh sách FieldMeta và layout_json."""
     fk = form_key or entity_code
@@ -377,6 +385,7 @@ def build_form_from_meta(
         "mode": mode,
         "record_id": record_id,
         "use_draft": use_draft,
+        "ext_only": bool(ext_only),
         "context_values": dict(context_values or {}),
         "fields": [
             {
@@ -451,7 +460,7 @@ def build_form(
 def _resolve_core_columns(entity_code: str, core_columns: set[str] | None = None) -> set[str]:
     resolved: set[str] = {c.upper() for c in core_columns} if core_columns else set()
     if entity_code in DFF_ENTITIES:
-        resolved |= {c.upper() for c in LOV_CORE_FIELD_CODES}
+        resolved |= {c.upper() for c in DFF_CORE_FIELD_CODES.get(entity_code, frozenset())}
     try:
         entity = repo.get_entity(entity_code)
         if entity is not None and entity.table_name:
@@ -473,6 +482,7 @@ def build_ext_form(
     record_id: str | int | None = None,
     context_values: dict[str, Any] | None = None,
     core_columns: set[str] | None = None,
+    ext_only: bool = False,
 ) -> tuple[Any, int] | None:
     """Dựng form chỉ gồm các trường EXT (DFF) từ bản PUBLISHED. Trả (component, version) hoặc None."""
     pub = repo.get_published(entity_code)
@@ -497,5 +507,6 @@ def build_ext_form(
         form_key=form_key,
         record_id=record_id,
         context_values=context_values,
+        ext_only=ext_only,
     )
     return comp, int(layout.version)

@@ -45,12 +45,12 @@ Trạng thái: ⬜ chưa làm · 🔄 đang làm · ❓ có code chưa rà soát
 
 ## Quy trình khi làm một task (chi tiết: skill `lam-task`)
 - Mở phiên mới hoặc sau khi ngữ cảnh bị nén: đọc `docs/tasks/README.md` → `task.md` → `progress.md` → `decisions.md`, tiếp tục từ bước dở, không làm lại bước ✅.
-- Luôn lập **Implementation Plan** trước. Khi được duyệt: chép nguyên văn vào `plan.md`, tạo nhánh `feat/NN-slug`, đổi trạng thái 🔄.
+- Luôn lập **Implementation Plan** trước (kèm khối kiểm soát `ponytail-review`: liệt kê helper/component sẵn có để tái sử dụng, chống N+1/reflection thừa và kiểm quyền server-side). Khi được duyệt: chép nguyên văn vào `plan.md`, tạo nhánh `feat/NN-slug`, đổi trạng thái 🔄.
 - Làm đúng thứ tự các bước trong task.md. Viết test hành vi trước (thấy đỏ) rồi code cho xanh.
-- Sau MỖI bước: chạy phần "Kiểm tra"; cập nhật `progress.md`; chạy `uv run poe tasks-dashboard`; báo cáo ngắn; đề xuất commit `NN-slug: step N — <mô tả>`; **DỪNG** chờ "continue". Chỉ commit khi được đồng ý.
+- Sau MỖI bước: chạy phần "Kiểm tra"; tự rà soát diff theo `ponytail-review`; cập nhật `progress.md`; chạy `uv run poe tasks-dashboard`; báo cáo ngắn; đề xuất commit `NN-slug: step N — <mô tả>`; **DỪNG** chờ "continue". Chỉ commit khi được đồng ý.
 - Khác task.md/spec/thiết kế: ghi `decisions.md`. Mơ hồ hoặc mâu thuẫn: DỪNG và hỏi. Chi tiết nhỏ: tự suy ra từ spec, báo đã suy ra gì.
 - Không cài package ngoài danh sách Stack khi chưa hỏi.
-- Xong task: đổi trạng thái ✅ trong `docs/tasks/README.md`.
+- Xong task (skill `dong-task`): bắt buộc chạy audit `ponytail-review` trên toàn diff đạt `Must fix = 0`, `Should fix = 0` (`Verdict: Ship.`) trước khi đổi trạng thái ✅ trong `docs/tasks/README.md`.
 
 ## Quy tắc code (mọi task)
 - Nghiệp vụ chỉ ở `app/services` và `app/engine`. Callback Dash chỉ lấy người dùng hiện tại, validate bằng Pydantic, gọi service, dựng lại component.
@@ -110,6 +110,6 @@ Sau khi xử lý một lỗi không tầm thường:
 - **Từ `obra/superpowers`** (cài qua Marketplace plugin `antigravity-plugins-partners/plugin/superpowers`):
   - Dùng bổ trợ trực tiếp: `systematic-debugging` (truy nguyên nhân gốc khi debug), `brainstorming` (chốt thiết kế trước `/tao-task` cho tính năng mới), `requesting-code-review` và `receiving-code-review` (rà soát diff/phản hồi review), `dispatching-parallel-agents` (chạy song song tác vụ độc lập).
   - Các skill trùng vòng đời với `lam-task`/`dong-task` (`using-superpowers`, `writing-plans`, `executing-plans`, `subagent-driven-development`, `test-driven-development`, `using-git-worktrees`, `finishing-a-development-branch`, `verification-before-completion`): chỉ tham khảo kỹ thuật bổ sung, không ghi đè quy trình `docs/tasks/`.
-- **Từ `dietrichgebert/ponytail`** (bổ sung chọn lọc vào workspace, bỏ qua hooks/script POSIX):
-  - `ponytail-review` ([`.agents/skills/ponytail-review/SKILL.md`](.agents/skills/ponytail-review/SKILL.md)): rà soát diff/code theo thứ tự đúng logic, an toàn, chịu tải, đủ test, tốc độ và gọn nhẹ (bắt code thừa / over-engineering).
+- **Từ `dietrichgebert/ponytail`** (bổ sung chọn lọc vào workspace, bỏ qua hooks/script POSIX, **tích hợp tự động vào `lam-task` & `dong-task`**):
+  - `ponytail-review` ([`.agents/skills/ponytail-review/SKILL.md`](.agents/skills/ponytail-review/SKILL.md)): bắt buộc chạy tự động khi lập `plan.md` (chống viết lặp helper, kiểm soát O(N)/RBAC), sau mỗi bước và khi đóng task (`Must fix` / `Should fix` = 0, `Verdict: Ship.`); rà soát cả caller/callee liên quan theo thứ tự đúng logic, an toàn, chịu tải, đủ test, tốc độ và gọn nhẹ.
 

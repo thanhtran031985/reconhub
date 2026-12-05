@@ -141,6 +141,7 @@ def _report_dict(row: Any) -> dict[str, Any]:
         "is_visible": row["IS_VISIBLE"] == "Y",
         "is_active": row["IS_ACTIVE"] == "Y",
         "row_version": int(row["ROW_VERSION"]),
+        "ext_attrs": row.get("EXT_ATTRS"),
     }
 
 
@@ -1159,6 +1160,7 @@ def list_studio_reports(ctx: Ctx) -> list[dict[str, Any]]:
                 "version_no": int(row["VERSION_NO"]),
                 "version_status": str(row["STATUS"]),
                 "model_version_id": int(row["MODEL_VERSION_ID"]),
+                "ext_attrs": row.get("EXT_ATTRS"),
             }
         if not by_report:
             return []

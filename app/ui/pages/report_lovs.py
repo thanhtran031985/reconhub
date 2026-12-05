@@ -43,6 +43,7 @@ from app.services.shared_lov import (
 )
 from app.ui.components.alert_box import alert_box
 from app.ui.components.button import button_primary, button_subtle
+from app.ui.components.dff_tab import dff_designer_button, extract_df_inputs_to_dict
 from app.ui.components.empty_state import empty_state
 from app.ui.components.lov_helpers import (
     format_static_lov_text,
@@ -413,16 +414,10 @@ def render_lov_detail_panel(
             size="sm",
         )
     ]
-    if ext_form_comp is None and ctx is not None and is_admin(ctx):
-        config_header_right.append(
-            dmc.Anchor(
-                "Thiết kế mở rộng",
-                href="/form-designer",
-                size="xs",
-                fw=500,
-                className="rh-hover-border-btn",
-            )
-        )
+    if ext_form_comp is None and ctx is not None:
+        designer_btn = dff_designer_button("LOV", is_admin(ctx), label="Thiết kế mở rộng")
+        if designer_btn is not None:
+            config_header_right.append(designer_btn)
 
     core_form_ui = dmc.Stack(
         [
@@ -650,22 +645,16 @@ def render_lov_detail_panel(
             )
         )
         ext_panel_children: list[Any] = []
-        if ctx is not None and is_admin(ctx):
-            ext_panel_children.append(
-                dmc.Group(
-                    [
-                        dmc.Anchor(
-                            "Thiết kế form",
-                            href="/form-designer",
-                            size="xs",
-                            fw=600,
-                            className="rh-hover-border-btn",
-                        )
-                    ],
-                    justify="flex-end",
-                    align="center",
+        if ctx is not None:
+            ext_designer_btn = dff_designer_button("LOV", is_admin(ctx))
+            if ext_designer_btn is not None:
+                ext_panel_children.append(
+                    dmc.Group(
+                        [ext_designer_btn],
+                        justify="flex-end",
+                        align="center",
+                    )
                 )
-            )
         ext_panel_children.append(ext_form_comp)
         tabs_panels.append(
             dmc.TabsPanel(
@@ -1284,13 +1273,12 @@ def handle_lov_save(
 
     ext_attrs_payload: dict[str, Any] | None = None
     if has_published_lov_ext_fields():
-        raw_ext: dict[str, Any] = {}
-        for id_obj, val in zip(df_input_ids or [], df_input_values or [], strict=False):
-            if id_obj and id_obj.get("field"):
-                raw_ext[id_obj["field"]] = val
-        for id_obj, val in zip(df_bool_ids or [], df_bool_values or [], strict=False):
-            if id_obj and id_obj.get("field"):
-                raw_ext[id_obj["field"]] = bool(val)
+        raw_ext = extract_df_inputs_to_dict(
+            df_input_ids,
+            df_input_values,
+            df_bool_ids,
+            df_bool_values,
+        )
         core_ctx: dict[str, Any] = normalize_lov_core_context(
             {
                 "CODE": (code or "").strip().upper(),

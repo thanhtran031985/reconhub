@@ -11,20 +11,29 @@ from typing import Any
 import dash
 import dash_mantine_components as dmc
 from dash import ALL, Input, Output, State, callback, dcc, html
+from dash.exceptions import PreventUpdate
 from dash_iconify import DashIconify
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.context import Role
 from app.core.session import get_current_ctx
 from app.db.engine import get_recon_engine
+from app.dynamic_form.dff_service import (
+    enrich_rows_with_ext_columns,
+    get_dff_fingerprint_meta,
+)
+from app.dynamic_form.ids import df_saved_signal_id
 from app.services.batch_def import (
     activate_batch_def,
     archive_batch_def,
     delete_batch_def,
     list_batch_defs,
 )
-from app.services.perm import page_gate
+from app.services.perm import is_admin, page_gate
 from app.ui.components.alert_box import alert_box
 from app.ui.components.button import button_danger, button_primary
+from app.ui.components.dff_modal import dff_modal_shell, register_dff_modal_callbacks
+from app.ui.components.dff_tab import dff_designer_button
 from app.ui.components.empty_state import empty_state
 from app.ui.components.modal_confirm import modal_confirm
 from app.ui.components.notification import notify_error, notify_success
@@ -43,6 +52,8 @@ except Exception:
     pass
 
 MENU_CODE = "batch_def"
+BDEF_DFF_FORM_KEY = "bdef-dff"
+BDEF_DFF_OPEN_TRIGGER = "bdef-dff-open-trigger"
 STATUS_OPTIONS = [
     {"label": "Tất cả trạng thái", "value": ""},
     {"label": "Hoạt động", "value": "ACTIVE"},
@@ -104,6 +115,15 @@ def render_batch_defs_content(
         d["detail_url"] = f"/batches/{it.get('id')}"
         enriched_items.append(d)
 
+    try:
+        enriched_items, ext_cols = enrich_rows_with_ext_columns(
+            get_current_ctx(),
+            "BATCH_DEF",
+            enriched_items,
+        )
+    except SQLAlchemyError:
+        ext_cols = []
+
     return dmc.Box(
         [
             render_tabulator_toolbar(),
@@ -115,7 +135,10 @@ def render_batch_defs_content(
                     "width": "100%",
                 },
             ),
-            dcc.Store(id="bdef-tabulator-ready-data", data=enriched_items),
+            dcc.Store(
+                id="bdef-tabulator-ready-data",
+                data={"items": enriched_items, "can_write": bool(can_write), "ext_cols": ext_cols},
+            ),
             html.Div(id="bdef-tabulator-dummy-output", style={"display": "none"}),
         ],
         style={
@@ -128,7 +151,7 @@ def render_batch_defs_content(
     )
 
 
-def _build_batch_defs_layout(can_write: bool) -> Any:
+def _build_batch_defs_layout(can_write: bool, is_adm: bool = False) -> Any:
     header_actions: list[Any] = [
         dmc.ActionIcon(
             DashIconify(icon="lucide:refresh-cw", width=14),
@@ -139,6 +162,9 @@ def _build_batch_defs_layout(can_write: bool) -> Any:
             **{"aria-label": "Làm mới danh sách"},
         ),
     ]
+    designer_btn = dff_designer_button("BATCH_DEF", is_adm)
+    if designer_btn is not None:
+        header_actions.append(designer_btn)
     if can_write:
         header_actions.append(
             dmc.Anchor(
@@ -157,6 +183,7 @@ def _build_batch_defs_layout(can_write: bool) -> Any:
     return dmc.Box(
         [
             dcc.Store(id="bdef-store-list", storage_type="session"),
+            dcc.Store(id="bdef-row-action-trigger"),
             dcc.Store(id="bdef-action-target"),
             dcc.Location(id="bdef-redirect", refresh=True),
             header_node,
@@ -272,6 +299,7 @@ def _build_batch_defs_layout(can_write: bool) -> Any:
                 confirm_label="Xóa bộ",
                 danger=True,
             ),
+            dff_modal_shell(BDEF_DFF_FORM_KEY, BDEF_DFF_OPEN_TRIGGER),
         ],
         style={
             "height": "100%",
@@ -297,10 +325,12 @@ def layout() -> Any:
             p="md",
         )
     can_write = _can_write(ctx)
+    is_adm = is_admin(ctx) if ctx else False
+    dff_meta = get_dff_fingerprint_meta("BATCH_DEF")
     return cached_layout(
         get_recon_engine(),
-        ("batch_defs", can_write),
-        lambda: _build_batch_defs_layout(can_write),
+        ("batch_defs", can_write, is_adm, dff_meta),
+        lambda: _build_batch_defs_layout(can_write, is_adm),
     )
 
 
@@ -334,11 +364,13 @@ dash.clientside_callback(
         if (!data) return "";
         var rows = Array.isArray(data) ? data : (Array.isArray(data.items) ? data.items : null);
         if (!rows) return "";
+        var extCols = (data && Array.isArray(data.ext_cols)) ? data.ext_cols : [];
+        var canWrite = (data && typeof data.can_write === "boolean") ? data.can_write : true;
         function mountTabulator() {
             var container = document.getElementById("bdef-tabulator-table");
             if (container && window.batchesTabulator && window.batchesTabulator.init) {
                 var initFn = function() {
-                    window.batchesTabulator.init("bdef-tabulator-table", rows, true);
+                    window.batchesTabulator.init("bdef-tabulator-table", rows, canWrite, extCols);
                 };
                 if (window.reconLazy && typeof window.reconLazy.ensureTabulator === "function") {
                     window.reconLazy.ensureTabulator().then(initFn).catch(function(err) {
@@ -533,13 +565,16 @@ def _load_list(_refresh: Any, _retry: Any, cached_data: Any = None) -> Any:
         }
     items = res.data or []
     can_w = _can_write(ctx)
+    is_adm = is_admin(ctx)
     uid = getattr(ctx, "user_id", None)
-    fp = compute_fingerprint({"can_write": can_w, "items": items})
+    dff_meta = get_dff_fingerprint_meta("BATCH_DEF")
+    fp = compute_fingerprint({"can_write": can_w, "is_admin": is_adm, "dff": dff_meta, "items": items})
     if should_skip_swr_update(cached_data, uid, fp):
         return dash.no_update
     return {
         "items": items,
         "can_write": can_w,
+        "is_admin": is_adm,
         "user_id": uid,
         "fingerprint": fp,
     }
@@ -627,3 +662,23 @@ def _run_list_action(
                 msg = "Đã xóa bộ đối soát thành công."
             return _load_list(None, None), notify_success(msg), False, False
     return dash.no_update, dash.no_update, False, False
+
+
+register_dff_modal_callbacks(
+    BDEF_DFF_FORM_KEY,
+    "BATCH_DEF",
+    BDEF_DFF_OPEN_TRIGGER,
+    row_action_trigger_id="bdef-row-action-trigger",
+)
+
+
+@callback(
+    Output("bdef-store-list", "data", allow_duplicate=True),
+    Input(df_saved_signal_id(BDEF_DFF_FORM_KEY), "data"),
+    prevent_initial_call=True,
+)
+def refresh_batches_after_dff_save(saved_signal: Any) -> Any:
+    if not saved_signal:
+        raise PreventUpdate
+    return _load_list(None, None)
+

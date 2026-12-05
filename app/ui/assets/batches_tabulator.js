@@ -6,14 +6,92 @@
 window.batchesTabulator = {
     table: null,
     storageKey: "reconhub_batches_views",
+    coreColumnDefs: null,
+    actionsColumnDef: null,
     baseColumnDefs: null,
     activeViewId: "default",
     resizeObserver: null,
+    allExtCols: [],
+    hasDff: false,
+    _filterFn: null,
+
+    escapeHtml: function(str) {
+        if (window.ReconTabulatorDFF && window.ReconTabulatorDFF.escapeHtml) {
+            return window.ReconTabulatorDFF.escapeHtml(str);
+        }
+        return String(str == null ? "" : str)
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/"/g, "&quot;")
+            .replace(/'/g, "&#39;");
+    },
+
+    _buildBaseColumns: function() {
+        var cols = (this.coreColumnDefs || []).slice();
+        if (window.ReconTabulatorDFF) {
+            var visCols = window.ReconTabulatorDFF.getVisibleExtColumns("batches", this.allExtCols);
+            if (visCols.length > 0) {
+                cols = cols.concat(window.ReconTabulatorDFF.buildExtColumnDefs(visCols, this._filterFn));
+            }
+            if (this.hasDff) {
+                cols.push(window.ReconTabulatorDFF.buildDffOpenColumnDef("window.batchesTabulator"));
+            }
+        }
+        if (this.actionsColumnDef) {
+            cols.push(this.actionsColumnDef);
+        }
+        return cols;
+    },
+
+    getDefaultLayout: function() {
+        var base = [
+            { field: "code", width: 160 },
+            { field: "name", width: null },
+            { field: "status", width: 130 },
+            { field: "cnt_items", width: 85 },
+            { field: "max_parallel_per_ds", width: 110 },
+            { field: "actions", width: 80 }
+        ];
+        if (window.ReconTabulatorDFF) {
+            var visCols = window.ReconTabulatorDFF.getVisibleExtColumns("batches", this.allExtCols);
+            return window.ReconTabulatorDFF.mergeSavedLayoutWithExt(base, visCols, this.hasDff);
+        }
+        return base;
+    },
+
+    rebuildExtColumns: function() {
+        if (!this.table || !this.coreColumnDefs) return;
+        this.baseColumnDefs = this._buildBaseColumns();
+        var currentLayout = this.getCurrentColumnLayout() || this.getDefaultLayout();
+        if (window.ReconTabulatorDFF) {
+            var visCols = window.ReconTabulatorDFF.getVisibleExtColumns("batches", this.allExtCols);
+            currentLayout = window.ReconTabulatorDFF.mergeSavedLayoutWithExt(currentLayout, visCols, this.hasDff);
+        }
+        this.applyLayoutDirectly(currentLayout);
+    },
+
+    triggerRowAction: function(action, rowId) {
+        if (!action || rowId === undefined || rowId === null || rowId === "") return;
+        if (window.dash_clientside && typeof window.dash_clientside.set_props === "function") {
+            try {
+                window.dash_clientside.set_props("bdef-row-action-trigger", {
+                    data: {
+                        action: String(action),
+                        id: rowId,
+                        ts: Date.now()
+                    }
+                });
+            } catch (err) {
+                console.warn("[batchesTabulator] Lỗi triggerRowAction:", err);
+            }
+        }
+    },
 
     /**
      * Khởi tạo bảng Tabulator
      */
-    init: function(containerId, rowData, canWrite) {
+    init: function(containerId, rowData, canWrite, extCols) {
         var container = document.getElementById(containerId);
         if (!container) return;
 
@@ -23,6 +101,8 @@ window.batchesTabulator = {
         }
 
         var self = this;
+        this.allExtCols = Array.isArray(extCols) ? extCols : [];
+        this.hasDff = this.allExtCols.length > 0 || !!(Array.isArray(rowData) && rowData.some(function(r) { return r && r.has_dff; }));
 
         // Dọn dẹp cache persistence cũ của Tabulator nếu có
         try {
@@ -49,9 +129,11 @@ window.batchesTabulator = {
             };
         }
 
-        // Cấu hình các cột gốc (Base Column Definitions)
+        this._filterFn = createHeaderInputFilter;
+
+        // Cấu hình các cột gốc (Core Column Definitions)
         // Lưu ý: minWidth để nhỏ (60px - 80px) để người dùng có thể tự do kéo giảm chiều rộng
-        this.baseColumnDefs = [
+        this.coreColumnDefs = [
             {
                 title: "Mã bộ",
                 field: "code",
@@ -62,9 +144,9 @@ window.batchesTabulator = {
                 headerSort: true,
                 formatter: function(cell) {
                     var val = cell.getValue() || "";
-                    var data = cell.getData();
+                    var data = cell.getData() || {};
                     var id = data.id || "";
-                    return '<a href="/batches/' + id + '" class="rh-code tab-cell-code">' + val + '</a>';
+                    return '<a href="/batches/' + encodeURIComponent(String(id)) + '" class="rh-code tab-cell-code">' + self.escapeHtml(val) + '</a>';
                 }
             },
             {
@@ -77,11 +159,11 @@ window.batchesTabulator = {
                 headerSort: true,
                 formatter: function(cell) {
                     var val = cell.getValue() || "";
-                    var desc = cell.getData().description || "";
+                    var desc = (cell.getData() && cell.getData().description) || "";
                     if (!desc) {
-                        return '<span class="tab-cell-name">' + val + '</span>';
+                        return '<span class="tab-cell-name">' + self.escapeHtml(val) + '</span>';
                     }
-                    return '<div class="tab-cell-name-box"><div class="tab-cell-name">' + val + '</div><div class="tab-cell-desc">' + desc + '</div></div>';
+                    return '<div class="tab-cell-name-box"><div class="tab-cell-name">' + self.escapeHtml(val) + '</div><div class="tab-cell-desc">' + self.escapeHtml(desc) + '</div></div>';
                 }
             },
             {
@@ -142,28 +224,31 @@ window.batchesTabulator = {
                 headerHozAlign: "center",
                 headerFilter: createHeaderInputFilter("Số..."),
                 headerSort: true
-            },
-            {
-                title: "Thao tác",
-                field: "actions",
-                width: 80,
-                minWidth: 80,
-                hozAlign: "center",
-                headerHozAlign: "center",
-                headerSort: false,
-                resizable: false,
-                formatter: function(cell) {
-                    var id = cell.getData().id || "";
-                    return '<a href="/batches/' + id + '" class="tab-icon-btn" title="Mở chi tiết bộ đối soát" aria-label="Mở chi tiết">' +
-                           '<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
-                           '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>' +
-                           '<polyline points="15 3 21 3 21 9"></polyline>' +
-                           '<line x1="10" y1="14" x2="21" y2="3"></line>' +
-                           '</svg>' +
-                           '</a>';
-                }
             }
         ];
+
+        this.actionsColumnDef = {
+            title: "Thao tác",
+            field: "actions",
+            width: 80,
+            minWidth: 80,
+            hozAlign: "center",
+            headerHozAlign: "center",
+            headerSort: false,
+            resizable: false,
+            formatter: function(cell) {
+                var data = cell.getData() || {};
+                var id = data.id || "";
+                return '<a href="/batches/' + encodeURIComponent(String(id)) + '" class="tab-icon-btn" title="Mở chi tiết bộ đối soát" aria-label="Mở chi tiết">' +
+                    '<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+                    '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>' +
+                    '<polyline points="15 3 21 3 21 9"></polyline>' +
+                    '<line x1="10" y1="14" x2="21" y2="3"></line>' +
+                    '</svg></a>';
+            }
+        };
+
+        this.baseColumnDefs = this._buildBaseColumns();
 
         // Dọn dẹp DOM và instance cũ
         if (this.table) {
@@ -196,6 +281,9 @@ window.batchesTabulator = {
         // Bắt sự kiện bảng đã render hoàn tất
         this.table.on("tableBuilt", function() {
             try {
+                if (window.ReconTabulatorDFF) {
+                    window.ReconTabulatorDFF.mountExtColumnPicker(self, "batches", self.allExtCols);
+                }
                 var views = self.getViews();
                 var defaultView = views.find(function(v) { return v.isDefault; }) || views[0];
                 if (defaultView && defaultView.layout) {
@@ -210,7 +298,7 @@ window.batchesTabulator = {
                         self.resizeObserver.disconnect();
                     }
                     self.resizeObserver = new ResizeObserver(function() {
-                        if (self.table) {
+                        if (self.table && self.table.element && self.table.element.isConnected) {
                             self.table.redraw(true);
                         }
                     });
@@ -222,14 +310,28 @@ window.batchesTabulator = {
                 if (toggleBtn && !toggleBtn._rh_tab_bound) {
                     toggleBtn._rh_tab_bound = true;
                     toggleBtn.addEventListener("click", function() {
-                        setTimeout(function() { if (self.table) self.table.redraw(true); }, 50);
-                        setTimeout(function() { if (self.table) self.table.redraw(true); }, 150);
-                        setTimeout(function() { if (self.table) self.table.redraw(true); }, 350);
+                        setTimeout(function() {
+                            if (self.table && self.table.element && self.table.element.isConnected) {
+                                self.table.redraw(true);
+                            }
+                        }, 50);
+                        setTimeout(function() {
+                            if (self.table && self.table.element && self.table.element.isConnected) {
+                                self.table.redraw(true);
+                            }
+                        }, 150);
+                        setTimeout(function() {
+                            if (self.table && self.table.element && self.table.element.isConnected) {
+                                self.table.redraw(true);
+                            }
+                        }, 350);
                     });
                 }
 
                 setTimeout(function() {
-                    if (self.table) self.table.redraw(true);
+                    if (self.table && self.table.element && self.table.element.isConnected) {
+                        self.table.redraw(true);
+                    }
                 }, 100);
             } catch (err) {
                 console.warn("[batchesTabulator] Lỗi tableBuilt:", err);
@@ -298,6 +400,10 @@ window.batchesTabulator = {
                 }).filter(function(it) {
                     return it && it.field;
                 });
+                if (window.ReconTabulatorDFF) {
+                    var visCols = window.ReconTabulatorDFF.getVisibleExtColumns("batches", self.allExtCols);
+                    items = window.ReconTabulatorDFF.mergeSavedLayoutWithExt(items, visCols, self.hasDff);
+                }
             }
 
             if (items.length > 0) {
@@ -319,8 +425,8 @@ window.batchesTabulator = {
                             col.minWidth = 80;
                             delete col.width;
                             col.widthGrow = 3;
-                        } else {
-                            // Các cột khác: khôi phục đúng pixel độ rộng người dùng đã lưu
+                        } else if (f !== "actions" && f !== "dff_open") {
+                            // Các cột khác (trừ actions): khôi phục đúng pixel độ rộng người dùng đã lưu
                             if (it.width && it.width > 30) {
                                 col.width = it.width;
                             }
@@ -343,10 +449,14 @@ window.batchesTabulator = {
 
                 this.table.setColumns(reordered);
                 setTimeout(function() {
-                    if (self.table) self.table.redraw(true);
+                    if (self.table && self.table.element && self.table.element.isConnected) {
+                        self.table.redraw(true);
+                    }
                 }, 50);
                 setTimeout(function() {
-                    if (self.table) self.table.redraw(true);
+                    if (self.table && self.table.element && self.table.element.isConnected) {
+                        self.table.redraw(true);
+                    }
                 }, 150);
             }
         } catch (err) {
@@ -373,14 +483,7 @@ window.batchesTabulator = {
                 id: "default",
                 name: "Mặc định hệ thống",
                 isDefault: true,
-                layout: [
-                    { field: "code", width: 160 },
-                    { field: "name", width: null },
-                    { field: "status", width: 130 },
-                    { field: "cnt_items", width: 85 },
-                    { field: "max_parallel_per_ds", width: 110 },
-                    { field: "actions", width: 80 }
-                ]
+                layout: this.getDefaultLayout()
             }
         ];
         this.saveViews(initViews);
@@ -437,14 +540,7 @@ window.batchesTabulator = {
             id: newId,
             name: name,
             isDefault: !!setAsDefault,
-            layout: layout || [
-                { field: "code", width: 160 },
-                { field: "name", width: null },
-                { field: "status", width: 130 },
-                { field: "cnt_items", width: 85 },
-                { field: "max_parallel_per_ds", width: 110 },
-                { field: "actions", width: 80 }
-            ]
+            layout: layout || this.getDefaultLayout()
         });
 
         this.saveViews(views);
@@ -507,16 +603,13 @@ window.batchesTabulator = {
      * Khôi phục layout mặc định ban đầu
      */
     resetToDefault: function() {
-        if (this.table && this.baseColumnDefs) {
-            var defaultLayout = [
-                { field: "code", width: 160 },
-                { field: "name", width: null },
-                { field: "status", width: 130 },
-                { field: "cnt_items", width: 85 },
-                { field: "max_parallel_per_ds", width: 110 },
-                { field: "actions", width: 80 }
-            ];
-            this.applyLayoutDirectly(defaultLayout);
+        if (this.table && this.coreColumnDefs) {
+            if (window.ReconTabulatorDFF) {
+                window.ReconTabulatorDFF.clearVisibilityOverrides("batches");
+                window.ReconTabulatorDFF.mountExtColumnPicker(this, "batches", this.allExtCols);
+            }
+            this.baseColumnDefs = this._buildBaseColumns();
+            this.applyLayoutDirectly(this.getDefaultLayout());
             this.showStatusNotification("Đã khôi phục vị trí cột mặc định.");
         }
     },
