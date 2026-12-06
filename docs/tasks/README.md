@@ -64,6 +64,10 @@ Bảng tổng các task, chia theo giai đoạn GĐ0–GĐ3 (docs/PRD.md Phần 
 | 117 | [117-dynamic-form-cau-hinh](117-dynamic-form-cau-hinh/task.md) — Mở rộng Dynamic Form (DFF) toàn bộ nhóm CẤU HÌNH | ✅ | 115, 116 | feat/117-dynamic-form-cau-hinh |
 | 118 | [118-codebase-audit-and-optimization](118-codebase-audit-and-optimization/task.md) — Rà soát toàn diện & Tối ưu mã nguồn ReconHub (Bảo mật, Hiệu năng SQLite/Oracle, DRY Python/JS, UI & Test Hygiene) | ✅ | 112, 115, 116, 117 | feat/118-codebase-audit-and-optimization |
 | 119 | [119-table-column-visibility](119-table-column-visibility/task.md) — Ẩn/hiện toàn bộ cột trên bảng (ưu tiên cột bảng trước, cột mở rộng sau) | ✅ | 101, 110, 117, 118 | feat/119-table-column-visibility |
+| 120 | [120-dataset-core-upload](120-dataset-core-upload/task.md) — Dataset Core, 4 chế độ ghi & Upload Excel/CSV vào RECON_APP + nối Report Studio / Đối soát | ✅ | 04, 07, 19, 31, 106, 109 | feat/120-dataset-core-upload |
+| 121 | [121-api-integration-flows](121-api-integration-flows/task.md) — RESTful API Connector, Quản lý Luồng Tích Hợp (WRITE_MODE theo nguồn) & Lập lịch Worker | ✅ | 120 | feat/121-api-integration-flows |
+| 122 | [122-inbound-webhooks](122-inbound-webhooks/task.md) — Inbound Webhook (HMAC-SHA256, Idempotency, Inbox Queue → Integration Flow) | ✅ | 121 | feat/122-inbound-webhooks |
+| 123 | [123-outbound-webhooks](123-outbound-webhooks/task.md) — Outbound Webhook (Outbox Queue, HMAC Signing, Exponential Backoff & Event Hooks) | ✅ | 121 | feat/123-outbound-webhooks |
 
 Thiết kế: 11 màn (designs/components/Screen01–Screen11), 13 thành phần, Gallery. Giao diện dựng bằng Dash Mantine Components.
 

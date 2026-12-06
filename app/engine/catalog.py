@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -15,6 +16,8 @@ from app.engine.sql_dialect import quote_identifier
 from app.services.source_conn import open_source_connection
 
 CACHE_TTL_SECONDS = 600.0  # 10 phút
+DATASET_PURPOSES = frozenset({"DATASET", "DATASET_INTERNAL"})
+_DATASET_TABLE_RE = re.compile(r"^RECON_DS_[A-Z][A-Z0-9_]{0,20}$")
 
 _TABLES_CACHE: dict[tuple[int, str, str], tuple[float, list[dict[str, str]]]] = {}
 _COLUMNS_CACHE: dict[tuple[int, str, str], tuple[float, list[dict[str, Any]]]] = {}
@@ -51,16 +54,82 @@ def _get_ds_row(ds_id: int) -> dict[str, Any] | None:
         row = (
             conn.execute(
                 select(
+                    recon_data_source.c.PURPOSE,
                     recon_data_source.c.DB_TYPE,
                     recon_data_source.c.FILE_PATH,
                     recon_data_source.c.DEFAULT_SCHEMA,
                     recon_data_source.c.USERNAME,
+                    recon_data_source.c.HOST,
                 ).where(recon_data_source.c.ID == ds_id)
             )
             .mappings()
             .first()
         )
     return dict(row) if row is not None else None
+
+
+def is_dataset_purpose(ds_row: dict[str, Any] | None) -> bool:
+    """Kiểm tra Data Source có phải nguồn Kho dữ liệu nội bộ (PURPOSE='DATASET') hay không."""
+    if not ds_row:
+        return False
+    return str(ds_row.get("PURPOSE") or "").strip().upper() in DATASET_PURPOSES
+
+
+def _get_inactive_dataset_tables() -> set[str]:
+    """Lấy tập tên bảng RECON_DS_* đang bị vô hiệu hóa (IS_ACTIVE != 'Y') trong RECON_DATASET."""
+    try:
+        with get_recon_engine().connect() as conn:
+            rows = conn.execute(
+                text("SELECT UPPER(TABLE_NAME) FROM RECON_DATASET WHERE IS_ACTIVE != 'Y'")
+            ).fetchall()
+        return {str(r[0]).strip().upper() for r in rows if r[0]}
+    except SQLAlchemyError:
+        return set()
+
+
+def _is_allowed_dataset_table(table_name: str | None, inactive_tables: set[str] | None = None) -> bool:
+    """Chỉ cho phép bảng mang tiền tố RECON_DS_<CODE> hợp lệ và chưa bị vô hiệu hóa."""
+    clean = str(table_name or "").strip().upper()
+    if not _DATASET_TABLE_RE.match(clean):
+        return False
+    if inactive_tables and clean in inactive_tables:
+        return False
+    return True
+
+
+def _clean_dataset_constraints(cons: dict[str, Any], inactive_tables: set[str]) -> dict[str, Any]:
+    """Loại bỏ các cột nội bộ __* khỏi metadata ràng buộc khi đọc nguồn PURPOSE='DATASET'."""
+    pk_clean = [c for c in (cons.get("primary_key") or []) if not str(c).startswith("__")]
+    uk_clean = [
+        cols
+        for cols in (cons.get("unique_keys") or [])
+        if cols and all(not str(c).startswith("__") for c in cols)
+    ]
+    fk_clean = [
+        fk
+        for fk in (cons.get("foreign_keys") or [])
+        if fk.get("columns")
+        and all(not str(c).startswith("__") for c in fk["columns"])
+        and _is_allowed_dataset_table(fk.get("ref_table"), inactive_tables)
+    ]
+    return {"primary_key": pk_clean, "unique_keys": uk_clean, "foreign_keys": fk_clean}
+
+
+@contextmanager
+def _oracle_connection(ds_id: int, ds_row: dict[str, Any] | None) -> Iterator[Any]:
+    """Mở kết nối Oracle nguồn (hỗ trợ cả RECON_APP nội bộ khi HOST để trống trên PURPOSE='DATASET')."""
+    if ds_row and is_dataset_purpose(ds_row) and not str(ds_row.get("HOST") or "").strip():
+        raw_conn = get_recon_engine().raw_connection()
+        try:
+            yield raw_conn
+        finally:
+            raw_conn.close()
+        return
+    ora_conn = open_source_connection(ds_id)
+    try:
+        yield ora_conn
+    finally:
+        ora_conn.close()
 
 
 @contextmanager
@@ -94,12 +163,12 @@ def _verify_sqlite_object(conn: Connection, table_name: str) -> tuple[str, str] 
     return str(row[0]), str(row[1])
 
 
-def _resolve_schema(ds_id: int, schema: str | None) -> str:
+def _resolve_schema(ds_id: int, schema: str | None, ds_row: dict[str, Any] | None = None) -> str:
     """Xác định schema đích (ưu tiên tham số, nếu không lấy DEFAULT_SCHEMA hoặc USERNAME)."""
     if schema and schema.strip():
         return schema.strip().upper()
 
-    row = _get_ds_row(ds_id)
+    row = ds_row if ds_row is not None else _get_ds_row(ds_id)
     if row:
         target = row["DEFAULT_SCHEMA"] or row["USERNAME"]
         if target:
@@ -124,6 +193,9 @@ def list_tables(
         raise ValueError("object_type phải là None, 'TABLE' hoặc 'VIEW'")
 
     ds_row = _get_ds_row(ds_id)
+    ds_mode = is_dataset_purpose(ds_row)
+    inactive_ds = _get_inactive_dataset_tables() if ds_mode else set()
+
     if ds_row and str(ds_row.get("DB_TYPE")).upper() == "SQLITE":
         with _sqlite_connection(ds_row) as conn:
             if object_type == "TABLE":
@@ -138,13 +210,17 @@ def list_tables(
                 raw_rows = conn.execute(
                     text("SELECT name, UPPER(type) FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name")
                 ).fetchall()
-            tables = [{"name": str(r[0]), "type": str(r[1]), "schema": "main"} for r in raw_rows]
+            tables = [
+                {"name": str(r[0]), "type": str(r[1]), "schema": "main"}
+                for r in raw_rows
+                if not ds_mode or _is_allowed_dataset_table(str(r[0]), inactive_ds)
+            ]
             if q:
                 term = q.strip().upper()
                 return [t for t in tables if term in t["name"].upper()]
             return tables
 
-    resolved_schema = _resolve_schema(ds_id, schema)
+    resolved_schema = _resolve_schema(ds_id, schema, ds_row)
     cache_key = (ds_id, resolved_schema, object_type or "")
     now = time.monotonic()
 
@@ -152,13 +228,13 @@ def list_tables(
     if cached is not None:
         cached_at, tables = cached
         if now - cached_at < CACHE_TTL_SECONDS:
+            visible = [t for t in tables if not ds_mode or _is_allowed_dataset_table(t["name"], inactive_ds)]
             if q:
                 term = q.strip().upper()
-                return [t for t in tables if term in t["name"].upper()]
-            return tables
+                return [t for t in visible if term in t["name"].upper()]
+            return visible
 
-    ora_conn = open_source_connection(ds_id)
-    try:
+    with _oracle_connection(ds_id, ds_row) as ora_conn:
         cursor = ora_conn.cursor()
         if object_type == "TABLE":
             sql = """
@@ -195,6 +271,7 @@ def list_tables(
                 "schema": resolved_schema,
             }
             for row in raw_rows
+            if not ds_mode or _is_allowed_dataset_table(str(row[0]), inactive_ds)
         ]
         _TABLES_CACHE[cache_key] = (now, tables_result)
 
@@ -202,8 +279,6 @@ def list_tables(
             term = q.strip().upper()
             return [t for t in tables_result if term in t["name"].upper()]
         return tables_result
-    finally:
-        ora_conn.close()
 
 
 def list_schema_table_stats(
@@ -251,18 +326,21 @@ def list_schema_table_stats(
             )
         return out_sqlite
 
-    resolved_schema = _resolve_schema(ds_id, schema)
+    ds_mode = is_dataset_purpose(ds_row)
+    inactive_ds = _get_inactive_dataset_tables() if ds_mode else set()
+    resolved_schema = _resolve_schema(ds_id, schema, ds_row)
     cache_key = (ds_id, resolved_schema)
     now = time.monotonic()
     if not force_refresh:
         cached = _SCHEMA_STATS_CACHE.get(cache_key)
         if cached is not None and (now - cached[0]) < CACHE_TTL_SECONDS:
+            if ds_mode:
+                return [item for item in cached[1] if _is_allowed_dataset_table(item.get("name"), inactive_ds)]
             return cached[1]
     else:
         invalidate_catalog_cache(ds_id)
 
-    ora_conn = open_source_connection(ds_id)
-    try:
+    with _oracle_connection(ds_id, ds_row) as ora_conn:
         cursor = ora_conn.cursor()
         cursor.execute(
             """
@@ -302,9 +380,11 @@ def list_schema_table_stats(
         base_tables: list[dict[str, str]] = []
         for row in obj_rows:
             t_name = str(row[0])
+            if ds_mode and not _is_allowed_dataset_table(t_name, inactive_ds):
+                continue
             t_type = str(row[1]).upper()
             num_rows = int(row[2]) if t_type == "TABLE" and row[2] is not None else None
-            pk_cnt, fk_cnt = cons_map.get(t_name.upper(), (0, 0)) if t_type == "TABLE" else (0, 0)
+            pk_cnt, fk_cnt = cons_map.get(t_name.upper(), (0, 0)) if (t_type == "TABLE" and not ds_mode) else (0, 0)
             result.append(
                 {
                     "name": t_name,
@@ -322,13 +402,11 @@ def list_schema_table_stats(
         _SCHEMA_STATS_CACHE[cache_key] = (now, result)
         _TABLES_CACHE[(ds_id, resolved_schema, "")] = (now, base_tables)
         return result
-    finally:
-        ora_conn.close()
 
 
 def list_columns(
     ds_id: int,
-    schema: str,
+    schema: str | None,
     table_name: str,
 ) -> list[dict[str, Any]]:
     """Liệt kê thông tin các cột của bảng hoặc view Oracle hoặc SQLite với cache 10 phút.
@@ -336,6 +414,12 @@ def list_columns(
     Trả về danh sách: [{"name": str, "data_type": str, "nullable": bool, "length": int, "precision": int, "scale": int}]
     """
     ds_row = _get_ds_row(ds_id)
+    ds_mode = is_dataset_purpose(ds_row)
+    if ds_mode:
+        inactive_ds = _get_inactive_dataset_tables()
+        if not _is_allowed_dataset_table(table_name, inactive_ds):
+            return []
+
     if ds_row and str(ds_row.get("DB_TYPE")).upper() == "SQLITE":
         with _sqlite_connection(ds_row) as conn:
             verified = _verify_sqlite_object(conn, table_name)
@@ -353,9 +437,10 @@ def list_columns(
                     "scale": None,
                 }
                 for r in raw
+                if not ds_mode or not str(r[1]).startswith("__")
             ]
 
-    norm_schema = schema.strip().upper()
+    norm_schema = _resolve_schema(ds_id, schema, ds_row)
     norm_table = table_name.strip().upper()
     cache_key = (ds_id, norm_schema, norm_table)
     now = time.monotonic()
@@ -364,10 +449,9 @@ def list_columns(
     if cached is not None:
         cached_at, cols = cached
         if now - cached_at < CACHE_TTL_SECONDS:
-            return cols
+            return [c for c in cols if not ds_mode or not str(c["name"]).startswith("__")]
 
-    ora_conn = open_source_connection(ds_id)
-    try:
+    with _oracle_connection(ds_id, ds_row) as ora_conn:
         cursor = ora_conn.cursor()
         sql = """
             SELECT COLUMN_NAME, DATA_TYPE, NULLABLE, DATA_LENGTH, DATA_PRECISION, DATA_SCALE
@@ -388,16 +472,15 @@ def list_columns(
                 "scale": int(r[5]) if r[5] is not None else None,
             }
             for r in raw_rows
+            if not ds_mode or not str(r[0]).startswith("__")
         ]
         _COLUMNS_CACHE[cache_key] = (now, cols_result)
         return cols_result
-    finally:
-        ora_conn.close()
 
 
 def list_table_constraints(
     ds_id: int,
-    schema: str,
+    schema: str | None,
     table_name: str,
 ) -> dict[str, Any]:
     """Đọc khóa chính (PK), khóa duy nhất (UK) và khóa ngoại (FK) của bảng.
@@ -406,6 +489,11 @@ def list_table_constraints(
     """
     empty: dict[str, Any] = {"primary_key": [], "unique_keys": [], "foreign_keys": []}
     ds_row = _get_ds_row(ds_id)
+    ds_mode = is_dataset_purpose(ds_row)
+    inactive_ds = _get_inactive_dataset_tables() if ds_mode else set()
+    if ds_mode and not _is_allowed_dataset_table(table_name, inactive_ds):
+        return empty
+
     if ds_row and str(ds_row.get("DB_TYPE")).upper() == "SQLITE":
         with _sqlite_connection(ds_row) as conn:
             verified = _verify_sqlite_object(conn, table_name)
@@ -460,18 +548,18 @@ def list_table_constraints(
                         "ref_columns": [p[2] for p in pairs],
                     }
                 )
-            return {"primary_key": pk_cols, "unique_keys": unique_keys, "foreign_keys": foreign_keys}
+            sqlite_res = {"primary_key": pk_cols, "unique_keys": unique_keys, "foreign_keys": foreign_keys}
+            return _clean_dataset_constraints(sqlite_res, inactive_ds) if ds_mode else sqlite_res
 
-    norm_schema = _resolve_schema(ds_id, schema)
+    norm_schema = _resolve_schema(ds_id, schema, ds_row)
     norm_table = table_name.strip().upper()
     cache_key = (ds_id, norm_schema, norm_table)
     now = time.monotonic()
     cached = _CONSTRAINTS_CACHE.get(cache_key)
     if cached is not None and (now - cached[0]) < CACHE_TTL_SECONDS:
-        return cached[1]
+        return _clean_dataset_constraints(cached[1], inactive_ds) if ds_mode else cached[1]
 
-    ora_conn = open_source_connection(ds_id)
-    try:
+    with _oracle_connection(ds_id, ds_row) as ora_conn:
         cursor = ora_conn.cursor()
         sql = """
             SELECT
@@ -541,15 +629,15 @@ def list_table_constraints(
                 for grp in fk_map.values()
             ],
         }
+        if ds_mode:
+            result = _clean_dataset_constraints(result, inactive_ds)
         _CONSTRAINTS_CACHE[cache_key] = (now, result)
         return result
-    finally:
-        ora_conn.close()
 
 
 def estimate_table_rows(
     ds_id: int,
-    schema: str,
+    schema: str | None,
     table_name: str,
 ) -> int | None:
     """Ước lượng số dòng của bảng (ALL_TABLES.NUM_ROWS trên Oracle; COUNT cho table SQLite).
@@ -557,6 +645,11 @@ def estimate_table_rows(
     View trả về None. Kết quả cache 10 phút.
     """
     ds_row = _get_ds_row(ds_id)
+    if is_dataset_purpose(ds_row):
+        inactive_ds = _get_inactive_dataset_tables()
+        if not _is_allowed_dataset_table(table_name, inactive_ds):
+            return None
+
     if ds_row and str(ds_row.get("DB_TYPE")).upper() == "SQLITE":
         with _sqlite_connection(ds_row) as conn:
             verified = _verify_sqlite_object(conn, table_name)
@@ -569,7 +662,7 @@ def estimate_table_rows(
             except SQLAlchemyError:
                 return None
 
-    norm_schema = _resolve_schema(ds_id, schema)
+    norm_schema = _resolve_schema(ds_id, schema, ds_row)
     norm_table = table_name.strip().upper()
     cache_key = (ds_id, norm_schema, norm_table)
     now = time.monotonic()
@@ -577,8 +670,7 @@ def estimate_table_rows(
     if cached is not None and (now - cached[0]) < CACHE_TTL_SECONDS:
         return cached[1]
 
-    ora_conn = open_source_connection(ds_id)
-    try:
+    with _oracle_connection(ds_id, ds_row) as ora_conn:
         cursor = ora_conn.cursor()
         cursor.execute(
             "SELECT NUM_ROWS FROM ALL_TABLES WHERE OWNER = :schema AND TABLE_NAME = :table_name",
@@ -588,8 +680,6 @@ def estimate_table_rows(
         est = int(row[0]) if row is not None and row[0] is not None else None
         _ROW_ESTIMATE_CACHE[cache_key] = (now, est)
         return est
-    finally:
-        ora_conn.close()
 
 
 def describe_sql(conn: Any, sql: str) -> list[dict[str, Any]]:

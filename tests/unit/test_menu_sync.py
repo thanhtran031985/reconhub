@@ -59,7 +59,7 @@ class TestMenuDeclaration:
         # Seed 0003 là lịch sử đóng băng; menu thêm sau (task 21) không có trong đó.
         menus = [(m.code, m.label, m.group, m.path, m.order, m.icon, m.hideable) for m in MENUS]
         assert all(s in menus for s in mod.SEED_MENUS)
-        assert len(MENUS) == 26  # 20 menu tới task 78 + report_model, report_studio, report_lov, mail_template_studio, sso_flow, form_designer
+        assert len(MENUS) == 28  # 20 menu tới task 78 + report_model, report_studio, report_lov, mail_template_studio, sso_flow, form_designer, datasets, integrations
         assert len(GROUPS) == 3
 
     def test_menu_codes_unique_and_valid(self):
@@ -78,13 +78,13 @@ class TestMenuSync:
     def test_sync_adds_menus_and_groups(self, sync_env):
         engine, sync_mod, _ = sync_env
         res = sync_mod.sync_from_code(engine)
-        assert res["added_menus"] == 26
+        assert res["added_menus"] == 28
         assert res["added_groups"] == 3
         assert res["changed"] is True
         with engine.connect() as conn:
-            assert conn.execute(text("SELECT COUNT(*) FROM RECON_MENU")).scalar() == 26
+            assert conn.execute(text("SELECT COUNT(*) FROM RECON_MENU")).scalar() == 28
             assert conn.execute(text("SELECT COUNT(*) FROM RECON_MENU_GROUP")).scalar() == 3
-            assert conn.execute(text("SELECT COUNT(*) FROM RECON_MENU WHERE IS_NEW='Y'")).scalar() == 26
+            assert conn.execute(text("SELECT COUNT(*) FROM RECON_MENU WHERE IS_NEW='Y'")).scalar() == 28
             assert conn.execute(text("SELECT VALUE FROM RECON_APP_SETTING WHERE KEY='PERM_REVISION'")).scalar() == "1"
             # Không thêm menu vào vai trò nào
             assert conn.execute(text("SELECT COUNT(*) FROM RECON_ROLE_MENU")).scalar() == 0
@@ -151,12 +151,12 @@ class TestMenuSync:
         _, _, db_path = sync_env
         with ProcessPoolExecutor(max_workers=2) as pool:
             results = list(pool.map(_sync_in_process, [db_path, db_path]))
-        # Một process đồng bộ đủ 26 menu, process kia bỏ qua vì khóa đang giữ
-        assert sum(r.get("added_menus", 0) for r in results) == 26
-        assert all(r.get("added_menus", 0) in (0, 26) for r in results)
+        # Một process đồng bộ đủ 28 menu, process kia bỏ qua vì khóa đang giữ
+        assert sum(r.get("added_menus", 0) for r in results) == 28
+        assert all(r.get("added_menus", 0) in (0, 28) for r in results)
         engine = create_engine(f"sqlite:///{db_path}")
         with engine.connect() as conn:
-            assert conn.execute(text("SELECT COUNT(*) FROM RECON_MENU")).scalar() == 26
+            assert conn.execute(text("SELECT COUNT(*) FROM RECON_MENU")).scalar() == 28
             assert conn.execute(text("SELECT COUNT(*) FROM RECON_MENU_GROUP")).scalar() == 3
             assert conn.execute(text("SELECT COUNT(*) FROM RECON_ROLE_MENU")).scalar() == 0
         engine.dispose()

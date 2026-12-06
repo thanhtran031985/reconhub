@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+import unicodedata
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ from app.engine.sql_builder import build_source_sql
 from app.engine.sql_guard import check_sql
 from app.engine.summary import build_summary
 from app.schemas.errors import ErrorCode, ServiceError
-from app.schemas.template_config import ProfileSpec, TemplateConfig
+from app.schemas.template_config import ProfileSpec, RowFilters, TemplateConfig
 
 
 class PipelineResult(BaseModel):
@@ -70,6 +71,24 @@ def resolve_profile(config: TemplateConfig, profile_code: str | None) -> Profile
     return config.profiles[0]
 
 
+def _filter_applicable_row_filters(df: pl.DataFrame, row_filters: RowFilters) -> RowFilters:
+    """Chỉ giữ các điều kiện lọc dòng có cột thực sự tồn tại trong DataFrame (dùng cho nguồn Dataset)."""
+    if not row_filters.drop_if and not row_filters.keep_if:
+        return row_filters
+    present_cols = {unicodedata.normalize("NFC", c).strip().lower() for c in df.columns if c != "__row_no"}
+    drop_if = [
+        flt
+        for flt in row_filters.drop_if
+        if unicodedata.normalize("NFC", flt.field or flt.excel_col or "").strip().lower() in present_cols
+    ]
+    keep_if = [
+        flt
+        for flt in row_filters.keep_if
+        if unicodedata.normalize("NFC", flt.field or flt.excel_col or "").strip().lower() in present_cols
+    ]
+    return RowFilters(drop_if=drop_if, keep_if=keep_if)
+
+
 def run_pipeline(
     excel_path: str | Path | None = None,
     *,
@@ -78,11 +97,13 @@ def run_pipeline(
     params: dict[str, Any] | None = None,
     fetcher: Any = None,
     excel_files: list[tuple[str | Path, str]] | None = None,
+    raw_df: pl.DataFrame | None = None,
 ) -> PipelineResult:
     """Chạy trọn vẹn đối soát theo Spec 04 mục 0.
 
     excel_files: gộp nhiều file [(đường dẫn, tên hiển thị)] — dùng cho
     chạy theo bộ (spec 10 §5.6). Khi có excel_files thì bỏ qua excel_path.
+    raw_df: DataFrame string-first đọc từ bảng Dataset nội bộ RECON_DS_<CODE>.
     """
     start_time = time.perf_counter()
     params_dict = params or {}
@@ -103,6 +124,14 @@ def run_pipeline(
         invalid_parts = [m.invalid_df for m in merged if not m.invalid_df.is_empty()]
         derived_excel = pl.concat(valid_parts, how="diagonal") if valid_parts else pl.DataFrame()
         invalid_df = pl.concat(invalid_parts, how="diagonal") if invalid_parts else pl.DataFrame()
+    elif raw_df is not None:
+        excel_rows_read = len(raw_df)
+        applicable_rf = _filter_applicable_row_filters(raw_df, config.file.row_filters)
+        filtered_raw = apply_row_filters(raw_df, applicable_rf)
+        mapped_df, _ = resolve_columns(filtered_raw, config.fields)
+        norm_excel, invalid_df = normalize(mapped_df, config.fields, side="excel")
+        excel_rows_invalid = len(invalid_df)
+        derived_excel = derive(norm_excel, config.derived)
     else:
         if excel_path is None:
             raise ServiceError(ErrorCode.VALIDATION_ERROR, "Thiếu file Excel để đối soát.")

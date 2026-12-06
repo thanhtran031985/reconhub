@@ -31,6 +31,7 @@ from app.db.metadata import (
     recon_template_version,
     recon_user,
 )
+from app.engine.dataset_recon_reader import extract_dataset_ref, resolve_dataset_input_meta
 from app.engine.summary import build_columns_metadata
 from app.schemas.errors import ErrorCode, ServiceError
 from app.schemas.run import CreateMultiRunParams, CreateRunParams, PrecheckParams, RunListFilter, RunRowsFilter
@@ -111,6 +112,53 @@ def _resolve_excel_row_pairs(conn: Any, load_id: Any, row_nos: list[Any]) -> lis
     return pairs
 
 
+def _extract_run_dataset_table(params_json: Any) -> str | None:
+    """Đọc tên bảng Dataset đầu vào (nếu có) từ PARAMS_JSON của RECON_RUN."""
+    data = params_json
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except Exception:
+            return None
+    if isinstance(data, dict):
+        tbl = data.get("dataset_table")
+        if tbl and str(tbl).strip():
+            return str(tbl).strip().upper()
+    return None
+
+
+def _find_duplicate_dataset_run(
+    conn: Any,
+    *,
+    template_id: int,
+    profile_code: str,
+    p_from: datetime,
+    p_to: datetime,
+    created_by: str,
+    dataset_table: str,
+) -> int | None:
+    """Kiểm tra có run Dataset nào cùng template/profile/khoảng thời gian đang QUEUED hoặc RUNNING không."""
+    rows = (
+        conn.execute(
+            select(recon_run.c.ID, recon_run.c.PARAMS_JSON).where(
+                recon_run.c.TEMPLATE_ID == template_id,
+                recon_run.c.FILE_ID.is_(None),
+                recon_run.c.PROFILE_CODE == profile_code,
+                recon_run.c.P_FROM == p_from,
+                recon_run.c.P_TO == p_to,
+                recon_run.c.CREATED_BY == created_by,
+                recon_run.c.STATUS.in_(["QUEUED", "RUNNING"]),
+            )
+        )
+        .mappings()
+        .all()
+    )
+    for r in rows:
+        if _extract_run_dataset_table(r["PARAMS_JSON"]) == dataset_table:
+            return int(r["ID"])
+    return None
+
+
 @service
 @requires_menu("run")
 def precheck(
@@ -179,12 +227,26 @@ def precheck(
             )
 
         est_rows: int | None = None
+        ds_ref = extract_dataset_ref(
+            None,
+            dataset_id=params.dataset_id if params.dataset_id is not None else params.input_dataset_id,
+            dataset_code=params.dataset_code,
+            dataset_table=params.dataset_table,
+        )
         if params.file_id:
             f_row = conn.execute(select(recon_file).where(recon_file.c.ID == params.file_id)).mappings().first()
             if f_row:
                 # Ước lượng số dòng thô từ dung lượng file
                 size = f_row["SIZE_BYTES"] or 0
                 est_rows = max(1, int(size // 150))
+        elif ds_ref is not None:
+            ds_meta = resolve_dataset_input_meta(
+                conn,
+                dataset_id=ds_ref[0],
+                dataset_code=ds_ref[1],
+                dataset_table=ds_ref[2],
+            )
+            est_rows = ds_meta["row_count_cached"]
 
     return {
         "valid": True,
@@ -203,6 +265,12 @@ def create_run(
     """Tạo run đối soát mới và đẩy vào hàng đợi RECON_RUN_QUEUE."""
 
     # 1. Thực hiện precheck
+    ds_ref = extract_dataset_ref(
+        params.params,
+        dataset_id=params.dataset_id,
+        dataset_code=params.dataset_code,
+        dataset_table=params.dataset_table,
+    )
     pre_res = precheck(
         ctx,
         PrecheckParams(
@@ -213,6 +281,9 @@ def create_run(
             p_to=params.p_to,
             confirm_prod=params.confirm_prod,
             file_id=params.file_id,
+            dataset_id=ds_ref[0] if ds_ref else None,
+            dataset_code=ds_ref[1] if ds_ref else None,
+            dataset_table=ds_ref[2] if ds_ref else None,
         ),
     )
     if not pre_res.ok:
@@ -252,37 +323,74 @@ def create_run(
             )
 
         data_source_id = params.data_source_id or tv["DATA_SOURCE_ID"]
-        sheet_name = params.sheet_name or cfg.file.sheet
+        resolved_ds_table: str | None = None
+        resolved_params_json: dict[str, Any] | None = params.params
+        sheet_name: str | None = params.sheet_name or cfg.file.sheet
 
-        # Kiểm tra file_id
-        f_row = conn.execute(select(recon_file).where(recon_file.c.ID == params.file_id)).mappings().first()
-        if not f_row:
-            raise ServiceError(ErrorCode.NOT_FOUND, f"Không tìm thấy file với id {params.file_id}.")
-        if f_row["PURGED_AT"] is not None:
-            raise ServiceError(ErrorCode.TEMP_DATA_PURGED, "File Excel đã bị xóa theo yêu cầu.")
+        if params.file_id is not None:
+            # Kiểm tra file_id
+            f_row = conn.execute(select(recon_file).where(recon_file.c.ID == params.file_id)).mappings().first()
+            if not f_row:
+                raise ServiceError(ErrorCode.NOT_FOUND, f"Không tìm thấy file với id {params.file_id}.")
+            if f_row["PURGED_AT"] is not None:
+                raise ServiceError(ErrorCode.TEMP_DATA_PURGED, "File Excel đã bị xóa theo yêu cầu.")
 
-        # 3b. Chặn trùng: cùng người dùng, cùng template/file/khoảng thời gian
-        # mà đã có run đang chờ hoặc đang chạy thì không tạo run mới. Chỉ
-        # chặn QUEUED/RUNNING, run DONE/FAILED vẫn chạy lại được bình thường.
-        dup = conn.execute(
-            select(recon_run.c.ID)
-            .where(
-                recon_run.c.TEMPLATE_ID == params.template_id,
-                recon_run.c.FILE_ID == params.file_id,
-                recon_run.c.PROFILE_CODE == profile_code,
-                recon_run.c.P_FROM == params.p_from,
-                recon_run.c.P_TO == params.p_to,
-                recon_run.c.CREATED_BY == ctx.username,
-                recon_run.c.STATUS.in_(["QUEUED", "RUNNING"]),
+            # 3b. Chặn trùng: cùng người dùng, cùng template/file/khoảng thời gian
+            # mà đã có run đang chờ hoặc đang chạy thì không tạo run mới. Chỉ
+            # chặn QUEUED/RUNNING, run DONE/FAILED vẫn chạy lại được bình thường.
+            dup = conn.execute(
+                select(recon_run.c.ID)
+                .where(
+                    recon_run.c.TEMPLATE_ID == params.template_id,
+                    recon_run.c.FILE_ID == params.file_id,
+                    recon_run.c.PROFILE_CODE == profile_code,
+                    recon_run.c.P_FROM == params.p_from,
+                    recon_run.c.P_TO == params.p_to,
+                    recon_run.c.CREATED_BY == ctx.username,
+                    recon_run.c.STATUS.in_(["QUEUED", "RUNNING"]),
+                )
+                .limit(1)
+            ).first()
+            if dup:
+                raise ServiceError(
+                    ErrorCode.VALIDATION_ERROR,
+                    f"Đã có run #{dup[0]} đang chờ hoặc đang chạy với cùng template, file và khoảng thời gian. Vui lòng chờ run đó xong hoặc chạy lại sau khi nó kết thúc.",
+                    {"existing_run_id": int(dup[0])},
+                )
+        else:
+            if ds_ref is None:
+                raise ServiceError(ErrorCode.VALIDATION_ERROR, "Thiếu thông tin file hoặc bảng Dataset đầu vào.")
+            ds_meta = resolve_dataset_input_meta(
+                conn,
+                dataset_id=ds_ref[0],
+                dataset_code=ds_ref[1],
+                dataset_table=ds_ref[2],
             )
-            .limit(1)
-        ).first()
-        if dup:
-            raise ServiceError(
-                ErrorCode.VALIDATION_ERROR,
-                f"Đã có run #{dup[0]} đang chờ hoặc đang chạy với cùng template, file và khoảng thời gian. Vui lòng chờ run đó xong hoặc chạy lại sau khi nó kết thúc.",
-                {"existing_run_id": int(dup[0])},
+            resolved_ds_table = str(ds_meta["dataset_table"])
+            sheet_name = None
+            dup_ds_run_id = _find_duplicate_dataset_run(
+                conn,
+                template_id=params.template_id,
+                profile_code=profile_code,
+                p_from=params.p_from,
+                p_to=params.p_to,
+                created_by=ctx.username,
+                dataset_table=resolved_ds_table,
             )
+            if dup_ds_run_id is not None:
+                raise ServiceError(
+                    ErrorCode.VALIDATION_ERROR,
+                    f"Đã có run #{dup_ds_run_id} đang chờ hoặc đang chạy với cùng template, Dataset '{resolved_ds_table}' và khoảng thời gian.",
+                    {"existing_run_id": dup_ds_run_id},
+                )
+            merged_p = dict(params.params or {})
+            merged_p["__input_source"] = "DATASET"
+            merged_p["dataset_table"] = resolved_ds_table
+            if ds_meta["dataset_id"] is not None:
+                merged_p["dataset_id"] = int(ds_meta["dataset_id"])
+            if ds_meta["dataset_code"] is not None:
+                merged_p["dataset_code"] = str(ds_meta["dataset_code"])
+            resolved_params_json = merged_p
 
         # 4. Thêm bản ghi RECON_RUN
         run_stmt = recon_run.insert().values(
@@ -296,7 +404,7 @@ def create_run(
             DATA_SOURCE_ID=data_source_id,
             P_FROM=params.p_from,
             P_TO=params.p_to,
-            PARAMS_JSON=params.params,
+            PARAMS_JSON=resolved_params_json,
             APPLY_RANGE_EXCEL="Y" if params.apply_range_excel else "N",
             STATUS="QUEUED",
             PROGRESS_PCT=0,
@@ -319,21 +427,24 @@ def create_run(
         conn.execute(queue_stmt)
 
         # 6. Ghi audit log
+        audit_new_json: dict[str, Any] = {
+            "run_id": run_id,
+            "template_id": params.template_id,
+            "template_version": version,
+            "profile_code": profile_code,
+            "file_id": params.file_id,
+            "data_source_id": data_source_id,
+            "p_from": params.p_from.isoformat(),
+            "p_to": params.p_to.isoformat(),
+        }
+        if resolved_ds_table is not None:
+            audit_new_json["dataset_table"] = resolved_ds_table
         audit_stmt = recon_audit_log.insert().values(
             ENTITY="RECON_RUN",
             ENTITY_ID=str(run_id),
             ACTION="CREATE_RUN",
             OLD_JSON=None,
-            NEW_JSON={
-                "run_id": run_id,
-                "template_id": params.template_id,
-                "template_version": version,
-                "profile_code": profile_code,
-                "file_id": params.file_id,
-                "data_source_id": data_source_id,
-                "p_from": params.p_from.isoformat(),
-                "p_to": params.p_to.isoformat(),
-            },
+            NEW_JSON=audit_new_json,
             ACTOR=ctx.username,
             CREATED_AT=now,
         )
@@ -357,6 +468,12 @@ def create_multi_run(
         raise ServiceError(ErrorCode.VALIDATION_ERROR, "Danh sách profile không được rỗng.")
 
     # 1. Thực hiện precheck
+    ds_ref = extract_dataset_ref(
+        params.params,
+        dataset_id=params.dataset_id,
+        dataset_code=params.dataset_code,
+        dataset_table=params.dataset_table,
+    )
     pre_res = precheck(
         ctx,
         PrecheckParams(
@@ -367,6 +484,9 @@ def create_multi_run(
             p_to=params.p_to,
             confirm_prod=params.confirm_prod,
             file_id=params.file_id,
+            dataset_id=ds_ref[0] if ds_ref else None,
+            dataset_code=ds_ref[1] if ds_ref else None,
+            dataset_table=ds_ref[2] if ds_ref else None,
         ),
     )
     if not pre_res.ok:
@@ -417,37 +537,76 @@ def create_multi_run(
                 )
 
         data_source_id = params.data_source_id or tv["DATA_SOURCE_ID"]
-        sheet_name = params.sheet_name or cfg.file.sheet
+        resolved_ds_table: str | None = None
+        resolved_params_json: dict[str, Any] | None = params.params
+        sheet_name: str | None = params.sheet_name or cfg.file.sheet
 
-        # Kiểm tra file_id
-        f_row = conn.execute(select(recon_file).where(recon_file.c.ID == params.file_id)).mappings().first()
-        if not f_row:
-            raise ServiceError(ErrorCode.NOT_FOUND, f"Không tìm thấy file với id {params.file_id}.")
-        if f_row["PURGED_AT"] is not None:
-            raise ServiceError(ErrorCode.TEMP_DATA_PURGED, "File Excel đã bị xóa theo yêu cầu.")
+        if params.file_id is not None:
+            # Kiểm tra file_id
+            f_row = conn.execute(select(recon_file).where(recon_file.c.ID == params.file_id)).mappings().first()
+            if not f_row:
+                raise ServiceError(ErrorCode.NOT_FOUND, f"Không tìm thấy file với id {params.file_id}.")
+            if f_row["PURGED_AT"] is not None:
+                raise ServiceError(ErrorCode.TEMP_DATA_PURGED, "File Excel đã bị xóa theo yêu cầu.")
+        else:
+            if ds_ref is None:
+                raise ServiceError(ErrorCode.VALIDATION_ERROR, "Thiếu thông tin file hoặc bảng Dataset đầu vào.")
+            ds_meta = resolve_dataset_input_meta(
+                conn,
+                dataset_id=ds_ref[0],
+                dataset_code=ds_ref[1],
+                dataset_table=ds_ref[2],
+            )
+            resolved_ds_table = str(ds_meta["dataset_table"])
+            sheet_name = None
+            merged_p = dict(params.params or {})
+            merged_p["__input_source"] = "DATASET"
+            merged_p["dataset_table"] = resolved_ds_table
+            if ds_meta["dataset_id"] is not None:
+                merged_p["dataset_id"] = int(ds_meta["dataset_id"])
+            if ds_meta["dataset_code"] is not None:
+                merged_p["dataset_code"] = str(ds_meta["dataset_code"])
+            resolved_params_json = merged_p
 
         # Lặp tạo run cho từng profile
         for profile_code in unique_profiles:
             # Chặn trùng lặp
-            dup = conn.execute(
-                select(recon_run.c.ID)
-                .where(
-                    recon_run.c.TEMPLATE_ID == params.template_id,
-                    recon_run.c.FILE_ID == params.file_id,
-                    recon_run.c.PROFILE_CODE == profile_code,
-                    recon_run.c.P_FROM == params.p_from,
-                    recon_run.c.P_TO == params.p_to,
-                    recon_run.c.CREATED_BY == ctx.username,
-                    recon_run.c.STATUS.in_(["QUEUED", "RUNNING"]),
+            if params.file_id is not None:
+                dup = conn.execute(
+                    select(recon_run.c.ID)
+                    .where(
+                        recon_run.c.TEMPLATE_ID == params.template_id,
+                        recon_run.c.FILE_ID == params.file_id,
+                        recon_run.c.PROFILE_CODE == profile_code,
+                        recon_run.c.P_FROM == params.p_from,
+                        recon_run.c.P_TO == params.p_to,
+                        recon_run.c.CREATED_BY == ctx.username,
+                        recon_run.c.STATUS.in_(["QUEUED", "RUNNING"]),
+                    )
+                    .limit(1)
+                ).first()
+                if dup:
+                    raise ServiceError(
+                        ErrorCode.VALIDATION_ERROR,
+                        f"Đã có run #{dup[0]} đang chờ hoặc đang chạy với profile '{profile_code}', cùng template, file và khoảng thời gian.",
+                        {"existing_run_id": int(dup[0]), "profile_code": profile_code},
+                    )
+            elif resolved_ds_table is not None:
+                dup_ds_id = _find_duplicate_dataset_run(
+                    conn,
+                    template_id=params.template_id,
+                    profile_code=profile_code,
+                    p_from=params.p_from,
+                    p_to=params.p_to,
+                    created_by=ctx.username,
+                    dataset_table=resolved_ds_table,
                 )
-                .limit(1)
-            ).first()
-            if dup:
-                raise ServiceError(
-                    ErrorCode.VALIDATION_ERROR,
-                    f"Đã có run #{dup[0]} đang chờ hoặc đang chạy với profile '{profile_code}', cùng template, file và khoảng thời gian.",
-                    {"existing_run_id": int(dup[0]), "profile_code": profile_code},
-                )
+                if dup_ds_id is not None:
+                    raise ServiceError(
+                        ErrorCode.VALIDATION_ERROR,
+                        f"Đã có run #{dup_ds_id} đang chờ hoặc đang chạy với profile '{profile_code}', cùng template, Dataset '{resolved_ds_table}' và khoảng thời gian.",
+                        {"existing_run_id": dup_ds_id, "profile_code": profile_code},
+                    )
 
             run_stmt = recon_run.insert().values(
                 TEMPLATE_ID=params.template_id,
@@ -460,7 +619,7 @@ def create_multi_run(
                 DATA_SOURCE_ID=data_source_id,
                 P_FROM=params.p_from,
                 P_TO=params.p_to,
-                PARAMS_JSON=params.params,
+                PARAMS_JSON=resolved_params_json,
                 APPLY_RANGE_EXCEL="Y" if params.apply_range_excel else "N",
                 STATUS="QUEUED",
                 PROGRESS_PCT=0,
@@ -487,21 +646,24 @@ def create_multi_run(
             conn.execute(queue_stmt)
 
             # Ghi audit log
+            audit_new_json = {
+                "run_id": run_id,
+                "template_id": params.template_id,
+                "template_version": version,
+                "profile_code": profile_code,
+                "file_id": params.file_id,
+                "data_source_id": data_source_id,
+                "p_from": params.p_from.isoformat(),
+                "p_to": params.p_to.isoformat(),
+            }
+            if resolved_ds_table is not None:
+                audit_new_json["dataset_table"] = resolved_ds_table
             audit_stmt = recon_audit_log.insert().values(
                 ENTITY="RECON_RUN",
                 ENTITY_ID=str(run_id),
                 ACTION="CREATE_RUN",
                 OLD_JSON=None,
-                NEW_JSON={
-                    "run_id": run_id,
-                    "template_id": params.template_id,
-                    "template_version": version,
-                    "profile_code": profile_code,
-                    "file_id": params.file_id,
-                    "data_source_id": data_source_id,
-                    "p_from": params.p_from.isoformat(),
-                    "p_to": params.p_to.isoformat(),
-                },
+                NEW_JSON=audit_new_json,
                 ACTOR=ctx.username,
                 CREATED_AT=now,
             )
@@ -547,6 +709,12 @@ def get_run(ctx: Ctx, run_id: int) -> dict[str, Any]:
         )
 
         summary_dict = dict(summ_row) if summ_row else None
+        ds_table = _extract_run_dataset_table(row["PARAMS_JSON"])
+        display_filename = (
+            str(row["FILENAME"])
+            if row["FILENAME"]
+            else (f"[Dataset] {ds_table}" if ds_table else None)
+        )
 
     return {
         "id": int(row["ID"]),
@@ -559,6 +727,7 @@ def get_run(ctx: Ctx, run_id: int) -> dict[str, Any]:
         "stage": row["STAGE"],
         "progress_pct": int(row["PROGRESS_PCT"] or 0),
         "file_id": row["FILE_ID"],
+        "dataset_table": ds_table,
         "data_source_id": row["DATA_SOURCE_ID"],
         "sheet_name": row["SHEET_NAME"],
         "p_from": row["P_FROM"].isoformat() if row["P_FROM"] else None,
@@ -575,7 +744,7 @@ def get_run(ctx: Ctx, run_id: int) -> dict[str, Any]:
         "error_code": row["ERROR_CODE"],
         "error_msg": row["ERROR_MSG"],
         "params_json": row["PARAMS_JSON"],
-        "filename": str(row["FILENAME"]) if row["FILENAME"] else None,
+        "filename": display_filename,
         "file_size": int(row["FILE_SIZE"]) if row["FILE_SIZE"] else None,
         "summary": summary_dict,
     }
@@ -664,6 +833,12 @@ def list_runs(ctx: Ctx, filter: RunListFilter) -> dict[str, Any]:
                 if total_compared > 0
                 else (100.0 if r["STATUS"] == "DONE" and (r["CNT_INVALID"] or 0) == 0 else None)
             )
+            ds_table_item = _extract_run_dataset_table(r["PARAMS_JSON"])
+            item_filename = (
+                str(r["FILENAME"])
+                if r["FILENAME"]
+                else (f"[Dataset] {ds_table_item}" if ds_table_item else None)
+            )
             items.append(
                 {
                     "id": int(r["ID"]),
@@ -684,7 +859,8 @@ def list_runs(ctx: Ctx, filter: RunListFilter) -> dict[str, Any]:
                     "p_from": r["P_FROM"].isoformat() if r["P_FROM"] else None,
                     "p_to": r["P_TO"].isoformat() if r["P_TO"] else None,
                     "file_id": int(r["FILE_ID"]) if r["FILE_ID"] else None,
-                    "filename": str(r["FILENAME"]) if r["FILENAME"] else None,
+                    "dataset_table": ds_table_item,
+                    "filename": item_filename,
                     "file_size": int(r["FILE_SIZE"]) if r["FILE_SIZE"] else None,
                     "cnt_matched": cnt_matched,
                     "cnt_mismatch": cnt_mismatch,

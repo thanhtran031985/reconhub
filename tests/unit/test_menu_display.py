@@ -258,7 +258,20 @@ class TestSidebarDisplayValues:
         ).ok
         labels = _labels(_group(_sidebar(_admin(), engine, True), "CẤU HÌNH"))
         assert "Danh mục hệ thống (Đang ẩn)" in labels
-        # Operator không có menu nào ở nhóm Cấu hình nên nhóm này ẩn hẳn.
+        # Operator có menu datasets (Kho dữ liệu) ở nhóm Cấu hình; khi ẩn datasets thì nhóm này ẩn hẳn.
+        assert _labels(_group(_sidebar(_operator(), engine, False), "CẤU HÌNH")) == ["Kho dữ liệu"]
+        assert save_menu_changes(
+            _admin(),
+            [
+                {
+                    "kind": "menu",
+                    "code": "datasets",
+                    "hidden": True,
+                    "hidden_reason": "Bảo trì",
+                    "row_version": 1,
+                }
+            ],
+        ).ok
         assert "CẤU HÌNH" not in _titles(_sidebar(_operator(), engine, False))
 
 

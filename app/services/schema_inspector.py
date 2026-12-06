@@ -111,6 +111,16 @@ TABLE_DESCRIPTIONS: dict[str, str] = {
     "RECON_DF_ENTITY": "Đăng ký entity cho Dynamic Form Designer",
     "RECON_DF_FIELD": "Cấu hình trường dữ liệu động (CORE/EXT, rule, validate, LOV)",
     "RECON_DF_LAYOUT": "Bố cục 12 cột và phiên bản (Draft/Published/Archived) của Dynamic Form",
+    "RECON_DATASET": "Kho dữ liệu đầu vào (Dataset) trên RECON_APP",
+    "RECON_DATASET_COL": "Cấu hình cột và kiểu dữ liệu của Dataset",
+    "RECON_INGEST_BATCH": "Lịch sử đợt nạp dữ liệu vào Dataset",
+    "RECON_API_CONNECTOR": "Kết nối RESTful API nguồn (mã hóa Fernet thông tin xác thực)",
+    "RECON_INTEGRATION_FLOW": "Luồng tích hợp đa nguồn nạp vào Dataset và lập lịch Cron",
+    "RECON_WEBHOOK_ENDPOINT": "Cổng nhận Inbound Webhook xác thực HMAC/Bearer",
+    "RECON_WEBHOOK_INBOX": "Hàng đợi sự kiện Inbound Webhook chờ worker xử lý",
+    "RECON_WEBHOOK_SUBSCRIPTION": "Đăng ký nhận thông báo Outbound Webhook ra hệ thống ngoài",
+    "RECON_WEBHOOK_OUTBOX": "Hàng đợi gửi Outbound Webhook kèm retry lũy tiến",
+    "RECON_FLOW_REQUEST_LOG": "Nhật ký request phân trang của lần chạy luồng tích hợp",
 }
 
 _SQLITE_DIALECT = sqlite_dialect.dialect()

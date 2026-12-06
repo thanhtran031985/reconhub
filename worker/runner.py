@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import time
 from datetime import datetime, timedelta
+from typing import Any
 
 import structlog
 from sqlalchemy import select
@@ -13,9 +14,12 @@ from app.core.time import utc_now_naive
 from app.db.dialect import get_dialect
 from app.db.engine import get_db_engine
 from app.db.metadata import recon_run, recon_run_queue
+from app.services.integration_flow import claim_and_run_due_flows
 from app.services.notification import notify_for_run
 from app.services.run_executor import execute_run
 from app.services.telegram_notify import notify_telegram_for_run
+from app.services.webhook_inbound import process_pending_webhook_inbox
+from app.services.webhook_outbound import deliver_pending_outbox
 from app.services.worker_health import write_worker_heartbeat
 from worker.heartbeat import start_heartbeat_thread
 
@@ -25,10 +29,10 @@ logger = structlog.get_logger("worker")
 class ReconWorker:
     """Worker xử lý hàng đợi RECON_RUN_QUEUE."""
 
-    def __init__(self, poll_interval: float | None = None) -> None:
+    def __init__(self, poll_interval: float | None = None, *, engine: Any | None = None) -> None:
         settings = get_settings()
         self.poll_interval = poll_interval if poll_interval is not None else float(settings.WORKER_POLL_SECONDS)
-        self.engine = get_db_engine()
+        self.engine = engine if engine is not None else get_db_engine()
         self.dialect = get_dialect(self.engine)
         self.worker_id = f"worker-{int(time.time())}"
 
@@ -49,9 +53,7 @@ class ReconWorker:
                 for r_id in stale_run_ids:
                     logger.warn("Phát hiện job bị treo quá hạn, chuyển sang ERROR", run_id=r_id)
                 conn.execute(
-                    recon_run_queue.update()
-                    .where(recon_run_queue.c.RUN_ID.in_(stale_run_ids))
-                    .values(STATUS="ERROR")
+                    recon_run_queue.update().where(recon_run_queue.c.RUN_ID.in_(stale_run_ids)).values(STATUS="ERROR")
                 )
                 conn.execute(
                     recon_run.update()
@@ -132,6 +134,62 @@ class ReconWorker:
             logger.error("Lỗi khi kiểm tra hoặc thực thi job từ hàng đợi", error=str(exc))
         return False
 
+    def run_integration_cycle(
+        self,
+        *,
+        allow_loopback_for_test: bool = False,
+        opener: Any | None = None,
+        resolver: Any | None = None,
+    ) -> dict[str, int]:
+        """Thực thi an toàn 1 chu kỳ tích hợp: Cron Flows -> Inbound Webhook Inbox -> Outbound Webhook Outbox."""
+        flows_run = 0
+        inbox_processed = 0
+        outbox_stats: dict[str, int] = {"claimed": 0, "delivered": 0, "retried": 0, "dead_letter": 0}
+
+        try:
+            flows_run = int(
+                claim_and_run_due_flows(
+                    self.worker_id,
+                    allow_loopback_for_test=allow_loopback_for_test,
+                    opener=opener,
+                    resolver=resolver,
+                    engine=self.engine,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warn("Lỗi chu kỳ lập lịch Cron Integration Flow", error=str(exc))
+
+        try:
+            inbox_processed = int(
+                process_pending_webhook_inbox(
+                    worker_id=self.worker_id,
+                    engine=self.engine,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warn("Lỗi chu kỳ xử lý hàng đợi Inbound Webhook Inbox", error=str(exc))
+
+        try:
+            res_ob = deliver_pending_outbox(
+                allow_loopback_for_test=allow_loopback_for_test,
+                opener=opener,
+                resolver=resolver,
+                engine=self.engine,
+            )
+            if isinstance(res_ob, dict):
+                outbox_stats.update({k: int(v) for k, v in res_ob.items()})
+        except Exception as exc:  # noqa: BLE001
+            logger.warn("Lỗi chu kỳ gửi hàng đợi Outbound Webhook Outbox", error=str(exc))
+
+        return {
+            "flows_run": flows_run,
+            "inbox_processed": inbox_processed,
+            "outbox_claimed": outbox_stats["claimed"],
+            "outbox_delivered": outbox_stats["delivered"],
+            "outbox_retried": outbox_stats["retried"],
+            "outbox_dead_letter": outbox_stats["dead_letter"],
+        }
+
     def run(self, stop_event: threading.Event | None = None) -> None:
         """Vòng lặp chính của worker."""
         setup_logging()
@@ -146,7 +204,9 @@ class ReconWorker:
             except Exception as exc:  # noqa: BLE001 - nhịp tim là phụ
                 logger.warn("Không ghi được nhịp tim worker", error=str(exc))
             self.reset_stale_jobs()
-            self.poll_once()
+            self.run_integration_cycle()
+            if self.poll_once():
+                self.run_integration_cycle()
 
             heartbeat_counter += 1
             if heartbeat_counter >= 5:

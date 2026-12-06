@@ -26,7 +26,7 @@ from app.db.metadata import (
 )
 from app.engine.catalog import describe_sql, list_columns, list_tables
 from app.engine.sql_dialect import quote_identifier
-from app.engine.sql_guard import check_report_sql
+from app.engine.sql_guard import check_dataset_source_tables, check_report_sql
 from app.schemas.errors import ErrorCode, ServiceError
 from app.services import service
 from app.services.lookup import get_db_column_mappings
@@ -48,15 +48,23 @@ _WRITE_PRIVILEGES = (
 # Map kiểu Oracle (ALL_TAB_COLUMNS / cursor.description) sang kiểu cột báo cáo.
 ORACLE_TYPE_MAP: dict[str, str] = {
     "DATE": "DATE",
+    "DATETIME": "DATETIME",
     "TIMESTAMP": "DATETIME",
     "TIMESTAMP WITH TIME ZONE": "DATETIME",
     "TIMESTAMP WITH LOCAL TIME ZONE": "DATETIME",
     "NUMBER": "NUMBER",
+    "NUMERIC": "NUMBER",
+    "DECIMAL": "NUMBER",
+    "INTEGER": "NUMBER",
+    "INT": "NUMBER",
+    "BIGINT": "NUMBER",
     "FLOAT": "NUMBER",
+    "REAL": "NUMBER",
     "BINARY_FLOAT": "NUMBER",
     "BINARY_DOUBLE": "NUMBER",
     "VARCHAR2": "STRING",
     "VARCHAR": "STRING",
+    "TEXT": "STRING",
     "CHAR": "STRING",
     "NVARCHAR2": "STRING",
     "NCHAR": "STRING",
@@ -315,25 +323,69 @@ def open_checked_connection(data_source_id: int, timeout_sec: int) -> Iterator[A
     engine = get_recon_engine()
     with engine.connect() as conn:
         ds_row = conn.execute(
-            select(recon_data_source.c.DB_TYPE, recon_data_source.c.FILE_PATH).where(
-                recon_data_source.c.ID == data_source_id
-            )
+            select(
+                recon_data_source.c.DB_TYPE,
+                recon_data_source.c.FILE_PATH,
+                recon_data_source.c.PURPOSE,
+                recon_data_source.c.HOST,
+            ).where(recon_data_source.c.ID == data_source_id)
         ).mappings().first()
 
+    is_ds_purpose = bool(
+        ds_row and str(ds_row.get("PURPOSE") or "").strip().upper() in ("DATASET", "DATASET_INTERNAL")
+    )
+
     if ds_row and str(ds_row.get("DB_TYPE")).upper() == "SQLITE":
-        file_path = ds_row.get("FILE_PATH")
-        raw_conn: Any = sqlite3.connect(str(file_path)) if file_path else engine.raw_connection()
+        file_path = str(ds_row.get("FILE_PATH") or "").strip()
+        engine_db_path = (
+            str(engine.url.database)
+            if engine.url.database and str(engine.url.database) != ":memory:"
+            else ""
+        )
+        target_path = file_path or engine_db_path
+        borrowed_from_pool = not bool(target_path)
+        raw_conn: Any = (
+            sqlite3.connect(target_path, timeout=max(int(timeout_sec), 1))
+            if target_path
+            else engine.raw_connection()
+        )
+        query_only_set = False
         try:
+            if is_ds_purpose or bool(target_path):
+                cur = raw_conn.cursor()
+                try:
+                    cur.execute("PRAGMA query_only = ON")
+                    query_only_set = True
+                finally:
+                    cur.close()
             yield raw_conn
         finally:
+            if borrowed_from_pool and query_only_set:
+                try:
+                    reset_cur = raw_conn.cursor()
+                    try:
+                        reset_cur.execute("PRAGMA query_only = OFF")
+                    finally:
+                        reset_cur.close()
+                except Exception:
+                    pass
             raw_conn.close()
+        return
+
+    if is_ds_purpose and ds_row and not str(ds_row.get("HOST") or "").strip():
+        ora_internal = engine.raw_connection()
+        try:
+            yield ora_internal
+        finally:
+            ora_internal.close()
         return
 
     ds_timeout = _ds_timeout_seconds(data_source_id)
     ora_conn = open_source_connection(data_source_id)
     try:
         ora_conn.call_timeout = _effective_timeout_sec(timeout_sec, ds_timeout) * 1000
-        _assert_read_only(ora_conn)
+        if not is_ds_purpose:
+            _assert_read_only(ora_conn)
         yield ora_conn
     finally:
         ora_conn.close()
@@ -355,10 +407,17 @@ def describe_report_sql(data_source_id: int, sql_text: str, timeout_sec: int) ->
     engine = get_recon_engine()
     with engine.connect() as conn:
         ds_row = conn.execute(
-            select(recon_data_source.c.DB_TYPE, recon_data_source.c.FILE_PATH).where(
-                recon_data_source.c.ID == data_source_id
-            )
+            select(
+                recon_data_source.c.DB_TYPE,
+                recon_data_source.c.FILE_PATH,
+                recon_data_source.c.PURPOSE,
+            ).where(recon_data_source.c.ID == data_source_id)
         ).mappings().first()
+
+    if ds_row and str(ds_row.get("PURPOSE") or "").strip().upper() in ("DATASET", "DATASET_INTERNAL"):
+        ds_ok, ds_err = check_dataset_source_tables(sql_text)
+        if not ds_ok:
+            raise ServiceError(ErrorCode.SQL_NOT_ALLOWED, ds_err or "Câu lệnh SQL vi phạm cô lập Dataset.")
 
     if ds_row and str(ds_row.get("DB_TYPE")).upper() == "SQLITE":
         file_path = ds_row.get("FILE_PATH")

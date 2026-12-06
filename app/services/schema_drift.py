@@ -18,9 +18,15 @@ from sqlalchemy import Engine
 from app.db.engine import get_recon_engine
 from app.services.schema_inspector import extract_model_schema, inspect_live_db
 
-# Bảng hạ tầng Alembic có trong DB thật nhưng không thuộc model: bỏ qua khi
-# kiểm tra drift live để không báo TABLE_EXTRA giả.
+# Bảng hạ tầng Alembic và bảng dữ liệu vật lý động của Dataset (RECON_DS_*)
+# có trong DB thật nhưng không khai báo cố định trong model: bỏ qua khi kiểm
+# tra drift để không báo TABLE_EXTRA giả.
 IGNORED_LIVE_TABLES = frozenset({"alembic_version"})
+DYNAMIC_DATASET_TABLE_PREFIX = "RECON_DS_"
+
+
+def _is_dynamic_or_ignored_table(table_name: str) -> bool:
+    return table_name in IGNORED_LIVE_TABLES or table_name.upper().startswith(DYNAMIC_DATASET_TABLE_PREFIX)
 
 
 def normalize_type(type_str: str) -> str:
@@ -84,6 +90,8 @@ def compare_schemas(model_tables: list[dict[str, Any]], db_tables: list[dict[str
             )
         )
     for name in sorted(set(db_map) - set(model_map)):
+        if _is_dynamic_or_ignored_table(name):
+            continue
         drifts.append(
             _entry("TABLE_EXTRA", name, None, f"Bảng {name} có trong database nhưng không có trong model.", name, None)
         )
@@ -197,7 +205,7 @@ def check_live_drift(engine: Engine | None = None) -> dict[str, Any]:
     """So sánh model với database app thật. Dùng cho UI sau; không dùng ctx."""
     live_engine = engine or get_recon_engine()
     try:
-        db_tables = [t for t in inspect_live_db(live_engine) if t["name"] not in IGNORED_LIVE_TABLES]
+        db_tables = [t for t in inspect_live_db(live_engine) if not _is_dynamic_or_ignored_table(str(t["name"]))]
     finally:
         if engine is None:
             live_engine.dispose()

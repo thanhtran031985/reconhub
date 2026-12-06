@@ -18,7 +18,7 @@ from app.core.config import get_settings
 from app.core.time import utc_now_naive
 from app.db.dialect import get_dialect
 from app.db.engine import get_db_engine
-from app.db.metadata import recon_rpt_export
+from app.db.metadata import recon_report_run, recon_rpt_export
 from app.services.export_retention import (
     SWEEP_INTERVAL_SECONDS,
     get_export_max_concurrent,
@@ -26,6 +26,7 @@ from app.services.export_retention import (
 )
 from app.services.notification import notify_for_export
 from app.services.report_export import MAX_RUNNING_PER_USER, execute_export
+from app.services.webhook_outbound import emit_outbound_event
 from app.services.worker_health import write_worker_heartbeat
 from worker.heartbeat import start_heartbeat_thread
 
@@ -48,11 +49,7 @@ class ReportExportWorker:
         engine: Any | None = None,
     ) -> None:
         settings = get_settings()
-        self.poll_interval = (
-            poll_interval
-            if poll_interval is not None
-            else float(settings.WORKER_POLL_SECONDS)
-        )
+        self.poll_interval = poll_interval if poll_interval is not None else float(settings.WORKER_POLL_SECONDS)
         # None = đọc setting EXPORT_MAX_CONCURRENT mỗi vòng poll; số
         # truyền vào (chủ yếu cho test) thắng setting.
         self.max_per_user = max_per_user
@@ -68,10 +65,7 @@ class ReportExportWorker:
         """Dọn file export quá hạn (task 52): tối đa 1 lần/giờ, chỉ khi
         mode=scheduler. Trả số file đã xóa."""
         now = utc_now_naive()
-        if (
-            self._last_sweep_at is not None
-            and (now - self._last_sweep_at).total_seconds() < SWEEP_INTERVAL_SECONDS
-        ):
+        if self._last_sweep_at is not None and (now - self._last_sweep_at).total_seconds() < SWEEP_INTERVAL_SECONDS:
             return 0
         self._last_sweep_at = now
         try:
@@ -91,10 +85,7 @@ class ReportExportWorker:
             stmt = select(recon_rpt_export.c.ID).where(
                 recon_rpt_export.c.STATUS == "RUNNING",
                 (recon_rpt_export.c.HEARTBEAT_AT < threshold)
-                | (
-                    recon_rpt_export.c.HEARTBEAT_AT.is_(None)
-                    & (recon_rpt_export.c.LOCKED_AT < threshold)
-                ),
+                | (recon_rpt_export.c.HEARTBEAT_AT.is_(None) & (recon_rpt_export.c.LOCKED_AT < threshold)),
             )
             stale_ids = [int(r[0]) for r in conn.execute(stmt).fetchall()]
             if stale_ids:
@@ -124,18 +115,14 @@ class ReportExportWorker:
             )
         return reset_count
 
-    def _start_heartbeat(
-        self, export_id: int, stop_ev: threading.Event
-    ) -> threading.Thread:
+    def _start_heartbeat(self, export_id: int, stop_ev: threading.Event) -> threading.Thread:
         """Thread gửi tín hiệu nhịp tim định kỳ trong lúc export đang chạy."""
 
         def _beat(now: datetime) -> None:
             try:
                 with self.engine.begin() as conn:
                     conn.execute(
-                        recon_rpt_export.update()
-                        .where(recon_rpt_export.c.ID == export_id)
-                        .values(HEARTBEAT_AT=now)
+                        recon_rpt_export.update().where(recon_rpt_export.c.ID == export_id).values(HEARTBEAT_AT=now)
                     )
             except Exception as exc:
                 logger.warn(
@@ -160,12 +147,56 @@ class ReportExportWorker:
     def _prune_threads(self) -> None:
         self._threads = [t for t in self._threads if t.is_alive()]
 
+    def _emit_export_ready_if_done(self, export_id: int) -> None:
+        """Phát sự kiện Outbound Webhook REPORT_EXPORT_READY không ném lỗi khi export hoàn tất DONE."""
+        try:
+            with self.engine.connect() as conn:
+                row = (
+                    conn.execute(
+                        select(
+                            recon_rpt_export.c.ID,
+                            recon_rpt_export.c.RUN_ID,
+                            recon_rpt_export.c.FORMAT,
+                            recon_rpt_export.c.STATUS,
+                            recon_rpt_export.c.ROW_COUNT,
+                            recon_rpt_export.c.PART_COUNT,
+                            recon_report_run.c.REPORT_ID,
+                        )
+                        .select_from(
+                            recon_rpt_export.outerjoin(
+                                recon_report_run,
+                                recon_report_run.c.ID == recon_rpt_export.c.RUN_ID,
+                            )
+                        )
+                        .where(recon_rpt_export.c.ID == int(export_id))
+                    )
+                    .mappings()
+                    .first()
+                )
+            if row is not None and str(row["STATUS"]).upper() == "DONE":
+                emit_outbound_event(
+                    "REPORT_EXPORT_READY",
+                    f"report-export-{export_id}",
+                    {
+                        "export_id": int(export_id),
+                        "run_id": int(row["RUN_ID"]),
+                        "report_id": int(row["REPORT_ID"]) if row["REPORT_ID"] is not None else None,
+                        "format": str(row["FORMAT"]),
+                        "row_count": int(row["ROW_COUNT"] or 0),
+                        "part_count": int(row["PART_COUNT"] or 1),
+                    },
+                    engine=self.engine,
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.warn("Không thể phát sự kiện REPORT_EXPORT_READY", export_id=export_id, error=str(exc))
+
     def _run_export(self, export_id: int) -> None:
         """Chạy 1 export trong thread riêng (heartbeat + execute)."""
         stop_hb = threading.Event()
         hb_thread = self._start_heartbeat(export_id, stop_hb)
         try:
             execute_export(export_id, engine=self.engine)
+            self._emit_export_ready_if_done(export_id)
         finally:
             stop_hb.set()
             hb_thread.join(timeout=1.0)
@@ -182,9 +213,7 @@ class ReportExportWorker:
         if len(self._threads) >= limit:
             return False
         try:
-            export_id = self.dialect.claim_next_queued_export(
-                locked_by=self.worker_id, max_per_user=limit
-            )
+            export_id = self.dialect.claim_next_queued_export(locked_by=self.worker_id, max_per_user=limit)
             if export_id is None:
                 return False
             logger.info(
@@ -192,9 +221,7 @@ class ReportExportWorker:
                 export_id=export_id,
                 worker_id=self.worker_id,
             )
-            thread = threading.Thread(
-                target=self._run_export, args=(export_id,), daemon=True
-            )
+            thread = threading.Thread(target=self._run_export, args=(export_id,), daemon=True)
             thread.start()
             self._threads.append(thread)
             return True

@@ -26,6 +26,7 @@ from app.engine.reader import read_sheet
 from app.engine.sql_builder import build_source_sql
 from app.schemas.run import CreateMultiRunParams, CreateRunParams
 from app.schemas.template_config import TemplateConfig
+from app.services.dataset import list_active_dataset_options
 from app.services.file_service import upload_file
 from app.services.perm import has_role, page_gate
 from app.services.run_service import create_multi_run, create_run
@@ -121,7 +122,7 @@ def get_active_templates() -> list[dict[str, Any]]:
 
 
 def get_available_data_sources() -> list[dict[str, Any]]:
-    """Lấy danh sách các Data Source Oracle đang kích hoạt."""
+    """Lấy danh sách các Data Source nguồn đối soát đang kích hoạt."""
     engine = get_recon_engine()
     results: list[dict[str, Any]] = []
     with engine.connect() as conn:
@@ -132,7 +133,10 @@ def get_available_data_sources() -> list[dict[str, Any]]:
                     recon_data_source.c.NAME,
                     recon_data_source.c.ENV,
                     recon_data_source.c.HOST,
-                ).where(recon_data_source.c.IS_ACTIVE == "Y")
+                ).where(
+                    recon_data_source.c.IS_ACTIVE == "Y",
+                    recon_data_source.c.PURPOSE == "SOURCE",
+                )
             )
             .mappings()
             .all()
@@ -147,6 +151,17 @@ def get_available_data_sources() -> list[dict[str, Any]]:
                 }
             )
     return results
+
+
+def get_active_dataset_choices(ctx: Ctx | None = None) -> list[dict[str, Any]]:
+    """Lấy danh sách Dataset đang active để chọn làm nguồn đầu vào đối soát."""
+    eff_ctx = ctx if ctx is not None else get_current_ctx()
+    if eff_ctx is None:
+        return []
+    res = list_active_dataset_options(eff_ctx)
+    if not res.ok or not res.data:
+        return []
+    return list(res.data)
 
 
 def check_duplicate_run(template_id: int, p_from: datetime, p_to: datetime) -> dict[str, Any] | None:
@@ -272,9 +287,105 @@ def render_file_section(
     file_data: dict[str, Any] | None,
     detected_template: dict[str, Any] | None,
     active_templates: list[dict[str, Any]] | None = None,
+    *,
+    input_mode: str = "FILE",
+    dataset_options: list[dict[str, Any]] | None = None,
+    selected_dataset_id: str | None = None,
 ) -> dmc.Paper:
-    """Dựng Card 1: File dữ liệu (Upload, nhận diện, validate, control total)."""
+    """Dựng Card 1: Nguồn dữ liệu đối soát (Upload file Excel/CSV hoặc chọn từ Kho dữ liệu Dataset)."""
+    _ = active_templates
+    mode_norm = "DATASET" if str(input_mode or "FILE").upper() == "DATASET" else "FILE"
+    is_dataset_mode = mode_norm == "DATASET"
     has_file = file_data is not None
+
+    ds_choices = dataset_options if dataset_options is not None else []
+    ds_select_data = [
+        {
+            "label": f"{d['code']} — {d['name']} ({d['table_name']})",
+            "value": str(d["id"]),
+        }
+        for d in ds_choices
+    ]
+    selected_ds = next((d for d in ds_choices if str(d["id"]) == str(selected_dataset_id or "")), None)
+
+    ds_info_card = None
+    if selected_ds is not None:
+        row_cnt_txt = f"{int(selected_ds.get('row_count_cached') or 0):,}".replace(",", ".")
+        part_col_txt = str(selected_ds.get("partition_col") or "Theo cấu hình Template")
+        ds_info_card = dmc.Paper(
+            withBorder=True,
+            p="sm",
+            radius="sm",
+            style={"background": "var(--surface-2)"},
+            children=dmc.Stack(
+                gap=6,
+                children=[
+                    dmc.Group(
+                        justify="space-between",
+                        align="center",
+                        children=[
+                            dmc.Text("Bảng vật lý:", size="xs", c="dimmed", fw=500),
+                            dmc.Badge(
+                                str(selected_ds["table_name"]),
+                                color="indigo",
+                                variant="outline",
+                                size="xs",
+                                className="mono",
+                            ),
+                        ],
+                    ),
+                    dmc.Group(
+                        justify="space-between",
+                        align="center",
+                        children=[
+                            dmc.Text("Tổng dòng hiện có:", size="xs", c="dimmed", fw=500),
+                            dmc.Badge(f"{row_cnt_txt} dòng", color="teal", variant="light", size="xs"),
+                        ],
+                    ),
+                    dmc.Group(
+                        justify="space-between",
+                        align="center",
+                        children=[
+                            dmc.Text("Cột phân vùng / kỳ:", size="xs", c="dimmed", fw=500),
+                            dmc.Text(part_col_txt, size="xs", fw=600, className="mono"),
+                        ],
+                    ),
+                ],
+            ),
+        )
+
+    dataset_pane = html.Div(
+        style={
+            "display": "flex" if is_dataset_mode else "none",
+            "flexDirection": "column",
+            "gap": "var(--space-8)",
+            "flex": "1 1 0%",
+            "minHeight": 0,
+        },
+        children=[
+            dmc.Select(
+                id="new-run-dataset-select",
+                label="Chọn Dataset đầu vào *",
+                placeholder="Tìm hoặc chọn bảng Dataset...",
+                data=ds_select_data,
+                value=str(selected_dataset_id) if selected_dataset_id else None,
+                searchable=True,
+                clearable=True,
+                nothingFoundMessage="Chưa có Dataset nào đang hoạt động",
+                size="xs",
+            ),
+            *(
+                [ds_info_card]
+                if ds_info_card is not None
+                else [
+                    alert_box(
+                        "Chọn bảng Dataset đã nạp tại menu Kho dữ liệu để chạy đối soát trực tiếp mà không cần tải lại file Excel.",
+                        tone="info",
+                    )
+                ]
+            ),
+        ],
+    )
 
     dropzone_box = html.Div(
         style={
@@ -514,43 +625,68 @@ def render_file_section(
                     dmc.Title("1. File dữ liệu", order=4),
                     *(
                         [button_subtle("Đổi file", id="new-run-change-file-btn", size="xs", icon="lucide:refresh-cw")]
-                        if has_file
+                        if (has_file and not is_dataset_mode)
                         else [dummy_change_btn]
                     ),
                 ],
             ),
+            dmc.SegmentedControl(
+                id="new-run-input-mode",
+                data=[
+                    {"label": "Upload file Excel/CSV", "value": "FILE"},
+                    {"label": "Kho dữ liệu (Dataset)", "value": "DATASET"},
+                ],
+                value=mode_norm,
+                fullWidth=True,
+                size="xs",
+                mb="xs",
+            ),
             dmc.Text(
-                "Kéo thả hoặc chọn file dữ liệu Excel/CSV để đối soát.",
+                (
+                    "Chọn bảng Dataset nội bộ làm nguồn đối soát trực tiếp."
+                    if is_dataset_mode
+                    else "Kéo thả hoặc chọn file dữ liệu Excel/CSV để đối soát."
+                ),
                 size="xs",
                 c="dimmed",
                 mb="xs",
                 style={"flexShrink": 0},
             ),
-            *(
-                [
-                    html.Div(
-                        style={
-                            "flex": "1 1 0%",
-                            "minHeight": 0,
-                            "display": "flex",
-                            "flexDirection": "column",
-                            "justifyContent": "center",
-                        },
-                        children=[dropzone_box],
-                    )
-                ]
-                if not has_file
-                else [
-                    dmc.ScrollArea(
-                        style={"flex": "1 1 0%", "minHeight": 0, "overflowX": "hidden"},
-                        type="auto",
-                        offsetScrollbars=True,
-                        children=[
-                            dropzone_box,
-                            info_box,
-                        ],
-                    )
-                ]
+            dataset_pane,
+            html.Div(
+                style={
+                    "display": "none" if is_dataset_mode else "flex",
+                    "flexDirection": "column",
+                    "flex": "1 1 0%",
+                    "minHeight": 0,
+                    "overflow": "hidden",
+                },
+                children=(
+                    [
+                        html.Div(
+                            style={
+                                "flex": "1 1 0%",
+                                "minHeight": 0,
+                                "display": "flex",
+                                "flexDirection": "column",
+                                "justifyContent": "center",
+                            },
+                            children=[dropzone_box],
+                        )
+                    ]
+                    if not has_file
+                    else [
+                        dmc.ScrollArea(
+                            style={"flex": "1 1 0%", "minHeight": 0, "overflowX": "hidden"},
+                            type="auto",
+                            offsetScrollbars=True,
+                            children=[
+                                dropzone_box,
+                                info_box,
+                            ],
+                        )
+                    ]
+                ),
             ),
         ],
     )
@@ -1346,6 +1482,8 @@ def layout() -> Any:
         children=[
             # Stores
             dcc.Store(id="new-run-file-store", data=None),
+            dcc.Store(id="new-run-input-mode-store", data="FILE"),
+            dcc.Store(id="new-run-dataset-store", data=None),
             dcc.Store(id="new-run-template-store", data=initial_template),
             dcc.Store(id="new-run-state-store", data={"is_running": False, "run_id": None, "stage": 0, "pct": 0}),
             dcc.Interval(id="new-run-progress-interval", interval=1000, n_intervals=0, disabled=True),
@@ -1395,7 +1533,13 @@ def layout() -> Any:
                                     "minHeight": "0",
                                     "overflow": "hidden",
                                 },
-                                children=render_file_section(None, initial_template, active_templates),
+                                children=render_file_section(
+                                    None,
+                                    initial_template,
+                                    active_templates,
+                                    input_mode="FILE",
+                                    dataset_options=get_active_dataset_choices(ctx),
+                                ),
                             ),
                             # Card 2: Profile & Tham số tìm kiếm
                             html.Div(
@@ -1535,17 +1679,56 @@ def handle_manual_template_select(tmpl_id_val: str | None) -> Any:
 
 
 @callback(
+    Output("new-run-input-mode-store", "data"),
+    Output("new-run-dataset-store", "data"),
+    Output("new-run-apply-excel-time", "checked", allow_duplicate=True),
+    Input("new-run-input-mode", "value"),
+    Input("new-run-dataset-select", "value"),
+    prevent_initial_call=True,
+)
+def sync_input_mode_and_dataset_store(
+    mode_val: str | None,
+    selected_ds_val: str | None,
+) -> tuple[Any, Any, Any]:
+    """Đồng bộ chế độ nguồn đầu vào (FILE | DATASET) và Dataset được chọn."""
+    mode_norm = "DATASET" if str(mode_val or "FILE").upper() == "DATASET" else "FILE"
+    ctx_dash = dash.callback_context
+    trig_id = ctx_dash.triggered_id if ctx_dash.triggered else None
+
+    ds_obj: dict[str, Any] | None = None
+    if selected_ds_val:
+        choices = get_active_dataset_choices()
+        ds_obj = next((d for d in choices if str(d["id"]) == str(selected_ds_val)), None)
+
+    apply_checked: Any = True if (trig_id == "new-run-input-mode" and mode_norm == "DATASET") else dash.no_update
+    return mode_norm, ds_obj, apply_checked
+
+
+@callback(
     Output("new-run-file-col", "children"),
     Input("new-run-file-store", "data"),
     Input("new-run-template-store", "data"),
+    Input("new-run-input-mode-store", "data"),
+    Input("new-run-dataset-store", "data"),
 )
 def update_file_section_ui(
     file_data: dict[str, Any] | None,
     detected_template: dict[str, Any] | None,
+    input_mode: str | None = "FILE",
+    dataset_data: dict[str, Any] | None = None,
 ) -> Any:
-    """Cập nhật giao diện cột 1 File khi file_data hoặc template thay đổi."""
+    """Cập nhật giao diện cột 1 Nguồn dữ liệu khi file_data, template hoặc Dataset thay đổi."""
     active_tmpls = get_active_templates()
-    return render_file_section(file_data, detected_template, active_tmpls)
+    ds_choices = get_active_dataset_choices()
+    sel_ds_id = str(dataset_data["id"]) if isinstance(dataset_data, dict) and dataset_data.get("id") else None
+    return render_file_section(
+        file_data,
+        detected_template,
+        active_tmpls,
+        input_mode=str(input_mode or "FILE"),
+        dataset_options=ds_choices,
+        selected_dataset_id=sel_ds_id,
+    )
 
 
 @callback(
@@ -1659,12 +1842,16 @@ def handle_quick_range_click(
     Input("new-run-p-to", "value"),
     Input("new-run-file-store", "data"),
     Input("new-run-template-store", "data"),
+    Input("new-run-input-mode-store", "data"),
+    Input("new-run-dataset-store", "data"),
 )
 def validate_inputs_and_enable_run(
     p_from: str | None,
     p_to: str | None,
     file_data: dict[str, Any] | None,
     template_data: dict[str, Any] | None,
+    input_mode: str | None = "FILE",
+    dataset_data: dict[str, Any] | None = None,
 ) -> tuple[str, str, bool]:
     """Kiểm tra hợp lệ khoảng thời gian và quản lý trạng thái nút Chạy đối soát."""
     err = validate_run_params(p_from, p_to)
@@ -1673,6 +1860,11 @@ def validate_inputs_and_enable_run(
 
     if not template_data:
         return "", "Chọn template để tiếp tục.", True
+
+    if str(input_mode or "FILE").upper() == "DATASET":
+        if not dataset_data or not dataset_data.get("id"):
+            return "", "Chọn Dataset đầu vào để bật nút chạy.", True
+        return "", "", False
 
     if not file_data:
         return "", "Chọn file dữ liệu để bật nút chạy.", True
@@ -1698,6 +1890,8 @@ def validate_inputs_and_enable_run(
     State("new-run-apply-excel-time", "checked"),
     State("new-run-state-store", "data"),
     State({"type": "new-run-extra-param", "name": ALL}, "value"),
+    State("new-run-input-mode-store", "data"),
+    State("new-run-dataset-store", "data"),
     prevent_initial_call=True,
 )
 def handle_execute_run(
@@ -1709,11 +1903,13 @@ def handle_execute_run(
     file_data: dict[str, Any] | None,
     p_from_str: str | None,
     p_to_str: str | None,
-    profile_code: str | None,
+    profile_code: str | list[str] | None,
     p_org_val: str | None,
     apply_excel_time: bool | None,
     state_data: dict[str, Any] | None = None,
     extra_values: list[Any] | None = None,
+    input_mode: str | None = "FILE",
+    dataset_data: dict[str, Any] | None = None,
 ) -> Any:
     """Xử lý khi người dùng nhấn nút 'Chạy đối soát' hoặc xác nhận Modal PROD."""
     ctx_dash = dash.callback_context
@@ -1747,12 +1943,18 @@ def handle_execute_run(
 
     # Bắt đầu chạy run
     ctx = get_current_ctx()
-    if ctx is None or not template_data or not file_data or not p_from_str or not p_to_str:
+    use_dataset = str(input_mode or "FILE").upper() == "DATASET"
+    if ctx is None or not template_data or not p_from_str or not p_to_str:
+        return False, dash.no_update, dash.no_update, dash.no_update
+    if use_dataset and (not dataset_data or not dataset_data.get("id")):
+        return False, dash.no_update, dash.no_update, dash.no_update
+    if not use_dataset and not file_data:
         return False, dash.no_update, dash.no_update, dash.no_update
 
     tmpl_id = int(template_data.get("id", 1))
     tmpl_ver = int(template_data.get("version", 1))
-    f_id = int(file_data.get("id", 1))
+    f_id: int | None = None if use_dataset else int((file_data or {}).get("id", 1))
+    ds_input_id: int | None = int((dataset_data or {})["id"]) if use_dataset else None
 
     dt_from = datetime.fromisoformat(p_from_str.strip().replace(" ", "T"))
     dt_to = datetime.fromisoformat(p_to_str.strip().replace(" ", "T"))
@@ -1795,12 +1997,13 @@ def handle_execute_run(
                 template_id=tmpl_id,
                 template_version=tmpl_ver,
                 file_id=f_id,
+                dataset_id=ds_input_id,
                 profile_code=selected_profiles[0],
                 data_source_id=ds_int,
                 p_from=dt_from,
                 p_to=dt_to,
                 params=params_dict,
-                apply_range_excel=bool(apply_excel_time),
+                apply_range_excel=True if use_dataset and apply_excel_time is None else bool(apply_excel_time),
                 confirm_prod=True,
             ),
         )
@@ -1838,12 +2041,13 @@ def handle_execute_run(
                 template_id=tmpl_id,
                 template_version=tmpl_ver,
                 file_id=f_id,
+                dataset_id=ds_input_id,
                 profile_codes=selected_profiles,
                 data_source_id=ds_int,
                 p_from=dt_from,
                 p_to=dt_to,
                 params=params_dict,
-                apply_range_excel=bool(apply_excel_time),
+                apply_range_excel=True if use_dataset and apply_excel_time is None else bool(apply_excel_time),
                 confirm_prod=True,
             ),
         )

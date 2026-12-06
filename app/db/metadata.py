@@ -1736,3 +1736,391 @@ recon_df_layout = Table(
     Index("ix_recon_df_layout_ent_status", "ENTITY_CODE", "STATUS"),
 )
 
+
+# ---------------------------------------------------------------------------
+# Task 120 (DATA-HUB-01): Dataset Core & Lịch sử nạp trên RECON_APP
+# ---------------------------------------------------------------------------
+
+recon_dataset = Table(
+    "RECON_DATASET",
+    metadata,
+    pk_id_column(),
+    Column("CODE", String(60), nullable=False),
+    Column("NAME", String(200), nullable=False),
+    Column("DESCRIPTION", String(500), nullable=True),
+    Column("TABLE_NAME", String(60), nullable=False),
+    Column("BUSINESS_KEYS_JSON", JsonText, nullable=True),
+    Column("PARTITION_COL", String(60), nullable=True),
+    Column("ORG_COL", String(60), nullable=True),
+    Column("DEFAULT_WRITE_MODE", String(20), nullable=False, default="APPEND"),
+    Column("ROW_COUNT_CACHED", BigInteger().with_variant(Integer, "sqlite"), nullable=False, default=0),
+    Column("LAST_INGESTED_AT", DateTime, nullable=True),
+    Column("IS_ACTIVE", String(1), nullable=False, default="Y"),
+    Column("CREATED_BY", String(60), nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Column("UPDATED_BY", String(60), nullable=False),
+    Column("UPDATED_AT", DateTime, nullable=False),
+    Column("ROW_VERSION", Integer, nullable=False, default=1),
+    Column("EXT_ATTRS", Text, nullable=True),
+    UniqueConstraint("CODE", name="uq_recon_dataset_code"),
+    UniqueConstraint("TABLE_NAME", name="uq_recon_dataset_tbl"),
+    CheckConstraint(
+        "DEFAULT_WRITE_MODE IN ('APPEND', 'UPSERT', 'REPLACE_RANGE', 'TRUNCATE_LOAD')",
+        name="ck_recon_dataset_write_mode",
+    ),
+    CheckConstraint("IS_ACTIVE IN ('Y', 'N')", name="ck_recon_dataset_active"),
+)
+
+recon_dataset_col = Table(
+    "RECON_DATASET_COL",
+    metadata,
+    pk_id_column(),
+    Column(
+        "DATASET_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_DATASET.ID", name="fk_recon_dataset_col_ds"),
+        nullable=False,
+    ),
+    Column("COL_NAME", String(60), nullable=False),
+    Column("LABEL", String(200), nullable=False),
+    Column("DATA_TYPE", String(20), nullable=False),
+    Column("MAX_LENGTH", Integer, nullable=True),
+    Column("PRECISION", Integer, nullable=True),
+    Column("SCALE", Integer, nullable=True),
+    Column("IS_REQUIRED", String(1), nullable=False, default="N"),
+    Column("IS_BUSINESS_KEY", String(1), nullable=False, default="N"),
+    Column("FORMAT_HINT", String(60), nullable=True),
+    Column("NORM_RULES_JSON", JsonText, nullable=True),
+    Column("DISPLAY_ORDER", Integer, nullable=False, default=10),
+    UniqueConstraint("DATASET_ID", "COL_NAME", name="uq_recon_dataset_col_name"),
+    CheckConstraint(
+        "DATA_TYPE IN ('STRING', 'NUMBER', 'DATE', 'DATETIME')",
+        name="ck_recon_dataset_col_dtype",
+    ),
+    CheckConstraint("IS_REQUIRED IN ('Y', 'N')", name="ck_recon_dataset_col_req"),
+    CheckConstraint("IS_BUSINESS_KEY IN ('Y', 'N')", name="ck_recon_dataset_col_bkey"),
+    Index("ix_recon_dataset_col_ds", "DATASET_ID"),
+)
+
+recon_ingest_batch = Table(
+    "RECON_INGEST_BATCH",
+    metadata,
+    pk_id_column(),
+    Column(
+        "DATASET_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_DATASET.ID", name="fk_recon_ingest_batch_ds"),
+        nullable=False,
+    ),
+    Column("FLOW_ID", BigInteger().with_variant(Integer, "sqlite"), nullable=True),
+    Column("SOURCE_TYPE", String(20), nullable=False),
+    Column("SOURCE_REF", String(200), nullable=True),
+    Column("STORAGE_PATH", String(500), nullable=True),
+    Column("WRITE_MODE", String(20), nullable=False),
+    Column("RANGE_FROM", String(60), nullable=True),
+    Column("RANGE_TO", String(60), nullable=True),
+    Column("STATUS", String(20), nullable=False, default="QUEUED"),
+    Column("TOTAL_ROWS", Integer, nullable=False, default=0),
+    Column("INSERTED_ROWS", Integer, nullable=False, default=0),
+    Column("UPDATED_ROWS", Integer, nullable=False, default=0),
+    Column("DELETED_ROWS", Integer, nullable=False, default=0),
+    Column("REJECTED_ROWS", Integer, nullable=False, default=0),
+    Column("ERROR_CODE", String(60), nullable=True),
+    Column("ERROR_MESSAGE", String(1000), nullable=True),
+    Column("ERROR_SAMPLE_JSON", JsonText, nullable=True),
+    Column("STARTED_AT", DateTime, nullable=True),
+    Column("FINISHED_AT", DateTime, nullable=True),
+    Column("ROLLED_BACK_AT", DateTime, nullable=True),
+    Column("ROLLED_BACK_BY", String(60), nullable=True),
+    Column("CREATED_BY", String(60), nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Column("REQUEST_META_JSON", JsonText, nullable=True),
+    Column("PAGES_FETCHED", Integer, nullable=True),
+    Column("TOTAL_PAGES_HINT", Integer, nullable=True),
+    Column("TOTAL_RECORDS_HINT", Integer, nullable=True),
+    CheckConstraint(
+        "SOURCE_TYPE IN ('FILE_UPLOAD', 'REST_API', 'WEBHOOK')",
+        name="ck_recon_ingest_batch_src",
+    ),
+    CheckConstraint(
+        "WRITE_MODE IN ('APPEND', 'UPSERT', 'REPLACE_RANGE', 'TRUNCATE_LOAD')",
+        name="ck_recon_ingest_batch_wmode",
+    ),
+    CheckConstraint(
+        "STATUS IN ('QUEUED', 'PROCESSING', 'DONE', 'FAILED', 'ROLLED_BACK')",
+        name="ck_recon_ingest_batch_status",
+    ),
+    Index("ix_recon_ingest_batch_ds_created", "DATASET_ID", "CREATED_AT"),
+)
+
+
+# ---------------------------------------------------------------------------
+# Task 121 (DATA-HUB-01): REST API Connector & Luồng tích hợp (Integration Flow)
+# ---------------------------------------------------------------------------
+
+recon_api_connector = Table(
+    "RECON_API_CONNECTOR",
+    metadata,
+    pk_id_column(),
+    Column("CODE", String(60), nullable=False),
+    Column("NAME", String(200), nullable=False),
+    Column("DESCRIPTION", String(500), nullable=True),
+    Column("BASE_URL", String(1000), nullable=False),
+    Column("AUTH_TYPE", String(30), nullable=False, default="NONE"),
+    Column("AUTH_CONFIG_ENC", Text, nullable=True),
+    Column("DEFAULT_HEADERS_JSON", JsonText, nullable=True),
+    Column("TIMEOUT_SEC", Integer, nullable=False, default=30),
+    Column("VERIFY_SSL", String(1), nullable=False, default="Y"),
+    Column("ALLOW_PRIVATE_NET", String(1), nullable=False, default="N"),
+    Column("IS_ACTIVE", String(1), nullable=False, default="Y"),
+    Column("CREATED_BY", String(60), nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Column("UPDATED_BY", String(60), nullable=False),
+    Column("UPDATED_AT", DateTime, nullable=False),
+    Column("ROW_VERSION", Integer, nullable=False, default=1),
+    Column("EXT_ATTRS", Text, nullable=True),
+    UniqueConstraint("CODE", name="uq_recon_api_conn_code"),
+    CheckConstraint(
+        "AUTH_TYPE IN ('NONE', 'API_KEY', 'BEARER', 'BASIC', 'OAUTH2_CLIENT_CREDENTIALS', 'SESSION_TOKEN')",
+        name="ck_recon_api_conn_auth",
+    ),
+    CheckConstraint("TIMEOUT_SEC BETWEEN 1 AND 120", name="ck_recon_api_conn_timeout"),
+    CheckConstraint("VERIFY_SSL IN ('Y', 'N')", name="ck_recon_api_conn_ssl"),
+    CheckConstraint("ALLOW_PRIVATE_NET IN ('Y', 'N')", name="ck_recon_api_conn_privnet"),
+    CheckConstraint("IS_ACTIVE IN ('Y', 'N')", name="ck_recon_api_conn_active"),
+)
+
+recon_integration_flow = Table(
+    "RECON_INTEGRATION_FLOW",
+    metadata,
+    pk_id_column(),
+    Column("CODE", String(60), nullable=False),
+    Column("NAME", String(200), nullable=False),
+    Column("DESCRIPTION", String(500), nullable=True),
+    Column("SOURCE_TYPE", String(20), nullable=False),
+    Column(
+        "API_CONNECTOR_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_API_CONNECTOR.ID", name="fk_recon_int_flow_conn"),
+        nullable=True,
+    ),
+    Column("SOURCE_CONFIG_JSON", JsonText, nullable=True),
+    Column(
+        "TARGET_DATASET_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_DATASET.ID", name="fk_recon_int_flow_ds"),
+        nullable=False,
+    ),
+    Column("WRITE_MODE", String(20), nullable=False, default="APPEND"),
+    Column("DEDUP_POLICY", String(20), nullable=False, default="LAST_WINS"),
+    Column("RANGE_MODE", String(20), nullable=False, default="PAYLOAD_MIN_MAX"),
+    Column("FIELD_MAPPING_JSON", JsonText, nullable=True),
+    Column("SCHEDULE_ENABLED", String(1), nullable=False, default="N"),
+    Column("CRON_EXPR", String(100), nullable=True),
+    Column("NEXT_RUN_AT", DateTime, nullable=True),
+    Column("LAST_RUN_AT", DateTime, nullable=True),
+    Column("LOCKED_BY", String(100), nullable=True),
+    Column("LOCKED_AT", DateTime, nullable=True),
+    Column("POST_ACTION_TYPE", String(30), nullable=False, default="NONE"),
+    Column("POST_ACTION_CONFIG_JSON", JsonText, nullable=True),
+    Column("IS_ACTIVE", String(1), nullable=False, default="Y"),
+    Column("CREATED_BY", String(60), nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Column("UPDATED_BY", String(60), nullable=False),
+    Column("UPDATED_AT", DateTime, nullable=False),
+    Column("ROW_VERSION", Integer, nullable=False, default=1),
+    Column("EXT_ATTRS", Text, nullable=True),
+    UniqueConstraint("CODE", name="uq_recon_int_flow_code"),
+    CheckConstraint(
+        "SOURCE_TYPE IN ('REST_API', 'FILE_DROP', 'WEBHOOK')",
+        name="ck_recon_int_flow_src",
+    ),
+    CheckConstraint(
+        "WRITE_MODE IN ('APPEND', 'UPSERT', 'REPLACE_RANGE', 'TRUNCATE_LOAD')",
+        name="ck_recon_int_flow_wmode",
+    ),
+    CheckConstraint(
+        "DEDUP_POLICY IN ('LAST_WINS', 'REJECT_DUPLICATE')",
+        name="ck_recon_int_flow_dedup",
+    ),
+    CheckConstraint(
+        "RANGE_MODE IN ('PAYLOAD_MIN_MAX', 'FLOW_WINDOW')",
+        name="ck_recon_int_flow_rmode",
+    ),
+    CheckConstraint("SCHEDULE_ENABLED IN ('Y', 'N')", name="ck_recon_int_flow_sched"),
+    CheckConstraint(
+        "POST_ACTION_TYPE IN ('NONE', 'TRIGGER_TEMPLATE_RUN', 'TRIGGER_BATCH_RUN')",
+        name="ck_recon_int_flow_pact",
+    ),
+    CheckConstraint("IS_ACTIVE IN ('Y', 'N')", name="ck_recon_int_flow_active"),
+    Index("ix_recon_int_flow_ds", "TARGET_DATASET_ID"),
+    Index("ix_recon_int_flow_sched_next", "SCHEDULE_ENABLED", "IS_ACTIVE", "NEXT_RUN_AT"),
+)
+
+
+# ---------------------------------------------------------------------------
+# Task 122 (DATA-HUB-01): Inbound Webhook Endpoint & Inbox Queue
+# ---------------------------------------------------------------------------
+
+recon_webhook_endpoint = Table(
+    "RECON_WEBHOOK_ENDPOINT",
+    metadata,
+    pk_id_column(),
+    Column("CODE", String(60), nullable=False),
+    Column("NAME", String(200), nullable=False),
+    Column("DESCRIPTION", String(500), nullable=True),
+    Column(
+        "FLOW_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_INTEGRATION_FLOW.ID", name="fk_recon_wh_ep_flow"),
+        nullable=False,
+    ),
+    Column("AUTH_MODE", String(20), nullable=False, default="HMAC_SHA256"),
+    Column("SECRET_ENC", String(1000), nullable=True),
+    Column("SIGNATURE_HEADER", String(100), nullable=False, default="X-Webhook-Signature"),
+    Column("TIMESTAMP_HEADER", String(100), nullable=False, default="X-Webhook-Timestamp"),
+    Column("MAX_PAYLOAD_BYTES", Integer, nullable=False, default=5242880),
+    Column("IS_ACTIVE", String(1), nullable=False, default="Y"),
+    Column("CREATED_BY", String(60), nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Column("UPDATED_BY", String(60), nullable=False),
+    Column("UPDATED_AT", DateTime, nullable=False),
+    Column("ROW_VERSION", Integer, nullable=False, default=1),
+    Column("EXT_ATTRS", Text, nullable=True),
+    UniqueConstraint("CODE", name="uq_recon_wh_ep_code"),
+    CheckConstraint("AUTH_MODE IN ('HMAC_SHA256', 'BEARER_TOKEN')", name="ck_recon_wh_ep_auth"),
+    CheckConstraint("MAX_PAYLOAD_BYTES > 0", name="ck_recon_wh_ep_max_bytes"),
+    CheckConstraint("IS_ACTIVE IN ('Y', 'N')", name="ck_recon_wh_ep_active"),
+    Index("ix_recon_wh_ep_flow", "FLOW_ID"),
+)
+
+recon_webhook_inbox = Table(
+    "RECON_WEBHOOK_INBOX",
+    metadata,
+    pk_id_column(),
+    Column(
+        "ENDPOINT_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_WEBHOOK_ENDPOINT.ID", name="fk_recon_wh_inbox_ep"),
+        nullable=False,
+    ),
+    Column("EVENT_UID", String(128), nullable=True),
+    Column("HEADERS_REDACTED_JSON", JsonText, nullable=True),
+    Column("PAYLOAD_TEXT", Text, nullable=True),
+    Column("STORAGE_PATH", String(500), nullable=True),
+    Column("SOURCE_IP", String(64), nullable=True),
+    Column("STATUS", String(20), nullable=False, default="PENDING"),
+    Column(
+        "BATCH_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_INGEST_BATCH.ID", name="fk_recon_wh_inbox_batch"),
+        nullable=True,
+    ),
+    Column("ERROR_MESSAGE", String(1000), nullable=True),
+    Column("RECEIVED_AT", DateTime, nullable=False),
+    Column("PROCESSED_AT", DateTime, nullable=True),
+    Column("RETRY_COUNT", Integer, nullable=False, default=0),
+    Column("LOCKED_BY", String(100), nullable=True),
+    Column("LOCKED_AT", DateTime, nullable=True),
+    UniqueConstraint("ENDPOINT_ID", "EVENT_UID", name="uq_recon_wh_inbox_ep_uid"),
+    CheckConstraint(
+        "STATUS IN ('PENDING', 'PROCESSING', 'PROCESSED', 'FAILED', 'DUPLICATE')",
+        name="ck_recon_wh_inbox_status",
+    ),
+    Index("ix_recon_wh_inbox_status_rcv", "STATUS", "RECEIVED_AT"),
+)
+
+
+# ---------------------------------------------------------------------------
+# Task 123 (DATA-HUB-01): Outbound Webhook Subscription & Outbox Queue
+# ---------------------------------------------------------------------------
+
+recon_webhook_subscription = Table(
+    "RECON_WEBHOOK_SUBSCRIPTION",
+    metadata,
+    pk_id_column(),
+    Column("CODE", String(60), nullable=False),
+    Column("NAME", String(200), nullable=False),
+    Column("DESCRIPTION", String(500), nullable=True),
+    Column("TARGET_URL", String(1000), nullable=False),
+    Column("SECRET_ENC", String(1000), nullable=True),
+    Column("EVENTS_JSON", JsonText, nullable=False),
+    Column("FILTER_JSON", JsonText, nullable=True),
+    Column("TIMEOUT_SEC", Integer, nullable=False, default=10),
+    Column("MAX_RETRIES", Integer, nullable=False, default=5),
+    Column("ALLOW_PRIVATE_NET", String(1), nullable=False, default="N"),
+    Column("IS_ACTIVE", String(1), nullable=False, default="Y"),
+    Column("CREATED_BY", String(60), nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Column("UPDATED_BY", String(60), nullable=False),
+    Column("UPDATED_AT", DateTime, nullable=False),
+    Column("ROW_VERSION", Integer, nullable=False, default=1),
+    Column("EXT_ATTRS", Text, nullable=True),
+    UniqueConstraint("CODE", name="uq_recon_wh_sub_code"),
+    CheckConstraint("TIMEOUT_SEC BETWEEN 1 AND 120", name="ck_recon_wh_sub_timeout"),
+    CheckConstraint("MAX_RETRIES BETWEEN 0 AND 10", name="ck_recon_wh_sub_retries"),
+    CheckConstraint("ALLOW_PRIVATE_NET IN ('Y', 'N')", name="ck_recon_wh_sub_privnet"),
+    CheckConstraint("IS_ACTIVE IN ('Y', 'N')", name="ck_recon_wh_sub_active"),
+)
+
+recon_webhook_outbox = Table(
+    "RECON_WEBHOOK_OUTBOX",
+    metadata,
+    pk_id_column(),
+    Column(
+        "SUBSCRIPTION_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_WEBHOOK_SUBSCRIPTION.ID", name="fk_recon_wh_outbox_sub"),
+        nullable=False,
+    ),
+    Column("EVENT_TYPE", String(60), nullable=False),
+    Column("EVENT_KEY", String(120), nullable=True),
+    Column("PAYLOAD_JSON", JsonText, nullable=False),
+    Column("STATUS", String(20), nullable=False, default="PENDING"),
+    Column("ATTEMPT_COUNT", Integer, nullable=False, default=0),
+    Column("NEXT_RETRY_AT", DateTime, nullable=True),
+    Column("LAST_HTTP_STATUS", Integer, nullable=True),
+    Column("LAST_RESPONSE_SNIPPET", String(1000), nullable=True),
+    Column("LAST_ERROR", String(1000), nullable=True),
+    Column("LOCKED_BY", String(100), nullable=True),
+    Column("LOCKED_AT", DateTime, nullable=True),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Column("DELIVERED_AT", DateTime, nullable=True),
+    CheckConstraint(
+        "STATUS IN ('PENDING', 'SENDING', 'DELIVERED', 'DEAD_LETTER')",
+        name="ck_recon_wh_outbox_status",
+    ),
+    Index("ix_recon_wh_outbox_status_next", "STATUS", "NEXT_RETRY_AT"),
+    Index("ix_recon_wh_outbox_sub_created", "SUBSCRIPTION_ID", "CREATED_AT"),
+)
+
+
+# ---------------------------------------------------------------------------
+# Migration 0031: Nhật ký Request Phân trang của Luồng tích hợp
+# ---------------------------------------------------------------------------
+
+recon_flow_request_log = Table(
+    "RECON_FLOW_REQUEST_LOG",
+    metadata,
+    pk_id_column(),
+    Column(
+        "BATCH_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_INGEST_BATCH.ID", ondelete="CASCADE", name="fk_recon_flow_req_batch"),
+        nullable=False,
+    ),
+    Column("SEQ_NO", Integer, nullable=False),
+    Column("PAGE_LABEL", String(100), nullable=False),
+    Column("HTTP_METHOD", String(10), nullable=False),
+    Column("REQUEST_URL", String(1000), nullable=False),
+    Column("REQUEST_BODY_JSON", Text, nullable=True),
+    Column("HTTP_STATUS", Integer, nullable=True),
+    Column("ATTEMPT_COUNT", Integer, nullable=False, default=1),
+    Column("ROWS_RETURNED", Integer, nullable=False, default=0),
+    Column("ELAPSED_MS", Integer, nullable=False, default=0),
+    Column("STOP_REASON", String(200), nullable=True),
+    Column("ERROR_MESSAGE", String(1000), nullable=True),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Column("EXT_ATTRS", Text, nullable=True),
+    Index("ix_recon_flow_req_batch_seq", "BATCH_ID", "SEQ_NO"),
+)

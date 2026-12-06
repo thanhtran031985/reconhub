@@ -405,7 +405,19 @@ class TestRolesSidebarPreview:
             "OPERATOR",
             "",
             True,
-            ["dashboard", "run", "result", "batch_run", "history", "issue", "report_center", "report_history", "queue_health", "notifications"],
+            [
+                "dashboard",
+                "run",
+                "result",
+                "batch_run",
+                "history",
+                "issue",
+                "datasets",
+                "report_center",
+                "report_history",
+                "queue_health",
+                "notifications",
+            ],
             snapshot,
             role_ids["OPERATOR"],
         )
@@ -436,8 +448,8 @@ class TestRolesLayoutCards:
 
         comp = roles_page.render_roles_list(_admin())
         text = _dump(comp)
-        assert "26/26 menu" in text  # ADMIN: đủ mọi 26 menu trong MENUS
-        assert "10/26 menu" in text  # OPERATOR: 10 menu trong ROLE_MENUS_SEED trên tổng 26 menu
+        assert "28/28 menu" in text  # ADMIN: đủ mọi 28 menu trong MENUS
+        assert "11/28 menu" in text  # OPERATOR: 11 menu trong ROLE_MENUS_SEED trên tổng 28 menu
         assert comp.children[0].h == "auto"  # nút cao theo nội dung 3 dòng, không tràn đè nhau
 
     def test_menu_checkboxes_new_badge_and_hidden_badge(self, roles_env):
@@ -480,7 +492,19 @@ class TestRolesLayoutCards:
             "OPERATOR",
             "",
             True,
-            ["dashboard", "run", "result", "batch_run", "history", "issue", "report_center", "report_history", "queue_health", "notifications"],
+            [
+                "dashboard",
+                "run",
+                "result",
+                "batch_run",
+                "history",
+                "issue",
+                "datasets",
+                "report_center",
+                "report_history",
+                "queue_health",
+                "notifications",
+            ],
             snapshot,
             role_ids["OPERATOR"],
         )

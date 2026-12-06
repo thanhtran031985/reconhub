@@ -34,7 +34,7 @@ from app.db.engine import get_recon_engine
 from app.db.metadata import recon_data_source, recon_rpt_model, recon_rpt_model_ver
 from app.engine.semantic_planner import resolve_semantic_plan
 from app.engine.semantic_sql import compile_semantic_query
-from app.engine.sql_guard import check_report_sql
+from app.engine.sql_guard import check_dataset_source_tables, check_report_sql
 from app.schemas.errors import ErrorCode, ServiceError
 from app.schemas.semantic_query import SemanticQueryIntent, SemanticQueryPlan, SemanticQueryResult
 from app.services import service
@@ -294,6 +294,7 @@ def _load_plan(
                     recon_data_source.c.DB_TYPE,
                     recon_data_source.c.IS_ACTIVE,
                     recon_data_source.c.FILE_PATH,
+                    recon_data_source.c.PURPOSE,
                 ).where(recon_data_source.c.ID == ds_id)
             )
             .mappings()
@@ -333,6 +334,10 @@ def _load_plan(
         chart_max_points=chart_max_points,
         export_max_rows=export_max_rows,
     )
+    if ds_row is not None and str(ds_row["PURPOSE"] or "").strip().upper() in ("DATASET", "DATASET_INTERNAL"):
+        ds_ok, ds_err = check_dataset_source_tables(plan.sql)
+        if not ds_ok:
+            raise ServiceError(ErrorCode.SQL_NOT_ALLOWED, ds_err or "Câu lệnh SQL vi phạm cô lập Dataset.")
     return bundle, plan, db_type, file_path, admin
 
 

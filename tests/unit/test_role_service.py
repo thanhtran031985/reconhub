@@ -102,6 +102,7 @@ class TestListRoles:
         assert sorted(op_row["menus"]) == [
             "batch_run",
             "dashboard",
+            "datasets",
             "history",
             "issue",
             "notifications",
@@ -242,6 +243,7 @@ class TestDeleteAndClone:
         assert sorted(res.data["menus"]) == [
             "batch_run",
             "dashboard",
+            "datasets",
             "history",
             "issue",
             "notifications",
@@ -274,6 +276,7 @@ class TestUsersAndEffective:
             "batch_run",
             "history",
             "issue",
+            "datasets",
             "notifications",
             "queue_health",
             "report_center",

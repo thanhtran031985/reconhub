@@ -248,12 +248,20 @@ def render_models_body(
 
 
 def _load_ds_options(ctx: Ctx) -> list[dict[str, str]]:
-    res = options_data_sources(ctx, purpose="SOURCE")
+    res = options_data_sources(ctx)
     if not res.ok or not res.data:
         return []
     return [
-        {"label": f"{ds.name} ({ds.env} · {ds.db_type})", "value": str(ds.id)}
+        {
+            "label": (
+                f"{ds.name} (Kho dữ liệu · {ds.db_type})"
+                if ds.purpose in ("DATASET", "DATASET_INTERNAL")
+                else f"{ds.name} ({ds.env} · {ds.db_type})"
+            ),
+            "value": str(ds.id),
+        }
         for ds in res.data
+        if ds.purpose in ("SOURCE", "DATASET", "DATASET_INTERNAL")
     ]
 
 

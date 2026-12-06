@@ -2477,3 +2477,608 @@ tr.menus-drop-into > td {
   margin: 3px 4px;
 }
 
+/* Kho dữ liệu (/datasets) — Master–Detail Fluent Compact dùng biến design token */
+.ds-page-root {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: var(--space-12) var(--space-16);
+  gap: var(--space-8);
+  background-color: var(--mantine-color-body, var(--bg));
+  box-sizing: border-box;
+}
+
+.ds-gate-wrap {
+  padding: var(--space-16);
+}
+
+.ds-workspace {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background-color: var(--surface);
+}
+
+.ds-master-pane {
+  width: var(--size-detail-panel);
+  min-width: var(--size-detail-panel);
+  max-width: var(--size-detail-panel);
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-right: 1px solid var(--line);
+  background-color: var(--surface-2);
+}
+
+.ds-master-toolbar {
+  padding: var(--space-8) var(--space-10);
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+
+.ds-master-scroll {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: clip;
+  padding: var(--space-8);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.ds-item-card {
+  width: 100%;
+  text-align: left;
+  background-color: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  padding: var(--space-8) var(--space-10);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  box-sizing: border-box;
+}
+
+.ds-item-card:hover {
+  border-color: var(--primary);
+}
+
+.ds-item-card.ds-item-selected {
+  background-color: var(--primary-soft);
+  border-color: var(--primary);
+}
+
+.ds-detail-pane {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background-color: var(--surface);
+}
+
+.ds-detail-header {
+  padding: var(--space-8) var(--space-12);
+  border-bottom: 1px solid var(--line);
+  background-color: var(--surface-2);
+  flex-shrink: 0;
+}
+
+.ds-tabs-root {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ds-tabs-list {
+  padding: 0 var(--space-12);
+  flex-shrink: 0;
+}
+
+.ds-tab-panel {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: var(--space-10) var(--space-12);
+  gap: var(--space-8);
+}
+
+.ds-tab-panel[hidden] {
+  display: none !important;
+}
+
+.ds-tab-scroll {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+}
+
+.ds-form-bar {
+  padding: var(--space-8) var(--space-10);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background-color: var(--surface-2);
+  flex-shrink: 0;
+}
+
+.ds-upload-zone {
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-card);
+  padding: var(--space-8) var(--space-12);
+  background-color: var(--surface);
+  cursor: pointer;
+  text-align: center;
+}
+
+.ds-upload-zone:hover {
+  border-color: var(--primary);
+  background-color: var(--primary-soft);
+}
+
+.ds-mono {
+  font-family: var(--font-mono);
+  font-size: var(--type-code-size);
+}
+
+.ds-truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.ds-nowrap {
+  white-space: nowrap;
+}
+
+.ds-nowrap .mantine-Badge-root,
+.ds-nowrap .mantine-Badge-label {
+  flex-shrink: 0;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.ds-modal-cols-scroll {
+  max-height: calc(var(--size-list-row) * 6);
+  overflow-y: auto;
+  overflow-x: clip;
+  padding-right: var(--space-4);
+}
+
+.ds-hidden {
+  display: none !important;
+}
+
+@media (max-width: 900px) {
+  .ds-page-root {
+    height: auto;
+    overflow: visible;
+  }
+
+  .ds-workspace {
+    flex-direction: column;
+    overflow: visible;
+  }
+
+  .ds-master-pane {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+  }
+}
+
+/* Luồng tích hợp (/integrations) — 4-Tab Master–Detail Fluent Compact dùng biến design token */
+.ig-page-root {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: var(--space-12) var(--space-16);
+  gap: var(--space-8);
+  background-color: var(--mantine-color-body, var(--bg));
+  box-sizing: border-box;
+}
+
+.ig-gate-wrap {
+  padding: var(--space-16);
+}
+
+.ig-tabs-root {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background-color: var(--surface);
+}
+
+.ig-tabs-list {
+  padding: 0 var(--space-12);
+  background-color: var(--surface-2);
+  flex-shrink: 0;
+}
+
+.ig-tab-panel {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ig-tab-panel[hidden] {
+  display: none !important;
+}
+
+.ig-split {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+}
+
+.ig-master {
+  width: var(--size-detail-panel);
+  min-width: var(--size-detail-panel);
+  max-width: var(--size-detail-panel);
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-right: 1px solid var(--line);
+  background-color: var(--surface-2);
+}
+
+.ig-master-toolbar {
+  padding: var(--space-8) var(--space-10);
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+
+.ig-master-scroll {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: clip;
+  padding: var(--space-8);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.ig-item-card {
+  width: 100%;
+  text-align: left;
+  background-color: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  padding: var(--space-8) var(--space-10);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  box-sizing: border-box;
+}
+
+.ig-item-card:hover {
+  border-color: var(--primary);
+}
+
+.ig-item-card.ig-item-selected {
+  background-color: var(--primary-soft);
+  border-color: var(--primary);
+}
+
+.ig-detail {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background-color: var(--surface);
+}
+
+.ig-detail-bar {
+  padding: var(--space-6) var(--space-12);
+  border-bottom: 1px solid var(--line);
+  background-color: var(--surface-2);
+  flex-shrink: 0;
+}
+
+.ig-detail-scroll {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: clip;
+  padding: var(--space-8) var(--space-12);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.ig-detail-flex {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  padding: var(--space-8) var(--space-12);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.ig-section-box {
+  padding: var(--space-8) var(--space-10);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background-color: var(--surface-2);
+  flex-shrink: 0;
+}
+
+.ig-page-root .mantine-Grid-root {
+  overflow-x: clip;
+}
+
+/* Canh giữa Switch / Checkbox / Action ngang tâm với hộp input size="xs" đứng cùng hàng */
+.rh-inline-switch-cell,
+.rh-inline-action-cell {
+  padding-top: calc(var(--mantine-font-size-xs, 0.75rem) * var(--mantine-line-height-xs, 1.4) + var(--space-4));
+  min-height: var(--mantine-input-height-xs, 1.875rem);
+  display: flex;
+  align-items: center;
+  box-sizing: content-box;
+}
+
+.rh-inline-switch-cell .mantine-Switch-root,
+.rh-inline-switch-cell .mantine-Checkbox-root {
+  display: inline-flex;
+  align-items: center;
+  margin: 0;
+}
+
+.rh-inline-switch-cell .mantine-Switch-body,
+.rh-inline-switch-cell .mantine-Checkbox-body {
+  align-items: center;
+}
+
+/* Thanh tiến trình chạy nền Luồng tích hợp */
+.ig-progress-wrap {
+  padding: var(--space-6) var(--space-12);
+  border-bottom: 1px solid var(--line);
+  background-color: var(--info-soft);
+  flex-shrink: 0;
+}
+
+/* 4 Sub-tabs trong Tab 1 Luồng tích hợp — không cuộn dọc trang */
+.ig-subtabs-root {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ig-subtabs-list {
+  padding: 0 var(--space-12);
+  background-color: var(--surface);
+  border-bottom: 1px solid var(--line);
+  flex-shrink: 0;
+}
+
+.ig-subtab-panel {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: var(--space-8) var(--space-12);
+  gap: var(--space-8);
+}
+
+.ig-subtab-panel[hidden] {
+  display: none !important;
+}
+
+.ig-subtab-config {
+  overflow-y: auto;
+  overflow-x: clip;
+}
+
+/* Khung chứa Tabulator co giãn toàn phần còn lại */
+.ig-tabulator-fill {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ig-tabulator-host {
+  flex: 1 1 0%;
+  min-height: 150px;
+  min-width: 0;
+  width: 100%;
+}
+
+/* Chia 2 nửa trên–dưới cân đối cho Sub-tab Lịch sử thực thi */
+.ig-history-top {
+  flex: 1 1 44%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  overflow: hidden;
+}
+
+.ig-history-bottom {
+  flex: 1 1 56%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  overflow: hidden;
+  border-top: 1px solid var(--line);
+  padding-top: var(--space-6);
+}
+
+.ig-exec-body-box {
+  padding: var(--space-6) var(--space-8);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background-color: var(--surface-2);
+  flex-shrink: 0;
+}
+
+.ig-exec-body-pre {
+  max-height: 44px;
+  overflow-y: auto;
+  overflow-x: auto;
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--type-code-size);
+  color: var(--ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ig-cell-ellipsis {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+.ig-cell-error {
+  color: var(--crit);
+  font-weight: 600;
+}
+
+.ig-clickable-row {
+  cursor: pointer;
+}
+
+.tabulator .tabulator-row.ig-exec-row-selected {
+  background-color: var(--primary-soft) !important;
+}
+
+.ig-table-wrap {
+  min-width: 0;
+  overflow-x: auto;
+}
+
+.ig-mono {
+  font-family: var(--font-mono);
+  font-size: var(--type-code-size);
+}
+
+.ig-truncate {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.ig-nowrap {
+  white-space: nowrap;
+}
+
+.ig-nowrap .mantine-Badge-root,
+.ig-nowrap .mantine-Badge-label,
+.ig-item-card .mantine-Badge-root,
+.ig-item-card .mantine-Badge-label {
+  flex-shrink: 0;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.ig-hidden {
+  display: none !important;
+}
+
+.ig-json-modal-pre {
+  max-height: 50vh;
+  overflow-y: auto;
+  overflow-x: auto;
+  padding: var(--space-10);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--line);
+  background-color: var(--surface-2);
+  font-family: var(--font-mono);
+  font-size: var(--type-code-size);
+  margin: 0;
+}
+
+@media (max-width: 900px) {
+  .ig-page-root {
+    height: auto;
+    overflow: visible;
+  }
+
+  .ig-tabs-root,
+  .ig-tab-panel,
+  .ig-subtabs-root,
+  .ig-subtab-panel,
+  .ig-detail-flex,
+  .ig-split {
+    flex-direction: column;
+    overflow: visible;
+  }
+
+  .ig-master {
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+  }
+}
+

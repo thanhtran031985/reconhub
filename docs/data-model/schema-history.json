@@ -943,5 +943,131 @@
     "migration_id": "0025_cau_hinh_ext_attrs",
     "task_id": null,
     "timestamp": "2026-12-04T23:50:57.025750+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_DATASET",
+    "migration_id": "0026_dataset_core",
+    "task_id": null,
+    "timestamp": "2026-12-05T16:26:36.338689+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_DATASET_COL",
+    "migration_id": "0026_dataset_core",
+    "task_id": null,
+    "timestamp": "2026-12-05T16:26:36.338689+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_INGEST_BATCH",
+    "migration_id": "0026_dataset_core",
+    "task_id": null,
+    "timestamp": "2026-12-05T16:26:36.338689+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_API_CONNECTOR",
+    "migration_id": "0029_outbound_webhooks",
+    "task_id": null,
+    "timestamp": "2026-12-05T17:15:34.425760+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_INTEGRATION_FLOW",
+    "migration_id": "0029_outbound_webhooks",
+    "task_id": null,
+    "timestamp": "2026-12-05T17:15:34.425760+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_WEBHOOK_ENDPOINT",
+    "migration_id": "0029_outbound_webhooks",
+    "task_id": null,
+    "timestamp": "2026-12-05T17:15:34.425760+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_WEBHOOK_INBOX",
+    "migration_id": "0029_outbound_webhooks",
+    "task_id": null,
+    "timestamp": "2026-12-05T17:15:34.425760+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_WEBHOOK_OUTBOX",
+    "migration_id": "0029_outbound_webhooks",
+    "task_id": null,
+    "timestamp": "2026-12-05T17:15:34.425760+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_WEBHOOK_SUBSCRIPTION",
+    "migration_id": "0029_outbound_webhooks",
+    "task_id": null,
+    "timestamp": "2026-12-05T17:15:34.425760+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_FLOW_REQUEST_LOG",
+    "migration_id": "0031_flow_execution_trace",
+    "task_id": null,
+    "timestamp": "2026-12-06T04:31:35.689171+00:00"
+  },
+  {
+    "after": "INTEGER, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_INGEST_BATCH.PAGES_FETCHED",
+    "migration_id": "0031_flow_execution_trace",
+    "task_id": null,
+    "timestamp": "2026-12-06T04:31:35.689171+00:00"
+  },
+  {
+    "after": "TEXT, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_INGEST_BATCH.REQUEST_META_JSON",
+    "migration_id": "0031_flow_execution_trace",
+    "task_id": null,
+    "timestamp": "2026-12-06T04:31:35.689171+00:00"
+  },
+  {
+    "after": "INTEGER, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_INGEST_BATCH.TOTAL_PAGES_HINT",
+    "migration_id": "0031_flow_execution_trace",
+    "task_id": null,
+    "timestamp": "2026-12-06T04:31:35.689171+00:00"
+  },
+  {
+    "after": "INTEGER, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_INGEST_BATCH.TOTAL_RECORDS_HINT",
+    "migration_id": "0031_flow_execution_trace",
+    "task_id": null,
+    "timestamp": "2026-12-06T04:31:35.689171+00:00"
   }
 ]
