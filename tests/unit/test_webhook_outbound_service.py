@@ -61,6 +61,7 @@ def wh_out_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Engine,
         "app.db.engine",
         "app.services.perm",
         "app.services.menu_sync",
+        "app.services.api_connector",
         "app.services.webhook_outbound",
     ):
         monkeypatch.setattr(f"{mod_path}.get_recon_engine", lambda: engine)
@@ -557,3 +558,154 @@ def test_emit_filter_hmac_delivery_exponential_backoff_and_ping(
         engine=engine,
     )
     assert d_to == {"claimed": 1, "delivered": 0, "retried": 1, "dead_letter": 0}
+
+
+def test_outbound_two_layer_dest_auth_connector_401_refresh_and_non_retryable_4xx(
+    wh_out_env: tuple[Engine, dict[str, Ctx]],
+    local_webhook_server: tuple[str, dict[str, Any]],
+) -> None:
+    """Kiểm chứng Outbound Webhook 2 lớp (API_KEY / CONNECTOR SESSION_TOKEN + HMAC), tự refresh 401 và không retry lỗi 401/403 tĩnh."""
+    from app.services.api_connector import clear_connector_token_cache, create_api_connector
+
+    engine, ctxs = wh_out_env
+    admin = ctxs["admin"]
+    target_url, srv_state = local_webhook_server
+    base_srv_url = target_url.rsplit("/", 1)[0]
+
+    # 1. API_KEY + Custom Headers + HMAC Signature + giữ nguyên secret khi update tên
+    r_ak = create_webhook_subscription(
+        admin,
+        {
+            "code": "SUB_GW_APIKEY",
+            "name": "Bắn qua Kong API Gateway",
+            "target_url": target_url,
+            "events": ["INGEST_COMPLETED"],
+            "secret": "hmac-gw-secret-12345",
+            "dest_auth_type": "API_KEY",
+            "dest_auth_config": {
+                "header_name": "X-External-Key",
+                "api_key": "ext-gw-secret-key-999",
+            },
+            "custom_headers": {"Abp.TenantId": "2"},
+            "allow_private_net": True,
+            "max_retries": 4,
+        },
+        allow_loopback_for_test=True,
+    )
+    assert r_ak.ok and r_ak.data is not None
+    sub_ak_id = int(r_ak.data["id"])
+    assert r_ak.data["dest_auth_type"] == "API_KEY"
+    assert r_ak.data["has_dest_auth_secret"] is True
+    assert r_ak.data["dest_auth_meta"] == {"header_name": "X-External-Key"}
+    assert r_ak.data["custom_header_names"] == ["Abp.TenantId"]
+    assert "ext-gw-secret-key-999" not in json.dumps(r_ak.data)
+
+    # Cập nhật tên đăng ký nhưng không truyền lại api_key -> vẫn giữ nguyên api_key đã mã hóa
+    r_upd_ak = update_webhook_subscription(
+        admin,
+        sub_ak_id,
+        {
+            "name": "Bắn qua Kong API Gateway (đã sửa tên)",
+            "dest_auth_type": "API_KEY",
+            "dest_auth_config": {"header_name": "X-External-Key"},
+            "row_version": 1,
+        },
+        allow_loopback_for_test=True,
+    )
+    assert r_upd_ak.ok and r_upd_ak.data is not None
+    assert r_upd_ak.data["has_dest_auth_secret"] is True
+
+    srv_state["responses"].append((200, '{"accepted":true}', {}))
+    r_ping_ak = ping_webhook_subscription(admin, sub_ak_id, allow_loopback_for_test=True)
+    assert r_ping_ak.ok and r_ping_ak.data is not None and r_ping_ak.data["ok_delivery"] is True
+
+    sent_ak = srv_state["requests"][-1]
+    assert sent_ak["headers_ci"].get("x-external-key") == "ext-gw-secret-key-999"
+    assert sent_ak["headers_ci"].get("abp.tenantid") == "2"
+    assert sent_ak["headers_ci"].get("webhook-id") is not None
+    ok_hmac, _ = verify_webhook_hmac(
+        "hmac-gw-secret-12345",
+        sent_ak["raw_body"],
+        sent_ak["headers_ci"].get("x-reconhub-signature"),
+        sent_ak["headers_ci"].get("x-reconhub-timestamp"),
+        now_ts=int(sent_ak["headers_ci"]["x-reconhub-timestamp"]),
+    )
+    assert ok_hmac is True
+
+    # Lỗi 403 Forbidden (sai API Key trên Gateway) -> chuyển thẳng sang DEAD_LETTER ngay lần đầu (không retry 4 lần)
+    assert emit_outbound_event("INGEST_COMPLETED", "ing-1", {"rows": 10}, engine=engine) == 1
+    srv_state["responses"].append((403, '{"error":"invalid_api_key"}', {}))
+    d_403 = deliver_pending_outbox(allow_loopback_for_test=True, engine=engine)
+    assert d_403 == {"claimed": 1, "delivered": 0, "retried": 0, "dead_letter": 1}
+
+    # Tắt SUB_GW_APIKEY để kiểm thử riêng CONNECTOR (SESSION_TOKEN + reactive 401 refresh)
+    assert update_webhook_subscription(admin, sub_ak_id, {"is_active": False}, allow_loopback_for_test=True).ok
+
+    # 2. CONNECTOR với SESSION_TOKEN: tự lấy token -> gặp 401 -> tự xin lại token mới 1 lần & gửi thành công!
+    clear_connector_token_cache()
+    c_res = create_api_connector(
+        admin,
+        {
+            "code": "EXT_HOOK_CONN",
+            "name": "External Session Auth Connector",
+            "base_url": base_srv_url,
+            "auth_type": "SESSION_TOKEN",
+            "allow_private_net": True,
+            "default_headers": {"X-Partner-Org": "NDV"},
+            "auth_config": {
+                "location": "HEADER",
+                "header_name": "Authorization",
+                "login_url": f"{base_srv_url}/login",
+                "login_method": "POST",
+                "login_content_type": "JSON",
+                "login_body": '{"u":"svc","p":"synthetic_pw"}',
+                "token_extract_path": "$.token",
+                "token_prefix": "Bearer ",
+            },
+        },
+    )
+    assert c_res.ok and c_res.data is not None
+    conn_id = int(c_res.data["id"])
+
+    r_sub_conn = create_webhook_subscription(
+        admin,
+        {
+            "code": "SUB_EXT_CONN",
+            "name": "Outbound dùng Connector Session",
+            "target_url": target_url,
+            "events": ["INGEST_COMPLETED"],
+            "dest_auth_type": "CONNECTOR",
+            "api_connector_id": conn_id,
+            "allow_private_net": True,
+        },
+        allow_loopback_for_test=True,
+    )
+    assert r_sub_conn.ok and r_sub_conn.data is not None
+    assert r_sub_conn.data["api_connector_code"] == "EXT_HOOK_CONN"
+
+    # Kịch bản phản hồi tuần tự trên mock server:
+    # (1) POST /login -> trả tok-1
+    # (2) POST /webhook (với tok-1) -> trả 401 Unauthorized (token bị thu hồi sớm)
+    # (3) POST /login (reactive refresh!) -> trả tok-2
+    # (4) POST /webhook (với tok-2) -> trả 200 OK!
+    srv_state["responses"].extend(
+        [
+            (200, '{"token":"tok-1","expires_in":3600}', {}),
+            (401, '{"error":"token_revoked"}', {}),
+            (200, '{"token":"tok-2","expires_in":3600}', {}),
+            (200, '{"delivered":true}', {}),
+        ]
+    )
+    assert emit_outbound_event("INGEST_COMPLETED", "ing-2", {"rows": 200}, engine=engine) == 1
+    d_conn = deliver_pending_outbox(allow_loopback_for_test=True, engine=engine)
+    assert d_conn == {"claimed": 1, "delivered": 1, "retried": 0, "dead_letter": 0}
+
+    last_wh_req = srv_state["requests"][-1]
+    assert last_wh_req["headers_ci"].get("authorization") == "Bearer tok-2"
+    assert last_wh_req["headers_ci"].get("x-partner-org") == "NDV"
+    assert last_wh_req["headers_ci"].get("x-reconhub-signature", "").startswith("sha256=")
+
+    # Kiểm tra RECON_AUDIT_LOG không lộ api_key hay header secret
+    with engine.connect() as conn:
+        aud_dump = json.dumps([dict(r) for r in conn.execute(select(recon_audit_log)).mappings().all()], default=str)
+        assert "ext-gw-secret-key-999" not in aud_dump

@@ -270,22 +270,6 @@
         var filterFn = function(ph) { return S.createHeaderInputFilter(ph); };
         return [
             {
-                title: "Thao tác",
-                field: "actions",
-                width: 108,
-                minWidth: 96,
-                hozAlign: "center",
-                headerHozAlign: "center",
-                headerSort: false,
-                resizable: false,
-                formatter: function(cell) {
-                    var data = cell.getData() || {};
-                    var id = data.id;
-                    return '<button type="button" class="tab-btn-detail" data-ig-action="select_batch" data-ig-id="' +
-                        S.escapeHtml(id) + '">Xem chi tiết</button>';
-                }
-            },
-            {
                 title: "Mã lô",
                 field: "id",
                 width: 82,
@@ -859,6 +843,183 @@
         ];
     }
 
+    function buildRunningJobsColumns(S, canAction) {
+        var filterFn = function(ph) { return S.createHeaderInputFilter(ph); };
+        var jobStateOptions = [
+            { value: "RUNNING", label: "Đang chạy thực tế" },
+            { value: "ORPHANED", label: "Treo / Mất tiến trình" }
+        ];
+        return [
+            {
+                title: "Thao tác",
+                field: "actions",
+                width: 106,
+                minWidth: 94,
+                hozAlign: "center",
+                headerHozAlign: "center",
+                headerSort: false,
+                resizable: false,
+                formatter: function(cell) {
+                    var data = cell.getData() || {};
+                    if (!canAction) {
+                        return '<button type="button" class="tab-btn-danger" disabled title="Không có quyền dừng tiến trình">Dừng</button>';
+                    }
+                    return '<button type="button" class="tab-btn-danger" data-ig-action="kill_job" data-ig-id="' +
+                        S.escapeHtml(data.job_key || "") + '">Dừng (Kill)</button>';
+                }
+            },
+            {
+                title: "Mã lô",
+                field: "batch_label",
+                width: 84,
+                minWidth: 72,
+                hozAlign: "center",
+                headerHozAlign: "center",
+                headerFilter: filterFn("Mã..."),
+                headerFilterFunc: substringFilterFunc,
+                headerSort: true,
+                formatter: function(cell) {
+                    return '<span class="tab-cell-code">' + S.escapeHtml(cell.getValue() || "—") + "</span>";
+                }
+            },
+            {
+                title: "Mã luồng",
+                field: "flow_code",
+                width: 175,
+                minWidth: 120,
+                headerHozAlign: "center",
+                headerFilter: filterFn("Lọc mã luồng..."),
+                headerFilterFunc: substringFilterFunc,
+                headerSort: true,
+                formatter: function(cell) {
+                    var v = cell.getValue() || "—";
+                    return '<span class="tab-cell-code ig-cell-ellipsis" title="' + S.escapeHtml(v) + '">' + S.escapeHtml(v) + "</span>";
+                }
+            },
+            {
+                title: "Tên luồng",
+                field: "flow_name",
+                minWidth: 160,
+                widthGrow: 2,
+                headerHozAlign: "center",
+                headerFilter: filterFn("Lọc tên luồng..."),
+                headerFilterFunc: substringFilterFunc,
+                headerSort: true,
+                formatter: function(cell) {
+                    var v = cell.getValue() || "—";
+                    return '<span class="ig-cell-ellipsis" title="' + S.escapeHtml(v) + '">' + S.escapeHtml(v) + "</span>";
+                }
+            },
+            {
+                title: "Dataset đích",
+                field: "dataset_code",
+                width: 155,
+                minWidth: 110,
+                headerHozAlign: "center",
+                headerFilter: filterFn("Dataset..."),
+                headerFilterFunc: substringFilterFunc,
+                headerSort: true,
+                formatter: function(cell) {
+                    var v = cell.getValue() || "—";
+                    return '<span class="tab-cell-code ig-cell-ellipsis" title="' + S.escapeHtml(v) + '">' + S.escapeHtml(v) + "</span>";
+                }
+            },
+            {
+                title: "Chế độ ghi",
+                field: "write_mode",
+                width: 124,
+                minWidth: 100,
+                hozAlign: "center",
+                headerHozAlign: "center",
+                headerFilter: S.createSelectHeaderFilter(WRITE_MODE_OPTIONS),
+                headerFilterFunc: S.caseInsensitiveFilterFunc,
+                headerSort: true,
+                formatter: function(cell) {
+                    return renderWriteModePill(S, cell.getValue());
+                }
+            },
+            {
+                title: "Tình trạng",
+                field: "job_state",
+                width: 162,
+                minWidth: 130,
+                hozAlign: "center",
+                headerHozAlign: "center",
+                headerFilter: S.createSelectHeaderFilter(jobStateOptions),
+                headerFilterFunc: S.caseInsensitiveFilterFunc,
+                headerSort: true,
+                formatter: function(cell) {
+                    var data = cell.getData() || {};
+                    var st = String(cell.getValue() || "RUNNING").toUpperCase();
+                    var cls = st === "RUNNING" ? "tab-status-validated" : "tab-pill-red";
+                    var lbl = data.job_state_label || (st === "RUNNING" ? "Đang chạy thực tế" : "Treo / Mất tiến trình");
+                    return '<span class="tab-status-chip ' + cls + '">● ' + S.escapeHtml(lbl) + "</span>";
+                }
+            },
+            {
+                title: "Tiến độ trang",
+                field: "pages_label",
+                width: 118,
+                minWidth: 96,
+                hozAlign: "center",
+                headerHozAlign: "center",
+                headerSort: true,
+                formatter: function(cell) {
+                    return '<span class="tab-cell-code">' + S.escapeHtml(cell.getValue() || "—") + "</span>";
+                }
+            },
+            {
+                title: "Dòng đã tải",
+                field: "rows_label",
+                width: 126,
+                minWidth: 100,
+                hozAlign: "right",
+                headerHozAlign: "center",
+                headerSort: true,
+                formatter: function(cell) {
+                    return '<span class="ig-mono">' + S.escapeHtml(cell.getValue() || "0") + "</span>";
+                }
+            },
+            {
+                title: "Người chạy / Khóa",
+                field: "locked_by",
+                width: 155,
+                minWidth: 115,
+                headerHozAlign: "center",
+                headerFilter: filterFn("Người chạy..."),
+                headerFilterFunc: substringFilterFunc,
+                headerSort: true,
+                formatter: function(cell) {
+                    return renderMonoEllipsis(S, cell.getValue(), "—");
+                }
+            },
+            {
+                title: "Bắt đầu lúc",
+                field: "started_label",
+                width: 145,
+                minWidth: 120,
+                hozAlign: "center",
+                headerHozAlign: "center",
+                headerSort: true,
+                formatter: function(cell) {
+                    return '<span class="ig-mono tab-cell-muted">' + S.escapeHtml(cell.getValue() || "—") + "</span>";
+                }
+            },
+            {
+                title: "Thời gian chạy",
+                field: "duration_label",
+                width: 115,
+                minWidth: 95,
+                hozAlign: "right",
+                headerHozAlign: "center",
+                headerSort: true,
+                formatter: function(cell) {
+                    return '<span class="ig-mono">' + S.escapeHtml(cell.getValue() || "—") + "</span>";
+                }
+            }
+        ];
+    }
+
     function computeSchemaSignature(gridType, payload) {
         if (gridType === "dynamic_rows") {
             var cols = Array.isArray(payload.columns) ? payload.columns : [];
@@ -955,6 +1116,8 @@
             var columns = [];
             if (gridType === "executions") {
                 columns = buildExecutionsColumns(S);
+            } else if (gridType === "running_jobs") {
+                columns = buildRunningJobsColumns(S, Boolean(payload && payload.canAction));
             } else if (gridType === "request_logs") {
                 columns = buildRequestLogsColumns(S);
             } else if (gridType === "inbound_inbox") {

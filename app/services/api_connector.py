@@ -905,6 +905,98 @@ def _resolve_connector_auth_cached(
     return hdrs, qry
 
 
+def resolve_connector_outbound_headers(
+    conn_row: Mapping[str, Any],
+    *,
+    db_url_key: str,
+    opener: urllib.request.OpenerDirector,
+    timeout_sec: int,
+    allow_private_net: bool,
+    allow_loopback_for_test: bool = False,
+    resolver: ResolverFn | None = None,
+    force_refresh: bool = False,
+) -> tuple[dict[str, str], dict[str, str], bool]:
+    """Tái sử dụng xác thực của REST API Connector (gồm DEFAULT_HEADERS, Token Cache & 401 Refresh) cho Outbound Webhook."""
+    if str(conn_row.get("IS_ACTIVE") or "N").upper() != "Y":
+        raise ServiceError(
+            ErrorCode.VALIDATION_ERROR,
+            f"Kết nối xác thực đích '{conn_row.get('CODE')}' đang bị vô hiệu hóa.",
+        )
+    auth_type = ApiAuthType(str(conn_row["AUTH_TYPE"]))
+    auth_cfg = _decrypt_auth_config(conn_row.get("AUTH_CONFIG_ENC"))
+    raw_dh = conn_row.get("DEFAULT_HEADERS_JSON")
+    default_headers = {str(k): str(v) for k, v in raw_dh.items()} if isinstance(raw_dh, Mapping) else {}
+    conn_id = int(conn_row["ID"])
+    row_ver = int(conn_row.get("ROW_VERSION") or 1)
+    eff_priv = bool(allow_private_net or str(conn_row.get("ALLOW_PRIVATE_NET") or "N").upper() == "Y")
+    if force_refresh:
+        clear_connector_token_cache(conn_id)
+    auth_hdrs, auth_qry = _resolve_connector_auth_cached(
+        db_url_key=db_url_key,
+        connector_id=conn_id,
+        row_version=row_ver,
+        auth_type=auth_type,
+        auth_cfg=auth_cfg,
+        default_headers=default_headers,
+        opener=opener,
+        timeout_sec=max(1, int(timeout_sec)),
+        allow_private_net=eff_priv,
+        allow_loopback_for_test=allow_loopback_for_test,
+        resolver=resolver,
+        force_refresh=force_refresh,
+    )
+    is_refreshable = auth_type in (ApiAuthType.OAUTH2_CLIENT_CREDENTIALS, ApiAuthType.SESSION_TOKEN)
+    return {**default_headers, **auth_hdrs}, auth_qry, is_refreshable
+
+
+_SIZE_PARAM_CANDIDATES: tuple[str, ...] = (
+    "page_size",
+    "pageSize",
+    "per_page",
+    "perPage",
+    "limit",
+    "maxResultCount",
+    "size",
+)
+
+
+def extract_explicit_payload_page_size(
+    raw_container: Any,
+    preferred_key: str = "page_size",
+) -> tuple[str | None, int | None]:
+    """Trích xuất cỡ trang số nguyên tường minh (1..5000) từ body JSON hoặc query_params nếu không dùng placeholder."""
+    parsed_dict: Mapping[str, Any] | None = None
+    if isinstance(raw_container, Mapping):
+        parsed_dict = raw_container
+    elif isinstance(raw_container, str) and raw_container.strip().startswith("{"):
+        try:
+            loaded = json.loads(raw_container.strip())
+            if isinstance(loaded, dict):
+                parsed_dict = loaded
+        except ValueError:
+            parsed_dict = None
+
+    if not parsed_dict:
+        return None, None
+
+    candidates = [preferred_key, *[k for k in _SIZE_PARAM_CANDIDATES if k != preferred_key]]
+    lower_map = {str(k).lower(): str(k) for k in parsed_dict}
+    checked: set[str] = set()
+    for cand in candidates:
+        actual_key = str(cand) if cand in parsed_dict else lower_map.get(str(cand).lower())
+        if not actual_key or actual_key in checked:
+            continue
+        checked.add(actual_key)
+        raw_v = parsed_dict.get(actual_key)
+        if isinstance(raw_v, int) and not isinstance(raw_v, bool) and 1 <= raw_v <= 5000:
+            return actual_key, raw_v
+        if isinstance(raw_v, str) and "{{" not in raw_v and raw_v.strip().isdigit():
+            iv = int(raw_v.strip())
+            if 1 <= iv <= 5000:
+                return actual_key, iv
+    return None, None
+
+
 def fetch_connector_records(
     connector_id: int,
     source_config: RestApiSourceConfigDTO | Mapping[str, Any],
@@ -922,6 +1014,7 @@ def fetch_connector_records(
     on_page_progress: Callable[..., None] | None = None,
     on_page_event: Callable[[dict[str, Any]], None] | None = None,
     on_request_attempt: Callable[[dict[str, Any]], None] | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> PaginationResult:
     """Thu thập danh sách bản ghi từ REST API Connector (hỗ trợ Token Cache, Retry, 401 Refresh, tải song song & chống SSRF)."""
     eng = engine if engine is not None else get_recon_engine()
@@ -1042,15 +1135,31 @@ def fetch_connector_records(
         elif isinstance(raw_sp, str) and raw_sp.strip().isdigit() and int(raw_sp.strip()) >= 1:
             start_page = int(raw_sp.strip())
 
+    # Giữ nguyên vẹn 100% payload / query người dùng cấu hình (không tự chèn hay ghi đè page_size/limit).
+    # Chỉ truyền size_param khi người dùng chủ động dùng placeholder {{page_size}}/{{limit}} hoặc gọi QUERY thuần chưa khai báo size.
+    eff_size_param_name: str = src_dto.size_param
+    eff_page_size: int = src_dto.page_size
     eff_page_size_param: str | None = src_dto.size_param
-    if (
-        effective_pag_loc == "BODY"
-        and initial_body_dict is not None
-        and src_dto.size_param not in initial_body_dict
-        and "{{page_size}}" not in raw_body_text
-        and "{{limit}}" not in raw_body_text
-    ):
-        eff_page_size_param = None
+    eff_limit_param: str | None = src_dto.size_param
+    if effective_pag_loc == "BODY":
+        _, explicit_b_size = extract_explicit_payload_page_size(raw_body_tpl, src_dto.size_param)
+        if explicit_b_size is not None:
+            eff_page_size = explicit_b_size
+        if initial_body_dict is not None and "{{page_size}}" not in raw_body_text and "{{limit}}" not in raw_body_text:
+            eff_page_size_param = None
+            eff_limit_param = None
+    else:
+        raw_qp_text = json.dumps(src_dto.query_params, ensure_ascii=False)
+        qp_lower_keys = {str(k).lower() for k in src_dto.query_params}
+        has_user_query_size = any(
+            str(c).lower() in qp_lower_keys for c in (src_dto.size_param, *_SIZE_PARAM_CANDIDATES)
+        )
+        _, explicit_q_size = extract_explicit_payload_page_size(src_dto.query_params, src_dto.size_param)
+        if explicit_q_size is not None:
+            eff_page_size = explicit_q_size
+        if has_user_query_size and "{{page_size}}" not in raw_qp_text and "{{limit}}" not in raw_qp_text:
+            eff_page_size_param = None
+            eff_limit_param = None
 
     needs_json_ct = src_dto.method == "POST" and (raw_body_tpl is not None or effective_pag_loc == "BODY")
 
@@ -1063,9 +1172,9 @@ def fetch_connector_records(
                 page_vars[str(pk)] = str(pv)
         if src_dto.page_param in page_params:
             page_vars["page"] = str(page_params[src_dto.page_param])
-        if src_dto.size_param in page_params:
-            page_vars["page_size"] = str(page_params[src_dto.size_param])
-            page_vars["limit"] = str(page_params[src_dto.size_param])
+        if eff_size_param_name in page_params:
+            page_vars["page_size"] = str(page_params[eff_size_param_name])
+            page_vars["limit"] = str(page_params[eff_size_param_name])
         if src_dto.offset_param in page_params:
             page_vars["offset"] = str(page_params[src_dto.offset_param])
         if src_dto.cursor_param in page_params and page_params[src_dto.cursor_param] is not None:
@@ -1085,9 +1194,9 @@ def fetch_connector_records(
                     base_dict = {}
             for pk, pv in page_params.items():
                 if (
-                    pk == src_dto.size_param
+                    pk == eff_size_param_name
                     and initial_body_dict is not None
-                    and src_dto.size_param not in initial_body_dict
+                    and eff_size_param_name not in initial_body_dict
                 ):
                     continue
                 base_dict[pk] = pv
@@ -1121,7 +1230,7 @@ def fetch_connector_records(
             return max(1, pno - start_page + 1), f"Trang {pno}"
         if mode_val == PaginationMode.OFFSET:
             off = int(page_params.get(src_dto.offset_param, 0))
-            return max(1, (off // max(1, src_dto.page_size)) + 1), f"Offset {off}"
+            return max(1, (off // max(1, eff_page_size)) + 1), f"Offset {off}"
         if mode_val == PaginationMode.CURSOR:
             with cursor_seq_lock:
                 cursor_seq_counter += 1
@@ -1154,6 +1263,12 @@ def fetch_connector_records(
             cur_token_gen += 1
 
     def _fetch_one_page(page_params: dict[str, Any]) -> PageFetchEnvelope:
+        if cancel_check is not None and cancel_check():
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR,
+                "Tiến trình đã được người dùng chủ động dừng.",
+                details={"user_cancelled": True},
+            )
         seq_est, prov_label = _estimate_seq_and_label(page_params)
         query_page_part = page_params if effective_pag_loc == "QUERY" else {}
         base_q_map = rendered_base_query if isinstance(rendered_base_query, Mapping) else {}
@@ -1208,6 +1323,12 @@ def fetch_connector_records(
                 last_st: int | None,
                 base_attempts: int = total_attempts_acc,
             ) -> None:
+                if cancel_check is not None and cancel_check():
+                    raise ServiceError(
+                        ErrorCode.VALIDATION_ERROR,
+                        "Tiến trình đã được người dùng chủ động dừng.",
+                        details={"user_cancelled": True},
+                    )
                 if on_request_attempt is not None:
                     on_request_attempt(
                         {
@@ -1339,10 +1460,10 @@ def fetch_connector_records(
             page_param=src_dto.page_param,
             page_size_param=eff_page_size_param,
             offset_param=src_dto.offset_param,
-            limit_param=src_dto.size_param,
+            limit_param=eff_limit_param,
             cursor_param=src_dto.cursor_param,
             next_cursor_json_path=src_dto.next_cursor_json_path,
-            page_size=src_dto.page_size,
+            page_size=eff_page_size,
             start_page=start_page,
             max_pages=eff_max_pages,
             max_rows=eff_max_rows,
@@ -1795,10 +1916,15 @@ def fetch_connector_single_raw_page(
         resolver=resolver,
     )
 
+    _, explicit_preview_ps = extract_explicit_payload_page_size(
+        src_dto.body_template if src_dto.method == "POST" else src_dto.query_params,
+        src_dto.size_param,
+    )
+    eff_preview_ps = explicit_preview_ps if explicit_preview_ps is not None else src_dto.page_size
     vars_map = dict(template_vars or {})
     vars_map.setdefault("page", "1")
-    vars_map.setdefault("page_size", str(src_dto.page_size))
-    vars_map.setdefault("limit", str(src_dto.page_size))
+    vars_map.setdefault("page_size", str(eff_preview_ps))
+    vars_map.setdefault("limit", str(eff_preview_ps))
     vars_map.setdefault("offset", "0")
 
     rendered_ep = str(render_template_vars(src_dto.endpoint_path, vars_map))

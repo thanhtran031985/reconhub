@@ -11,6 +11,7 @@ Mục đích: Ghi nhận và cập nhật danh sách test case chi tiết cho ta
 | **TC-FN-01** | Nhận `POST /api/v1/webhooks/<code>` hợp lệ và xử lý qua `worker` | Trả `202 Accepted`, dữ liệu nạp vào `RECON_DS_<CODE>` đúng `WRITE_MODE` của luồng | ✅ |
 | **TC-FN-02** | Gửi lặp cùng `Idempotency-Key` | Không nhân đôi dữ liệu trong `RECON_DS_<CODE>` | ✅ |
 | **TC-FN-03** | Nút Replay sự kiện lỗi trên UI | Cho phép chạy lại bản ghi `FAILED` trong Inbox | ✅ |
+| **TC-FN-04** | Tự tạo bảng Dataset cho luồng `WEBHOOK` qua nút **Khám phá & Tự tạo Dataset** và bóc gói tin với `records_json_path = "AUTO"` | Không yêu cầu chọn `API Connector`, tự sinh bảng Dataset đúng danh sách cột `target` và nhận diện mảng dữ liệu tự động | ✅ |
 
 ---
 

@@ -326,11 +326,33 @@ def test_integrations_page_permission_gate_and_admin_only_controls(
     ]
     assert len(inline_switch_cells) >= 5
 
+    main_tabs = _find_by_id(admin_ui, "ig-main-tabs")
+    assert main_tabs is not None
+    main_tab_vals = [
+        getattr(n, "value", None)
+        for n in getattr(main_tabs.children[0], "children", [])
+        if type(n).__name__ == "TabsTab"
+    ]
+    assert main_tab_vals == ["flows", "jobs", "connectors", "inbound", "outbound"]
+    assert _find_by_id(admin_ui, "ig-jobs-tabulator") is not None
+    assert _find_by_id(admin_ui, "ig-jobs-kill-orphans-btn") is not None
+    assert _find_by_id(admin_ui, "ig-jobs-refresh-btn") is not None
+
+    # Đã bỏ phần Chi tiết lô #... và hộp JSON Body truyền vào dư thừa trên vùng chi tiết Lịch sử thực thi
+    for removed_detail_id in (
+        "ig-exec-detail-header",
+        "ig-exec-body-pre",
+        "ig-exec-copy-body-btn",
+        "ig-exec-body-copy-done",
+    ):
+        assert _find_by_id(admin_ui, removed_detail_id) is None
+
     subtabs = _find_by_id(admin_ui, "ig-flow-subtabs")
     assert subtabs is not None
     subtab_vals = [getattr(n, "value", None) for n in _walk_nodes(subtabs) if type(n).__name__ == "TabsTab"]
     assert subtab_vals == ["config", "dataset", "history", "dryrun"]
 
+    assert _find_by_id(admin_ui, "ig-flow-page-size") is None
     assert getattr(_find_by_id(admin_ui, "ig-flow-max-retries"), "value", None) == "5"
     assert getattr(_find_by_id(admin_ui, "ig-flow-concurrency"), "value", None) == "5"
     assert _find_by_id(admin_ui, "ig-flow-progress-wrap") is not None
@@ -341,8 +363,14 @@ def test_integrations_page_permission_gate_and_admin_only_controls(
         "ig-reqlogs-grid-store",
         "ig-inbox-grid-store",
         "ig-outbox-grid-store",
+        "ig-jobs-grid-store",
     ):
         assert _find_by_id(admin_ui, store_id) is not None
+
+    js_text = Path("app/ui/assets/integrations_tabulator.js").read_text(encoding="utf-8")
+    assert "Xem chi tiết" not in js_text
+    assert 'data-ig-action="kill_job"' in js_text
+    assert "Dừng (Kill)" in js_text
 
 
 def test_integrations_four_states_render_helpers() -> None:
@@ -731,6 +759,25 @@ def test_integrations_all_four_tabs_actions_end_to_end(
     assert disc_data["created_new_dataset"] is True
     assert disc_data["discovered_records_path"] == "$.items"
     assert disc_data["valid_rows"] == 2
+
+    # --- WEBHOOK: Bấm "Khám phá & Tự tạo Dataset" khi không chọn Kết nối REST API ---
+    wh_disc, _, wh_disc_err = ig_page.run_flow_discover_action(
+        owner,
+        source_type="WEBHOOK",
+        api_connector_id=None,
+        target_dataset_id=None,
+        flow_code="FLOW_ERP_INBOUND",
+        flow_name="test inbound webhook",
+        write_mode="APPEND",
+        endpoint_path="/",
+        http_method="POST",
+        records_json_path="AUTO",
+        pagination_mode="NONE",
+        mapping_json_text='[{"source": "$.doc_no", "target": "DOC_NO"}, {"source": "$.amount", "target": "AMOUNT"}]',
+    )
+    assert wh_disc_err is None and wh_disc is not None
+    assert wh_disc["created_new_dataset"] is True
+    assert wh_disc["columns"] == ["DOC_NO", "AMOUNT"]
 
     # --- SESSION_TOKEN + Header dấu chấm (Abp.TenantId) + thông báo lỗi chi tiết theo trường ---
     sess_id, sess_err, sess_data = ig_page.submit_connector_form(

@@ -40,6 +40,7 @@ from app.services.dataset import list_active_dataset_options, query_dataset_samp
 from app.services.integration_flow import (
     create_integration_flow,
     discover_and_prepare_rest_flow,
+    discover_and_prepare_webhook_flow,
     dry_run_integration_flow,
     fetch_flow_raw_json_preview,
     get_integration_flow,
@@ -166,6 +167,14 @@ AUTH_LOCATION_OPTIONS = [
 WEBHOOK_AUTH_MODE_OPTIONS = [
     {"label": "HMAC_SHA256 — Ký chữ ký số HMAC-SHA256 + Timestamp", "value": "HMAC_SHA256"},
     {"label": "BEARER_TOKEN — Xác thực Bearer Token", "value": "BEARER_TOKEN"},
+]
+
+OUTBOUND_DEST_AUTH_OPTIONS = [
+    {"label": "NONE — Chỉ ký chữ ký HMAC", "value": "NONE"},
+    {"label": "API_KEY — Gửi khóa API trên Header", "value": "API_KEY"},
+    {"label": "BEARER — Gửi Bearer Token", "value": "BEARER"},
+    {"label": "BASIC — Tài khoản và mật khẩu", "value": "BASIC"},
+    {"label": "CONNECTOR — Dùng Kết nối REST API (OAuth2 / Session)", "value": "CONNECTOR"},
 ]
 
 OUTBOUND_EVENT_OPTIONS = [
@@ -339,6 +348,107 @@ def _normalize_reqlog_grid_rows(logs: list[dict[str, Any]] | None) -> list[dict[
     return rows
 
 
+def _normalize_running_job_rows(jobs: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for jb in jobs or []:
+        bid = jb.get("batch_id")
+        pf = jb.get("pages_fetched")
+        tp = jb.get("total_pages_hint")
+        if pf is not None and tp:
+            pages_lbl = f"{_format_int_vn(pf)} / {_format_int_vn(tp)}"
+        elif pf is not None and int(pf or 0) > 0:
+            pages_lbl = _format_int_vn(pf)
+        else:
+            pages_lbl = "0"
+
+        rf = int(jb.get("rows_fetched") or 0)
+        tr = jb.get("total_records_hint")
+        rows_lbl = f"{_format_int_vn(rf)} / {_format_int_vn(tr)}" if tr else _format_int_vn(rf)
+
+        jkey = str(jb.get("job_key") or (f"batch:{bid}" if bid else f"flow:{jb.get('flow_id')}"))
+        rows.append(
+            {
+                "id": jkey,
+                "job_key": jkey,
+                "batch_id": bid,
+                "batch_label": f"#{bid}" if bid else "—",
+                "flow_id": jb.get("flow_id"),
+                "flow_code": str(jb.get("flow_code") or "—"),
+                "flow_name": str(jb.get("flow_name") or "—"),
+                "dataset_code": str(jb.get("dataset_code") or "—"),
+                "write_mode": str(jb.get("write_mode") or "APPEND").upper(),
+                "status": str(jb.get("status") or "PROCESSING").upper(),
+                "job_state": str(jb.get("job_state") or "RUNNING").upper(),
+                "job_state_label": str(jb.get("job_state_label") or "Đang chạy thực tế"),
+                "locked_by": str(jb.get("locked_by") or jb.get("created_by") or "—"),
+                "started_label": _clean_dt_str(jb.get("started_at")),
+                "duration_label": str(jb.get("duration_label") or "—"),
+                "pages_label": pages_lbl,
+                "rows_label": rows_lbl,
+            }
+        )
+    return rows
+
+
+def render_running_jobs_empty_or_error(
+    *,
+    loading: bool = False,
+    error: str | None = None,
+) -> Any:
+    """Dựng trạng thái đang tải / lỗi / trống cho tab Tiến trình đang chạy."""
+    if loading:
+        return skeleton_grid(rows=4)
+    if error:
+        return error_state(
+            title="Không thể tải danh sách tiến trình đang chạy",
+            message=error,
+            retry_id="ig-retry-btn",
+            banner_only=True,
+        )
+    return empty_state(
+        title="Hiện không có tiến trình tích hợp nào đang chạy",
+        description="Khi có luồng REST API đang chạy nền hoặc lịch Cron đang thực thi, tiến trình sẽ hiển thị tại đây để theo dõi và chủ động dừng (Kill) khi cần.",
+        icon="lucide:activity",
+    )
+
+
+def render_running_jobs_section(
+    jobs: list[dict[str, Any]] | None,
+    *,
+    loading: bool = False,
+    error: str | None = None,
+) -> Any:
+    """Dựng vùng lưới Tabulator theo dõi Tiến trình đang chạy & treo (4 trạng thái)."""
+    has_data = bool(jobs) and not loading and not error
+    return html.Div(
+        className="ig-tabulator-fill",
+        children=[
+            html.Div(
+                id="ig-jobs-empty-wrap",
+                style={"display": "none"} if has_data else {"display": "block"},
+                children=render_running_jobs_empty_or_error(loading=loading, error=error),
+            ),
+            html.Div(
+                id="ig-jobs-main-wrap",
+                className="ig-tabulator-fill",
+                style={"display": "flex"} if has_data else {"display": "none"},
+                children=[html.Div(id="ig-jobs-tabulator", className="ig-tabulator-host")],
+            ),
+        ],
+    )
+
+
+def _render_jobs_tab_badge(count: int, orphan_count: int = 0) -> Any:
+    if count <= 0:
+        return None
+    return dmc.Badge(
+        str(count),
+        size="xs",
+        variant="filled",
+        color="red" if orphan_count > 0 else "blue",
+    )
+
+
 def _normalize_inbox_grid_rows(items: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for it in items or []:
@@ -421,68 +531,6 @@ def _load_execution_detail_safe(
                 "request_logs": [],
             }
     return None
-
-
-def _render_exec_detail_header(detail: dict[str, Any] | None) -> Any:
-    if not detail:
-        return None
-    bid = detail.get("id") or detail.get("batch_id")
-    st = str(detail.get("status") or "").upper()
-    wmode = str(detail.get("write_mode") or "APPEND").upper()
-    fcode = str(detail.get("flow_code") or "—")
-    dur = str(detail.get("duration_label") or "—")
-    pf = detail.get("pages_fetched")
-    tp = detail.get("total_pages_hint") if detail.get("total_pages_hint") is not None else detail.get("total_pages")
-    req_logs = detail.get("request_logs") or []
-    eff_pf = pf if pf is not None else len(req_logs)
-    pages_txt = f"{_format_int_vn(eff_pf)} / {_format_int_vn(tp)}" if tp else _format_int_vn(eff_pf)
-    ins = int(detail.get("inserted_rows") or 0)
-    upd = int(detail.get("updated_rows") or 0)
-    rej = int(detail.get("rejected_rows") or 0)
-    err_msg = str(detail.get("error_message") or "").strip()
-
-    req_meta = detail.get("request_meta") or {}
-    method_str = str(req_meta.get("method") or "").upper()
-    ep_str = str(req_meta.get("endpoint_path") or "")
-
-    chips: list[Any] = [
-        dmc.Text(f"Chi tiết lô #{bid} ({fcode})", size="xs", fw=700, className="ig-mono"),
-        status_chip("RUNNING" if st == "PROCESSING" else st, size="xs"),
-        dmc.Badge(wmode, size="xs", variant="light", color=WRITE_MODE_COLORS.get(wmode, "gray")),
-        dmc.Badge(f"Số trang: {pages_txt}", size="xs", variant="outline", color="indigo"),
-        dmc.Badge(f"Đã nạp: {_format_int_vn(ins + upd)}", size="xs", variant="light", color="teal"),
-        dmc.Badge(f"Thời lượng: {dur}", size="xs", variant="outline", color="gray"),
-    ]
-    if rej > 0:
-        chips.append(dmc.Badge(f"Từ chối: {_format_int_vn(rej)}", size="xs", variant="light", color="red"))
-    if method_str or ep_str:
-        chips.append(dmc.Text(f"{method_str} {ep_str}".strip(), size="xs", c="dimmed", className="ig-mono"))
-
-    stack_items: list[Any] = [dmc.Group(gap=6, wrap="wrap", align="center", children=chips)]
-    if err_msg:
-        stack_items.append(alert_box(f"Lỗi đợt chạy: {err_msg}", tone="crit"))
-    return dmc.Stack(gap=4, children=stack_items)
-
-
-def _extract_exec_pretty_body(detail: dict[str, Any] | None) -> str:
-    if not detail:
-        return "—"
-    pretty = str(detail.get("request_body_pretty") or "").strip()
-    if pretty:
-        return pretty
-    req_meta = detail.get("request_meta") or {}
-    body_j = req_meta.get("body_json")
-    qp = req_meta.get("query_params")
-    if body_j:
-        if isinstance(body_j, (dict, list)):
-            return json.dumps(body_j, ensure_ascii=False, indent=2)
-        return str(body_j)
-    if qp:
-        if isinstance(qp, dict):
-            return json.dumps(qp, ensure_ascii=False, indent=2)
-        return str(qp)
-    summary = str(detail.get("request_body_summary") or "").strip()
-    return summary or "Không truyền JSON Body"
 
 
 def render_one_time_secret_banner(plain_secret: str | None, *, code_id: str, label: str) -> Any:
@@ -1036,6 +1084,9 @@ def render_outbound_master_list(
         code = str(item["code"])
         name = str(item["name"])
         ev_cnt = len(item.get("events") or [])
+        dest_t = str(item.get("dest_auth_type") or "NONE").upper()
+        auth_badge_lbl = "HMAC" if dest_t == "NONE" else f"{dest_t} + HMAC"
+        auth_badge_col = "gray" if dest_t == "NONE" else "indigo"
         active = bool(item.get("is_active", True))
         cls = (
             "ig-item-card ig-item-selected" if (selected_id is not None and int(selected_id) == sid) else "ig-item-card"
@@ -1071,7 +1122,14 @@ def render_outbound_master_list(
                                 c="dimmed",
                                 className="ig-mono ig-truncate",
                             ),
-                            dmc.Badge(f"{ev_cnt} sự kiện", size="xs", variant="outline", color="blue"),
+                            dmc.Group(
+                                gap=4,
+                                wrap="nowrap",
+                                children=[
+                                    dmc.Badge(auth_badge_lbl, size="xs", variant="light", color=auth_badge_col),
+                                    dmc.Badge(f"{ev_cnt} sự kiện", size="xs", variant="outline", color="blue"),
+                                ],
+                            ),
                         ],
                     ),
                 ],
@@ -1138,8 +1196,10 @@ def _build_rest_source_config_from_inputs(
         "records_json_path": str(records_json_path or "AUTO").strip() or "AUTO",
         "pagination_mode": pag_m,
     }
-    if src_cfg.get("max_pages") == 50:
-        src_cfg["max_pages"] = 2000
+    if src_cfg.get("max_pages") in (50, 2000):
+        src_cfg["max_pages"] = 100_000
+    if src_cfg.get("max_rows") == 50_000:
+        src_cfg["max_rows"] = 500_000
     if pagination_location is not None and str(pagination_location).strip():
         src_cfg["pagination_location"] = str(pagination_location).strip().upper()
 
@@ -1259,12 +1319,7 @@ def submit_flow_form(
     except ValueError:
         return None, "Định danh Dataset, kết nối API hoặc mẫu đối soát phải là số nguyên dương.", None
 
-    if not ds_int:
-        return (
-            None,
-            "Vui lòng chọn Dataset đích (hoặc bấm 'Khám phá & Tự tạo Dataset' để hệ thống tự sinh bảng đích).",
-            None,
-        )
+    src_t = str(source_type or "REST_API").strip().upper()
 
     field_mapping: list[dict[str, Any]] = []
     if mapping_json_text and mapping_json_text.strip():
@@ -1280,6 +1335,28 @@ def submit_flow_form(
         except Exception as exc:
             return None, f"Cú pháp JSON ánh xạ trường không hợp lệ: {exc}".replace(chr(33), "."), None
 
+    if not ds_int and src_t == "WEBHOOK" and field_mapping:
+        wh_prep = discover_and_prepare_webhook_flow(
+            ctx,
+            target_dataset_id=None,
+            flow_code_hint=code,
+            flow_name_hint=name,
+            write_mode=str(write_mode or "APPEND"),
+            records_json_path=records_json_path or "AUTO",
+            field_mapping=field_mapping,
+            auto_create_dataset=True,
+        )
+        if not wh_prep.ok or not wh_prep.data:
+            return None, _format_service_error(wh_prep, "Không thể tự động khởi tạo Dataset cho Webhook."), None
+        ds_int = int(wh_prep.data["dataset_id"])
+
+    if not ds_int:
+        return (
+            None,
+            "Vui lòng chọn Dataset đích (hoặc bấm 'Khám phá & Tự tạo Dataset' để hệ thống tự sinh bảng đích).",
+            None,
+        )
+
     existing_src_cfg: dict[str, Any] = {}
     existing_post_cfg: dict[str, Any] = {}
     if flow_id:
@@ -1293,7 +1370,6 @@ def submit_flow_form(
         if isinstance(raw_post, dict):
             existing_post_cfg = dict(raw_post)
 
-    src_t = str(source_type or "REST_API").strip().upper()
     built_src_cfg, src_err = _build_rest_source_config_from_inputs(
         base_cfg=existing_src_cfg,
         endpoint_path=endpoint_path,
@@ -1356,14 +1432,14 @@ def submit_flow_form(
 
 
 def run_flow_dryrun_action(ctx: Ctx | None, flow_id: int | None) -> tuple[Any, str | None]:
-    """Thực thi Dry-run 20 dòng trên luồng tích hợp đang chọn."""
+    """Thực thi Dry-run trên luồng tích hợp đang chọn (truyền nguyên vẹn payload cấu hình, không ghi DB)."""
     if ctx is None:
         return None, "Phiên đăng nhập đã hết hạn."
     if not flow_id:
         return render_flow_dryrun_box(
             error="Vui lòng lưu hoặc chọn luồng tích hợp trước khi chạy Dry-run."
         ), "Chưa chọn luồng."
-    res = dry_run_integration_flow(ctx, int(flow_id), preview_limit=20)
+    res = dry_run_integration_flow(ctx, int(flow_id), preview_limit=5000)
     if not res.ok or not res.data:
         err = (res.message or "Dry-run thất bại.").replace(chr(33), ".")
         return render_flow_dryrun_box(error=err), err
@@ -1410,6 +1486,7 @@ def start_flow_async_action(ctx: Ctx | None, flow_id: int | None) -> tuple[dict[
 def run_flow_discover_action(
     ctx: Ctx | None,
     *,
+    source_type: str | None = "REST_API",
     api_connector_id: Any,
     target_dataset_id: Any,
     flow_code: str | None,
@@ -1429,7 +1506,7 @@ def run_flow_discover_action(
     body_json_text: str | None = None,
     mapping_json_text: str | None = None,
 ) -> tuple[dict[str, Any] | None, Any, str | None]:
-    """Gọi thử API trực tiếp từ biểu mẫu, tự nhận diện JSONPath mảng dữ liệu và tự sinh bảng Dataset nếu chưa chọn."""
+    """Gọi thử API (với REST_API) hoặc suy luận từ Ánh xạ trường (với WEBHOOK) để tự sinh bảng Dataset đích nếu chưa chọn."""
     if ctx is None:
         return None, None, "Phiên đăng nhập đã hết hạn."
     try:
@@ -1438,6 +1515,36 @@ def run_flow_discover_action(
     except ValueError:
         err = "Định danh kết nối API hoặc Dataset không hợp lệ."
         return None, render_flow_dryrun_box(error=err), err
+
+    fmap: list[dict[str, Any]] | None = None
+    if mapping_json_text and mapping_json_text.strip():
+        try:
+            parsed_m = json.loads(mapping_json_text.strip())
+            if isinstance(parsed_m, list):
+                fmap = parsed_m
+            else:
+                err = 'Ánh xạ trường dữ liệu phải là mảng JSON [{"source":..., "target":...}].'
+                return None, render_flow_dryrun_box(error=err), err
+        except Exception as exc:
+            err = f"Cú pháp JSON ánh xạ trường không hợp lệ: {exc}".replace(chr(33), ".")
+            return None, render_flow_dryrun_box(error=err), err
+
+    src_t = str(source_type or "REST_API").strip().upper()
+    if src_t == "WEBHOOK":
+        wh_res = discover_and_prepare_webhook_flow(
+            ctx,
+            target_dataset_id=ds_int,
+            flow_code_hint=flow_code,
+            flow_name_hint=flow_name,
+            write_mode=str(write_mode or "APPEND"),
+            records_json_path=records_json_path or "AUTO",
+            field_mapping=fmap,
+            auto_create_dataset=True,
+        )
+        if not wh_res.ok or not wh_res.data:
+            err = _format_service_error(wh_res, "Không thể khởi tạo Dataset cho luồng Webhook.")
+            return None, render_flow_dryrun_box(error=err), err
+        return wh_res.data, render_flow_dryrun_box(dry_data=wh_res.data), None
 
     if not conn_int:
         err = "Vui lòng chọn Kết nối REST API trước khi khám phá dữ liệu."
@@ -1461,19 +1568,6 @@ def run_flow_discover_action(
         err = src_err or "Cấu hình nguồn REST API không hợp lệ."
         return None, render_flow_dryrun_box(error=err), err
 
-    fmap: list[dict[str, Any]] | None = None
-    if mapping_json_text and mapping_json_text.strip():
-        try:
-            parsed_m = json.loads(mapping_json_text.strip())
-            if isinstance(parsed_m, list):
-                fmap = parsed_m
-            else:
-                err = 'Ánh xạ trường dữ liệu phải là mảng JSON [{"source":..., "target":...}].'
-                return None, render_flow_dryrun_box(error=err), err
-        except Exception as exc:
-            err = f"Cú pháp JSON ánh xạ trường không hợp lệ: {exc}".replace(chr(33), ".")
-            return None, render_flow_dryrun_box(error=err), err
-
     res = discover_and_prepare_rest_flow(
         ctx,
         api_connector_id=conn_int,
@@ -1484,7 +1578,7 @@ def run_flow_discover_action(
         write_mode=str(write_mode or "APPEND"),
         field_mapping=fmap,
         auto_create_dataset=True,
-        preview_limit=20,
+        preview_limit=5000,
     )
     if not res.ok or not res.data:
         err = _format_service_error(res, "Khám phá dữ liệu REST API thất bại.")
@@ -1900,6 +1994,12 @@ def submit_outbound_sub_form(
     allow_private_net: bool = False,
     is_active: bool = True,
     row_version: int | None = None,
+    dest_auth_type: str | None = "NONE",
+    api_connector_id: Any = None,
+    dest_header_name: str | None = None,
+    dest_username: str | None = None,
+    dest_secret: str | None = None,
+    custom_headers_text: str | None = None,
 ) -> tuple[int | None, str | None, dict[str, Any] | None, str | None]:
     """Xác thực biểu mẫu Outbound Subscription (chỉ ADMIN) và trả (id, err, data, plain_secret_once)."""
     if ctx is None:
@@ -1910,8 +2010,9 @@ def submit_outbound_sub_form(
         m_ret = int(max_retries) if max_retries is not None and str(max_retries).strip() else 5
         f_tid = _opt_positive_int(filter_template_id)
         f_did = _opt_positive_int(filter_dataset_id)
+        conn_int = _opt_positive_int(api_connector_id)
     except ValueError:
-        return None, "Tham số thời gian chờ, số lần thử hoặc bộ lọc phải là số nguyên hợp lệ.", None, None
+        return None, "Tham số thời gian chờ, số lần thử, kết nối API hoặc bộ lọc phải là số nguyên hợp lệ.", None, None
 
     ev_list = [str(e).strip().upper() for e in (events or []) if str(e).strip()]
     if not ev_list:
@@ -1925,17 +2026,52 @@ def submit_outbound_sub_form(
         if f_did:
             ev_filter["dataset_id"] = f_did
 
+    d_auth_t = str(dest_auth_type or "NONE").strip().upper()
+    d_sec_clean = str(dest_secret).strip() if dest_secret and str(dest_secret).strip() else None
+    d_hdr_clean = str(dest_header_name or "").strip() or "X-API-Key"
+    d_usr_clean = str(dest_username or "").strip() or None
+
+    dest_cfg: dict[str, Any] | None = None
+    if d_auth_t == "API_KEY":
+        dest_cfg = {"header_name": d_hdr_clean}
+        if d_sec_clean:
+            dest_cfg["api_key"] = d_sec_clean
+    elif d_auth_t == "BEARER":
+        dest_cfg = {}
+        if d_sec_clean:
+            dest_cfg["token"] = d_sec_clean
+    elif d_auth_t == "BASIC":
+        dest_cfg = {"username": d_usr_clean}
+        if d_sec_clean:
+            dest_cfg["password"] = d_sec_clean
+
+    parsed_custom_hdrs: dict[str, str] | None = None
+    if custom_headers_text is not None and custom_headers_text.strip():
+        try:
+            loaded_ch = json.loads(custom_headers_text.strip())
+        except Exception as exc:
+            return None, f"Cú pháp Headers bổ sung không hợp lệ: {exc}".replace(chr(33), "."), None, None
+        if not isinstance(loaded_ch, dict):
+            return None, 'Headers bổ sung phải là đối tượng JSON dạng {"Header-Name": "Value"}.', None, None
+        parsed_custom_hdrs = {str(k): str(v) for k, v in loaded_ch.items() if v is not None}
+
     sec_clean = str(custom_secret).strip() if custom_secret and str(custom_secret).strip() else None
     common: dict[str, Any] = {
         "name": str(name or "").strip(),
         "target_url": str(target_url or "").strip(),
         "events": ev_list,
+        "dest_auth_type": d_auth_t,
+        "api_connector_id": conn_int if d_auth_t == "CONNECTOR" else None,
         "event_filter": ev_filter,
         "timeout_sec": t_sec,
         "max_retries": m_ret,
         "allow_private_net": bool(allow_private_net),
         "is_active": bool(is_active),
     }
+    if dest_cfg is not None:
+        common["dest_auth_config"] = dest_cfg
+    if parsed_custom_hdrs is not None:
+        common["custom_headers"] = parsed_custom_hdrs
     if sec_clean:
         common["secret"] = sec_clean
 
@@ -1945,7 +2081,7 @@ def submit_outbound_sub_form(
         res = create_webhook_subscription(ctx, {"code": str(code or "").strip().upper(), **common})
 
     if not res.ok or not res.data:
-        return None, (res.message or "Không thể lưu đăng ký Outbound Webhook.").replace(chr(33), "."), None, None
+        return None, _format_service_error(res, "Không thể lưu đăng ký Outbound Webhook."), None, None
     data = dict(res.data)
     plain_once = data.pop("plain_secret", None)
     return int(data["id"]), None, data, (str(plain_once) if plain_once else None)
@@ -2089,6 +2225,12 @@ def layout() -> Any:
 
     init_ds_view, init_ds_payload = render_dataset_preview_section(dataset_selected=False)
 
+    jobs_fn = getattr(ig_flow_mod, "list_running_flow_jobs", None)
+    jobs_res = jobs_fn(ctx) if callable(jobs_fn) else None
+    init_jobs = jobs_res.data if (jobs_res is not None and jobs_res.ok and jobs_res.data is not None) else []
+    init_jobs_err = None if (jobs_res is None or jobs_res.ok) else jobs_res.message
+    init_orphan_cnt = sum(1 for j in init_jobs if j.get("job_state") == "ORPHANED")
+
     return html.Div(
         id="ig-page-root",
         className="ig-page-root",
@@ -2107,7 +2249,6 @@ def layout() -> Any:
             dcc.Store(id="ig-selected-batch-id", data=init_selected_batch_id),
             dcc.Store(id="ig-grid-action-store", data=None),
             dcc.Store(id="ig-json-copy-done", data=None),
-            dcc.Store(id="ig-exec-body-copy-done", data=None),
             dcc.Store(
                 id="ig-dryrun-grid-store",
                 data={"gridType": "dynamic_rows", "columns": [], "rows": []},
@@ -2147,7 +2288,16 @@ def layout() -> Any:
                     "canAction": admin_flag,
                 },
             ),
+            dcc.Store(
+                id="ig-jobs-grid-store",
+                data={
+                    "gridType": "running_jobs",
+                    "rows": _normalize_running_job_rows(init_jobs),
+                    "canAction": can_edit,
+                },
+            ),
             dcc.Interval(id="ig-run-poll-interval", interval=1000, disabled=True),
+            dcc.Interval(id="ig-jobs-poll-interval", interval=2000, disabled=True),
             html.Div(id="ig-tabulator-mount-sink", className="ig-hidden"),
             dmc.NotificationContainer(id="ig-toast-slot", position="top-right", **{"aria-live": "polite"}),
             page_header(
@@ -2175,6 +2325,15 @@ def layout() -> Any:
                                 "Luồng tích hợp",
                                 value="flows",
                                 leftSection=DashIconify(icon="lucide:workflow", width=14),
+                            ),
+                            dmc.TabsTab(
+                                "Tiến trình đang chạy",
+                                value="jobs",
+                                leftSection=DashIconify(icon="lucide:activity", width=14),
+                                rightSection=html.Span(
+                                    id="ig-jobs-count-badge",
+                                    children=_render_jobs_tab_badge(len(init_jobs), init_orphan_cnt),
+                                ),
                             ),
                             dmc.TabsTab(
                                 "Kết nối REST API",
@@ -2577,17 +2736,6 @@ def layout() -> Any:
                                                                                 gutter="xs",
                                                                                 children=[
                                                                                     dmc.GridCol(
-                                                                                        span=3,
-                                                                                        children=dmc.TextInput(
-                                                                                            id="ig-flow-page-size",
-                                                                                            label="Cỡ trang",
-                                                                                            value="100",
-                                                                                            placeholder="1..5000",
-                                                                                            size="xs",
-                                                                                            className="ig-mono",
-                                                                                        ),
-                                                                                    ),
-                                                                                    dmc.GridCol(
                                                                                         span=4,
                                                                                         children=dmc.TextInput(
                                                                                             id="ig-flow-max-retries",
@@ -2630,11 +2778,11 @@ def layout() -> Any:
                                                                                         ),
                                                                                     ),
                                                                                     dmc.GridCol(
-                                                                                        span=4,
+                                                                                        span=7,
                                                                                         children=dmc.Textarea(
                                                                                             id="ig-flow-body-json",
                                                                                             label="Nội dung gửi lên",
-                                                                                            placeholder='Hỗ trợ {{from_date}}, {{to_date}}, {{page}}, {{offset}} — VD: {"operating_unit": "NDV", "page_number": 1}',
+                                                                                            placeholder='Gửi nguyên vẹn JSON cấu hình — VD: {"operating_unit": "NDV", "page_number": 1, "page_size": 200}',
                                                                                             autosize=True,
                                                                                             minRows=1,
                                                                                             maxRows=2,
@@ -2821,7 +2969,7 @@ def layout() -> Any:
                                                                     else {"display": "block"},
                                                                     children=empty_state(
                                                                         title="Chọn một đợt thực thi để xem chi tiết request",
-                                                                        description="Bấm vào bất kỳ dòng nào ở bảng trên hoặc nút Xem chi tiết để xem nội dung JSON gửi đi và danh sách từng trang API.",
+                                                                        description="Bấm vào bất kỳ dòng nào ở bảng trên để xem nội dung JSON gửi đi và danh sách từng trang API.",
                                                                         icon="lucide:list-tree",
                                                                     ),
                                                                 ),
@@ -2833,53 +2981,9 @@ def layout() -> Any:
                                                                     else {"display": "none"},
                                                                     children=[
                                                                         html.Div(
-                                                                            id="ig-exec-detail-header",
-                                                                            children=_render_exec_detail_header(
-                                                                                init_exec_detail
-                                                                            ),
-                                                                        ),
-                                                                        html.Div(
-                                                                            className="ig-exec-body-box",
-                                                                            children=dmc.Stack(
-                                                                                gap=2,
-                                                                                children=[
-                                                                                    dmc.Group(
-                                                                                        justify="space-between",
-                                                                                        align="center",
-                                                                                        gap="xs",
-                                                                                        children=[
-                                                                                            dmc.Text(
-                                                                                                "JSON Body truyền vào",
-                                                                                                size="xs",
-                                                                                                fw=600,
-                                                                                            ),
-                                                                                            button_subtle(
-                                                                                                "Sao chép Body JSON",
-                                                                                                id="ig-exec-copy-body-btn",
-                                                                                                icon="lucide:copy",
-                                                                                                size="xs",
-                                                                                            ),
-                                                                                        ],
-                                                                                    ),
-                                                                                    html.Pre(
-                                                                                        _extract_exec_pretty_body(
-                                                                                            init_exec_detail
-                                                                                        ),
-                                                                                        id="ig-exec-body-pre",
-                                                                                        className="ig-exec-body-pre",
-                                                                                    ),
-                                                                                ],
-                                                                            ),
-                                                                        ),
-                                                                        html.Div(
-                                                                            className="ig-tabulator-fill",
-                                                                            children=[
-                                                                                html.Div(
-                                                                                    id="ig-reqlogs-tabulator",
-                                                                                    className="ig-tabulator-host",
-                                                                                )
-                                                                            ],
-                                                                        ),
+                                                                            id="ig-reqlogs-tabulator",
+                                                                            className="ig-tabulator-host",
+                                                                        )
                                                                     ],
                                                                 ),
                                                             ],
@@ -2901,6 +3005,55 @@ def layout() -> Any:
                                             ],
                                         ),
                                     ],
+                                ),
+                            ],
+                        ),
+                    ),
+                    # ─── TAB TIẾN TRÌNH ĐANG CHẠY ───────────────────────────
+                    dmc.TabsPanel(
+                        value="jobs",
+                        className="ig-tab-panel",
+                        children=html.Div(
+                            className="ig-jobs-panel",
+                            children=[
+                                dmc.Group(
+                                    justify="space-between",
+                                    align="center",
+                                    wrap="wrap",
+                                    gap="xs",
+                                    children=[
+                                        dmc.Text(
+                                            f"Đang ghi nhận {len(init_jobs)} tiến trình ({init_orphan_cnt} tiến trình treo)."
+                                            if init_jobs
+                                            else "Không có tiến trình nào đang hoạt động.",
+                                            id="ig-jobs-summary-text",
+                                            size="xs",
+                                            fw=600,
+                                        ),
+                                        dmc.Group(
+                                            gap=6,
+                                            children=[
+                                                button_subtle(
+                                                    "Dọn tiến trình treo",
+                                                    id="ig-jobs-kill-orphans-btn",
+                                                    icon="lucide:octagon-x",
+                                                    size="xs",
+                                                    disabled=not can_edit,
+                                                ),
+                                                button_subtle(
+                                                    "Làm mới tiến trình",
+                                                    id="ig-jobs-refresh-btn",
+                                                    icon="lucide:refresh-cw",
+                                                    size="xs",
+                                                ),
+                                            ],
+                                        ),
+                                    ],
+                                ),
+                                html.Div(
+                                    id="ig-jobs-slot",
+                                    className="ig-tabulator-fill",
+                                    children=render_running_jobs_section(init_jobs, error=init_jobs_err),
                                 ),
                             ],
                         ),
@@ -3783,9 +3936,92 @@ def layout() -> Any:
                                                                         span=4,
                                                                         children=dmc.PasswordInput(
                                                                             id="ig-out-custom-secret",
-                                                                            label="Khóa bí mật tùy chỉnh",
+                                                                            label="Khóa ký chữ ký tùy chỉnh",
                                                                             placeholder="Tự sinh nếu trống",
                                                                             size="xs",
+                                                                            disabled=not admin_flag,
+                                                                        ),
+                                                                    ),
+                                                                ],
+                                                            ),
+                                                            dmc.Grid(
+                                                                columns=24,
+                                                                gutter="xs",
+                                                                children=[
+                                                                    dmc.GridCol(
+                                                                        span=6,
+                                                                        children=dmc.Select(
+                                                                            id="ig-out-dest-auth-type",
+                                                                            label="Xác thực hệ thống đích",
+                                                                            data=OUTBOUND_DEST_AUTH_OPTIONS,
+                                                                            value="NONE",
+                                                                            clearable=False,
+                                                                            size="xs",
+                                                                            disabled=not admin_flag,
+                                                                        ),
+                                                                    ),
+                                                                    dmc.GridCol(
+                                                                        id="ig-out-col-connector",
+                                                                        span=10,
+                                                                        style={"display": "none"},
+                                                                        children=dmc.Select(
+                                                                            id="ig-out-connector-id",
+                                                                            label="Kết nối REST API đích",
+                                                                            placeholder="Chọn kết nối OAuth2 / Session / API Key...",
+                                                                            data=conn_opts,
+                                                                            searchable=True,
+                                                                            clearable=True,
+                                                                            size="xs",
+                                                                            disabled=not admin_flag,
+                                                                        ),
+                                                                    ),
+                                                                    dmc.GridCol(
+                                                                        id="ig-out-col-header-name",
+                                                                        span=5,
+                                                                        style={"display": "none"},
+                                                                        children=dmc.TextInput(
+                                                                            id="ig-out-dest-header-name",
+                                                                            label="Tên Header khóa API",
+                                                                            value="X-API-Key",
+                                                                            placeholder="X-API-Key",
+                                                                            size="xs",
+                                                                            className="ig-mono",
+                                                                            disabled=not admin_flag,
+                                                                        ),
+                                                                    ),
+                                                                    dmc.GridCol(
+                                                                        id="ig-out-col-username",
+                                                                        span=5,
+                                                                        style={"display": "none"},
+                                                                        children=dmc.TextInput(
+                                                                            id="ig-out-dest-username",
+                                                                            label="Tài khoản hệ thống đích",
+                                                                            placeholder="Nhập tài khoản...",
+                                                                            size="xs",
+                                                                            className="ig-mono",
+                                                                            disabled=not admin_flag,
+                                                                        ),
+                                                                    ),
+                                                                    dmc.GridCol(
+                                                                        id="ig-out-col-dest-secret",
+                                                                        span=7,
+                                                                        style={"display": "none"},
+                                                                        children=dmc.PasswordInput(
+                                                                            id="ig-out-dest-secret",
+                                                                            label="Khóa xác thực hệ thống đích",
+                                                                            placeholder="Nhập khóa hoặc token của hệ thống ngoài...",
+                                                                            size="xs",
+                                                                            disabled=not admin_flag,
+                                                                        ),
+                                                                    ),
+                                                                    dmc.GridCol(
+                                                                        span=6,
+                                                                        children=dmc.TextInput(
+                                                                            id="ig-out-custom-headers",
+                                                                            label="Headers bổ sung hệ thống đích",
+                                                                            placeholder='VD: {"X-Tenant-Id": "VN01"}',
+                                                                            size="xs",
+                                                                            className="ig-mono",
                                                                             disabled=not admin_flag,
                                                                         ),
                                                                     ),
@@ -3907,7 +4143,7 @@ def layout() -> Any:
 
 clientside_callback(
     """
-    function(dryPayload, dsPayload, execsPayload, reqlogsPayload, inboxPayload, outboxPayload, mainTab, subTab) {
+    function(dryPayload, dsPayload, execsPayload, reqlogsPayload, inboxPayload, outboxPayload, jobsPayload, mainTab, subTab) {
         function syncGrids() {
             if (!window.integrationsTabulator || typeof window.integrationsTabulator.mount !== "function") {
                 setTimeout(syncGrids, 80);
@@ -3931,6 +4167,9 @@ clientside_callback(
             if (outboxPayload && Array.isArray(outboxPayload.rows) && document.getElementById("ig-outbox-tabulator")) {
                 window.integrationsTabulator.mount("ig-outbox-tabulator", outboxPayload);
             }
+            if (jobsPayload && Array.isArray(jobsPayload.rows) && document.getElementById("ig-jobs-tabulator")) {
+                window.integrationsTabulator.mount("ig-jobs-tabulator", jobsPayload);
+            }
             setTimeout(function() {
                 if (window.integrationsTabulator && typeof window.integrationsTabulator.redrawAllVisible === "function") {
                     window.integrationsTabulator.redrawAllVisible();
@@ -3948,6 +4187,7 @@ clientside_callback(
     Input("ig-reqlogs-grid-store", "data"),
     Input("ig-inbox-grid-store", "data"),
     Input("ig-outbox-grid-store", "data"),
+    Input("ig-jobs-grid-store", "data"),
     Input("ig-main-tabs", "value"),
     Input("ig-flow-subtabs", "value"),
 )
@@ -3982,52 +4222,17 @@ clientside_callback(
     prevent_initial_call=True,
 )
 
-clientside_callback(
-    """
-    function(nClicks) {
-        if (!nClicks) return window.dash_clientside.no_update;
-        var preEl = document.getElementById("ig-exec-body-pre");
-        var text = preEl ? (preEl.textContent || "") : "";
-        function fallbackCopy(val) {
-            var ta = document.createElement("textarea");
-            ta.value = val;
-            ta.setAttribute("readonly", "");
-            ta.style.position = "fixed";
-            ta.style.opacity = "0";
-            document.body.appendChild(ta);
-            ta.select();
-            try { document.execCommand("copy"); } catch (e) {}
-            document.body.removeChild(ta);
-        }
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-            navigator.clipboard.writeText(text).catch(function() { fallbackCopy(text); });
-        } else {
-            fallbackCopy(text);
-        }
-        return {"ts": Date.now(), "ok": true};
-    }
-    """,
-    Output("ig-exec-body-copy-done", "data"),
-    Input("ig-exec-copy-body-btn", "n_clicks"),
-    prevent_initial_call=True,
-)
-
 
 @callback(
     Output("ig-toast-slot", "sendNotifications", allow_duplicate=True),
     Input("ig-json-copy-done", "data"),
-    Input("ig-exec-body-copy-done", "data"),
     prevent_initial_call=True,
 )
 def handle_copy_clipboard_toast(
     json_done: dict[str, Any] | None,
-    body_done: dict[str, Any] | None,
 ) -> Any:
-    trig = dash.callback_context.triggered_id
-    if trig == "ig-json-copy-done" and json_done:
+    if json_done:
         return [toast_success("Đã sao chép nội dung JSON vào bộ nhớ tạm.", title="Đã sao chép")]
-    if trig == "ig-exec-body-copy-done" and body_done:
-        return [toast_success("Đã sao chép nội dung Body JSON vào bộ nhớ tạm.", title="Đã sao chép")]
     return dash.no_update
 
 
@@ -4038,11 +4243,12 @@ clientside_callback(
     function(sourceType) {
         var isRest = String(sourceType || "REST_API").toUpperCase() === "REST_API";
         var showStyle = isRest ? {"display": "block"} : {"display": "none"};
-        return [showStyle, showStyle];
+        return [showStyle, showStyle, !isRest];
     }
     """,
     Output("ig-flow-curl-box", "style"),
     Output("ig-flow-rest-advanced", "style"),
+    Output("ig-flow-connector-id", "disabled"),
     Input("ig-flow-source-type", "value"),
 )
 
@@ -4089,6 +4295,35 @@ clientside_callback(
     Input("ig-conn-auth-type", "value"),
 )
 
+clientside_callback(
+    """
+    function(destAuthType) {
+        var t = String(destAuthType || "NONE").toUpperCase();
+        var hide = {"display": "none"};
+        var show = {"display": "block"};
+        var connStyle = (t === "CONNECTOR") ? show : hide;
+        var hdrStyle = (t === "API_KEY") ? show : hide;
+        var usrStyle = (t === "BASIC") ? show : hide;
+        var secStyle = (t === "API_KEY" || t === "BEARER" || t === "BASIC") ? show : hide;
+        var secLabel = "Khóa xác thực hệ thống đích";
+        if (t === "API_KEY") {
+            secLabel = "Khóa API hệ thống đích *";
+        } else if (t === "BEARER") {
+            secLabel = "Bearer Token hệ thống đích *";
+        } else if (t === "BASIC") {
+            secLabel = "Mật khẩu hệ thống đích *";
+        }
+        return [connStyle, hdrStyle, usrStyle, secStyle, secLabel];
+    }
+    """,
+    Output("ig-out-col-connector", "style"),
+    Output("ig-out-col-header-name", "style"),
+    Output("ig-out-col-username", "style"),
+    Output("ig-out-col-dest-secret", "style"),
+    Output("ig-out-dest-secret", "label"),
+    Input("ig-out-dest-auth-type", "value"),
+)
+
 
 # ─── Dash Callbacks ──────────────────────────────────────────────────────────
 
@@ -4106,6 +4341,7 @@ clientside_callback(
     Output("ig-out-outbox-slot", "children"),
     Output("ig-outbox-grid-store", "data"),
     Output("ig-flow-connector-id", "data"),
+    Output("ig-out-connector-id", "data"),
     Output("ig-flow-dataset-id", "data", allow_duplicate=True),
     Output("ig-in-flow-id", "data"),
     Input("ig-refresh-seq", "data"),
@@ -4136,7 +4372,7 @@ def refresh_all_integration_lists(
 ) -> tuple[Any, ...]:
     ctx = get_current_ctx()
     if ctx is None:
-        return (dash.no_update,) * 14
+        return (dash.no_update,) * 15
 
     can_edit = _can_edit_integrations(ctx)
     admin_flag = is_admin(ctx)
@@ -4201,6 +4437,7 @@ def refresh_all_integration_lists(
             "canAction": admin_flag,
         },
         conn_opts,
+        conn_opts,
         ds_opts,
         flow_opts,
     )
@@ -4247,8 +4484,6 @@ def refresh_dataset_preview_tab(
 @callback(
     Output("ig-exec-detail-empty", "style"),
     Output("ig-exec-detail-main", "style"),
-    Output("ig-exec-detail-header", "children"),
-    Output("ig-exec-body-pre", "children"),
     Output("ig-reqlogs-grid-store", "data", allow_duplicate=True),
     Input("ig-selected-batch-id", "data"),
     State("ig-flow-selected-id", "data"),
@@ -4260,13 +4495,11 @@ def refresh_selected_batch_detail(
 ) -> tuple[Any, ...]:
     ctx = get_current_ctx()
     if ctx is None:
-        return (dash.no_update,) * 5
+        return (dash.no_update,) * 3
     if not batch_id:
         return (
             {"display": "block"},
             {"display": "none"},
-            None,
-            "—",
             {"gridType": "request_logs", "rows": []},
         )
     ex_res = list_flow_executions(ctx, flow_id=int(sel_flow_id) if sel_flow_id else None, limit=50)
@@ -4276,17 +4509,96 @@ def refresh_selected_batch_detail(
         return (
             {"display": "block"},
             {"display": "none"},
-            None,
-            "—",
             {"gridType": "request_logs", "rows": []},
         )
     req_rows = _normalize_reqlog_grid_rows(detail.get("request_logs"))
     return (
         {"display": "none"},
         {"display": "flex"},
-        _render_exec_detail_header(detail),
-        _extract_exec_pretty_body(detail),
         {"gridType": "request_logs", "rows": req_rows},
+    )
+
+
+# --- Tab Tiến trình đang chạy: theo dõi trực tuyến & dọn tiến trình treo ---
+
+
+@callback(
+    Output("ig-jobs-poll-interval", "disabled"),
+    Output("ig-jobs-count-badge", "children"),
+    Output("ig-jobs-summary-text", "children"),
+    Output("ig-jobs-empty-wrap", "style"),
+    Output("ig-jobs-empty-wrap", "children"),
+    Output("ig-jobs-main-wrap", "style"),
+    Output("ig-jobs-grid-store", "data"),
+    Output("ig-refresh-seq", "data", allow_duplicate=True),
+    Output("ig-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("ig-main-tabs", "value"),
+    Input("ig-jobs-poll-interval", "n_intervals"),
+    Input("ig-jobs-refresh-btn", "n_clicks"),
+    Input("ig-jobs-kill-orphans-btn", "n_clicks"),
+    Input("ig-refresh-seq", "data"),
+    prevent_initial_call=True,
+)
+def refresh_running_jobs_panel(
+    main_tab: str | None,
+    _poll_n: int | None,
+    _ref_clicks: int | None,
+    _kill_orphans_clicks: int | None,
+    seq: int | None,
+) -> tuple[Any, ...]:
+    no = dash.no_update
+    ctx = get_current_ctx()
+    if ctx is None:
+        return True, no, no, no, no, no, no, no, no
+
+    trig = dash.callback_context.triggered_id
+    toast_out: Any = no
+    seq_out: Any = no
+
+    if trig == "ig-jobs-kill-orphans-btn" and _kill_orphans_clicks:
+        clean_fn = getattr(ig_flow_mod, "kill_all_orphaned_flow_jobs", None)
+        if callable(clean_fn):
+            c_res = clean_fn(ctx)
+            if c_res.ok and isinstance(c_res.data, dict):
+                k_cnt = int(c_res.data.get("killed_count") or 0)
+                if k_cnt > 0:
+                    toast_out = [
+                        toast_success(
+                            f"Đã dọn sạch {k_cnt} tiến trình bị treo và giải phóng khóa luồng.",
+                            title="Đã dọn tiến trình treo",
+                        )
+                    ]
+                    seq_out = int(seq or 0) + 1
+                else:
+                    toast_out = [_toast_info("Không có tiến trình nào đang bị treo.", title="Trạng thái ổn định")]
+            else:
+                toast_out = [toast_error((c_res.message or "Không thể dọn tiến trình treo.").replace(chr(33), "."))]
+
+    jobs_fn = getattr(ig_flow_mod, "list_running_flow_jobs", None)
+    jobs_res = jobs_fn(ctx) if callable(jobs_fn) else None
+    jobs = jobs_res.data if (jobs_res is not None and jobs_res.ok and jobs_res.data is not None) else []
+    jobs_err = None if (jobs_res is None or jobs_res.ok) else (jobs_res.message or "").replace(chr(33), ".")
+    orphan_cnt = sum(1 for j in jobs if j.get("job_state") == "ORPHANED")
+    summary_txt = (
+        f"Đang ghi nhận {len(jobs)} tiến trình ({orphan_cnt} tiến trình treo)."
+        if jobs
+        else "Không có tiến trình nào đang hoạt động."
+    )
+    poll_disabled = str(main_tab or "") != "jobs"
+    can_edit = _can_edit_integrations(ctx)
+    has_data = bool(jobs) and not jobs_err
+    empty_children = no if has_data else render_running_jobs_empty_or_error(error=jobs_err)
+
+    return (
+        poll_disabled,
+        _render_jobs_tab_badge(len(jobs), orphan_cnt),
+        summary_txt,
+        {"display": "none"} if has_data else {"display": "block"},
+        empty_children,
+        {"display": "flex"} if has_data else {"display": "none"},
+        {"gridType": "running_jobs", "rows": _normalize_running_job_rows(jobs), "canAction": can_edit},
+        seq_out,
+        toast_out,
     )
 
 
@@ -4296,48 +4608,86 @@ def refresh_selected_batch_detail(
 @callback(
     Output("ig-selected-batch-id", "data", allow_duplicate=True),
     Output("ig-execs-grid-store", "data", allow_duplicate=True),
+    Output("ig-active-run-batch-id", "data", allow_duplicate=True),
+    Output("ig-run-poll-interval", "disabled", allow_duplicate=True),
+    Output("ig-flow-progress-wrap", "style", allow_duplicate=True),
     Output("ig-refresh-seq", "data", allow_duplicate=True),
     Output("ig-toast-slot", "sendNotifications", allow_duplicate=True),
     Input("ig-grid-action-store", "data"),
     State("ig-execs-grid-store", "data"),
+    State("ig-active-run-batch-id", "data"),
     State("ig-refresh-seq", "data"),
     prevent_initial_call=True,
 )
 def handle_tabulator_row_actions(
     action_data: dict[str, Any] | None,
     cur_execs_store: dict[str, Any] | None,
+    active_batch_id: int | None,
     seq: int | None,
 ) -> tuple[Any, ...]:
+    no = dash.no_update
     if not isinstance(action_data, dict):
-        return (dash.no_update,) * 4
+        return (no,) * 7
     act = str(action_data.get("action") or "")
     raw_id = action_data.get("id")
     if not act or raw_id is None:
-        return (dash.no_update,) * 4
+        return (no,) * 7
 
     ctx = get_current_ctx()
     if ctx is None:
-        return dash.no_update, dash.no_update, dash.no_update, [toast_error("Phiên đăng nhập đã hết hạn.")]
+        return no, no, no, no, no, no, [toast_error("Phiên đăng nhập đã hết hạn.")]
+
+    if act == "kill_job":
+        kill_fn = getattr(ig_flow_mod, "kill_flow_job", None)
+        if not callable(kill_fn):
+            return no, no, no, no, no, no, [toast_error("Chức năng dừng tiến trình chưa sẵn sàng.")]
+        key_str = str(raw_id)
+        k_bid: int | None = None
+        k_fid: int | None = None
+        if key_str.startswith("batch:") and key_str[6:].isdigit():
+            k_bid = int(key_str[6:])
+        elif key_str.startswith("flow:") and key_str[5:].isdigit():
+            k_fid = int(key_str[5:])
+        elif str(raw_id).isdigit():
+            k_bid = int(raw_id)
+
+        k_res = kill_fn(ctx, batch_id=k_bid, flow_id=k_fid)
+        if not k_res.ok or not isinstance(k_res.data, dict):
+            err_k = (k_res.message or "Không thể dừng tiến trình.").replace(chr(33), ".")
+            return no, no, no, no, no, no, [toast_error(err_k)]
+        fcode = str(k_res.data.get("flow_code") or "")
+        killed_b = k_res.data.get("killed_batches") or []
+        stop_active = bool(active_batch_id and int(active_batch_id) in [int(x) for x in killed_b])
+        msg_k = f"Đã dừng tiến trình {fcode or key_str} và giải phóng khóa luồng."
+        return (
+            no,
+            no,
+            None if stop_active else no,
+            True if stop_active else no,
+            {"display": "none"} if stop_active else no,
+            int(seq or 0) + 1,
+            [toast_success(msg_k, title="Đã dừng tiến trình")],
+        )
 
     row_id = int(raw_id)
     if act == "select_batch":
         updated_store = dict(cur_execs_store or {"gridType": "executions", "rows": []})
         updated_store["selectedBatchId"] = row_id
-        return row_id, updated_store, dash.no_update, dash.no_update
+        return row_id, updated_store, no, no, no, no, no
 
     if act == "replay_inbox":
         ok, msg = replay_inbox_action(ctx, row_id)
         if not ok:
-            return dash.no_update, dash.no_update, dash.no_update, [toast_error(msg)]
-        return dash.no_update, dash.no_update, int(seq or 0) + 1, [toast_success(msg, title="Đã xếp hàng phát lại")]
+            return no, no, no, no, no, no, [toast_error(msg)]
+        return no, no, no, no, no, int(seq or 0) + 1, [toast_success(msg, title="Đã xếp hàng phát lại")]
 
     if act == "retry_outbox":
         ok, msg = retry_outbox_action(ctx, row_id)
         if not ok:
-            return dash.no_update, dash.no_update, dash.no_update, [toast_error(msg)]
-        return dash.no_update, dash.no_update, int(seq or 0) + 1, [toast_success(msg, title="Đã đặt lịch gửi lại")]
+            return no, no, no, no, no, no, [toast_error(msg)]
+        return no, no, no, no, no, int(seq or 0) + 1, [toast_success(msg, title="Đã đặt lịch gửi lại")]
 
-    return (dash.no_update,) * 4
+    return (no,) * 7
 
 
 # --- Tab 1 Callbacks: Select / New / cURL Import / Discover / Save / Dry-run / Run Now / Live Poll ---
@@ -4371,7 +4721,6 @@ def handle_tabulator_row_actions(
     Output("ig-flow-body-json", "value", allow_duplicate=True),
     Output("ig-flow-pagination-loc", "value"),
     Output("ig-flow-page-param", "value", allow_duplicate=True),
-    Output("ig-flow-page-size", "value"),
     Output("ig-flow-max-retries", "value"),
     Output("ig-flow-concurrency", "value"),
     Output("ig-flow-next-cursor-path", "value"),
@@ -4390,11 +4739,11 @@ def handle_flow_select_or_new(
     _ = new_clicks, item_clicks
     ctx_dash = dash.callback_context
     if not ctx_dash.triggered:
-        return (dash.no_update,) * 33
+        return (dash.no_update,) * 32
     trig = ctx_dash.triggered_id
     trig_val = ctx_dash.triggered[0].get("value")
     if not trig_val:
-        return (dash.no_update,) * 33
+        return (dash.no_update,) * 32
 
     if trig == "ig-flow-new-btn":
         return (
@@ -4425,7 +4774,6 @@ def handle_flow_select_or_new(
             "",
             "AUTO",
             "page",
-            "100",
             "5",
             "5",
             "",
@@ -4436,11 +4784,11 @@ def handle_flow_select_or_new(
     if isinstance(trig, dict) and trig.get("type") == "ig-flow-item-btn":
         ctx = get_current_ctx()
         if ctx is None:
-            return (dash.no_update,) * 33
+            return (dash.no_update,) * 32
         fid = int(trig["id"])
         res = get_integration_flow(ctx, fid)
         if not res.ok or not res.data:
-            return (dash.no_update,) * 33
+            return (dash.no_update,) * 32
         d = res.data
         src_cfg = d.get("source_config") or {}
         post_cfg = d.get("post_action_config") or {}
@@ -4491,7 +4839,6 @@ def handle_flow_select_or_new(
             bt_str,
             str(src_cfg.get("pagination_location") or "AUTO"),
             eff_pp,
-            str(src_cfg.get("page_size") or 100),
             str(5 if mr_val is None else mr_val),
             str(5 if cc_val is None else cc_val),
             str(src_cfg.get("next_cursor_json_path") or ""),
@@ -4499,7 +4846,7 @@ def handle_flow_select_or_new(
             int(seq or 0) + 1,
         )
 
-    return (dash.no_update,) * 33
+    return (dash.no_update,) * 32
 
 
 @callback(
@@ -4603,7 +4950,6 @@ def handle_flow_parse_curl(
     State("ig-flow-pagination-mode", "value"),
     State("ig-flow-pagination-loc", "value"),
     State("ig-flow-page-param", "value"),
-    State("ig-flow-page-size", "value"),
     State("ig-flow-max-retries", "value"),
     State("ig-flow-concurrency", "value"),
     State("ig-flow-next-cursor-path", "value"),
@@ -4640,7 +4986,6 @@ def handle_flow_actions(
     pagination_mode: str | None,
     pagination_loc: str | None,
     page_param: str | None,
-    page_size: str | None,
     max_retries: str | None,
     concurrency: str | None,
     next_cursor_path: str | None,
@@ -4663,8 +5008,10 @@ def handle_flow_actions(
     ctx = get_current_ctx()
 
     if trig == "ig-flow-discover-btn" and discover_clicks:
+        is_wh_src = str(source_type or "REST_API").strip().upper() == "WEBHOOK"
         disc_data, disc_ui, err = run_flow_discover_action(
             ctx,
+            source_type=source_type,
             api_connector_id=conn_id,
             target_dataset_id=ds_id,
             flow_code=code,
@@ -4676,7 +5023,6 @@ def handle_flow_actions(
             pagination_mode=pagination_mode,
             pagination_location=pagination_loc,
             page_param=page_param,
-            page_size=page_size,
             max_retries=max_retries,
             concurrency=concurrency,
             next_cursor_path=next_cursor_path,
@@ -4696,7 +5042,7 @@ def handle_flow_actions(
                 no,
                 disc_ui,
                 {"gridType": "dynamic_rows", "columns": [], "rows": []},
-                "dryrun",
+                "config" if is_wh_src else "dryrun",
                 no,
                 no,
                 no,
@@ -4704,7 +5050,7 @@ def handle_flow_actions(
                 no,
                 no,
                 no,
-                [toast_error(err or "Khám phá API thất bại.", title="Lỗi khám phá API")],
+                [toast_error(err or "Khởi tạo Dataset thất bại.", title="Không thể tạo Dataset")],
             )
         assert ctx is not None
         new_ds_opts, _, _ = _load_select_options(ctx)
@@ -4720,11 +5066,22 @@ def handle_flow_actions(
         ds_code = disc_data.get("dataset_code")
         cols = list(disc_data.get("columns") or [])
         preview_rows = list(disc_data.get("preview_rows") or [])
-        banner_txt = (
-            f"Đã tự động khởi tạo Dataset {ds_code} ({len(cols)} cột, đường dẫn: {disc_path}) và xem trước {disc_data.get('valid_rows', 0)} dòng hợp lệ."
-            if created_flag
-            else f"Đã kết nối API thành công (đường dẫn: {disc_path}) và đối chiếu {disc_data.get('valid_rows', 0)} dòng hợp lệ với Dataset {ds_code}."
-        )
+        if is_wh_src:
+            banner_txt = (
+                f"Đã tự động khởi tạo Dataset {ds_code} ({len(cols)} cột: {', '.join(cols)}) cho luồng Webhook. Bấm Lưu luồng để hoàn tất."
+                if created_flag
+                else f"Đã kiểm tra Dataset {ds_code} ({len(cols)} cột) sẵn sàng nhận gói tin Webhook."
+            )
+            toast_title = "Khởi tạo Dataset hoàn tất"
+            target_subtab = "config"
+        else:
+            banner_txt = (
+                f"Đã tự động khởi tạo Dataset {ds_code} ({len(cols)} cột, đường dẫn: {disc_path}) và xem trước {disc_data.get('valid_rows', 0)} dòng hợp lệ."
+                if created_flag
+                else f"Đã kết nối API thành công (đường dẫn: {disc_path}) và đối chiếu {disc_data.get('valid_rows', 0)} dòng hợp lệ với Dataset {ds_code}."
+            )
+            toast_title = "Khám phá API hoàn tất"
+            target_subtab = "dryrun"
         return (
             no,
             no,
@@ -4736,7 +5093,7 @@ def handle_flow_actions(
             next_map_str,
             disc_ui,
             {"gridType": "dynamic_rows", "columns": cols, "rows": preview_rows},
-            "dryrun",
+            target_subtab,
             no,
             no,
             no,
@@ -4744,7 +5101,7 @@ def handle_flow_actions(
             no,
             no,
             int(seq or 0) + 1,
-            [toast_success(banner_txt, title="Khám phá API hoàn tất")],
+            [toast_success(banner_txt, title=toast_title)],
         )
 
     if trig == "ig-flow-save-btn" and save_clicks:
@@ -4775,20 +5132,22 @@ def handle_flow_actions(
             body_json_text=body_json,
             pagination_location=pagination_loc,
             page_param=page_param,
-            page_size=page_size,
             max_retries=max_retries,
             concurrency=concurrency,
             next_cursor_path=next_cursor_path,
         )
         if err or saved_id is None or saved is None:
             return (no,) * 18 + ([toast_error(err or "Lỗi lưu luồng.", title="Không thể lưu luồng")],)
+        assert ctx is not None
+        saved_ds_opts, _, _ = _load_select_options(ctx)
+        saved_ds_val = str(saved["target_dataset_id"])
         return (
             saved_id,
             int(saved.get("row_version") or 1),
             str(saved["code"]),
             True,
-            no,
-            no,
+            saved_ds_opts,
+            saved_ds_val,
             no,
             no,
             no,
@@ -4834,12 +5193,71 @@ def handle_flow_actions(
                 no,
                 [toast_error(err_msg, title="Dry-run thất bại")],
             )
-        res_dry = dry_run_integration_flow(ctx, int(flow_id), preview_limit=20)
+
+        next_row_ver_dry: Any = no
+        if _can_edit_integrations(ctx) and code and str(code).strip() and name and str(name).strip():
+            _, auto_save_err, auto_saved = submit_flow_form(
+                ctx,
+                flow_id=flow_id,
+                code=code,
+                name=name,
+                source_type=source_type,
+                api_connector_id=conn_id,
+                target_dataset_id=ds_id,
+                write_mode=write_mode,
+                dedup_policy=dedup_policy,
+                range_mode=range_mode,
+                endpoint_path=endpoint_path,
+                http_method=http_method,
+                records_json_path=records_path,
+                pagination_mode=pagination_mode,
+                mapping_json_text=mapping_json,
+                schedule_enabled=bool(sched_enabled),
+                cron_expr=cron_expr,
+                post_action_type=post_type,
+                post_template_id=post_tpl_id,
+                post_batch_id=post_bat_id,
+                is_active=bool(is_active),
+                row_version=row_ver,
+                query_params_text=query_params_json,
+                body_json_text=body_json,
+                pagination_location=pagination_loc,
+                page_param=page_param,
+                max_retries=max_retries,
+                concurrency=concurrency,
+                next_cursor_path=next_cursor_path,
+            )
+            if auto_save_err:
+                return (
+                    no,
+                    no,
+                    no,
+                    no,
+                    no,
+                    no,
+                    no,
+                    no,
+                    render_flow_dryrun_box(error=auto_save_err),
+                    {"gridType": "dynamic_rows", "columns": [], "rows": []},
+                    "dryrun",
+                    no,
+                    no,
+                    no,
+                    no,
+                    no,
+                    no,
+                    no,
+                    [toast_error(auto_save_err, title="Dry-run thất bại")],
+                )
+            if auto_saved is not None:
+                next_row_ver_dry = int(auto_saved.get("row_version") or 1)
+
+        res_dry = dry_run_integration_flow(ctx, int(flow_id), preview_limit=5000)
         if not res_dry.ok or not res_dry.data:
             err_d = (res_dry.message or "Dry-run thất bại.").replace(chr(33), ".")
             return (
                 no,
-                no,
+                next_row_ver_dry,
                 no,
                 no,
                 no,
@@ -4859,9 +5277,13 @@ def handle_flow_actions(
                 [toast_error(err_d, title="Dry-run thất bại")],
             )
         d_data = res_dry.data
+        dry_ok_msg = (
+            f"Đã nhận {_format_int_vn(d_data.get('total_rows', 0))} dòng từ API "
+            f"({_format_int_vn(d_data.get('valid_rows', 0))} dòng hợp lệ, không ghi DB)."
+        )
         return (
             no,
-            no,
+            next_row_ver_dry,
             no,
             no,
             no,
@@ -4882,20 +5304,86 @@ def handle_flow_actions(
             no,
             no,
             no,
-            [toast_success("Đã trích xuất xem trước tối đa 20 dòng (không ghi DB).", title="Dry-run hoàn tất")],
+            [toast_success(dry_ok_msg, title="Dry-run hoàn tất")],
         )
 
     if trig == "ig-flow-run-now-btn" and run_clicks:
+        next_row_ver_run: Any = no
+        if (
+            ctx is not None
+            and flow_id
+            and _can_edit_integrations(ctx)
+            and code
+            and str(code).strip()
+            and name
+            and str(name).strip()
+        ):
+            _, auto_save_err, auto_saved = submit_flow_form(
+                ctx,
+                flow_id=flow_id,
+                code=code,
+                name=name,
+                source_type=source_type,
+                api_connector_id=conn_id,
+                target_dataset_id=ds_id,
+                write_mode=write_mode,
+                dedup_policy=dedup_policy,
+                range_mode=range_mode,
+                endpoint_path=endpoint_path,
+                http_method=http_method,
+                records_json_path=records_path,
+                pagination_mode=pagination_mode,
+                mapping_json_text=mapping_json,
+                schedule_enabled=bool(sched_enabled),
+                cron_expr=cron_expr,
+                post_action_type=post_type,
+                post_template_id=post_tpl_id,
+                post_batch_id=post_bat_id,
+                is_active=bool(is_active),
+                row_version=row_ver,
+                query_params_text=query_params_json,
+                body_json_text=body_json,
+                pagination_location=pagination_loc,
+                page_param=page_param,
+                max_retries=max_retries,
+                concurrency=concurrency,
+                next_cursor_path=next_cursor_path,
+            )
+            if auto_save_err:
+                return (no,) * 18 + ([toast_error(auto_save_err, title="Không thể chạy luồng")],)
+            if auto_saved is not None:
+                next_row_ver_run = int(auto_saved.get("row_version") or 1)
+
         start_data, start_err = start_flow_async_action(ctx, flow_id)
         if start_err or start_data is None:
-            return (no,) * 18 + ([toast_error(start_err or "Không thể chạy luồng.")],)
+            return (
+                no,
+                next_row_ver_run,
+                no,
+                no,
+                no,
+                no,
+                no,
+                no,
+                no,
+                no,
+                no,
+                no,
+                no,
+                no,
+                no,
+                no,
+                no,
+                no,
+                [toast_error(start_err or "Không thể chạy luồng.")],
+            )
 
         batch_id = int(start_data.get("batch_id") or 0)
         fcode = str(start_data.get("flow_code") or code or f"#{flow_id}")
         if start_data.get("sync_completed"):
             return (
                 no,
-                no,
+                next_row_ver_run,
                 no,
                 no,
                 no,
@@ -4918,7 +5406,7 @@ def handle_flow_actions(
         init_prog_txt = f"Đang thực thi luồng {fcode} (Lô #{batch_id}) — Đang khởi tạo kết nối và tải trang đầu tiên..."
         return (
             no,
-            no,
+            next_row_ver_run,
             no,
             no,
             no,
@@ -4952,8 +5440,6 @@ def handle_flow_actions(
     Output("ig-execs-grid-store", "data", allow_duplicate=True),
     Output("ig-exec-detail-empty", "style", allow_duplicate=True),
     Output("ig-exec-detail-main", "style", allow_duplicate=True),
-    Output("ig-exec-detail-header", "children", allow_duplicate=True),
-    Output("ig-exec-body-pre", "children", allow_duplicate=True),
     Output("ig-reqlogs-grid-store", "data", allow_duplicate=True),
     Output("ig-refresh-seq", "data", allow_duplicate=True),
     Output("ig-toast-slot", "sendNotifications", allow_duplicate=True),
@@ -4971,15 +5457,15 @@ def poll_active_flow_execution(
 ) -> tuple[Any, ...]:
     no = dash.no_update
     if not active_batch_id:
-        return ({"display": "none"}, no, 0, True, None, no, no, no, no, no, no, no, no, no, no)
+        return ({"display": "none"}, no, 0, True, None, no, no, no, no, no, no, no, no)
 
     ctx = get_current_ctx()
     if ctx is None:
-        return ({"display": "none"}, no, 0, True, None, no, no, no, no, no, no, no, no, no, no)
+        return ({"display": "none"}, no, 0, True, None, no, no, no, no, no, no, no, no)
 
     prog_fn = getattr(ig_flow_mod, "get_flow_run_progress", None)
     if not callable(prog_fn):
-        return ({"display": "none"}, no, 0, True, None, no, no, no, no, no, no, no, no, int(seq or 0) + 1, no)
+        return ({"display": "none"}, no, 0, True, None, no, no, no, no, no, no, int(seq or 0) + 1, no)
 
     res = prog_fn(ctx, int(active_batch_id))
     if not res.ok or not isinstance(res.data, dict):
@@ -4990,8 +5476,6 @@ def poll_active_flow_execution(
             0,
             True,
             None,
-            no,
-            no,
             no,
             no,
             no,
@@ -5027,8 +5511,6 @@ def poll_active_flow_execution(
     detail = _load_execution_detail_safe(ctx, int(active_batch_id), execs)
     req_rows = _normalize_reqlog_grid_rows((detail or {}).get("request_logs"))
     req_payload = {"gridType": "request_logs", "rows": req_rows}
-    hdr_ui = _render_exec_detail_header(detail) if detail else no
-    body_txt = _extract_exec_pretty_body(detail) if detail else no
 
     if st == "PROCESSING":
         page_part = f"Trang {_format_int_vn(pf)} / {_format_int_vn(tp)}" if tp else f"Trang {_format_int_vn(pf)}"
@@ -5046,8 +5528,6 @@ def poll_active_flow_execution(
             execs_payload,
             {"display": "none"},
             {"display": "flex"},
-            hdr_ui,
-            body_txt,
             req_payload,
             no,
             no,
@@ -5070,8 +5550,6 @@ def poll_active_flow_execution(
             execs_payload,
             {"display": "none"},
             {"display": "flex"},
-            hdr_ui,
-            body_txt,
             req_payload,
             int(seq or 0) + 1,
             [toast_success(ok_msg, title="Thực thi luồng hoàn tất")],
@@ -5089,8 +5567,6 @@ def poll_active_flow_execution(
         execs_payload,
         {"display": "none"},
         {"display": "flex"},
-        hdr_ui,
-        body_txt,
         req_payload,
         int(seq or 0) + 1,
         [toast_error(fail_txt, title="Chạy luồng thất bại")],
@@ -5531,7 +6007,6 @@ def handle_connector_actions(
     State("ig-flow-pagination-mode", "value"),
     State("ig-flow-pagination-loc", "value"),
     State("ig-flow-page-param", "value"),
-    State("ig-flow-page-size", "value"),
     State("ig-flow-max-retries", "value"),
     State("ig-flow-concurrency", "value"),
     State("ig-flow-next-cursor-path", "value"),
@@ -5575,7 +6050,6 @@ def handle_json_inspector_modal(
     flow_pag_mode: str | None,
     flow_pag_loc: str | None,
     flow_page_param: str | None,
-    flow_page_size: str | None,
     flow_max_retries: str | None,
     flow_concurrency: str | None,
     flow_cursor_path: str | None,
@@ -5699,7 +6173,6 @@ def handle_json_inspector_modal(
             pagination_mode=flow_pag_mode,
             pagination_location=flow_pag_loc,
             page_param=flow_page_param,
-            page_size=flow_page_size,
             max_retries=flow_max_retries,
             concurrency=flow_concurrency,
             next_cursor_path=flow_cursor_path,
@@ -5953,6 +6426,14 @@ def handle_inbound_actions(
     Output("ig-out-events", "value"),
     Output("ig-out-filter-template-id", "value"),
     Output("ig-out-filter-dataset-id", "value"),
+    Output("ig-out-dest-auth-type", "value"),
+    Output("ig-out-connector-id", "value"),
+    Output("ig-out-dest-header-name", "value"),
+    Output("ig-out-dest-username", "value"),
+    Output("ig-out-dest-secret", "value"),
+    Output("ig-out-dest-secret", "placeholder"),
+    Output("ig-out-custom-headers", "value"),
+    Output("ig-out-custom-headers", "placeholder"),
     Output("ig-out-timeout", "value"),
     Output("ig-out-max-retries", "value"),
     Output("ig-out-allow-private", "checked"),
@@ -5973,7 +6454,7 @@ def handle_outbound_select_or_new(
     _ = new_clicks, item_clicks
     ctx_dash = dash.callback_context
     if not ctx_dash.triggered or not ctx_dash.triggered[0].get("value"):
-        return (dash.no_update,) * 17
+        return (dash.no_update,) * 25
     trig = ctx_dash.triggered_id
     ctx = get_current_ctx()
     admin_flag = is_admin(ctx) if ctx else False
@@ -5990,6 +6471,14 @@ def handle_outbound_select_or_new(
             ["RECON_RUN_COMPLETED", "INGEST_COMPLETED"],
             "",
             "",
+            "NONE",
+            None,
+            "X-API-Key",
+            "",
+            "",
+            "Nhập khóa hoặc token của hệ thống ngoài...",
+            "",
+            'VD: {"X-Tenant-Id": "VN01"}',
             "10",
             "5",
             False,
@@ -6001,13 +6490,24 @@ def handle_outbound_select_or_new(
 
     if isinstance(trig, dict) and trig.get("type") == "ig-out-item-btn":
         if ctx is None:
-            return (dash.no_update,) * 17
+            return (dash.no_update,) * 25
         sid = int(trig["id"])
         res = get_webhook_subscription(ctx, sid)
         if not res.ok or not res.data:
-            return (dash.no_update,) * 17
+            return (dash.no_update,) * 25
         d = res.data
         ef = d.get("event_filter") or {}
+        d_meta = d.get("dest_auth_meta") or {}
+        has_d_sec = bool(d.get("has_dest_auth_secret"))
+        saved_hdr_names = list(d.get("custom_header_names") or [])
+        sec_ph = (
+            "Đã mã hóa (••••) — để trống nếu giữ nguyên" if has_d_sec else "Nhập khóa hoặc token của hệ thống ngoài..."
+        )
+        ch_ph = (
+            f"Đã mã hóa ({', '.join(saved_hdr_names)}) — nhập JSON mới nếu thay đổi"
+            if saved_hdr_names
+            else 'VD: {"X-Tenant-Id": "VN01"}'
+        )
         return (
             sid,
             int(d.get("row_version") or 1),
@@ -6019,6 +6519,14 @@ def handle_outbound_select_or_new(
             list(d.get("events") or list(WEBHOOK_EVENT_TYPES[:1])),
             str(ef.get("template_id") or ""),
             str(ef.get("dataset_id") or ""),
+            str(d.get("dest_auth_type") or "NONE").upper(),
+            str(d["api_connector_id"]) if d.get("api_connector_id") else None,
+            str(d_meta.get("header_name") or "X-API-Key"),
+            str(d_meta.get("username") or ""),
+            "",
+            sec_ph,
+            "",
+            ch_ph,
             str(d.get("timeout_sec") or 10),
             str(d.get("max_retries") or 5),
             bool(d.get("allow_private_net", False)),
@@ -6028,7 +6536,7 @@ def handle_outbound_select_or_new(
             int(seq or 0) + 1,
         )
 
-    return (dash.no_update,) * 17
+    return (dash.no_update,) * 25
 
 
 @callback(
@@ -6037,6 +6545,8 @@ def handle_outbound_select_or_new(
     Output("ig-out-form-title", "children", allow_duplicate=True),
     Output("ig-out-code", "disabled", allow_duplicate=True),
     Output("ig-out-custom-secret", "value", allow_duplicate=True),
+    Output("ig-out-dest-secret", "value", allow_duplicate=True),
+    Output("ig-out-custom-headers", "value", allow_duplicate=True),
     Output("ig-out-secret-banner", "children", allow_duplicate=True),
     Output("ig-refresh-seq", "data", allow_duplicate=True),
     Output("ig-toast-slot", "sendNotifications", allow_duplicate=True),
@@ -6056,6 +6566,12 @@ def handle_outbound_select_or_new(
     State("ig-out-filter-template-id", "value"),
     State("ig-out-filter-dataset-id", "value"),
     State("ig-out-custom-secret", "value"),
+    State("ig-out-dest-auth-type", "value"),
+    State("ig-out-connector-id", "value"),
+    State("ig-out-dest-header-name", "value"),
+    State("ig-out-dest-username", "value"),
+    State("ig-out-dest-secret", "value"),
+    State("ig-out-custom-headers", "value"),
     State("ig-out-allow-private", "checked"),
     State("ig-out-is-active", "checked"),
     State("ig-refresh-seq", "data"),
@@ -6078,13 +6594,19 @@ def handle_outbound_actions(
     f_tid: str | None,
     f_did: str | None,
     custom_sec: str | None,
+    dest_auth_type: str | None,
+    dest_conn_id: str | None,
+    dest_hdr_name: str | None,
+    dest_username: str | None,
+    dest_secret: str | None,
+    custom_hdrs_txt: str | None,
     allow_priv: bool | None,
     is_active: bool | None,
     seq: int | None,
 ) -> tuple[Any, ...]:
     ctx_dash = dash.callback_context
     if not ctx_dash.triggered or not ctx_dash.triggered[0].get("value"):
-        return (dash.no_update,) * 8
+        return (dash.no_update,) * 10
     trig = ctx_dash.triggered_id
     ctx = get_current_ctx()
 
@@ -6104,9 +6626,15 @@ def handle_outbound_actions(
             allow_private_net=bool(allow_priv),
             is_active=bool(is_active),
             row_version=row_ver,
+            dest_auth_type=dest_auth_type,
+            api_connector_id=dest_conn_id,
+            dest_header_name=dest_hdr_name,
+            dest_username=dest_username,
+            dest_secret=dest_secret,
+            custom_headers_text=custom_hdrs_txt,
         )
         if err or saved_id is None or saved is None:
-            return (dash.no_update,) * 7 + ([toast_error(err or "Lỗi lưu đăng ký Outbound.")],)
+            return (dash.no_update,) * 9 + ([toast_error(err or "Lỗi lưu đăng ký Outbound.")],)
         banner = render_one_time_secret_banner(
             plain_once,
             code_id="ig-out-plain-secret-code",
@@ -6118,6 +6646,8 @@ def handle_outbound_actions(
             f"Đăng ký Outbound: {saved['code']}",
             True,
             "",
+            "",
+            "",
             banner,
             int(seq or 0) + 1,
             [toast_success(f"Đã lưu đăng ký Outbound Webhook {saved['code']}.", title="Lưu thành công")],
@@ -6126,11 +6656,11 @@ def handle_outbound_actions(
     if trig == "ig-out-ping-btn" and ping_clicks:
         _, err = ping_outbound_sub_action(ctx, sub_id)
         if err:
-            return (dash.no_update,) * 6 + (
+            return (dash.no_update,) * 8 + (
                 int(seq or 0) + 1,
                 [toast_error(err, title="Ping thất bại")],
             )
-        return (dash.no_update,) * 6 + (
+        return (dash.no_update,) * 8 + (
             int(seq or 0) + 1,
             [
                 toast_success(
@@ -6142,13 +6672,13 @@ def handle_outbound_actions(
     if trig == "ig-out-rotate-btn" and rotate_clicks:
         new_sec, err = rotate_outbound_secret_action(ctx, sub_id)
         if err or not new_sec:
-            return (dash.no_update,) * 7 + ([toast_error(err or "Lỗi xoay khóa.")],)
+            return (dash.no_update,) * 9 + ([toast_error(err or "Lỗi xoay khóa.")],)
         banner = render_one_time_secret_banner(
             new_sec,
             code_id="ig-out-plain-secret-code",
             label="Đã xoay khóa ký HMAC Outbound mới",
         )
-        return (dash.no_update,) * 5 + (
+        return (dash.no_update,) * 7 + (
             banner,
             int(seq or 0) + 1,
             [toast_success("Đã xoay khóa ký HMAC mới (hiển thị 1 lần).", title="Xoay khóa thành công")],
@@ -6157,12 +6687,14 @@ def handle_outbound_actions(
     if trig == "ig-out-delete-btn" and del_clicks:
         ok, msg = delete_outbound_sub_action(ctx, sub_id)
         if not ok:
-            return (dash.no_update,) * 7 + ([toast_error(msg)],)
+            return (dash.no_update,) * 9 + ([toast_error(msg)],)
         return (
             None,
             None,
             "Đăng ký Outbound Webhook mới (chỉ ADMIN quản trị)",
             False,
+            "",
+            "",
             "",
             None,
             int(seq or 0) + 1,
@@ -6171,9 +6703,9 @@ def handle_outbound_actions(
 
     if trig == "ig-out-deliver-now-btn" and deliver_clicks:
         if ctx is None or not is_admin(ctx):
-            return (dash.no_update,) * 7 + ([toast_error("Chỉ ADMIN mới được gửi hàng đợi Outbox.")],)
+            return (dash.no_update,) * 9 + ([toast_error("Chỉ ADMIN mới được gửi hàng đợi Outbox.")],)
         stats = deliver_pending_outbox(limit=20)
-        return (dash.no_update,) * 6 + (
+        return (dash.no_update,) * 8 + (
             int(seq or 0) + 1,
             [
                 toast_success(
@@ -6183,4 +6715,4 @@ def handle_outbound_actions(
             ],
         )
 
-    return (dash.no_update,) * 8
+    return (dash.no_update,) * 10

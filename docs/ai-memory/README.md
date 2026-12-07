@@ -24,6 +24,7 @@ Kho tri thức kỹ thuật có kiểm soát của dự án ReconHub (Git-native
 <!-- LESSON_INDEX_START -->
 | ID | Area | Scope/Trigger | Summary | Severity | Last verified |
 |---|---|---|---|---|---|
+| [API-001](lessons/API-001-passthrough-user-configured-payload-without-hardcode.md) | Python | `app/services/api_connector.py`, `app/services/integration_flow.py` | Giữ nguyên vẹn payload và query REST API theo cấu hình người dùng, không tự chèn hoặc ghi đè page_size | High | 2026-12-07 |
 | [UI-001](lessons/UI-001-avoid-duplicate-dash-page-registration.md) | Python | `app/ui/pages/**` | Không import trực tiếp giữa các module trang Dash trong app/ui/pages | High | 2026-12-05 |
 | [UI-006](lessons/UI-006-dff-table-standalone-column-and-runtime-picker.md) | Python | `app/dynamic_form/**`, `app/ui/components/dff_*.py` | Cột Mở rộng độc lập, nút Ẩn/hiện cột toàn diện (cột bảng trước, cột mở rộng sau) và Modal đủ 100% trường EXT | Medium | 2026-12-05 |
 | [UI-007](lessons/UI-007-clean-field-labels-without-sample-values.md) | Python | `app/ui/pages/**`, `app/ui/components/**` | Tiêu đề nhãn ô nhập (label) chỉ ghi ý nghĩa nội dung, không ghi tên biến hay giá trị mẫu | Medium | 2026-12-06 |

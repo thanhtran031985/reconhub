@@ -135,7 +135,7 @@ def test_get_data_model_returns_manifest_and_drift(dm_env):
     assert res.data["drift"]["status"] == "SYNCED"
     assert res.data["drift"]["drifts"] == []
     assert isinstance(res.data["history"], list)
-    assert len(res.data["history"]) == 119  # task 120–123 + 0031 flow execution trace
+    assert len(res.data["history"]) == 124  # task 120–123 + 0031/0032
 
 
 def test_get_data_model_forbidden_without_menu(dm_env):
@@ -586,7 +586,7 @@ def test_relationship_lines_match_manifest_fk(dm_manifest):
     layout = page.layout_entities(tables, "relations")
     lines = page.relationship_lines(tables, layout)
     total_fk = sum(len(t.get("foreign_keys", [])) for t in tables)
-    assert len(lines) == total_fk == 93
+    assert len(lines) == total_fk == 94
     assert all(line["length"] > 0 for line in lines)
     assert all(isinstance(line["angle_deg"], float) for line in lines)
     user_role_line = next(line for line in lines if line["source"] == "RECON_USER_ROLE" and line["column"] == "USER_ID")
@@ -606,7 +606,7 @@ def test_render_canvas_entities_and_markers(dm_manifest):
     entities = [n for n in nodes if isinstance(getattr(n, "id", None), dict) and n.id.get("type") == "dm-entity"]
     assert len(entities) == 75
     lines = [n for n in nodes if isinstance(getattr(n, "id", None), dict) and n.id.get("type") == "dm-rel-line"]
-    assert len(lines) == 93
+    assert len(lines) == 94
     # Marker PK/FK bằng ký tự, không chỉ bằng màu.
     assert "◆" in text
     assert "↗" in text
@@ -850,8 +850,8 @@ def test_filter_history_by_type_table_query(dm_manifest):
 
     history = dm_manifest["history"]
     assert (
-        len(page.filter_history(history, "", "COLUMN_ADDED", None)) == 37
-    )  # task 63..121: +EXT_ATTRS + batch trace cols
+        len(page.filter_history(history, "", "COLUMN_ADDED", None)) == 41
+    )  # task 63..123: +EXT_ATTRS + batch trace cols + outbound dest auth cols
     assert len(page.filter_history(history, "", "all", "RECON_RUN")) == 3
     assert len(page.filter_history(history, "0006", "all", None)) == 12
     assert len(page.filter_history(history, "menu_permission", "all", None)) == 9
@@ -1617,7 +1617,7 @@ def test_render_canvas_rel_lines_carry_data_attributes(dm_manifest):
     tables = _manifest_tables(dm_manifest)
     node = page.render_canvas(tables, {"kind": None, "table": None}, {"mode": "relations"}, 1.0, "")
     lines = [n for n in _walk(node) if isinstance(getattr(n, "id", None), dict) and n.id.get("type") == "dm-rel-line"]
-    assert len(lines) == 93
+    assert len(lines) == 94
     for line in lines:
         props = line.to_plotly_json()["props"]
         assert props.get("data-source"), f"line {line.id} thieu data-source"

@@ -60,8 +60,11 @@ from app.services.integration_flow import (
     get_flow_execution_detail,
     get_flow_run_progress,
     get_integration_flow,
+    kill_all_orphaned_flow_jobs,
+    kill_flow_job,
     list_flow_executions,
     list_integration_flows,
+    list_running_flow_jobs,
     run_integration_flow_now,
     start_integration_flow_async,
     update_integration_flow,
@@ -1796,3 +1799,300 @@ def test_http_retry_and_async_flow_online_request_logs_and_progress(
         )
         assert len(db_f_logs) == 2
         assert int(db_f_logs[1]["ATTEMPT_COUNT"]) == 3
+
+
+def test_running_flow_jobs_list_and_kill_live_and_orphaned(
+    int_env: tuple[Engine, dict[str, Ctx]],
+) -> None:
+    """Kiểm chứng theo dõi tiến trình đang chạy / treo và dừng chủ động (Kill) an toàn kèm RECON_AUDIT_LOG."""
+    import threading
+    import time
+
+    engine, ctxs = int_env
+    page2_entered = threading.Event()
+    page2_gate = threading.Event()
+
+    ds_res = create_dataset(
+        ctxs["owner"],
+        {
+            "code": "DS_KILL_TEST",
+            "name": "Dataset kiểm thử Kill Job",
+            "default_write_mode": "APPEND",
+            "columns": [
+                {"col_name": "DOC_NO", "label": "Số CT", "data_type": "STRING", "is_required": True},
+                {"col_name": "AMOUNT", "label": "Số tiền", "data_type": "NUMBER", "is_required": True},
+            ],
+        },
+    )
+    assert ds_res.ok and ds_res.data is not None
+    ds_id = int(ds_res.data["id"])
+
+    conn_res = create_api_connector(
+        ctxs["owner"],
+        {
+            "code": "CONN_KILL_TEST",
+            "name": "Connector Kill Test",
+            "base_url": "https://93.184.216.34",
+            "auth_type": "NONE",
+            "timeout_sec": 10,
+        },
+    )
+    assert conn_res.ok and conn_res.data is not None
+    conn_id = int(conn_res.data["id"])
+
+    def _slow_responder(req: urllib.request.Request) -> tuple[int, dict[str, Any]]:
+        body = json.loads((req.data or b"{}").decode("utf-8"))
+        pno = int(body.get("page_number") or 1)
+        if pno == 1:
+            return 200, {
+                "data": [{"doc": "K01", "amt": 100}],
+                "pagination": {"total_pages": 4, "total_records": 4, "has_next": True},
+            }
+        if pno == 2:
+            page2_entered.set()
+            page2_gate.wait(timeout=4.0)
+        return 200, {
+            "data": [{"doc": f"K0{pno}", "amt": 100 * pno}],
+            "pagination": {"total_pages": 4, "total_records": 4, "has_next": pno < 4},
+        }
+
+    opener = urllib.request.build_opener(_MockHttpHandler(_slow_responder))
+
+    fl_res = create_integration_flow(
+        ctxs["owner"],
+        {
+            "code": "FLOW_KILL_LIVE",
+            "name": "Luồng kiểm thử dừng giữa chừng",
+            "source_type": "REST_API",
+            "api_connector_id": conn_id,
+            "target_dataset_id": ds_id,
+            "write_mode": "APPEND",
+            "field_mapping": [
+                {"source": "doc", "target": "DOC_NO"},
+                {"source": "amt", "target": "AMOUNT"},
+            ],
+            "source_config": {
+                "endpoint_path": "/v1/docs",
+                "method": "POST",
+                "body_template": {"page_number": 1},
+                "records_json_path": "$.data",
+                "pagination_mode": "PAGE",
+                "page_param": "page_number",
+                "next_cursor_json_path": "$.pagination.has_next",
+                "page_size": 1,
+                "concurrency": 2,
+            },
+        },
+    )
+    assert fl_res.ok and fl_res.data is not None
+    flow_id = int(fl_res.data["id"])
+
+    # 1. Chạy nền -> hiển thị trong list_running_flow_jobs với job_state == RUNNING
+    start_res = start_integration_flow_async(ctxs["owner"], flow_id, opener=opener, retry_backoff_base=0.0)
+    assert start_res.ok and start_res.data is not None
+    live_batch_id = int(start_res.data["batch_id"])
+    assert page2_entered.wait(timeout=3.0)
+
+    jobs_live = list_running_flow_jobs(ctxs["owner"])
+    assert jobs_live.ok and jobs_live.data is not None
+    assert len(jobs_live.data) == 1
+    assert jobs_live.data[0]["batch_id"] == live_batch_id
+    assert jobs_live.data[0]["flow_code"] == "FLOW_KILL_LIVE"
+    assert jobs_live.data[0]["job_state"] == "RUNNING"
+
+    # Phân quyền: OPERATOR không được phép kill job
+    forb_kill = kill_flow_job(ctxs["operator"], batch_id=live_batch_id)
+    assert not forb_kill.ok
+    assert forb_kill.code == ErrorCode.FORBIDDEN
+
+    # Chủ động Kill bởi TEMPLATE_OWNER -> báo hiệu dừng thread, xóa khóa, ghi RECON_AUDIT_LOG KILL_JOB
+    kill_res = kill_flow_job(ctxs["owner"], batch_id=live_batch_id)
+    assert kill_res.ok and kill_res.data is not None
+    assert live_batch_id in kill_res.data["killed_batches"]
+    assert kill_res.data["signalled_live"] is True
+
+    # Giải phóng gate để thread nền thoát sạch và xác nhận KHÔNG ghi dữ liệu dở vào Dataset
+    page2_gate.set()
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        rem = list_running_flow_jobs(ctxs["owner"])
+        if rem.ok and rem.data == []:
+            break
+        time.sleep(0.02)
+
+    after_kill_jobs = list_running_flow_jobs(ctxs["owner"])
+    assert after_kill_jobs.ok and after_kill_jobs.data == []
+
+    samp = query_dataset_sample(ctxs["owner"], ds_id)
+    assert samp.ok and samp.data is not None
+    assert samp.data["total_rows"] == 0
+
+    with engine.connect() as conn:
+        b_row = (
+            conn.execute(select(recon_ingest_batch).where(recon_ingest_batch.c.ID == live_batch_id)).mappings().one()
+        )
+        assert b_row["STATUS"] == "FAILED"
+        assert b_row["ERROR_CODE"] == "USER_CANCELLED"
+        f_row = (
+            conn.execute(select(recon_integration_flow).where(recon_integration_flow.c.ID == flow_id)).mappings().one()
+        )
+        assert f_row["LOCKED_BY"] is None
+        aud = (
+            conn.execute(
+                select(recon_audit_log).where(
+                    recon_audit_log.c.ENTITY == "RECON_INTEGRATION_FLOW",
+                    recon_audit_log.c.ACTION == "KILL_JOB",
+                )
+            )
+            .mappings()
+            .first()
+        )
+        assert aud is not None
+
+    # 2. Lô bị treo mồ côi (ORPHANED) do server dừng đột ngột -> nhận diện ORPHANED và dọn sạch 1 chạm
+    stale_ts = datetime(2026, 3, 1, 1, 0, 0)
+    with engine.begin() as conn:
+        orphan_bid = pk_from_insert(
+            conn.execute(
+                recon_ingest_batch.insert().values(
+                    DATASET_ID=ds_id,
+                    FLOW_ID=flow_id,
+                    SOURCE_TYPE="REST_API",
+                    SOURCE_REF="REST_API:FLOW_KILL_LIVE",
+                    WRITE_MODE="TRUNCATE_LOAD",
+                    STATUS="PROCESSING",
+                    PAGES_FETCHED=760,
+                    TOTAL_PAGES_HINT=1301,
+                    TOTAL_ROWS=0,
+                    REJECTED_ROWS=0,
+                    INSERTED_ROWS=0,
+                    UPDATED_ROWS=0,
+                    CREATED_BY="admin",
+                    CREATED_AT=stale_ts,
+                    STARTED_AT=stale_ts,
+                )
+            )
+        )
+        conn.execute(
+            recon_integration_flow.update()
+            .where(recon_integration_flow.c.ID == flow_id)
+            .values(LOCKED_BY="manual:99999:admin", LOCKED_AT=stale_ts)
+        )
+
+    jobs_orphan = list_running_flow_jobs(ctxs["admin"])
+    assert jobs_orphan.ok and jobs_orphan.data is not None
+    assert len(jobs_orphan.data) == 1
+    assert jobs_orphan.data[0]["batch_id"] == orphan_bid
+    assert jobs_orphan.data[0]["job_state"] == "ORPHANED"
+    assert jobs_orphan.data[0]["pages_fetched"] == 760
+    assert jobs_orphan.data[0]["total_pages_hint"] == 1301
+
+    clean_res = kill_all_orphaned_flow_jobs(ctxs["admin"])
+    assert clean_res.ok and clean_res.data == {"killed_count": 1}
+    assert list_running_flow_jobs(ctxs["admin"]).data == []
+
+
+def test_payload_passthrough_never_overwrites_user_body_or_page_size(
+    int_env: tuple[Engine, dict[str, Ctx]],
+) -> None:
+    """Hồi quy: không được hardcode hay lấy source_config.page_size cũ ghi đè lên payload JSON người dùng cấu hình."""
+    engine, ctxs = int_env
+    ds_res = create_dataset(
+        ctxs["owner"],
+        {
+            "code": "DS_ASSET_DEP",
+            "name": "Khấu hao tài sản",
+            "default_write_mode": "TRUNCATE_LOAD",
+            "columns": [
+                {"col_name": "ASSET_NO", "label": "Mã TS", "data_type": "STRING", "is_required": True},
+                {"col_name": "DEP_AMT", "label": "Khấu hao", "data_type": "NUMBER", "is_required": True},
+            ],
+        },
+    )
+    assert ds_res.ok and ds_res.data is not None
+    ds_id = int(ds_res.data["id"])
+
+    conn_res = create_api_connector(
+        ctxs["owner"],
+        {
+            "code": "CONN_ASSET_DEP",
+            "name": "Asset API",
+            "base_url": "https://93.184.216.34",
+            "auth_type": "NONE",
+        },
+    )
+    assert conn_res.ok and conn_res.data is not None
+    conn_id = int(conn_res.data["id"])
+
+    received_bodies: list[dict[str, Any]] = []
+
+    def _asset_responder(req: urllib.request.Request) -> tuple[int, dict[str, Any]]:
+        sent = json.loads((req.data or b"{}").decode("utf-8"))
+        received_bodies.append(sent)
+        # Xác minh backend nhận Y NGUYÊN payload cấu hình (page_size=200, KHÔNG bị đè về 10 hay 100)
+        assert sent["init_data"] == "Y"
+        assert sent["operating_unit"] == "NDV"
+        assert sent["period_name"] == ""
+        assert sent["asset_number"] == "1020222"
+        assert sent["page_size"] == 200
+        pno = int(sent["page_number"])
+        cnt = 200 if pno == 1 else 50
+        rows = [{"asset": f"1020222-{pno}-{i}", "amt": 10 + i} for i in range(cnt)]
+        return 200, {
+            "data": rows,
+            "pagination": {"total_pages": 2, "total_records": 250, "has_next": pno < 2},
+        }
+
+    opener = urllib.request.build_opener(_MockHttpHandler(_asset_responder))
+
+    # Giả lập luồng có sẵn page_size=10 cũ trong source_config nhưng người dùng cập nhật body_template.page_size=200
+    fl_res = create_integration_flow(
+        ctxs["owner"],
+        {
+            "code": "FLOW_ASSET_PASSTHROUGH",
+            "name": "Luồng kiểm thử giữ nguyên payload",
+            "source_type": "REST_API",
+            "api_connector_id": conn_id,
+            "target_dataset_id": ds_id,
+            "write_mode": "TRUNCATE_LOAD",
+            "field_mapping": [
+                {"source": "asset", "target": "ASSET_NO"},
+                {"source": "amt", "target": "DEP_AMT"},
+            ],
+            "source_config": {
+                "endpoint_path": "/atc/v1/asset_depreciation",
+                "method": "POST",
+                "body_template": {
+                    "init_data": "Y",
+                    "operating_unit": "NDV",
+                    "period_name": "",
+                    "asset_number": "1020222",
+                    "page_number": 1,
+                    "page_size": 200,
+                },
+                "records_json_path": "$.data",
+                "pagination_mode": "PAGE",
+                "page_param": "page_number",
+                "page_size": 10,
+                "next_cursor_json_path": "$.pagination.has_next",
+                "concurrency": 2,
+            },
+        },
+    )
+    assert fl_res.ok and fl_res.data is not None
+    fid = int(fl_res.data["id"])
+
+    # 1. Dry-run với preview_limit=5000 trả đủ toàn bộ 200 dòng backend trả về ở trang 1 (không cắt cứng 20 hay 100)
+    dry_res = dry_run_integration_flow(ctxs["owner"], fid, preview_limit=5000, opener=opener)
+    assert dry_res.ok and dry_res.data is not None
+    assert dry_res.data["total_rows"] == 200
+    assert len(dry_res.data["preview_rows"]) == 200
+    assert received_bodies[-1]["page_size"] == 200
+
+    # 2. Chạy thật nạp đủ 250 dòng qua 2 trang với page_size=200 nguyên bản
+    received_bodies.clear()
+    run_res = run_integration_flow_now(ctxs["owner"], fid, opener=opener)
+    assert run_res.ok and run_res.data is not None
+    assert run_res.data["summary"]["inserted_rows"] == 250
+    assert [b["page_number"] for b in received_bodies] == [1, 2]
+    assert all(b["page_size"] == 200 for b in received_bodies)

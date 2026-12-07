@@ -691,7 +691,7 @@ def collect_paginated_records(
     page_param: str = "page",
     page_size_param: str | None = "page_size",
     offset_param: str = "offset",
-    limit_param: str = "limit",
+    limit_param: str | None = "limit",
     cursor_param: str = "cursor",
     next_cursor_json_path: str | None = None,
     page_size: int = 100,
@@ -819,7 +819,8 @@ def collect_paginated_records(
                 p[page_size_param] = page_size
         elif mode == "OFFSET":
             p[offset_param] = int(marker) if marker is not None else start_offset
-            p[limit_param] = page_size
+            if limit_param:
+                p[limit_param] = page_size
         elif mode == "CURSOR":
             if marker is not None:
                 p[cursor_param] = str(marker)
@@ -913,11 +914,28 @@ def collect_paginated_records(
             elif _auto_detect_has_more_false(payload):
                 should_stop = True
                 stop_reason = "has_next=false (dừng)"
+            elif (
+                mode == "PAGE"
+                and isinstance(marker, int)
+                and latest_total_pages_hint is not None
+                and latest_total_pages_hint > 0
+                and marker >= start_page + latest_total_pages_hint - 1
+            ):
+                should_stop = True
+                stop_reason = f"Đạt trang cuối ({marker} / {latest_total_pages_hint}, dừng)"
             elif (mode == "PAGE" and page_size_param and len(batch) < page_size) or (
-                mode == "OFFSET" and len(batch) < page_size
+                mode == "OFFSET" and limit_param and len(batch) < page_size
             ):
                 should_stop = True
                 stop_reason = "Trang cuối (ít hơn cỡ trang, dừng)"
+            elif (
+                mode == "OFFSET"
+                and latest_total_records_hint is not None
+                and latest_total_records_hint > 0
+                and len(all_records) >= latest_total_records_hint
+            ):
+                should_stop = True
+                stop_reason = "Đủ tổng số bản ghi (dừng)"
             elif _auto_detect_has_more_true(payload):
                 stop_reason = "has_next=true (tiếp tục)"
         elif mode == "CURSOR":
@@ -982,8 +1000,9 @@ def collect_paginated_records(
             else:
                 current_offset += first_added
 
-            # Nếu OFFSET có batch khác page_size (do next_cursor_json_path ép chạy tiếp), lui về tuần tự để không lệch offset
-            if mode == "OFFSET" and first_added != page_size:
+            eff_step = page_size if limit_param else max(1, first_added)
+            # Nếu OFFSET có batch khác bước nhảy dự kiến, lui về tuần tự để không lệch offset
+            if mode == "OFFSET" and first_added != eff_step:
                 while pages_fetched < max_pages:
                     prev_l = len(all_records)
                     p_out, h_meta = _unwrap_fetch_outcome(fetch_page_fn(_build_params_for_marker(current_offset)))
@@ -1008,13 +1027,13 @@ def collect_paginated_records(
                         ):
                             hint_end_off = start_offset + latest_total_records_hint
                             if current_offset < hint_end_off:
-                                est_pages_left = (hint_end_off - current_offset + page_size - 1) // page_size
+                                est_pages_left = (hint_end_off - current_offset + eff_step - 1) // eff_step
                                 wave_size = min(wave_size, max(1, est_pages_left))
                             else:
                                 wave_size = 1
 
                         wave_markers: list[int] = [
-                            (current_page + idx) if mode == "PAGE" else (current_offset + idx * page_size)
+                            (current_page + idx) if mode == "PAGE" else (current_offset + idx * eff_step)
                             for idx in range(wave_size)
                         ]
                         futures: list[Future[Any]] = [

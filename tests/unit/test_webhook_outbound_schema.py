@@ -74,7 +74,7 @@ def test_webhook_outbound_check_constraints(tmp_path: Path) -> None:
                     "(CODE, NAME, TARGET_URL, SECRET_ENC, EVENTS_JSON, TIMEOUT_SEC, MAX_RETRIES, "
                     "ALLOW_PRIVATE_NET, IS_ACTIVE, CREATED_BY, CREATED_AT, UPDATED_BY, UPDATED_AT, ROW_VERSION) "
                     "VALUES ('SUB_ERP_ALERT', 'Cảnh báo ERP', 'https://erp.example.com/hook', 'enc_secret', "
-                    "'[\"RECON_RUN_COMPLETED\", \"INGEST_COMPLETED\"]', 10, 5, "
+                    '\'["RECON_RUN_COMPLETED", "INGEST_COMPLETED"]\', 10, 5, '
                     "'N', 'Y', 'admin', :now, 'admin', :now, 1)"
                 ),
                 {"now": now},
@@ -99,5 +99,57 @@ def test_webhook_outbound_check_constraints(tmp_path: Path) -> None:
                     ),
                     {"now": now},
                 )
+
+        # Sai DEST_AUTH_TYPE trên RECON_WEBHOOK_SUBSCRIPTION -> IntegrityError
+        with pytest.raises(IntegrityError):
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        "INSERT INTO RECON_WEBHOOK_SUBSCRIPTION "
+                        "(CODE, NAME, TARGET_URL, SECRET_ENC, DEST_AUTH_TYPE, EVENTS_JSON, TIMEOUT_SEC, MAX_RETRIES, "
+                        "ALLOW_PRIVATE_NET, IS_ACTIVE, CREATED_BY, CREATED_AT, UPDATED_BY, UPDATED_AT, ROW_VERSION) "
+                        "VALUES ('SUB_BAD_AUTH', 'Bad Auth', 'https://erp.example.com/hook', 'enc', 'INVALID_AUTH', "
+                        "'[\"RECON_RUN_COMPLETED\"]', 10, 5, 'N', 'Y', 'admin', :now, 'admin', :now, 1)"
+                    ),
+                    {"now": now},
+                )
+    finally:
+        engine.dispose()
+
+
+def test_alembic_0032_upgrade_and_downgrade(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_file = tmp_path / "mig0032.db"
+    db_url = f"sqlite:///{db_file.as_posix()}"
+    monkeypatch.setenv("RECON_DB_URL", db_url)
+    monkeypatch.setenv("RECON_SECRET_KEY", "test-secret-key-1234567890")
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+    cfg = _alembic_cfg(db_url)
+    command.upgrade(cfg, "0031_flow_execution_trace")
+
+    engine = create_engine(db_url)
+    try:
+        before_cols = {c["name"].upper() for c in inspect(engine).get_columns("RECON_WEBHOOK_SUBSCRIPTION")}
+        assert "DEST_AUTH_TYPE" not in before_cols
+
+        command.upgrade(cfg, "0032_outbound_webhook_dest_auth")
+        insp_after = inspect(engine)
+        after_cols = {c["name"].upper() for c in insp_after.get_columns("RECON_WEBHOOK_SUBSCRIPTION")}
+        assert {"DEST_AUTH_TYPE", "API_CONNECTOR_ID", "DEST_AUTH_CONFIG_ENC", "CUSTOM_HEADERS_ENC"} <= after_cols
+        fks_after = {fk.get("name") for fk in insp_after.get_foreign_keys("RECON_WEBHOOK_SUBSCRIPTION")}
+        cks_after = {ck.get("name") for ck in insp_after.get_check_constraints("RECON_WEBHOOK_SUBSCRIPTION")}
+        assert any("fk_recon_wh_sub_conn" in (fk or "") for fk in fks_after)
+        assert any("ck_recon_wh_sub_dest_auth" in (ck or "") for ck in cks_after)
+        sub_drifts = [d for d in check_live_drift(engine)["drifts"] if d.get("table") == "RECON_WEBHOOK_SUBSCRIPTION"]
+        assert sub_drifts == []
+
+        command.downgrade(cfg, "0031_flow_execution_trace")
+        insp_down = inspect(engine)
+        down_cols = {c["name"].upper() for c in insp_down.get_columns("RECON_WEBHOOK_SUBSCRIPTION")}
+        down_cks = {ck.get("name") for ck in insp_down.get_check_constraints("RECON_WEBHOOK_SUBSCRIPTION")}
+        assert "DEST_AUTH_TYPE" not in down_cols
+        assert "DEST_AUTH_CONFIG_ENC" not in down_cols
+        assert not any("ck_recon_wh_sub_dest_auth" in (ck or "") for ck in down_cks)
     finally:
         engine.dispose()

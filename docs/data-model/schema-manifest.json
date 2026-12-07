@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-06T04:31:35.471741+00:00",
+  "generated_at": "2026-12-07T11:39:27.902883+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -11578,6 +11578,42 @@
           "unique": false
         },
         {
+          "default": "NONE",
+          "foreign_key": null,
+          "name": "DEST_AUTH_TYPE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(30)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_API_CONNECTOR.ID",
+          "name": "API_CONNECTOR_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "DEST_AUTH_CONFIG_ENC",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CUSTOM_HEADERS_ENC",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
           "default": null,
           "foreign_key": null,
           "name": "EVENTS_JSON",
@@ -11689,7 +11725,15 @@
       "description": "Đăng ký nhận thông báo Outbound Webhook ra hệ thống ngoài",
       "domain": "recon",
       "domain_label": "Đối soát",
-      "foreign_keys": [],
+      "foreign_keys": [
+        {
+          "column": "API_CONNECTOR_ID",
+          "constraint_name": "fk_recon_wh_sub_conn",
+          "on_delete": "SET NULL",
+          "references_column": "ID",
+          "references_table": "RECON_API_CONNECTOR"
+        }
+      ],
       "indexes": [],
       "name": "RECON_WEBHOOK_SUBSCRIPTION",
       "primary_key": [
@@ -11709,6 +11753,6 @@
       ]
     }
   ],
-  "version": "0031_flow_execution_trace",
+  "version": "0032_outbound_webhook_dest_auth",
   "warnings": []
 }

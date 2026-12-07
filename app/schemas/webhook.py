@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 WebhookAuthMode = Literal["HMAC_SHA256", "BEARER_TOKEN"]
 WEBHOOK_AUTH_MODES: tuple[WebhookAuthMode, ...] = ("HMAC_SHA256", "BEARER_TOKEN")
+
+OutboundDestAuthType = Literal["NONE", "API_KEY", "BEARER", "BASIC", "CONNECTOR"]
+OUTBOUND_DEST_AUTH_TYPES: tuple[OutboundDestAuthType, ...] = (
+    "NONE",
+    "API_KEY",
+    "BEARER",
+    "BASIC",
+    "CONNECTOR",
+)
 
 WebhookEventType = Literal[
     "RECON_RUN_COMPLETED",
@@ -36,7 +45,21 @@ DEFAULT_MAX_PAYLOAD_BYTES = 5 * 1024 * 1024
 MAX_ALLOWED_PAYLOAD_BYTES = 50 * 1024 * 1024
 
 WEBHOOK_CODE_RE = re.compile(r"^[A-Z][A-Z0-9_-]{1,40}$")
-_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$")
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+_RESERVED_OUTBOUND_HEADERS_LOWER: frozenset[str] = frozenset(
+    {
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "x-reconhub-signature",
+        "x-reconhub-timestamp",
+        "x-reconhub-event",
+        "x-reconhub-delivery-id",
+        "webhook-id",
+        "webhook-timestamp",
+        "webhook-signature",
+    }
+)
 
 
 def _validate_webhook_code(value: str) -> str:
@@ -66,8 +89,27 @@ def _validate_optional_secret(value: str | None) -> str | None:
 def _validate_http_header_name(value: str) -> str:
     cleaned = value.strip()
     if not _HEADER_NAME_RE.match(cleaned):
-        raise ValueError("Tên HTTP header chỉ gồm chữ cái ASCII, chữ số, '-' hoặc '_'")
+        raise ValueError("Tên HTTP header chỉ gồm chữ cái ASCII, chữ số, '.', '-' hoặc '_'")
     return cleaned
+
+
+def _has_crlf_or_ctrl(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _validate_outbound_custom_headers(headers: dict[str, str] | None) -> dict[str, str] | None:
+    if headers is None:
+        return None
+    cleaned_map: dict[str, str] = {}
+    for raw_k, raw_v in headers.items():
+        k = _validate_http_header_name(str(raw_k))
+        if k.lower() in _RESERVED_OUTBOUND_HEADERS_LOWER:
+            raise ValueError(f"Header '{k}' là header chữ ký hệ thống dành riêng, không được ghi đè.")
+        v = str(raw_v)
+        if _has_crlf_or_ctrl(v):
+            raise ValueError(f"Giá trị header '{k}' chứa ký tự điều khiển CRLF không hợp lệ.")
+        cleaned_map[k] = v
+    return cleaned_map
 
 
 def _validate_http_target_url(value: str) -> str:
@@ -184,6 +226,64 @@ class WebhookEventFilter(BaseModel):
     dataset_ids: list[int] | None = None
 
 
+class OutboundDestAuthConfig(BaseModel):
+    """Thông tin xác thực đích của Outbound Webhook (lưu mã hóa Fernet tại DEST_AUTH_CONFIG_ENC)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    header_name: str | None = Field(default=None, max_length=100)
+    api_key: str | None = Field(default=None, max_length=4000, repr=False)
+    token: str | None = Field(default=None, max_length=4000, repr=False)
+    username: str | None = Field(default=None, max_length=200)
+    password: str | None = Field(default=None, max_length=2000, repr=False)
+
+    @model_validator(mode="after")
+    def _sanitize_dest_auth(self) -> OutboundDestAuthConfig:
+        for attr in ("header_name", "api_key", "token", "username", "password"):
+            val = getattr(self, attr)
+            if val is not None and _has_crlf_or_ctrl(val):
+                raise ValueError(f"Trường xác thực đích '{attr}' chứa ký tự điều khiển không hợp lệ.")
+        if self.header_name is not None:
+            hn = self.header_name.strip()
+            if hn:
+                valid_hn = _validate_http_header_name(hn)
+                if valid_hn.lower() in _RESERVED_OUTBOUND_HEADERS_LOWER:
+                    raise ValueError(f"Header '{valid_hn}' là header hệ thống dành riêng.")
+                self.header_name = valid_hn
+            else:
+                self.header_name = None
+        if self.username is not None:
+            u = self.username.strip()
+            self.username = u if u else None
+        for sec_attr in ("api_key", "token", "password"):
+            sv = getattr(self, sec_attr)
+            if sv is not None:
+                sv_strip = sv.strip()
+                setattr(self, sec_attr, sv_strip if sv_strip else None)
+        return self
+
+    def validate_for_dest_auth_type(
+        self,
+        auth_type: OutboundDestAuthType,
+        *,
+        require_secret: bool = True,
+    ) -> OutboundDestAuthConfig:
+        if auth_type == "API_KEY":
+            if not self.header_name:
+                self.header_name = "X-API-Key"
+            if require_secret and not self.api_key:
+                raise ValueError("Xác thực đích API_KEY yêu cầu nhập Khóa API (api_key) của hệ thống ngoài.")
+        elif auth_type == "BEARER":
+            if require_secret and not self.token:
+                raise ValueError("Xác thực đích BEARER yêu cầu nhập Bearer Token của hệ thống ngoài.")
+        elif auth_type == "BASIC":
+            if not self.username:
+                raise ValueError("Xác thực đích BASIC yêu cầu nhập Tên đăng nhập (username) của hệ thống ngoài.")
+            if require_secret and not self.password:
+                raise ValueError("Xác thực đích BASIC yêu cầu nhập Mật khẩu (password) của hệ thống ngoài.")
+        return self
+
+
 class WebhookSubscriptionCreateDTO(BaseModel):
     """Dữ liệu tạo mới đăng ký Outbound Webhook (`RECON_WEBHOOK_SUBSCRIPTION`)."""
 
@@ -191,7 +291,11 @@ class WebhookSubscriptionCreateDTO(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     target_url: str = Field(min_length=1, max_length=1000)
     events: list[WebhookEventType] = Field(min_length=1)
-    secret: str | None = Field(default=None, max_length=500)
+    secret: str | None = Field(default=None, max_length=500, repr=False)
+    dest_auth_type: OutboundDestAuthType = "NONE"
+    api_connector_id: int | None = Field(default=None, gt=0)
+    dest_auth_config: OutboundDestAuthConfig | None = Field(default=None, repr=False)
+    custom_headers: dict[str, str] | None = Field(default=None, repr=False)
     event_filter: WebhookEventFilter | None = Field(
         default=None,
         validation_alias=AliasChoices("event_filter", "filter_json", "filters"),
@@ -226,6 +330,27 @@ class WebhookSubscriptionCreateDTO(BaseModel):
     def _check_secret(cls, v: str | None) -> str | None:
         return _validate_optional_secret(v)
 
+    @field_validator("custom_headers")
+    @classmethod
+    def _check_custom_headers(cls, v: dict[str, str] | None) -> dict[str, str] | None:
+        return _validate_outbound_custom_headers(v)
+
+    @model_validator(mode="after")
+    def _check_dest_auth_consistency(self) -> WebhookSubscriptionCreateDTO:
+        if self.dest_auth_type == "NONE":
+            self.api_connector_id = None
+            self.dest_auth_config = None
+        elif self.dest_auth_type == "CONNECTOR":
+            if self.api_connector_id is None:
+                raise ValueError("Chế độ xác thực đích CONNECTOR yêu cầu chọn Kết nối REST API (api_connector_id).")
+            self.dest_auth_config = None
+        else:
+            self.api_connector_id = None
+            if self.dest_auth_config is None:
+                raise ValueError(f"Chế độ xác thực đích '{self.dest_auth_type}' yêu cầu cấu hình dest_auth_config.")
+            self.dest_auth_config.validate_for_dest_auth_type(self.dest_auth_type, require_secret=True)
+        return self
+
 
 class WebhookSubscriptionUpdateDTO(BaseModel):
     """Dữ liệu cập nhật Outbound Webhook Subscription (các trường None = giữ nguyên)."""
@@ -233,7 +358,11 @@ class WebhookSubscriptionUpdateDTO(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=200)
     target_url: str | None = Field(default=None, min_length=1, max_length=1000)
     events: list[WebhookEventType] | None = None
-    secret: str | None = Field(default=None, max_length=500)
+    secret: str | None = Field(default=None, max_length=500, repr=False)
+    dest_auth_type: OutboundDestAuthType | None = None
+    api_connector_id: int | None = Field(default=None, gt=0)
+    dest_auth_config: OutboundDestAuthConfig | None = Field(default=None, repr=False)
+    custom_headers: dict[str, str] | None = Field(default=None, repr=False)
     event_filter: WebhookEventFilter | None = Field(
         default=None,
         validation_alias=AliasChoices("event_filter", "filter_json", "filters"),
@@ -264,6 +393,11 @@ class WebhookSubscriptionUpdateDTO(BaseModel):
     def _check_secret(cls, v: str | None) -> str | None:
         return _validate_optional_secret(v)
 
+    @field_validator("custom_headers")
+    @classmethod
+    def _check_custom_headers(cls, v: dict[str, str] | None) -> dict[str, str] | None:
+        return _validate_outbound_custom_headers(v)
+
 
 class WebhookSubscriptionResponse(BaseModel):
     """Thông tin Outbound Webhook Subscription trả về UI (không bao gồm secret gốc/mã hóa)."""
@@ -274,6 +408,11 @@ class WebhookSubscriptionResponse(BaseModel):
     target_url: str
     events: list[WebhookEventType]
     has_secret: bool = True
+    dest_auth_type: OutboundDestAuthType = "NONE"
+    api_connector_id: int | None = None
+    has_dest_auth_secret: bool = False
+    dest_auth_meta: dict[str, Any] = Field(default_factory=dict)
+    custom_header_names: list[str] = Field(default_factory=list)
     event_filter: WebhookEventFilter | None = None
     timeout_sec: int = 10
     max_retries: int = 5

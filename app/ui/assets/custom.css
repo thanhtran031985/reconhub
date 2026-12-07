@@ -2968,26 +2968,6 @@ tr.menus-drop-into > td {
   padding-top: var(--space-6);
 }
 
-.ig-exec-body-box {
-  padding: var(--space-6) var(--space-8);
-  border: 1px solid var(--line);
-  border-radius: var(--radius-control);
-  background-color: var(--surface-2);
-  flex-shrink: 0;
-}
-
-.ig-exec-body-pre {
-  max-height: 44px;
-  overflow-y: auto;
-  overflow-x: auto;
-  margin: 0;
-  font-family: var(--font-mono);
-  font-size: var(--type-code-size);
-  color: var(--ink);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-
 .ig-cell-ellipsis {
   display: inline-block;
   max-width: 100%;
@@ -3004,6 +2984,44 @@ tr.menus-drop-into > td {
 
 .ig-clickable-row {
   cursor: pointer;
+}
+
+.tab-btn-danger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-4);
+  padding: 2px var(--space-8);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--crit);
+  background-color: var(--crit-soft);
+  color: var(--crit);
+  font-family: var(--font-ui);
+  font-size: var(--type-caption-size);
+  font-weight: 600;
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.tab-btn-danger:hover:not(:disabled) {
+  background-color: var(--crit);
+  color: var(--surface);
+}
+
+.tab-btn-danger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ig-jobs-panel {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: var(--space-10) var(--space-12);
+  gap: var(--space-8);
 }
 
 .tabulator .tabulator-row.ig-exec-row-selected {

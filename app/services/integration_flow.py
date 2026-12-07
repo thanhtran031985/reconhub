@@ -1347,10 +1347,15 @@ def _run_rest_flow_with_online_trace(
     with _ACTIVE_MANUAL_RUNS_LOCK:
         prev_entry = _ACTIVE_MANUAL_RUNS.get(fid_int) or {}
         started_mono = float(prev_entry.get("started_mono") or _time.monotonic())
+        cancel_ev = prev_entry.get("cancel_event")
+        if not isinstance(cancel_ev, threading.Event):
+            cancel_ev = threading.Event()
         live_state: dict[str, Any] = {
             "batch_id": batch_id,
             "flow_id": fid_int,
             "flow_code": str(flow_row["CODE"]),
+            "actor": actor,
+            "cancel_event": cancel_ev,
             "pages": 0,
             "rows": 0,
             "pages_fetched": 0,
@@ -1387,21 +1392,27 @@ def _run_rest_flow_with_online_trace(
                     default_method=req_method,
                     fallback_ts=now_utc,
                 )
-            if force_db_progress or cur_pf == 1 or (cur_pf > 0 and cur_pf % 20 == 0):
-                flush_conn.execute(
+            if force_db_progress or cur_pf == 1 or (cur_pf > 0 and cur_pf % 20 == 0) or pending:
+                upd_prog = flush_conn.execute(
                     recon_ingest_batch.update()
-                    .where(recon_ingest_batch.c.ID == batch_id)
+                    .where(
+                        recon_ingest_batch.c.ID == batch_id,
+                        recon_ingest_batch.c.STATUS == "PROCESSING",
+                    )
                     .values(
                         PAGES_FETCHED=cur_pf,
                         TOTAL_PAGES_HINT=int(cur_tp) if cur_tp is not None else None,
                         TOTAL_RECORDS_HINT=int(cur_tr) if cur_tr is not None else None,
                     )
                 )
-                flush_conn.execute(
-                    recon_integration_flow.update()
-                    .where(recon_integration_flow.c.ID == fid_int)
-                    .values(LOCKED_AT=utc_now_naive())
-                )
+                if not upd_prog.rowcount:
+                    cancel_ev.set()
+                else:
+                    flush_conn.execute(
+                        recon_integration_flow.update()
+                        .where(recon_integration_flow.c.ID == fid_int)
+                        .values(LOCKED_AT=utc_now_naive())
+                    )
         if pending:
             with _ACTIVE_MANUAL_RUNS_LOCK:
                 live_state["flushed_seq"] = max(int(live_state["flushed_seq"]), max_flushed)
@@ -1454,8 +1465,22 @@ def _run_rest_flow_with_online_trace(
             engine=eng,
             on_page_event=_on_page_event,
             on_request_attempt=_on_request_attempt,
+            cancel_check=cancel_ev.is_set,
         )
+        with eng.connect() as chk_conn:
+            cur_st_db = chk_conn.execute(
+                select(recon_ingest_batch.c.STATUS).where(recon_ingest_batch.c.ID == batch_id)
+            ).scalar()
+        if cancel_ev.is_set() or str(cur_st_db or "").upper() != "PROCESSING":
+            cancel_ev.set()
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR,
+                "Tiến trình đã được người dùng chủ động dừng.",
+                details={"user_cancelled": True},
+            )
     except ServiceError as exc:
+        is_user_cancel = bool(isinstance(exc.details, Mapping) and exc.details.get("user_cancelled"))
+        err_code_db = "USER_CANCELLED" if is_user_cancel else str(exc.code)[:60]
         with _ACTIVE_MANUAL_RUNS_LOCK:
             live_state["in_flight_by_seq"].clear()
             live_state["status"] = "FAILED"
@@ -1470,10 +1495,13 @@ def _run_rest_flow_with_online_trace(
         with eng.begin() as conn_f:
             conn_f.execute(
                 recon_ingest_batch.update()
-                .where(recon_ingest_batch.c.ID == batch_id)
+                .where(
+                    recon_ingest_batch.c.ID == batch_id,
+                    recon_ingest_batch.c.STATUS.in_(["QUEUED", "PROCESSING"]),
+                )
                 .values(
                     STATUS="FAILED",
-                    ERROR_CODE=str(exc.code)[:60],
+                    ERROR_CODE=err_code_db,
                     ERROR_MESSAGE=exc.message[:1000],
                     PAGES_FETCHED=pf_err,
                     TOTAL_PAGES_HINT=int(tp_err) if tp_err is not None else None,
@@ -1563,6 +1591,7 @@ def _release_flow_lock(
     eng: Engine,
     flow_id: int,
     *,
+    expected_holder: str | None = None,
     next_run_at: datetime | None = None,
     update_next_run: bool = False,
 ) -> None:
@@ -1570,7 +1599,15 @@ def _release_flow_lock(
     if update_next_run:
         vals["NEXT_RUN_AT"] = next_run_at
     with eng.begin() as conn:
-        conn.execute(recon_integration_flow.update().where(recon_integration_flow.c.ID == int(flow_id)).values(**vals))
+        stmt = recon_integration_flow.update().where(recon_integration_flow.c.ID == int(flow_id))
+        if expected_holder is not None:
+            stmt = stmt.where(
+                or_(
+                    recon_integration_flow.c.LOCKED_BY == expected_holder,
+                    recon_integration_flow.c.LOCKED_BY.is_(None),
+                )
+            )
+        conn.execute(stmt.values(**vals))
 
 
 # ---------------------------------------------------------------------------
@@ -1660,7 +1697,7 @@ def claim_and_run_due_flows(
         finally:
             with _ACTIVE_MANUAL_RUNS_LOCK:
                 _ACTIVE_MANUAL_RUNS.pop(fid, None)
-            _release_flow_lock(eng, fid, next_run_at=next_run, update_next_run=True)
+            _release_flow_lock(eng, fid, expected_holder=worker_id, next_run_at=next_run, update_next_run=True)
 
     return executed
 
@@ -2081,7 +2118,7 @@ def dry_run_integration_flow(
     """Chạy thử (Dry-run) Luồng tích hợp: xem trước tối đa 20 dòng chuẩn hóa + lỗi dòng, KHÔNG ghi DB."""
     engine = get_recon_engine()
     _require_integration_editor(ctx, engine)
-    eff_limit = max(1, min(int(preview_limit), 50))
+    eff_limit = max(1, min(int(preview_limit), 5000))
     now_ref = utc_now_naive()
 
     with engine.connect() as conn:
@@ -2125,7 +2162,7 @@ def dry_run_integration_flow(
             src_cfg,
             template_vars=_build_default_template_vars(now_ref),
             max_pages_override=1,
-            max_rows_override=max(eff_limit * 5, 100),
+            max_rows_override=5000,
             allow_loopback_for_test=allow_loopback_for_test,
             opener=opener,
             resolver=resolver,
@@ -2205,7 +2242,7 @@ def discover_and_prepare_rest_flow(
     """Gọi thử REST API trực tiếp từ biểu mẫu, tự nhận diện JSONPath mảng dữ liệu và tự khởi tạo bảng Dataset đích (nếu chưa chọn)."""
     engine = get_recon_engine()
     _require_integration_editor(ctx, engine)
-    eff_limit = max(1, min(int(preview_limit), 50))
+    eff_limit = max(1, min(int(preview_limit), 5000))
     now_ref = utc_now_naive()
 
     try:
@@ -2225,7 +2262,7 @@ def discover_and_prepare_rest_flow(
         src_dto,
         template_vars=_build_default_template_vars(now_ref),
         max_pages_override=1,
-        max_rows_override=max(eff_limit * 5, 100),
+        max_rows_override=5000,
         allow_loopback_for_test=allow_loopback_for_test,
         opener=opener,
         resolver=resolver,
@@ -2325,6 +2362,165 @@ def discover_and_prepare_rest_flow(
         "rejected_rows": rejected_rows,
         "preview_rows": preview_dicts,
         "errors": [e.model_dump() for e in row_errors[:50]],
+    }
+
+
+def _infer_webhook_columns_from_mapping(
+    field_mapping: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Suy luận danh sách cột Dataset từ mảng ``field_mapping`` [{source, target}] cho luồng WEBHOOK."""
+    numeric_tokens = ("AMOUNT", "AMT", "TOTAL", "PRICE", "QTY", "QUANTITY", "COST", "FEE", "TAX", "BALANCE")
+    validated_items = [FieldMappingItemDTO.model_validate(dict(m)) for m in field_mapping]
+    seen_targets: set[str] = set()
+    cols: list[dict[str, Any]] = []
+    norm_map: list[dict[str, Any]] = []
+    for idx, item in enumerate(validated_items):
+        if item.target in seen_targets:
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Cột đích Dataset '{item.target}' bị ánh xạ trùng lặp trong field_mapping.",
+            )
+        seen_targets.add(item.target)
+        t_up = item.target.upper()
+        is_num = any(t_up == tok or t_up.endswith(f"_{tok}") for tok in numeric_tokens)
+        col_def: dict[str, Any] = {
+            "col_name": item.target,
+            "label": item.target,
+            "data_type": "NUMBER" if is_num else "STRING",
+            "is_required": False,
+            "is_business_key": False,
+            "source_header": item.source[:200],
+            "display_order": (idx + 1) * 10,
+        }
+        if is_num:
+            col_def["precision"] = 28
+            col_def["scale"] = 6
+        else:
+            col_def["max_length"] = 500
+        cols.append(col_def)
+        norm_map.append(item.model_dump(exclude_none=True))
+    return cols, norm_map
+
+
+@service
+@requires_menu("integrations")
+def discover_and_prepare_webhook_flow(
+    ctx: Ctx,
+    *,
+    target_dataset_id: int | None = None,
+    flow_code_hint: str | None = None,
+    flow_name_hint: str | None = None,
+    write_mode: str = "APPEND",
+    records_json_path: str = "AUTO",
+    field_mapping: Sequence[Mapping[str, Any]] | None = None,
+    sample_records: Sequence[Mapping[str, Any]] | None = None,
+    auto_create_dataset: bool = True,
+) -> dict[str, Any]:
+    """Tự khởi tạo bảng Dataset đích (hoặc kiểm tra khớp cột) cho luồng nguồn WEBHOOK mà không cần REST API Connector."""
+    engine = get_recon_engine()
+    _require_integration_editor(ctx, engine)
+
+    created_new_dataset = False
+    eff_mapping: list[dict[str, Any]] = [dict(m) for m in field_mapping] if field_mapping else []
+    rec_path_clean = (records_json_path or "AUTO").strip() or "AUTO"
+
+    if target_dataset_id is None:
+        if not auto_create_dataset:
+            raise ServiceError(ErrorCode.VALIDATION_ERROR, "Vui lòng chọn Dataset đích.")
+
+        inferred_cols: list[dict[str, Any]] = []
+        if eff_mapping:
+            try:
+                inferred_cols, eff_mapping = _infer_webhook_columns_from_mapping(eff_mapping)
+            except ServiceError:
+                raise
+            except Exception as exc:
+                raise ServiceError(
+                    ErrorCode.VALIDATION_ERROR,
+                    f"Ánh xạ trường dữ liệu không hợp lệ: {exc}",
+                ) from exc
+        elif sample_records:
+            inferred_cols, inferred_map = infer_dataset_schema_from_records(list(sample_records))
+            eff_mapping = inferred_map
+
+        if not inferred_cols:
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR,
+                'Với luồng WEBHOOK chưa chọn Dataset đích, vui lòng nhập Ánh xạ trường dữ liệu (ví dụ [{"source": "$.doc_no", "target": "DOC_NO"}]) để hệ thống tự sinh bảng Dataset.',
+            )
+
+        with engine.connect() as conn:
+            hint_token = (flow_code_hint or "").strip() or "WEBHOOK_DATA"
+            new_ds_code = _generate_unique_dataset_code(conn, hint_token)
+
+        new_ds_name = (
+            f"Dataset Webhook — {flow_name_hint.strip()}"
+            if flow_name_hint and flow_name_hint.strip()
+            else f"Dataset Webhook {new_ds_code}"
+        )[:200]
+        wm_upper = str(write_mode or "APPEND").strip().upper()
+        safe_default_wm = wm_upper if wm_upper in ("APPEND", "TRUNCATE_LOAD") else "APPEND"
+
+        ds_create_res = create_dataset(
+            ctx,
+            {
+                "code": new_ds_code,
+                "name": new_ds_name,
+                "description": f"Khởi tạo tự động cho luồng Inbound Webhook {flow_code_hint or new_ds_code}",
+                "default_write_mode": safe_default_wm,
+                "columns": inferred_cols,
+            },
+        )
+        if not ds_create_res.ok or not ds_create_res.data:
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR,
+                ds_create_res.message or "Không thể tự động khởi tạo bảng Dataset đích cho Webhook.",
+            )
+        eff_dataset_id = int(ds_create_res.data["id"])
+        created_new_dataset = True
+    else:
+        eff_dataset_id = int(target_dataset_id)
+
+    with engine.connect() as conn:
+        ds_row = _load_dataset_or_404(conn, eff_dataset_id)
+        col_rows = _load_dataset_col_rows(conn, eff_dataset_id)
+
+    col_specs = [_col_row_to_spec(c) for c in col_rows]
+    preview_dicts: list[dict[str, Any]] = []
+    total_r = 0
+    valid_r = 0
+    rej_r = 0
+    missing_req: list[str] = []
+    row_err_dicts: list[dict[str, Any]] = []
+    if sample_records:
+        mapped_records = _map_records_for_flow(list(sample_records), eff_mapping, col_specs)
+        df_str = records_to_polars_df(
+            mapped_records,
+            columns=[c.col_name for c in col_specs],
+            include_row_no=True,
+        )
+        valid_df, row_errors, rej_r, missing_req = validate_and_prepare_dataset_df(df_str, col_specs)
+        total_r = df_str.height
+        valid_r = valid_df.height
+        row_err_dicts = [e.model_dump() for e in row_errors[:50]]
+        if valid_df.height > 0:
+            for row in valid_df.head(500).iter_rows(named=True):
+                preview_dicts.append({k: _json_safe_value(v) for k, v in row.items() if k != "__row_no"})
+
+    return {
+        "dataset_id": eff_dataset_id,
+        "dataset_code": str(ds_row["CODE"]),
+        "dataset_table": str(ds_row["TABLE_NAME"]),
+        "created_new_dataset": created_new_dataset,
+        "discovered_records_path": rec_path_clean,
+        "inferred_field_mapping": eff_mapping,
+        "columns": [c.col_name for c in col_specs],
+        "missing_required_columns": missing_req,
+        "total_rows": total_r,
+        "valid_rows": valid_r,
+        "rejected_rows": rej_r,
+        "preview_rows": preview_dicts,
+        "errors": row_err_dicts,
     }
 
 
@@ -2560,11 +2756,21 @@ def start_integration_flow_async(
         raise
 
     started_mono = _time.monotonic()
+    cancel_ev = threading.Event()
+    holder_with_batch = f"manual:{os.getpid()}:{batch_id}:{ctx.username}"[:100]
+    with engine.begin() as lock_upd_conn:
+        lock_upd_conn.execute(
+            recon_integration_flow.update()
+            .where(recon_integration_flow.c.ID == fid_int)
+            .values(LOCKED_BY=holder_with_batch)
+        )
     with _ACTIVE_MANUAL_RUNS_LOCK:
         _ACTIVE_MANUAL_RUNS[fid_int] = {
             "batch_id": batch_id,
             "flow_id": fid_int,
             "flow_code": flow_code,
+            "actor": ctx.username,
+            "cancel_event": cancel_ev,
             "pages": 0,
             "rows": 0,
             "pages_fetched": 0,
@@ -2643,8 +2849,10 @@ def start_integration_flow_async(
                 )
         finally:
             with _ACTIVE_MANUAL_RUNS_LOCK:
-                _ACTIVE_MANUAL_RUNS.pop(fid_int, None)
-            _release_flow_lock(engine, fid_int)
+                cur_active = _ACTIVE_MANUAL_RUNS.get(fid_int)
+                if cur_active is not None and int(cur_active.get("batch_id") or -1) == batch_id:
+                    _ACTIVE_MANUAL_RUNS.pop(fid_int, None)
+            _release_flow_lock(engine, fid_int, expected_holder=holder_with_batch)
 
     worker_thread = threading.Thread(
         target=_background_runner,
@@ -2926,3 +3134,295 @@ def get_flow_execution_detail(ctx: Ctx, batch_id: int) -> dict[str, Any]:
 
     detail["request_logs"] = [merged_by_seq[k] for k in sorted(merged_by_seq)]
     return detail
+
+
+@service
+@requires_menu("integrations")
+def list_running_flow_jobs(ctx: Ctx) -> list[dict[str, Any]]:
+    """Liệt kê tất cả tiến trình luồng tích hợp đang chạy hoặc đang bị treo khóa (PROCESSING / QUEUED / LOCKED_BY)."""
+    _ = ctx
+    engine = get_recon_engine()
+    now_utc = utc_now_naive()
+    stale_before = now_utc - timedelta(minutes=_FLOW_LOCK_STALE_MINUTES)
+
+    with _ACTIVE_MANUAL_RUNS_LOCK:
+        live_by_flow: dict[int, dict[str, Any]] = {int(fid): dict(st) for fid, st in _ACTIVE_MANUAL_RUNS.items()}
+        live_by_batch: dict[int, dict[str, Any]] = {
+            int(st["batch_id"]): dict(st) for st in _ACTIVE_MANUAL_RUNS.values() if st.get("batch_id") is not None
+        }
+
+    with engine.connect() as conn:
+        active_batches = (
+            conn.execute(
+                select(recon_ingest_batch)
+                .where(
+                    recon_ingest_batch.c.FLOW_ID.is_not(None),
+                    recon_ingest_batch.c.STATUS.in_(["QUEUED", "PROCESSING"]),
+                )
+                .order_by(recon_ingest_batch.c.ID.desc())
+            )
+            .mappings()
+            .all()
+        )
+        locked_flows = (
+            conn.execute(select(recon_integration_flow).where(recon_integration_flow.c.LOCKED_BY.is_not(None)))
+            .mappings()
+            .all()
+        )
+
+        fids = {int(b["FLOW_ID"]) for b in active_batches if b["FLOW_ID"] is not None} | {
+            int(f["ID"]) for f in locked_flows
+        }
+        flow_map: dict[int, Any] = {}
+        ds_map: dict[int, tuple[str, str]] = {}
+        if fids:
+            for f in (
+                conn.execute(select(recon_integration_flow).where(recon_integration_flow.c.ID.in_(sorted(fids))))
+                .mappings()
+                .all()
+            ):
+                flow_map[int(f["ID"])] = f
+            dids = sorted({int(f["TARGET_DATASET_ID"]) for f in flow_map.values()})
+            if dids:
+                for d in (
+                    conn.execute(
+                        select(recon_dataset.c.ID, recon_dataset.c.CODE, recon_dataset.c.NAME).where(
+                            recon_dataset.c.ID.in_(dids)
+                        )
+                    )
+                    .mappings()
+                    .all()
+                ):
+                    ds_map[int(d["ID"])] = (str(d["CODE"]), str(d["NAME"]))
+
+    jobs: list[dict[str, Any]] = []
+    seen_flow_ids_with_batch: set[int] = set()
+
+    for b_row in active_batches:
+        bid = int(b_row["ID"])
+        fid = int(b_row["FLOW_ID"])
+        seen_flow_ids_with_batch.add(fid)
+        live = live_by_batch.get(bid)
+        f_row = flow_map.get(fid)
+        locked_by = str(f_row["LOCKED_BY"]) if (f_row is not None and f_row["LOCKED_BY"]) else None
+        locked_at = f_row["LOCKED_AT"] if f_row is not None else None
+
+        is_live_thread = live is not None
+        is_active_worker_lock = bool(
+            locked_by
+            and not locked_by.startswith("manual:")
+            and isinstance(locked_at, datetime)
+            and locked_at >= stale_before
+        )
+        job_state = "RUNNING" if (is_live_thread or is_active_worker_lock) else "ORPHANED"
+
+        ser = _serialize_flow_execution_row(b_row, live_state=live)
+        ds_code, ds_name = ds_map.get(int(b_row["DATASET_ID"]), ("-", "-"))
+        jobs.append(
+            {
+                "job_key": f"batch:{bid}",
+                "batch_id": bid,
+                "flow_id": fid,
+                "flow_code": str(f_row["CODE"]) if f_row is not None else f"FLOW_{fid}",
+                "flow_name": str(f_row["NAME"]) if f_row is not None else "-",
+                "dataset_code": ds_code,
+                "dataset_name": ds_name,
+                "write_mode": ser["write_mode"],
+                "status": ser["status"],
+                "job_state": job_state,
+                "job_state_label": "Đang chạy thực tế" if job_state == "RUNNING" else "Treo / Mất tiến trình",
+                "locked_by": locked_by or str(b_row["CREATED_BY"] or "-"),
+                "created_by": str(b_row["CREATED_BY"] or "-"),
+                "started_at": ser["started_at"],
+                "duration_label": ser["duration_label"],
+                "pages_fetched": ser["pages_fetched"],
+                "total_pages_hint": ser["total_pages_hint"],
+                "rows_fetched": int((live or {}).get("rows_fetched") or ser["total_rows"] or 0),
+                "total_records_hint": ser["total_records_hint"],
+            }
+        )
+
+    # Các luồng giữ LOCKED_BY nhưng không có dòng RECON_INGEST_BATCH đang PROCESSING
+    for f_row in locked_flows:
+        fid = int(f_row["ID"])
+        if fid in seen_flow_ids_with_batch:
+            continue
+        live = live_by_flow.get(fid)
+        locked_by = str(f_row["LOCKED_BY"] or "")
+        locked_at = f_row["LOCKED_AT"]
+        is_active_worker_lock = bool(
+            not locked_by.startswith("manual:") and isinstance(locked_at, datetime) and locked_at >= stale_before
+        )
+        job_state = "RUNNING" if (live is not None or is_active_worker_lock) else "ORPHANED"
+        dur_ms = (
+            int(max(0.0, (now_utc - locked_at).total_seconds()) * 1000) if isinstance(locked_at, datetime) else None
+        )
+        ds_code, ds_name = ds_map.get(int(f_row["TARGET_DATASET_ID"]), ("-", "-"))
+        jobs.append(
+            {
+                "job_key": f"flow:{fid}",
+                "batch_id": int(live["batch_id"]) if (live and live.get("batch_id")) else None,
+                "flow_id": fid,
+                "flow_code": str(f_row["CODE"]),
+                "flow_name": str(f_row["NAME"]),
+                "dataset_code": ds_code,
+                "dataset_name": ds_name,
+                "write_mode": str(f_row["WRITE_MODE"]),
+                "status": "PROCESSING",
+                "job_state": job_state,
+                "job_state_label": "Đang chạy thực tế" if job_state == "RUNNING" else "Treo / Mất tiến trình",
+                "locked_by": locked_by,
+                "created_by": locked_by,
+                "started_at": to_iso(locked_at) if locked_at is not None else None,
+                "duration_label": _format_duration_label(dur_ms),
+                "pages_fetched": int(live["pages_fetched"]) if (live and live.get("pages_fetched")) else 0,
+                "total_pages_hint": live.get("total_pages_hint") if live else None,
+                "rows_fetched": int(live["rows_fetched"]) if (live and live.get("rows_fetched")) else 0,
+                "total_records_hint": live.get("total_records_hint") if live else None,
+            }
+        )
+
+    jobs.sort(key=lambda j: (0 if j["job_state"] == "RUNNING" else 1, -(int(j["batch_id"] or 0))))
+    return jobs
+
+
+@service
+@requires_menu("integrations")
+def kill_flow_job(
+    ctx: Ctx,
+    *,
+    batch_id: int | None = None,
+    flow_id: int | None = None,
+) -> dict[str, Any]:
+    """Dừng cưỡng bức (Kill) một tiến trình luồng đang chạy hoặc dọn khóa/lô bị treo, ghi RECON_AUDIT_LOG."""
+    engine = get_recon_engine()
+    _require_integration_editor(ctx, engine)
+    if batch_id is None and flow_id is None:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, "Cần cung cấp batch_id hoặc flow_id của tiến trình cần dừng.")
+
+    now_utc = utc_now_naive()
+    target_bid: int | None = int(batch_id) if batch_id is not None else None
+    target_fid: int | None = int(flow_id) if flow_id is not None else None
+
+    with engine.connect() as conn:
+        if target_bid is not None and target_fid is None:
+            b_row = (
+                conn.execute(select(recon_ingest_batch).where(recon_ingest_batch.c.ID == target_bid)).mappings().first()
+            )
+            if b_row is None:
+                raise ServiceError(
+                    ErrorCode.INGEST_BATCH_NOT_FOUND,
+                    f"Không tìm thấy tiến trình lô #{target_bid}.",
+                )
+            if b_row["FLOW_ID"] is not None:
+                target_fid = int(b_row["FLOW_ID"])
+
+    signalled_live = False
+    if target_fid is not None:
+        with _ACTIVE_MANUAL_RUNS_LOCK:
+            live_st = _ACTIVE_MANUAL_RUNS.get(target_fid)
+            if live_st is not None and (target_bid is None or int(live_st.get("batch_id") or -1) == target_bid):
+                ev = live_st.get("cancel_event")
+                if isinstance(ev, threading.Event):
+                    ev.set()
+                    signalled_live = True
+                if target_bid is None and live_st.get("batch_id") is not None:
+                    target_bid = int(live_st["batch_id"])
+                _ACTIVE_MANUAL_RUNS.pop(target_fid, None)
+
+    cancel_msg = f"Đã dừng chủ động bởi {ctx.username}."
+    killed_batches: list[int] = []
+    flow_code = ""
+
+    with engine.begin() as conn:
+        if target_fid is not None:
+            f_row = (
+                conn.execute(select(recon_integration_flow).where(recon_integration_flow.c.ID == target_fid))
+                .mappings()
+                .first()
+            )
+            if f_row is not None:
+                flow_code = str(f_row["CODE"])
+                conn.execute(
+                    recon_integration_flow.update()
+                    .where(recon_integration_flow.c.ID == target_fid)
+                    .values(LOCKED_BY=None, LOCKED_AT=None)
+                )
+
+        if target_bid is not None:
+            upd_b = conn.execute(
+                recon_ingest_batch.update()
+                .where(
+                    recon_ingest_batch.c.ID == target_bid,
+                    recon_ingest_batch.c.STATUS.in_(["QUEUED", "PROCESSING"]),
+                )
+                .values(
+                    STATUS="FAILED",
+                    ERROR_CODE="USER_CANCELLED",
+                    ERROR_MESSAGE=cancel_msg,
+                    FINISHED_AT=now_utc,
+                )
+            )
+            if upd_b.rowcount:
+                killed_batches.append(target_bid)
+        elif target_fid is not None:
+            open_ids = [
+                int(r[0])
+                for r in conn.execute(
+                    select(recon_ingest_batch.c.ID).where(
+                        recon_ingest_batch.c.FLOW_ID == target_fid,
+                        recon_ingest_batch.c.STATUS.in_(["QUEUED", "PROCESSING"]),
+                    )
+                ).fetchall()
+            ]
+            if open_ids:
+                conn.execute(
+                    recon_ingest_batch.update()
+                    .where(recon_ingest_batch.c.ID.in_(open_ids))
+                    .values(
+                        STATUS="FAILED",
+                        ERROR_CODE="USER_CANCELLED",
+                        ERROR_MESSAGE=cancel_msg,
+                        FINISHED_AT=now_utc,
+                    )
+                )
+                killed_batches.extend(open_ids)
+
+        audit_entity_id = target_bid if target_bid is not None else int(target_fid or 0)
+        write_audit_log(
+            conn,
+            "RECON_INTEGRATION_FLOW",
+            audit_entity_id,
+            "KILL_JOB",
+            ctx.username,
+            new_data={
+                "flow_id": target_fid,
+                "flow_code": flow_code,
+                "killed_batches": killed_batches,
+                "signalled_live_thread": signalled_live,
+            },
+            now=now_utc,
+        )
+
+    return {
+        "flow_id": target_fid,
+        "flow_code": flow_code,
+        "killed_batches": killed_batches,
+        "signalled_live": signalled_live,
+    }
+
+
+@service
+@requires_menu("integrations")
+def kill_all_orphaned_flow_jobs(ctx: Ctx) -> dict[str, Any]:
+    """Dọn toàn bộ các tiến trình bị treo / mất kết nối worker nhưng không chạm vào tiến trình đang chạy thật."""
+    jobs_res = list_running_flow_jobs(ctx)
+    if not jobs_res.ok or jobs_res.data is None:
+        raise ServiceError(ErrorCode.INTERNAL_ERROR, jobs_res.message or "Không thể đọc danh sách tiến trình.")
+    orphaned = [j for j in jobs_res.data if j.get("job_state") == "ORPHANED"]
+    killed_cnt = 0
+    for j in orphaned:
+        res = kill_flow_job(ctx, batch_id=j.get("batch_id"), flow_id=j.get("flow_id"))
+        if res.ok:
+            killed_cnt += 1
+    return {"killed_count": killed_cnt}

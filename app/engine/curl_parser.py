@@ -159,6 +159,7 @@ class FlowCurlSuggestion:
     body_json_text: str
     detected_page_param: str
     detected_pagination_mode: Literal["NONE", "PAGE", "OFFSET", "CURSOR"]
+    detected_page_size: int | None = None
     stripped_auth_header: bool = False
     notes: list[str] = field(default_factory=list)
 
@@ -647,6 +648,17 @@ def parse_curl_for_flow(
             )
             break
 
+    detected_size: int | None = None
+    for s_cand in ("page_size", "pagesize", "per_page", "perpage", "limit", "maxresultcount", "size"):
+        if s_cand in lower_key_map:
+            raw_sv = search_space.get(lower_key_map[s_cand])
+            if isinstance(raw_sv, int) and not isinstance(raw_sv, bool) and 1 <= raw_sv <= 5000:
+                detected_size = raw_sv
+                break
+            if isinstance(raw_sv, str) and raw_sv.strip().isdigit() and 1 <= int(raw_sv.strip()) <= 5000:
+                detected_size = int(raw_sv.strip())
+                break
+
     return FlowCurlSuggestion(
         matched_connector_id=matched_id,
         matched_connector_code=matched_code,
@@ -657,6 +669,7 @@ def parse_curl_for_flow(
         body_json_text=body_json_text,
         detected_page_param=detected_param,
         detected_pagination_mode=detected_mode,
+        detected_page_size=detected_size,
         stripped_auth_header=stripped_auth,
         notes=notes,
     )

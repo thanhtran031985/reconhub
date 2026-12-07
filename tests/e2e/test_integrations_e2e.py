@@ -40,7 +40,7 @@ from app.core.auth import hash_password
 from app.core.config import get_settings
 from app.core.session import invalidate_user_session_cache
 from app.db.helpers import pk_from_insert
-from app.db.metadata import metadata, recon_user
+from app.db.metadata import metadata, recon_ingest_batch, recon_integration_flow, recon_user
 from app.engine.catalog import invalidate_catalog_cache
 from app.engine.webhook_sig import sign_webhook_payload, verify_webhook_hmac
 from app.services.menu_sync import sync_from_code
@@ -119,6 +119,8 @@ class _E2EMockPartnerServer(BaseHTTPRequestHandler):
                     "event": self.headers.get("X-ReconHub-Event"),
                     "signature": self.headers.get("X-ReconHub-Signature"),
                     "timestamp": self.headers.get("X-ReconHub-Timestamp"),
+                    "external_key": self.headers.get("X-External-Key"),
+                    "partner_tenant": self.headers.get("X-Partner-Tenant"),
                     "raw_body": raw_body,
                 }
             )
@@ -278,6 +280,7 @@ def live_integrations_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     try:
         yield {
             "base_url": base_url,
+            "db_url": db_url,
             "partner_url": f"http://127.0.0.1:{partner_port}",
             "shot_dir": shot_dir,
             "server_log_path": server_log_path,
@@ -476,7 +479,78 @@ def test_integrations_four_tabs_live_playwright_e2e(live_integrations_server: di
         page.wait_for_selector("#ig-execs-tabulator .tabulator-cell:has-text('FLOW_A_UPSERT')", timeout=15000)
         page.wait_for_selector("#ig-execs-tabulator .tabulator-cell:has-text('Hoàn tất')", timeout=15000)
         page.wait_for_selector("#ig-reqlogs-tabulator .tabulator-cell:has-text('/api/orders')", timeout=15000)
+        # Xác nhận đã bỏ cột nút "Xem chi tiết" và bỏ khối "Chi tiết lô #..." / hộp JSON Body dư thừa dưới bảng
+        assert page.locator("#ig-execs-tabulator button:has-text('Xem chi tiết')").count() == 0
+        detail_slot_txt = page.locator("#ig-exec-detail-slot").inner_text()
+        assert "Chi tiết lô #" not in detail_slot_txt
+        assert "Sao chép Body JSON" not in detail_slot_txt
+        # Click trực tiếp vào dòng trên bảng Lịch sử thực thi vẫn chọn lô và hiển thị bảng request con
+        page.locator("#ig-execs-tabulator .tabulator-row").first.click()
+        page.wait_for_selector("#ig-reqlogs-tabulator .tabulator-cell:has-text('/api/orders')", timeout=5000)
         _dismiss_toasts(page)
+
+        # Kiểm thử Tab "Tiến trình đang chạy" & nút "Dừng (Kill)" trên trình duyệt thật
+        e2e_eng = create_engine(live_integrations_server["db_url"])
+        stale_dt = datetime(2026, 3, 1, 1, 0, 0)
+        with e2e_eng.begin() as e2e_conn:
+            f_row_db = (
+                e2e_conn.execute(
+                    recon_integration_flow.select().where(recon_integration_flow.c.CODE == "FLOW_A_UPSERT")
+                )
+                .mappings()
+                .one()
+            )
+            e2e_fid = int(f_row_db["ID"])
+            e2e_dsid = int(f_row_db["TARGET_DATASET_ID"])
+            e2e_conn.execute(
+                recon_ingest_batch.insert().values(
+                    DATASET_ID=e2e_dsid,
+                    FLOW_ID=e2e_fid,
+                    SOURCE_TYPE="REST_API",
+                    SOURCE_REF="REST_API:FLOW_A_UPSERT",
+                    WRITE_MODE="TRUNCATE_LOAD",
+                    STATUS="PROCESSING",
+                    PAGES_FETCHED=760,
+                    TOTAL_PAGES_HINT=1301,
+                    TOTAL_ROWS=0,
+                    REJECTED_ROWS=0,
+                    INSERTED_ROWS=0,
+                    UPDATED_ROWS=0,
+                    CREATED_BY="ig_e2e_admin",
+                    CREATED_AT=stale_dt,
+                    STARTED_AT=stale_dt,
+                )
+            )
+            e2e_conn.execute(
+                recon_integration_flow.update()
+                .where(recon_integration_flow.c.ID == e2e_fid)
+                .values(LOCKED_BY="manual:99999:ig_e2e_admin", LOCKED_AT=stale_dt)
+            )
+        e2e_eng.dispose()
+
+        page.get_by_role("tab", name="Tiến trình đang chạy").click()
+        page.wait_for_selector("#ig-jobs-tabulator .tabulator-cell:has-text('FLOW_A_UPSERT')", timeout=15000)
+        assert "760 / 1.301" in page.locator("#ig-jobs-tabulator").inner_text()
+        kill_btn = page.locator("#ig-jobs-tabulator button[data-ig-action='kill_job']").first
+        assert kill_btn.is_visible()
+        kill_btn.click()
+        page.wait_for_selector(".mantine-Notification-root:has-text('Đã dừng tiến trình')", timeout=15000)
+        page.wait_for_selector(
+            "#ig-jobs-empty-wrap:visible:has-text('Hiện không có tiến trình tích hợp nào đang chạy')",
+            timeout=10000,
+        )
+        _dismiss_toasts(page)
+        jobs_overflow = page.evaluate(
+            "() => ({sw: document.documentElement.scrollWidth, iw: window.innerWidth, "
+            "sh: document.documentElement.scrollHeight, ih: window.innerHeight})"
+        )
+        assert jobs_overflow["sw"] <= jobs_overflow["iw"], f"Jobs tab overflow X: {jobs_overflow}"
+        assert jobs_overflow["sh"] <= jobs_overflow["ih"], f"Jobs tab overflow Y: {jobs_overflow}"
+        page.screenshot(path=str(shot_dir / "integrations_jobs_1440_light.png"))
+
+        # Quay lại Tab "Luồng tích hợp" để kiểm tra tiếp sub-tab "Dữ liệu Dataset"
+        page.get_by_role("tab", name="Luồng tích hợp").click()
+        page.wait_for_selector("#ig-flow-subtabs:visible", timeout=10000)
 
         # Kiểm tra sub-tab "Dữ liệu Dataset" hiển thị trực tiếp lưới Tabulator 2 bản ghi vừa nạp
         page.get_by_role("tab", name="Dữ liệu Dataset").click()
@@ -547,12 +621,17 @@ def test_integrations_four_tabs_live_playwright_e2e(live_integrations_server: di
         _dismiss_toasts(page)
         page.screenshot(path=str(shot_dir / "integrations_inbound_1440_light.png"))
 
-        # 5. Tab Outbound Webhooks: tạo Subscription -> đọc khóa HMAC 1 lần -> Ping thử -> xác minh chữ ký tại mock receiver
+        # 5. Tab Outbound Webhooks: tạo Subscription xác thực 2 lớp (API_KEY đích + ký HMAC) -> Ping thử -> xác minh tại mock receiver
         page.get_by_role("tab", name="Outbound Webhooks").click()
         page.wait_for_selector("#ig-out-code:visible", timeout=10000)
         page.locator("#ig-out-code").fill("SUB_E2E_NOTIFY")
         page.locator("#ig-out-name").fill("Thông báo kết quả đối soát sang ERP")
         page.locator("#ig-out-target-url").fill(f"{partner_url}/webhook/receiver")
+        _select_dmc_option(page, "#ig-out-dest-auth-type", "API_KEY")
+        page.wait_for_selector("#ig-out-dest-header-name:visible", timeout=5000)
+        page.locator("#ig-out-dest-header-name").fill("X-External-Key")
+        page.locator("#ig-out-dest-secret").fill("ext-e2e-gateway-key-777")
+        page.locator("#ig-out-custom-headers").fill('{"X-Partner-Tenant": "VN01"}')
         _set_dmc_switch(page, "ig-out-allow-private", True)
         page.locator("#ig-out-save-btn").click()
 
@@ -566,6 +645,8 @@ def test_integrations_four_tabs_live_playwright_e2e(live_integrations_server: di
         assert len(outbound_events) >= 1
         last_ev = outbound_events[-1]
         assert last_ev["event"] == "WEBHOOK_PING"
+        assert last_ev["external_key"] == "ext-e2e-gateway-key-777"
+        assert last_ev["partner_tenant"] == "VN01"
         ok_sig, sig_err = verify_webhook_hmac(
             out_secret,
             last_ev["raw_body"],

@@ -27,6 +27,7 @@ from app.db.metadata import (
     recon_webhook_inbox,
 )
 from app.engine.json_extract import (
+    discover_records_json_path,
     extract_records,
     parse_json_safe,
 )
@@ -879,6 +880,14 @@ def _extract_webhook_records(parsed_json: Any, source_config: Any) -> list[dict[
     max_rows_raw = cfg_dict.get("max_rows")
     max_rows = int(max_rows_raw) if isinstance(max_rows_raw, int) and max_rows_raw > 0 else None
 
+    if records_path.upper() in ("AUTO", "$AUTO"):
+        try:
+            _, auto_recs = discover_records_json_path(parsed_json)
+            return auto_recs[:max_rows] if max_rows is not None else auto_recs
+        except ValueError:
+            if isinstance(parsed_json, Mapping):
+                return [dict(parsed_json)]
+            raise
     if records_path == "$" and isinstance(parsed_json, Mapping):
         return [dict(parsed_json)]
     return extract_records(parsed_json, records_path, max_rows=max_rows)

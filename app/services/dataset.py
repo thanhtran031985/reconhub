@@ -1399,7 +1399,7 @@ def query_dataset_sample(
 ) -> dict[str, Any]:
     """Đọc dữ liệu mẫu có phân trang từ bảng vật lý RECON_DS_<CODE> cho Tab Dữ liệu mẫu trên UI."""
     _ = ctx
-    eff_limit = max(1, min(int(limit), 500))
+    eff_limit = max(1, min(int(limit), 5000))
     eff_offset = max(0, int(offset))
     engine = get_recon_engine()
 

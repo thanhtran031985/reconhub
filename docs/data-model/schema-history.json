@@ -1069,5 +1069,50 @@
     "migration_id": "0031_flow_execution_trace",
     "task_id": null,
     "timestamp": "2026-12-06T04:31:35.689171+00:00"
+  },
+  {
+    "after": "INTEGER, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_WEBHOOK_SUBSCRIPTION.API_CONNECTOR_ID",
+    "migration_id": "0032_outbound_webhook_dest_auth",
+    "task_id": null,
+    "timestamp": "2026-12-07T11:39:28.272884+00:00"
+  },
+  {
+    "after": "TEXT, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_WEBHOOK_SUBSCRIPTION.CUSTOM_HEADERS_ENC",
+    "migration_id": "0032_outbound_webhook_dest_auth",
+    "task_id": null,
+    "timestamp": "2026-12-07T11:39:28.272884+00:00"
+  },
+  {
+    "after": "TEXT, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_WEBHOOK_SUBSCRIPTION.DEST_AUTH_CONFIG_ENC",
+    "migration_id": "0032_outbound_webhook_dest_auth",
+    "task_id": null,
+    "timestamp": "2026-12-07T11:39:28.272884+00:00"
+  },
+  {
+    "after": "VARCHAR(30), nullable=False",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_WEBHOOK_SUBSCRIPTION.DEST_AUTH_TYPE",
+    "migration_id": "0032_outbound_webhook_dest_auth",
+    "task_id": null,
+    "timestamp": "2026-12-07T11:39:28.272884+00:00"
+  },
+  {
+    "after": "API_CONNECTOR_ID->RECON_API_CONNECTOR.ID",
+    "before": null,
+    "change_type": "FK_CHANGED",
+    "entity": "RECON_WEBHOOK_SUBSCRIPTION",
+    "migration_id": "0032_outbound_webhook_dest_auth",
+    "task_id": null,
+    "timestamp": "2026-12-07T11:39:28.272884+00:00"
   }
 ]
