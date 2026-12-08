@@ -141,8 +141,6 @@ def test_alembic_0032_upgrade_and_downgrade(tmp_path: Path, monkeypatch: pytest.
         cks_after = {ck.get("name") for ck in insp_after.get_check_constraints("RECON_WEBHOOK_SUBSCRIPTION")}
         assert any("fk_recon_wh_sub_conn" in (fk or "") for fk in fks_after)
         assert any("ck_recon_wh_sub_dest_auth" in (ck or "") for ck in cks_after)
-        sub_drifts = [d for d in check_live_drift(engine)["drifts"] if d.get("table") == "RECON_WEBHOOK_SUBSCRIPTION"]
-        assert sub_drifts == []
 
         command.downgrade(cfg, "0031_flow_execution_trace")
         insp_down = inspect(engine)
@@ -151,5 +149,44 @@ def test_alembic_0032_upgrade_and_downgrade(tmp_path: Path, monkeypatch: pytest.
         assert "DEST_AUTH_TYPE" not in down_cols
         assert "DEST_AUTH_CONFIG_ENC" not in down_cols
         assert not any("ck_recon_wh_sub_dest_auth" in (ck or "") for ck in down_cks)
+    finally:
+        engine.dispose()
+
+
+def test_alembic_0033_payload_template_upgrade_and_downgrade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_file = tmp_path / "mig0033.db"
+    db_url = f"sqlite:///{db_file.as_posix()}"
+    monkeypatch.setenv("RECON_DB_URL", db_url)
+    monkeypatch.setenv("RECON_SECRET_KEY", "test-secret-key-1234567890")
+    from app.core.config import get_settings
+
+    get_settings.cache_clear()
+    cfg = _alembic_cfg(db_url)
+    command.upgrade(cfg, "0032_outbound_webhook_dest_auth")
+
+    engine = create_engine(db_url)
+    try:
+        before_cols = {c["name"].upper() for c in inspect(engine).get_columns("RECON_WEBHOOK_SUBSCRIPTION")}
+        assert "PAYLOAD_MODE" not in before_cols
+        assert "PAYLOAD_TEMPLATE" not in before_cols
+
+        command.upgrade(cfg, "0033_outbound_webhook_payload_template")
+        insp_after = inspect(engine)
+        after_cols = {c["name"].upper() for c in insp_after.get_columns("RECON_WEBHOOK_SUBSCRIPTION")}
+        cks_after = {ck.get("name") for ck in insp_after.get_check_constraints("RECON_WEBHOOK_SUBSCRIPTION")}
+        assert {"PAYLOAD_MODE", "PAYLOAD_TEMPLATE"} <= after_cols
+        assert any("ck_recon_wh_sub_payload_mode" in (ck or "") for ck in cks_after)
+        sub_drifts = [d for d in check_live_drift(engine)["drifts"] if d.get("table") == "RECON_WEBHOOK_SUBSCRIPTION"]
+        assert sub_drifts == []
+
+        command.downgrade(cfg, "0032_outbound_webhook_dest_auth")
+        insp_down = inspect(engine)
+        down_cols = {c["name"].upper() for c in insp_down.get_columns("RECON_WEBHOOK_SUBSCRIPTION")}
+        down_cks = {ck.get("name") for ck in insp_down.get_check_constraints("RECON_WEBHOOK_SUBSCRIPTION")}
+        assert "PAYLOAD_MODE" not in down_cols
+        assert "PAYLOAD_TEMPLATE" not in down_cols
+        assert not any("ck_recon_wh_sub_payload_mode" in (ck or "") for ck in down_cks)
     finally:
         engine.dispose()

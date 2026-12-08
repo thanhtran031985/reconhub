@@ -1114,5 +1114,23 @@
     "migration_id": "0032_outbound_webhook_dest_auth",
     "task_id": null,
     "timestamp": "2026-12-07T11:39:28.272884+00:00"
+  },
+  {
+    "after": "VARCHAR(30), nullable=False",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_WEBHOOK_SUBSCRIPTION.PAYLOAD_MODE",
+    "migration_id": "0033_outbound_webhook_payload_template",
+    "task_id": null,
+    "timestamp": "2026-12-07T14:25:41.960852+00:00"
+  },
+  {
+    "after": "TEXT, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_WEBHOOK_SUBSCRIPTION.PAYLOAD_TEMPLATE",
+    "migration_id": "0033_outbound_webhook_payload_template",
+    "task_id": null,
+    "timestamp": "2026-12-07T14:25:41.960852+00:00"
   }
 ]

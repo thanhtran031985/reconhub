@@ -27,6 +27,7 @@ import app.services.integration_flow as ig_flow_mod
 from app.core.context import Ctx
 from app.core.session import get_current_ctx
 from app.engine.curl_parser import parse_curl_for_connector, parse_curl_for_flow
+from app.engine.webhook_payload import DEFAULT_CUSTOM_PAYLOAD_TEMPLATE
 from app.schemas.webhook import WEBHOOK_EVENT_TYPES
 from app.services.api_connector import (
     create_api_connector,
@@ -68,6 +69,7 @@ from app.services.webhook_outbound import (
     list_webhook_outbox,
     list_webhook_subscriptions,
     ping_webhook_subscription,
+    preview_outbound_payload,
     retry_outbox_item,
     rotate_subscription_secret,
     update_webhook_subscription,
@@ -175,6 +177,14 @@ OUTBOUND_DEST_AUTH_OPTIONS = [
     {"label": "BEARER — Gửi Bearer Token", "value": "BEARER"},
     {"label": "BASIC — Tài khoản và mật khẩu", "value": "BASIC"},
     {"label": "CONNECTOR — Dùng Kết nối REST API (OAuth2 / Session)", "value": "CONNECTOR"},
+]
+
+OUTBOUND_PAYLOAD_MODE_OPTIONS = [
+    {"label": "STANDARD — Gói chuẩn ReconHub", "value": "STANDARD"},
+    {"label": "DATA_ONLY — Đối tượng dữ liệu phẳng", "value": "DATA_ONLY"},
+    {"label": "SLACK_CHAT — Tin nhắn Slack / Google Chat", "value": "SLACK_CHAT"},
+    {"label": "TEAMS_CARD — Thẻ thông báo Microsoft Teams", "value": "TEAMS_CARD"},
+    {"label": "CUSTOM_JSON — Mẫu JSON tùy chỉnh", "value": "CUSTOM_JSON"},
 ]
 
 OUTBOUND_EVENT_OPTIONS = [
@@ -1085,8 +1095,15 @@ def render_outbound_master_list(
         name = str(item["name"])
         ev_cnt = len(item.get("events") or [])
         dest_t = str(item.get("dest_auth_type") or "NONE").upper()
+        p_mode = str(item.get("payload_mode") or "STANDARD").upper()
         auth_badge_lbl = "HMAC" if dest_t == "NONE" else f"{dest_t} + HMAC"
         auth_badge_col = "gray" if dest_t == "NONE" else "indigo"
+        badge_items: list[Any] = [
+            dmc.Badge(auth_badge_lbl, size="xs", variant="light", color=auth_badge_col),
+        ]
+        if p_mode != "STANDARD":
+            badge_items.append(dmc.Badge(p_mode, size="xs", variant="light", color="teal"))
+        badge_items.append(dmc.Badge(f"{ev_cnt} sự kiện", size="xs", variant="outline", color="blue"))
         active = bool(item.get("is_active", True))
         cls = (
             "ig-item-card ig-item-selected" if (selected_id is not None and int(selected_id) == sid) else "ig-item-card"
@@ -1125,10 +1142,7 @@ def render_outbound_master_list(
                             dmc.Group(
                                 gap=4,
                                 wrap="nowrap",
-                                children=[
-                                    dmc.Badge(auth_badge_lbl, size="xs", variant="light", color=auth_badge_col),
-                                    dmc.Badge(f"{ev_cnt} sự kiện", size="xs", variant="outline", color="blue"),
-                                ],
+                                children=badge_items,
                             ),
                         ],
                     ),
@@ -2000,6 +2014,8 @@ def submit_outbound_sub_form(
     dest_username: str | None = None,
     dest_secret: str | None = None,
     custom_headers_text: str | None = None,
+    payload_mode: str | None = "STANDARD",
+    payload_template: str | None = None,
 ) -> tuple[int | None, str | None, dict[str, Any] | None, str | None]:
     """Xác thực biểu mẫu Outbound Subscription (chỉ ADMIN) và trả (id, err, data, plain_secret_once)."""
     if ctx is None:
@@ -2055,6 +2071,12 @@ def submit_outbound_sub_form(
             return None, 'Headers bổ sung phải là đối tượng JSON dạng {"Header-Name": "Value"}.', None, None
         parsed_custom_hdrs = {str(k): str(v) for k, v in loaded_ch.items() if v is not None}
 
+    p_mode_clean = str(payload_mode or "STANDARD").strip().upper()
+    p_tpl_clean = (
+        str(payload_template).strip()
+        if (p_mode_clean == "CUSTOM_JSON" and payload_template is not None and str(payload_template).strip())
+        else None
+    )
     sec_clean = str(custom_secret).strip() if custom_secret and str(custom_secret).strip() else None
     common: dict[str, Any] = {
         "name": str(name or "").strip(),
@@ -2062,6 +2084,8 @@ def submit_outbound_sub_form(
         "events": ev_list,
         "dest_auth_type": d_auth_t,
         "api_connector_id": conn_int if d_auth_t == "CONNECTOR" else None,
+        "payload_mode": p_mode_clean,
+        "payload_template": p_tpl_clean,
         "event_filter": ev_filter,
         "timeout_sec": t_sec,
         "max_retries": m_ret,
@@ -3827,6 +3851,13 @@ def layout() -> Any:
                                                                 disabled=not admin_flag,
                                                             ),
                                                             button_subtle(
+                                                                "Gửi Outbox ngay",
+                                                                id="ig-out-deliver-now-btn",
+                                                                icon="lucide:send",
+                                                                size="xs",
+                                                                disabled=not admin_flag,
+                                                            ),
+                                                            button_subtle(
                                                                 "Làm mới Outbox",
                                                                 id="ig-out-outbox-refresh-btn",
                                                                 icon="lucide:refresh-cw",
@@ -4032,7 +4063,19 @@ def layout() -> Any:
                                                                 gutter="xs",
                                                                 children=[
                                                                     dmc.GridCol(
-                                                                        span=4,
+                                                                        span=7,
+                                                                        children=dmc.Select(
+                                                                            id="ig-out-payload-mode",
+                                                                            label="Định dạng nội dung gửi",
+                                                                            data=OUTBOUND_PAYLOAD_MODE_OPTIONS,
+                                                                            value="STANDARD",
+                                                                            clearable=False,
+                                                                            size="xs",
+                                                                            disabled=not admin_flag,
+                                                                        ),
+                                                                    ),
+                                                                    dmc.GridCol(
+                                                                        span=3,
                                                                         children=dmc.TextInput(
                                                                             id="ig-out-timeout",
                                                                             label="Thời gian chờ (giây)",
@@ -4043,10 +4086,10 @@ def layout() -> Any:
                                                                         ),
                                                                     ),
                                                                     dmc.GridCol(
-                                                                        span=5,
+                                                                        span=3,
                                                                         children=dmc.TextInput(
                                                                             id="ig-out-max-retries",
-                                                                            label="Số lần thử lại tối đa",
+                                                                            label="Số lần thử lại",
                                                                             value="5",
                                                                             size="xs",
                                                                             className="ig-mono",
@@ -4054,7 +4097,7 @@ def layout() -> Any:
                                                                         ),
                                                                     ),
                                                                     dmc.GridCol(
-                                                                        span=6,
+                                                                        span=4,
                                                                         children=html.Div(
                                                                             className="rh-inline-switch-cell",
                                                                             children=dmc.Switch(
@@ -4080,19 +4123,33 @@ def layout() -> Any:
                                                                         ),
                                                                     ),
                                                                     dmc.GridCol(
-                                                                        span=5,
+                                                                        span=3,
                                                                         children=html.Div(
                                                                             className="rh-inline-action-cell",
                                                                             children=button_subtle(
-                                                                                "Gửi Outbox ngay",
-                                                                                id="ig-out-deliver-now-btn",
-                                                                                icon="lucide:send",
+                                                                                "Xem thử JSON",
+                                                                                id="ig-out-preview-payload-btn",
+                                                                                icon="lucide:eye",
                                                                                 size="xs",
-                                                                                disabled=not admin_flag,
                                                                             ),
                                                                         ),
                                                                     ),
                                                                 ],
+                                                            ),
+                                                            html.Div(
+                                                                id="ig-out-row-payload-tpl",
+                                                                style={"display": "none"},
+                                                                children=dmc.Textarea(
+                                                                    id="ig-out-payload-template",
+                                                                    label="Mẫu nội dung JSON tùy chỉnh",
+                                                                    placeholder="Nhập mẫu JSON có biến đặt trong cặp ngoặc nhọn kép...",
+                                                                    autosize=False,
+                                                                    minRows=2,
+                                                                    maxRows=3,
+                                                                    size="xs",
+                                                                    className="ig-mono",
+                                                                    disabled=not admin_flag,
+                                                                ),
                                                             ),
                                                         ],
                                                     ),
@@ -4322,6 +4379,26 @@ clientside_callback(
     Output("ig-out-col-dest-secret", "style"),
     Output("ig-out-dest-secret", "label"),
     Input("ig-out-dest-auth-type", "value"),
+)
+
+clientside_callback(
+    f"""
+    function(payloadMode, currentTpl) {{
+        var m = String(payloadMode || "STANDARD").toUpperCase();
+        if (m === "CUSTOM_JSON") {{
+            var nextVal = (currentTpl && String(currentTpl).trim().length > 0)
+                ? window.dash_clientside.no_update
+                : {json.dumps(DEFAULT_CUSTOM_PAYLOAD_TEMPLATE)};
+            return [{{"display": "block"}}, nextVal];
+        }}
+        return [{{"display": "none"}}, window.dash_clientside.no_update];
+    }}
+    """,
+    Output("ig-out-row-payload-tpl", "style"),
+    Output("ig-out-payload-template", "value", allow_duplicate=True),
+    Input("ig-out-payload-mode", "value"),
+    State("ig-out-payload-template", "value"),
+    prevent_initial_call="initial_duplicate",
 )
 
 
@@ -6434,6 +6511,8 @@ def handle_inbound_actions(
     Output("ig-out-dest-secret", "placeholder"),
     Output("ig-out-custom-headers", "value"),
     Output("ig-out-custom-headers", "placeholder"),
+    Output("ig-out-payload-mode", "value"),
+    Output("ig-out-payload-template", "value"),
     Output("ig-out-timeout", "value"),
     Output("ig-out-max-retries", "value"),
     Output("ig-out-allow-private", "checked"),
@@ -6454,7 +6533,7 @@ def handle_outbound_select_or_new(
     _ = new_clicks, item_clicks
     ctx_dash = dash.callback_context
     if not ctx_dash.triggered or not ctx_dash.triggered[0].get("value"):
-        return (dash.no_update,) * 25
+        return (dash.no_update,) * 27
     trig = ctx_dash.triggered_id
     ctx = get_current_ctx()
     admin_flag = is_admin(ctx) if ctx else False
@@ -6479,6 +6558,8 @@ def handle_outbound_select_or_new(
             "Nhập khóa hoặc token của hệ thống ngoài...",
             "",
             'VD: {"X-Tenant-Id": "VN01"}',
+            "STANDARD",
+            "",
             "10",
             "5",
             False,
@@ -6490,11 +6571,11 @@ def handle_outbound_select_or_new(
 
     if isinstance(trig, dict) and trig.get("type") == "ig-out-item-btn":
         if ctx is None:
-            return (dash.no_update,) * 25
+            return (dash.no_update,) * 27
         sid = int(trig["id"])
         res = get_webhook_subscription(ctx, sid)
         if not res.ok or not res.data:
-            return (dash.no_update,) * 25
+            return (dash.no_update,) * 27
         d = res.data
         ef = d.get("event_filter") or {}
         d_meta = d.get("dest_auth_meta") or {}
@@ -6527,6 +6608,8 @@ def handle_outbound_select_or_new(
             sec_ph,
             "",
             ch_ph,
+            str(d.get("payload_mode") or "STANDARD").upper(),
+            str(d.get("payload_template") or ""),
             str(d.get("timeout_sec") or 10),
             str(d.get("max_retries") or 5),
             bool(d.get("allow_private_net", False)),
@@ -6536,7 +6619,7 @@ def handle_outbound_select_or_new(
             int(seq or 0) + 1,
         )
 
-    return (dash.no_update,) * 25
+    return (dash.no_update,) * 27
 
 
 @callback(
@@ -6572,6 +6655,8 @@ def handle_outbound_select_or_new(
     State("ig-out-dest-username", "value"),
     State("ig-out-dest-secret", "value"),
     State("ig-out-custom-headers", "value"),
+    State("ig-out-payload-mode", "value"),
+    State("ig-out-payload-template", "value"),
     State("ig-out-allow-private", "checked"),
     State("ig-out-is-active", "checked"),
     State("ig-refresh-seq", "data"),
@@ -6600,6 +6685,8 @@ def handle_outbound_actions(
     dest_username: str | None,
     dest_secret: str | None,
     custom_hdrs_txt: str | None,
+    payload_mode: str | None,
+    payload_tpl_txt: str | None,
     allow_priv: bool | None,
     is_active: bool | None,
     seq: int | None,
@@ -6632,6 +6719,8 @@ def handle_outbound_actions(
             dest_username=dest_username,
             dest_secret=dest_secret,
             custom_headers_text=custom_hdrs_txt,
+            payload_mode=payload_mode,
+            payload_template=payload_tpl_txt,
         )
         if err or saved_id is None or saved is None:
             return (dash.no_update,) * 9 + ([toast_error(err or "Lỗi lưu đăng ký Outbound.")],)
@@ -6716,3 +6805,86 @@ def handle_outbound_actions(
         )
 
     return (dash.no_update,) * 10
+
+
+@callback(
+    Output("ig-json-modal", "opened", allow_duplicate=True),
+    Output("ig-json-modal", "title", allow_duplicate=True),
+    Output("ig-json-modal-content", "children", allow_duplicate=True),
+    Output("ig-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("ig-out-preview-payload-btn", "n_clicks"),
+    State("ig-out-payload-mode", "value"),
+    State("ig-out-payload-template", "value"),
+    State("ig-out-events", "value"),
+    prevent_initial_call=True,
+)
+def handle_outbound_payload_preview(
+    preview_clicks: int | None,
+    payload_mode: str | None,
+    payload_tpl_txt: str | None,
+    events: list[str] | None,
+) -> tuple[Any, ...]:
+    if not preview_clicks:
+        return (dash.no_update,) * 4
+    ctx = get_current_ctx()
+    if ctx is None:
+        return (dash.no_update,) * 3 + ([toast_error("Phiên đăng nhập đã hết hạn.")],)
+
+    sample_ev = str(events[0]) if events else "INGEST_COMPLETED"
+    res = preview_outbound_payload(
+        ctx,
+        payload_mode=str(payload_mode or "STANDARD"),
+        payload_template=payload_tpl_txt,
+        sample_event_type=sample_ev,
+    )
+    if not res.ok or not res.data:
+        err = _format_service_error(res, "Mẫu JSON Payload không hợp lệ.")
+        return (dash.no_update,) * 3 + ([toast_error(err, title="Lỗi cú pháp mẫu Payload")],)
+
+    data = res.data
+    hint_note = (
+        "Các biến khả dụng: {{event_type}}, {{event_key}}, {{emitted_at}}, {{data}}, "
+        "{{data.dataset_code}}, {{data.batch_id}}, {{data.inserted_rows}}, {{data.updated_rows}}, "
+        "{{data.deleted_rows}}, {{data.run_id}}, {{data.cnt_matched}}, {{data.discrepancy_count}} "
+        "(hỗ trợ giá trị mặc định sau dấu |, ví dụ {{data.inserted_rows | 0}})."
+    )
+    modal_ui = dmc.Stack(
+        gap="xs",
+        children=[
+            dmc.Group(
+                justify="space-between",
+                align="center",
+                wrap="wrap",
+                gap="xs",
+                children=[
+                    dmc.Group(
+                        gap=8,
+                        children=[
+                            dmc.Badge(f"Chế độ: {data['payload_mode']}", color="indigo", variant="light", size="sm"),
+                            dmc.Badge(
+                                f"Sự kiện mẫu: {data['sample_event_type']}", color="teal", variant="light", size="sm"
+                            ),
+                        ],
+                    ),
+                    button_subtle(
+                        "Sao chép JSON",
+                        id="ig-json-copy-btn",
+                        icon="lucide:copy",
+                        size="xs",
+                    ),
+                ],
+            ),
+            dmc.Text(hint_note, size="xs", c="dimmed", className="ig-mono"),
+            html.Pre(
+                str(data.get("json_text") or "{}"),
+                id="ig-json-modal-pre",
+                className="ig-json-modal-pre",
+            ),
+        ],
+    )
+    return (
+        True,
+        "Xem trước nội dung JSON Outbound Webhook",
+        modal_ui,
+        dash.no_update,
+    )

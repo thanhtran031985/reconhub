@@ -161,7 +161,7 @@ def test_build_manifest_header_and_version():
     assert manifest["generator"] == "schema-introspect"
     assert manifest["database"] == "sqlite"
     assert manifest["schema"] == "main"
-    assert manifest["version"] == "0032_outbound_webhook_dest_auth"  # task 120–123 + 0031/0032
+    assert manifest["version"] == "0033_outbound_webhook_payload_template"  # task 120–123 + 0031..0033
     tables = _tables(manifest)
     assert tables["RECON_USER"]["source"] == {"model": "app/db/metadata.py", "migration": "0001_init"}
     assert tables["RECON_LOOKUP_CODE"]["source"]["migration"] == "0002_add_lookup_tables"

@@ -31,6 +31,11 @@ from app.engine.ssrf_guard import (
     SSRFViolationError,
     validate_url,
 )
+from app.engine.webhook_payload import (
+    build_sample_preview_envelope,
+    transform_outbound_payload,
+    validate_payload_template,
+)
 from app.engine.webhook_sig import (
     compute_outbox_backoff_seconds,
     sign_webhook_payload,
@@ -38,9 +43,11 @@ from app.engine.webhook_sig import (
 from app.schemas.errors import ErrorCode, ServiceError
 from app.schemas.webhook import (
     _RESERVED_OUTBOUND_HEADERS_LOWER,
+    OUTBOUND_PAYLOAD_MODES,
     WEBHOOK_EVENT_TYPES,
     OutboundDestAuthConfig,
     OutboundDestAuthType,
+    OutboundPayloadMode,
     WebhookSubscriptionCreateDTO,
     WebhookSubscriptionUpdateDTO,
     _validate_optional_secret,
@@ -231,6 +238,8 @@ def _serialize_subscription_row(
         "has_dest_auth_secret": has_dest_sec,
         "dest_auth_meta": dest_meta,
         "custom_header_names": custom_hdr_names,
+        "payload_mode": str(row_get("PAYLOAD_MODE") or "STANDARD").upper(),
+        "payload_template": row_get("PAYLOAD_TEMPLATE"),
         "timeout_sec": int(row["TIMEOUT_SEC"] or 10),
         "max_retries": int(row["MAX_RETRIES"] if row["MAX_RETRIES"] is not None else 5),
         "allow_private_net": str(row["ALLOW_PRIVATE_NET"]).upper() == "Y",
@@ -506,6 +515,19 @@ def _deliver_for_subscription(
     except Exception as exc:
         return False, None, None, f"Lỗi giải mã xác thực đích: {exc}", False
 
+    payload_mode = str(sub.get("PAYLOAD_MODE") or "STANDARD").upper()
+    payload_tpl_raw = sub.get("PAYLOAD_TEMPLATE")
+    effective_payload: Any = payload_obj
+    if payload_mode != "STANDARD" and isinstance(payload_obj, Mapping):
+        try:
+            effective_payload = transform_outbound_payload(
+                payload_obj,
+                payload_mode=payload_mode,
+                payload_template=str(payload_tpl_raw) if payload_tpl_raw is not None else None,
+            )
+        except Exception as exc:
+            return False, None, None, f"Lỗi biến đổi mẫu JSON Payload: {exc}", False
+
     base_target_url = str(sub["TARGET_URL"])
     final_url = _merge_url_query_params(base_target_url, auth_qry)
     ok_2xx, http_st, snippet, err_msg, is_ssrf = _send_signed_http_post(
@@ -513,7 +535,7 @@ def _deliver_for_subscription(
         secret_plain=secret_plain,
         event_type=event_type,
         delivery_id=delivery_id,
-        payload_obj=payload_obj,
+        payload_obj=effective_payload,
         now_utc=now_utc,
         timeout_sec=timeout_sec,
         allow_private_net=allow_private_net,
@@ -531,7 +553,7 @@ def _deliver_for_subscription(
                 secret_plain=secret_plain,
                 event_type=event_type,
                 delivery_id=delivery_id,
-                payload_obj=payload_obj,
+                payload_obj=effective_payload,
                 now_utc=now_utc,
                 timeout_sec=timeout_sec,
                 allow_private_net=allow_private_net,
@@ -699,6 +721,8 @@ def create_webhook_subscription(
                     API_CONNECTOR_ID=dto.api_connector_id if dto.dest_auth_type == "CONNECTOR" else None,
                     DEST_AUTH_CONFIG_ENC=dest_auth_enc if dto.dest_auth_type not in ("NONE", "CONNECTOR") else None,
                     CUSTOM_HEADERS_ENC=custom_hdrs_enc,
+                    PAYLOAD_MODE=dto.payload_mode,
+                    PAYLOAD_TEMPLATE=dto.payload_template if dto.payload_mode == "CUSTOM_JSON" else None,
                     EVENTS_JSON=list(dto.events),
                     FILTER_JSON=filter_dict if filter_dict else None,
                     TIMEOUT_SEC=dto.timeout_sec,
@@ -732,6 +756,7 @@ def create_webhook_subscription(
                 "dest_auth_type": dto.dest_auth_type,
                 "api_connector_id": dto.api_connector_id,
                 "custom_header_names": sorted((dto.custom_headers or {}).keys()),
+                "payload_mode": dto.payload_mode,
                 "events": list(dto.events),
                 "allow_private_net": dto.allow_private_net,
                 "is_active": dto.is_active,
@@ -856,6 +881,23 @@ def update_webhook_subscription(
         else:
             new_custom_hdrs_enc = row.get("CUSTOM_HEADERS_ENC")
 
+        prev_payload_mode: OutboundPayloadMode = str(row.get("PAYLOAD_MODE") or "STANDARD").upper()  # type: ignore[assignment]
+        new_payload_mode: OutboundPayloadMode = (
+            dto.payload_mode if dto.payload_mode is not None else prev_payload_mode
+        )
+        if new_payload_mode == "CUSTOM_JSON":
+            cand_tpl = (
+                dto.payload_template
+                if ("payload_template" in raw_fields and dto.payload_template is not None)
+                else row.get("PAYLOAD_TEMPLATE")
+            )
+            try:
+                new_payload_tpl: str | None = validate_payload_template(str(cand_tpl or ""))
+            except ValueError as exc:
+                raise ServiceError(ErrorCode.VALIDATION_ERROR, str(exc)) from exc
+        else:
+            new_payload_tpl = None
+
         new_rv = current_rv + 1
 
         conn.execute(
@@ -869,6 +911,8 @@ def update_webhook_subscription(
                 API_CONNECTOR_ID=new_conn_id,
                 DEST_AUTH_CONFIG_ENC=new_dest_auth_enc,
                 CUSTOM_HEADERS_ENC=new_custom_hdrs_enc,
+                PAYLOAD_MODE=new_payload_mode,
+                PAYLOAD_TEMPLATE=new_payload_tpl,
                 EVENTS_JSON=new_events,
                 FILTER_JSON=new_filter if new_filter else None,
                 TIMEOUT_SEC=new_timeout,
@@ -892,6 +936,7 @@ def update_webhook_subscription(
                 "target_url": str(row["TARGET_URL"]),
                 "dest_auth_type": prev_dest_type,
                 "api_connector_id": row.get("API_CONNECTOR_ID"),
+                "payload_mode": prev_payload_mode,
                 "events": list(row["EVENTS_JSON"] or []),
                 "allow_private_net": str(row["ALLOW_PRIVATE_NET"]) == "Y",
                 "is_active": str(row["IS_ACTIVE"]),
@@ -901,6 +946,7 @@ def update_webhook_subscription(
                 "target_url": new_url,
                 "dest_auth_type": new_dest_type,
                 "api_connector_id": new_conn_id,
+                "payload_mode": new_payload_mode,
                 "events": new_events,
                 "allow_private_net": new_priv,
                 "is_active": new_active,
@@ -1062,15 +1108,23 @@ def ping_webhook_subscription(
     allow_priv = str(sub["ALLOW_PRIVATE_NET"]).upper() == "Y"
     secret_plain = decrypt_secret(str(sub["SECRET_ENC"])) if sub["SECRET_ENC"] else None
     ping_key = f"ping-{sub_id}-{int(now.replace(tzinfo=timezone.utc).timestamp())}"
+    sub_payload_mode = str(sub.get("PAYLOAD_MODE") or "STANDARD").upper()
+    ping_data: dict[str, Any] = {
+        "ping": True,
+        "subscription_code": str(sub["CODE"]),
+        "triggered_by": ctx.username,
+    }
+    if sub_payload_mode != "STANDARD":
+        ev_list = sub.get("EVENTS_JSON")
+        first_ev = str(ev_list[0]) if isinstance(ev_list, list) and ev_list else "INGEST_COMPLETED"
+        sample_data = build_sample_preview_envelope(first_ev).get("data", {})
+        if isinstance(sample_data, Mapping):
+            ping_data = {**dict(sample_data), **ping_data}
     envelope = {
         "event_type": "WEBHOOK_PING",
         "event_key": ping_key,
         "emitted_at": to_iso(now),
-        "data": {
-            "ping": True,
-            "subscription_code": str(sub["CODE"]),
-            "triggered_by": ctx.username,
-        },
+        "data": ping_data,
     }
 
     ok_2xx, http_status, snippet, err_msg, is_ssrf = _deliver_for_subscription(
@@ -1112,6 +1166,39 @@ def ping_webhook_subscription(
         "http_status": http_status,
         "response_snippet": snippet,
         "error": err_msg,
+    }
+
+
+@service
+@requires_menu("integrations")
+def preview_outbound_payload(
+    ctx: Ctx,
+    *,
+    payload_mode: str = "STANDARD",
+    payload_template: str | None = None,
+    sample_event_type: str = "INGEST_COMPLETED",
+) -> dict[str, Any]:
+    """Xem trước JSON Payload Outbound sau biến đổi với sự kiện mẫu (không gọi mạng)."""
+    _ = ctx
+    norm_mode = str(payload_mode or "STANDARD").strip().upper()
+    if norm_mode not in OUTBOUND_PAYLOAD_MODES:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, f"Chế độ định dạng Payload '{payload_mode}' không hợp lệ.")
+
+    sample_env = build_sample_preview_envelope(sample_event_type)
+    try:
+        rendered = transform_outbound_payload(
+            sample_env,
+            payload_mode=norm_mode,
+            payload_template=payload_template,
+        )
+    except ValueError as exc:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, str(exc)) from exc
+
+    return {
+        "payload_mode": norm_mode,
+        "sample_event_type": str(sample_env.get("event_type") or "INGEST_COMPLETED"),
+        "rendered": rendered,
+        "json_text": json.dumps(rendered, ensure_ascii=False, indent=2, default=str),
     }
 
 

@@ -709,3 +709,133 @@ def test_outbound_two_layer_dest_auth_connector_401_refresh_and_non_retryable_4x
     with engine.connect() as conn:
         aud_dump = json.dumps([dict(r) for r in conn.execute(select(recon_audit_log)).mappings().all()], default=str)
         assert "ext-gw-secret-key-999" not in aud_dump
+
+
+def test_outbound_payload_transformer_modes_injection_safety_and_retry_rerender(
+    wh_out_env: tuple[Engine, dict[str, Ctx]],
+    local_webhook_server: tuple[str, dict[str, Any]],
+) -> None:
+    """Kiểm chứng bộ biến đổi Payload Outbound (DATA_ONLY, SLACK_CHAT, TEAMS_CARD, CUSTOM_JSON AST), chống JSON injection và re-render khi sửa mẫu."""
+    from app.services.webhook_outbound import preview_outbound_payload
+
+    engine, ctxs = wh_out_env
+    admin = ctxs["admin"]
+    target_url, srv_state = local_webhook_server
+
+    # 1. Từ chối mẫu JSON sai cú pháp hoặc truy cập thuộc tính nội bộ __class__
+    for bad_tpl in (
+        "",
+        "{invalid_json",
+        '{"hack": "{{__class__}}"}',
+        '{"unclosed": "{{data.dataset_code"}',
+    ):
+        r_bad = create_webhook_subscription(
+            admin,
+            {
+                "code": "SUB_BAD_TPL",
+                "name": "Mẫu lỗi",
+                "target_url": target_url,
+                "events": ["INGEST_COMPLETED"],
+                "payload_mode": "CUSTOM_JSON",
+                "payload_template": bad_tpl,
+                "allow_private_net": True,
+            },
+            allow_loopback_for_test=True,
+        )
+        assert not r_bad.ok and r_bad.code == ErrorCode.VALIDATION_ERROR
+
+    # 2. Xem trước các chế độ dựng sẵn SLACK_CHAT, TEAMS_CARD, DATA_ONLY và CUSTOM_JSON
+    for p_mode in ("STANDARD", "DATA_ONLY", "SLACK_CHAT", "TEAMS_CARD"):
+        r_prev = preview_outbound_payload(admin, payload_mode=p_mode, sample_event_type="INGEST_COMPLETED")
+        assert r_prev.ok and r_prev.data is not None
+
+    custom_tpl = (
+        "{\n"
+        '  "erpEvent": "{{event_type}}",\n'
+        '  "dataset": "{{data.dataset_code | \'UNKNOWN\'}}",\n'
+        '  "rows": {{data.inserted_rows | 0}},\n'
+        '  "note": "Chi tiết: {{data.error_message | \'OK\'}}",\n'
+        '  "raw": {{data}}\n'
+        "}"
+    )
+    r_sub = create_webhook_subscription(
+        admin,
+        {
+            "code": "SUB_CUSTOM_ERP",
+            "name": "Bắn JSON tùy chỉnh sang SAP",
+            "target_url": target_url,
+            "events": ["INGEST_COMPLETED", "INGEST_FAILED"],
+            "secret": "sap-hmac-secret-99999",
+            "payload_mode": "CUSTOM_JSON",
+            "payload_template": custom_tpl,
+            "allow_private_net": True,
+        },
+        allow_loopback_for_test=True,
+    )
+    assert r_sub.ok and r_sub.data is not None
+    sub_id = int(r_sub.data["id"])
+    assert r_sub.data["payload_mode"] == "CUSTOM_JSON"
+
+    # 3. Chống JSON Injection khi dữ liệu sự kiện chứa dấu ngoặc kép, xuống dòng và chuỗi giả {{...}}
+    malicious_err = 'Thiếu cột "DOC_NO"\n}, "injected_admin": true, "x": "{{event_type}}'
+    assert (
+        emit_outbound_event(
+            "INGEST_FAILED",
+            "ing-inj-1",
+            {
+                "dataset_code": "DS_INVOICE",
+                "inserted_rows": None,
+                "error_message": malicious_err,
+            },
+            engine=engine,
+        )
+        == 1
+    )
+
+    # Giả lập đích trả 400 ở lần đầu do đối tác yêu cầu đổi tên trường "erpEvent" -> "actionType"
+    srv_state["responses"].append((400, '{"error":"missing actionType"}', {}))
+    d_400 = deliver_pending_outbox(allow_loopback_for_test=True, engine=engine)
+    assert d_400 == {"claimed": 1, "delivered": 0, "retried": 0, "dead_letter": 1}
+
+    first_req = srv_state["requests"][-1]
+    parsed_first = json.loads(first_req["raw_body"].decode("utf-8"))
+    assert "injected_admin" not in parsed_first
+    assert parsed_first["erpEvent"] == "INGEST_FAILED"
+    assert parsed_first["rows"] == 0
+    assert parsed_first["note"] == f"Chi tiết: {malicious_err}"
+
+    # 4. Admin sửa lại mẫu JSON trên Subscription ("actionType") rồi bấm Gửi lại bản ghi DEAD_LETTER -> gửi mẫu mới + chữ ký HMAC khớp!
+    updated_tpl = custom_tpl.replace('"erpEvent"', '"actionType"')
+    r_upd = update_webhook_subscription(
+        admin,
+        sub_id,
+        {
+            "payload_mode": "CUSTOM_JSON",
+            "payload_template": updated_tpl,
+            "row_version": 1,
+        },
+        allow_loopback_for_test=True,
+    )
+    assert r_upd.ok
+
+    ob_rows = list_webhook_outbox(admin, subscription_id=sub_id).data or []
+    assert len(ob_rows) == 1
+    assert retry_outbox_item(admin, int(ob_rows[0]["id"])).ok
+
+    srv_state["responses"].append((200, '{"accepted":true}', {}))
+    d_retry = deliver_pending_outbox(allow_loopback_for_test=True, engine=engine)
+    assert d_retry == {"claimed": 1, "delivered": 1, "retried": 0, "dead_letter": 0}
+
+    second_req = srv_state["requests"][-1]
+    parsed_second = json.loads(second_req["raw_body"].decode("utf-8"))
+    assert parsed_second["actionType"] == "INGEST_FAILED"
+    assert "erpEvent" not in parsed_second
+    ok_sig, _ = verify_webhook_hmac(
+        "sap-hmac-secret-99999",
+        second_req["raw_body"],
+        second_req["headers_ci"].get("x-reconhub-signature"),
+        second_req["headers_ci"].get("x-reconhub-timestamp"),
+        now_ts=int(second_req["headers_ci"]["x-reconhub-timestamp"]),
+    )
+    assert ok_sig is True
+

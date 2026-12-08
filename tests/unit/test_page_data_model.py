@@ -135,7 +135,7 @@ def test_get_data_model_returns_manifest_and_drift(dm_env):
     assert res.data["drift"]["status"] == "SYNCED"
     assert res.data["drift"]["drifts"] == []
     assert isinstance(res.data["history"], list)
-    assert len(res.data["history"]) == 124  # task 120–123 + 0031/0032
+    assert len(res.data["history"]) == 126  # task 120–123 + 0031..0033
 
 
 def test_get_data_model_forbidden_without_menu(dm_env):
@@ -850,8 +850,8 @@ def test_filter_history_by_type_table_query(dm_manifest):
 
     history = dm_manifest["history"]
     assert (
-        len(page.filter_history(history, "", "COLUMN_ADDED", None)) == 41
-    )  # task 63..123: +EXT_ATTRS + batch trace cols + outbound dest auth cols
+        len(page.filter_history(history, "", "COLUMN_ADDED", None)) == 43
+    )  # task 63..123: +EXT_ATTRS + batch trace cols + outbound dest auth & payload template cols
     assert len(page.filter_history(history, "", "all", "RECON_RUN")) == 3
     assert len(page.filter_history(history, "0006", "all", None)) == 12
     assert len(page.filter_history(history, "menu_permission", "all", None)) == 9

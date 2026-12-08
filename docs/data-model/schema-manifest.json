@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-07T11:39:27.902883+00:00",
+  "generated_at": "2026-12-07T14:25:41.207375+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -11614,6 +11614,24 @@
           "unique": false
         },
         {
+          "default": "STANDARD",
+          "foreign_key": null,
+          "name": "PAYLOAD_MODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(30)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "PAYLOAD_TEMPLATE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
           "default": null,
           "foreign_key": null,
           "name": "EVENTS_JSON",
@@ -11753,6 +11771,6 @@
       ]
     }
   ],
-  "version": "0032_outbound_webhook_dest_auth",
+  "version": "0033_outbound_webhook_payload_template",
   "warnings": []
 }

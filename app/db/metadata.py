@@ -2053,6 +2053,8 @@ recon_webhook_subscription = Table(
     ),
     Column("DEST_AUTH_CONFIG_ENC", Text, nullable=True),
     Column("CUSTOM_HEADERS_ENC", Text, nullable=True),
+    Column("PAYLOAD_MODE", String(30), nullable=False, default="STANDARD", server_default="STANDARD"),
+    Column("PAYLOAD_TEMPLATE", Text, nullable=True),
     Column("EVENTS_JSON", JsonText, nullable=False),
     Column("FILTER_JSON", JsonText, nullable=True),
     Column("TIMEOUT_SEC", Integer, nullable=False, default=10),
@@ -2069,6 +2071,10 @@ recon_webhook_subscription = Table(
     CheckConstraint(
         "DEST_AUTH_TYPE IN ('NONE', 'API_KEY', 'BEARER', 'BASIC', 'CONNECTOR')",
         name="ck_recon_wh_sub_dest_auth",
+    ),
+    CheckConstraint(
+        "PAYLOAD_MODE IN ('STANDARD', 'DATA_ONLY', 'SLACK_CHAT', 'TEAMS_CARD', 'CUSTOM_JSON')",
+        name="ck_recon_wh_sub_payload_mode",
     ),
     CheckConstraint("TIMEOUT_SEC BETWEEN 1 AND 120", name="ck_recon_wh_sub_timeout"),
     CheckConstraint("MAX_RETRIES BETWEEN 0 AND 10", name="ck_recon_wh_sub_retries"),

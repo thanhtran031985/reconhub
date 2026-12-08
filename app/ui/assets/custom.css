@@ -2841,11 +2841,16 @@ tr.menus-drop-into > td {
   flex: 1 1 0%;
   min-height: 0;
   min-width: 0;
-  overflow: hidden;
+  overflow-y: auto;
+  overflow-x: clip;
   padding: var(--space-8) var(--space-12);
   display: flex;
   flex-direction: column;
   gap: var(--space-8);
+}
+
+.ig-detail-flex > .ig-tabulator-fill {
+  min-height: 140px;
 }
 
 .ig-section-box {

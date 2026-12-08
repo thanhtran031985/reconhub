@@ -1,0 +1,418 @@
+"""Bộ biến đổi định dạng JSON Payload an toàn cho Outbound Webhook (AWS EventBridge Input Transformer style).
+
+Thiết kế hàm thuần (app/engine):
+- Tuyệt đối không dùng eval/Jinja2 SSTI hay nối chuỗi JSON thô dễ bị JSON Injection khi dữ liệu chứa dấu ngoặc kép/xuống dòng.
+- Phân tích cú pháp mẫu thành cây JSON AST ở bước lưu/thực thi:
+  + Cho phép nội suy chuỗi trong dấu ngoặc kép: ``"msg": "[{{event_type}}] {{data.dataset_code | '-'}}"``
+  + Cho phép truyền giá trị có kiểu gốc (số, boolean, null, object, array) không ngoặc kép:
+    ``"rows": {{data.inserted_rows | 0}}, "detail": {{data}}``
+- Hỗ trợ các chế độ tích hợp sẵn của doanh nghiệp:
+  + ``STANDARD``: Envelope chuẩn của ReconHub ``{event_type, event_key, emitted_at, data}``
+  + ``DATA_ONLY``: Chỉ gửi đối tượng ``data`` phẳng (bỏ lớp vỏ envelope)
+  + ``SLACK_CHAT``: Định dạng ``{"text": "..."}`` tương thích Slack / Google Chat / Mattermost
+  + ``TEAMS_CARD``: Định dạng ``MessageCard`` tương thích Microsoft Teams Incoming Webhook
+  + ``CUSTOM_JSON``: Biến đổi theo mẫu JSON AST tùy chỉnh của quản trị viên.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+from typing import Any, Final
+
+OUTBOUND_PAYLOAD_MODES: Final[tuple[str, ...]] = (
+    "STANDARD",
+    "DATA_ONLY",
+    "SLACK_CHAT",
+    "TEAMS_CARD",
+    "CUSTOM_JSON",
+)
+
+MAX_PAYLOAD_TEMPLATE_CHARS: Final[int] = 16384
+
+_VAR_PATH_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)*$")
+_STRING_PLACEHOLDER_RE: Final[re.Pattern[str]] = re.compile(r"\{\{(.*?)\}\}", re.DOTALL)
+_RAW_SLOT_PREFIX: Final[str] = "__RECONHUB_AST_RAW_SLOT_9f3c7a_"
+_RAW_SLOT_SUFFIX: Final[str] = "__"
+
+DEFAULT_CUSTOM_PAYLOAD_TEMPLATE: Final[str] = (
+    "{\n"
+    '  "source": "ReconHub",\n'
+    '  "event": "{{event_type}}",\n'
+    '  "eventKey": "{{event_key | \'\'}}",\n'
+    '  "timestamp": "{{emitted_at}}",\n'
+    '  "datasetCode": {{data.dataset_code | null}},\n'
+    '  "batchId": {{data.batch_id | null}},\n'
+    '  "insertedRows": {{data.inserted_rows | 0}},\n'
+    '  "runId": {{data.run_id | null}},\n'
+    '  "discrepancyCount": {{data.discrepancy_count | 0}},\n'
+    '  "payload": {{data}}\n'
+    "}"
+)
+
+
+def _parse_placeholder_expr(raw_expr: str) -> tuple[str, bool, Any]:
+    """Tách biểu thức ``path`` hoặc ``path | fallback`` bên trong ``{{ ... }}``."""
+    expr = raw_expr.strip()
+    if not expr:
+        raise ValueError("Biến mẫu Payload '{{}}' không được để trống.")
+
+    if "|" in expr:
+        path_part, fallback_part = expr.split("|", 1)
+        var_path = path_part.strip()
+        has_fallback = True
+        fb_val = _parse_fallback_literal(fallback_part.strip())
+    else:
+        var_path = expr
+        has_fallback = False
+        fb_val = None
+
+    if not _VAR_PATH_RE.match(var_path):
+        raise ValueError(
+            f"Tên biến mẫu Payload '{var_path}' không hợp lệ (chỉ dùng chữ cái, chữ số, gạch dưới và dấu chấm như data.dataset_code)."
+        )
+    return var_path, has_fallback, fb_val
+
+
+def _parse_fallback_literal(raw_fb: str) -> Any:
+    """Chuyển giá trị mặc định sau dấu ``|`` sang kiểu gốc an toàn."""
+    if raw_fb == "":
+        return ""
+    if len(raw_fb) >= 2 and raw_fb[0] == "'" and raw_fb[-1] == "'":
+        return raw_fb[1:-1]
+    try:
+        return json.loads(raw_fb)
+    except Exception:
+        return raw_fb
+
+
+def _preprocess_template_to_json_ast(
+    template_text: str,
+) -> tuple[Any, list[tuple[str, bool, Any]]]:
+    """Chuyển các token ``{{ ... }}`` nằm ngoài chuỗi JSON sang slot tạm để ``json.loads`` kiểm tra cây cú pháp."""
+    cleaned = (template_text or "").strip()
+    if not cleaned:
+        raise ValueError("Mẫu JSON Payload tùy chỉnh không được để trống khi chọn chế độ CUSTOM_JSON.")
+    if len(cleaned) > MAX_PAYLOAD_TEMPLATE_CHARS:
+        raise ValueError(f"Mẫu JSON Payload vượt quá giới hạn {MAX_PAYLOAD_TEMPLATE_CHARS} ký tự.")
+
+    raw_slots: list[tuple[str, bool, Any]] = []
+    out_chars: list[str] = []
+    in_string = False
+    escaped = False
+    idx = 0
+    length = len(cleaned)
+
+    while idx < length:
+        ch = cleaned[idx]
+        if in_string:
+            out_chars.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            idx += 1
+            continue
+
+        if ch == '"':
+            in_string = True
+            out_chars.append(ch)
+            idx += 1
+            continue
+
+        if ch == "{" and idx + 1 < length and cleaned[idx + 1] == "{":
+            end_idx = cleaned.find("}}", idx + 2)
+            if end_idx == -1:
+                raise ValueError("Mẫu JSON Payload có cặp ngoặc biến '{{' chưa được đóng '}}'.")
+            inner_expr = cleaned[idx + 2 : end_idx]
+            parsed_slot = _parse_placeholder_expr(inner_expr)
+            slot_no = len(raw_slots)
+            raw_slots.append(parsed_slot)
+            out_chars.append(f'"{_RAW_SLOT_PREFIX}{slot_no}{_RAW_SLOT_SUFFIX}"')
+            idx = end_idx + 2
+            continue
+
+        out_chars.append(ch)
+        idx += 1
+
+    preprocessed = "".join(out_chars)
+    try:
+        ast_root = json.loads(preprocessed)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Cú pháp mẫu JSON Payload không hợp lệ (dòng {exc.lineno}, cột {exc.colno}): {exc.msg}.") from exc
+
+    # Kiểm tra luôn mọi biến {{...}} nằm bên trong chuỗi JSON
+    _validate_string_placeholders_in_ast(ast_root, raw_slots)
+
+    # Gốc JSON sau render phải là Object hoặc Array (hoặc slot trỏ tới Object như {{data}})
+    if not isinstance(ast_root, (dict, list)):
+        is_root_slot = (
+            isinstance(ast_root, str)
+            and ast_root.startswith(_RAW_SLOT_PREFIX)
+            and ast_root.endswith(_RAW_SLOT_SUFFIX)
+        )
+        if not is_root_slot:
+            raise ValueError("Mẫu JSON Payload phải là đối tượng JSON ({...}) hoặc mảng JSON ([...]).")
+
+    return ast_root, raw_slots
+
+
+def _validate_string_placeholders_in_ast(node: Any, raw_slots: list[tuple[str, bool, Any]]) -> None:
+    if isinstance(node, dict):
+        for k, v in node.items():
+            _validate_string_literal_tokens(str(k), raw_slots)
+            _validate_string_placeholders_in_ast(v, raw_slots)
+    elif isinstance(node, list):
+        for item in node:
+            _validate_string_placeholders_in_ast(item, raw_slots)
+    elif isinstance(node, str):
+        _validate_string_literal_tokens(node, raw_slots)
+
+
+def _validate_string_literal_tokens(text: str, raw_slots: list[tuple[str, bool, Any]]) -> None:
+    if text.startswith(_RAW_SLOT_PREFIX) and text.endswith(_RAW_SLOT_SUFFIX):
+        slot_str = text[len(_RAW_SLOT_PREFIX) : -len(_RAW_SLOT_SUFFIX)]
+        if slot_str.isdigit() and int(slot_str) < len(raw_slots):
+            return
+    # Phát hiện '{{' lẻ chưa đóng trong chuỗi
+    stripped_valid = _STRING_PLACEHOLDER_RE.sub("", text)
+    if "{{" in stripped_valid or "}}" in stripped_valid:
+        raise ValueError("Chuỗi trong mẫu JSON Payload có dấu '{{' hoặc '}}' chưa khớp cặp.")
+    for match in _STRING_PLACEHOLDER_RE.finditer(text):
+        _parse_placeholder_expr(match.group(1))
+
+
+def validate_payload_template(template_text: str) -> str:
+    """Kiểm tra tính hợp lệ của mẫu JSON Payload tùy chỉnh trước khi lưu DB."""
+    _preprocess_template_to_json_ast(template_text)
+    return template_text.strip()
+
+
+def resolve_envelope_variable(
+    envelope: Mapping[str, Any],
+    var_path: str,
+    *,
+    has_fallback: bool = False,
+    fallback_value: Any = None,
+) -> Any:
+    """Tra cứu đường dẫn biến (VD ``event_type``, ``data.dataset_code``) trên envelope sự kiện."""
+    parts = var_path.split(".")
+    found, val = _walk_mapping_path(envelope, parts)
+
+    # Hỗ trợ viết tắt 1 cấp (VD {{dataset_code}} tự tìm trong envelope["data"]["dataset_code"])
+    if (not found or val is None) and len(parts) == 1:
+        data_sub = envelope.get("data")
+        if isinstance(data_sub, Mapping):
+            sub_found, sub_val = _walk_mapping_path(data_sub, parts)
+            if sub_found and sub_val is not None:
+                found, val = True, sub_val
+
+    if not found or val is None:
+        return fallback_value if has_fallback else None
+    return val
+
+
+def _walk_mapping_path(root: Mapping[str, Any], parts: list[str]) -> tuple[bool, Any]:
+    cur: Any = root
+    for seg in parts:
+        if seg.startswith("_") or not isinstance(cur, Mapping) or seg not in cur:
+            return False, None
+        cur = cur[seg]
+    return True, cur
+
+
+def _stringify_for_interpolation(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (dict, list)):
+        return json.dumps(val, ensure_ascii=False, separators=(",", ":"), default=str)
+    return str(val)
+
+
+def _render_ast_node(
+    node: Any,
+    envelope: Mapping[str, Any],
+    raw_slots: list[tuple[str, bool, Any]],
+) -> Any:
+    if isinstance(node, dict):
+        rendered_dict: dict[str, Any] = {}
+        for k, v in node.items():
+            rk = _render_ast_node(k, envelope, raw_slots)
+            rendered_dict[str(rk)] = _render_ast_node(v, envelope, raw_slots)
+        return rendered_dict
+    if isinstance(node, list):
+        return [_render_ast_node(item, envelope, raw_slots) for item in node]
+    if isinstance(node, str):
+        if node.startswith(_RAW_SLOT_PREFIX) and node.endswith(_RAW_SLOT_SUFFIX):
+            slot_str = node[len(_RAW_SLOT_PREFIX) : -len(_RAW_SLOT_SUFFIX)]
+            if slot_str.isdigit():
+                slot_idx = int(slot_str)
+                if 0 <= slot_idx < len(raw_slots):
+                    v_path, has_fb, fb_val = raw_slots[slot_idx]
+                    return resolve_envelope_variable(
+                        envelope,
+                        v_path,
+                        has_fallback=has_fb,
+                        fallback_value=fb_val,
+                    )
+
+        def _replace_match(m: re.Match[str]) -> str:
+            v_path, has_fb, fb_val = _parse_placeholder_expr(m.group(1))
+            resolved = resolve_envelope_variable(
+                envelope,
+                v_path,
+                has_fallback=has_fb,
+                fallback_value=fb_val,
+            )
+            return _stringify_for_interpolation(resolved)
+
+        return _STRING_PLACEHOLDER_RE.sub(_replace_match, node)
+    return node
+
+
+def _format_human_summary_line(envelope: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Sinh ``(title, summary_text, theme_hex_for_teams_protocol)`` cho thông báo Chat/Teams."""
+    ev_type = str(envelope.get("event_type") or "EVENT").upper()
+    ev_key = str(envelope.get("event_key") or "-")
+    emitted = str(envelope.get("emitted_at") or "-")
+    raw_data = envelope.get("data")
+    data: Mapping[str, Any] = raw_data if isinstance(raw_data, Mapping) else {}
+
+    if ev_type == "INGEST_COMPLETED":
+        ds = data.get("dataset_code") or data.get("dataset_id") or "-"
+        ins = data.get("inserted_rows", 0)
+        upd = data.get("updated_rows", 0)
+        dele = data.get("deleted_rows", 0)
+        mode = data.get("write_mode") or "-"
+        title = f"[ReconHub] Nạp dữ liệu hoàn tất — Dataset {ds}"
+        body = (
+            f"Sự kiện: {ev_type} ({ev_key}) lúc {emitted} | "
+            f"Dataset: {ds} | Chế độ: {mode} | Thêm: {ins}, Cập nhật: {upd}, Xóa cũ: {dele}."
+        )
+        return title, body, "107C41"
+
+    if ev_type == "INGEST_FAILED":
+        ds = data.get("dataset_code") or data.get("dataset_id") or "-"
+        err = data.get("error_message") or data.get("error_code") or "Lỗi nạp dữ liệu"
+        title = f"[ReconHub] Cảnh báo lỗi nạp dữ liệu — Dataset {ds}"
+        body = f"Sự kiện: {ev_type} ({ev_key}) lúc {emitted} | Dataset: {ds} | Chi tiết: {err}"
+        return title, body, "D13438"
+
+    if ev_type in ("RECON_RUN_COMPLETED", "RECON_MISMATCH_DETECTED"):
+        run_id = data.get("run_id") or ev_key
+        tpl = data.get("template_code") or data.get("template_id") or "-"
+        diff = data.get("discrepancy_count", 0)
+        matched = data.get("cnt_matched", 0)
+        is_mismatch = ev_type == "RECON_MISMATCH_DETECTED" or (isinstance(diff, int) and diff > 0)
+        title = (
+            f"[ReconHub] Phát hiện lệch đối soát — Phiên #{run_id}"
+            if is_mismatch
+            else f"[ReconHub] Đối soát hoàn tất khớp — Phiên #{run_id}"
+        )
+        body = (
+            f"Sự kiện: {ev_type} lúc {emitted} | Mẫu: {tpl} | Phiên: #{run_id} | "
+            f"Khớp: {matched}, Tổng dòng lệch/thiếu: {diff}."
+        )
+        return title, body, ("D83B01" if is_mismatch else "107C41")
+
+    if ev_type == "REPORT_EXPORT_READY":
+        exp_id = data.get("export_id") or ev_key
+        title = f"[ReconHub] Xuất báo cáo hoàn tất — #{exp_id}"
+        body = f"Sự kiện: {ev_type} ({ev_key}) lúc {emitted}."
+        return title, body, "0078D4"
+
+    msg = data.get("message") or f"Sự kiện hệ thống {ev_type}"
+    title = f"[ReconHub] {ev_type}"
+    body = f"{msg} | Mã: {ev_key} | Thời gian: {emitted}"
+    return title, body, "0078D4"
+
+
+def transform_outbound_payload(
+    envelope: Mapping[str, Any],
+    *,
+    payload_mode: str = "STANDARD",
+    payload_template: str | None = None,
+) -> Any:
+    """Biến đổi gói sự kiện chuẩn ``envelope`` sang cấu trúc JSON đích theo cấu hình Subscription."""
+    mode = str(payload_mode or "STANDARD").strip().upper()
+    if mode == "STANDARD":
+        return dict(envelope)
+
+    if mode == "DATA_ONLY":
+        data_obj = envelope.get("data")
+        if isinstance(data_obj, Mapping):
+            return dict(data_obj)
+        return {"data": data_obj}
+
+    if mode == "SLACK_CHAT":
+        title, body, _ = _format_human_summary_line(envelope)
+        return {"text": f"{title}\n{body}"}
+
+    if mode == "TEAMS_CARD":
+        title, body, color_code = _format_human_summary_line(envelope)
+        return {
+            "@type": "MessageCard",
+            "@context": "https://schema.org/extensions",
+            "summary": title,
+            "themeColor": color_code,
+            "title": title,
+            "text": body,
+        }
+
+    if mode == "CUSTOM_JSON":
+        ast_root, raw_slots = _preprocess_template_to_json_ast(payload_template or "")
+        rendered = _render_ast_node(ast_root, envelope, raw_slots)
+        if not isinstance(rendered, (dict, list)):
+            return {"value": rendered}
+        return rendered
+
+    raise ValueError(f"Chế độ định dạng Payload '{payload_mode}' không được hỗ trợ.")
+
+
+def build_sample_preview_envelope(event_type: str = "INGEST_COMPLETED") -> dict[str, Any]:
+    """Tạo gói sự kiện mẫu phục vụ nút Xem thử JSON trên giao diện quản trị."""
+    ev = str(event_type or "INGEST_COMPLETED").strip().upper()
+    if ev in ("RECON_RUN_COMPLETED", "RECON_MISMATCH_DETECTED"):
+        return {
+            "event_type": ev,
+            "event_key": "recon-run-1054",
+            "emitted_at": "2026-12-07T21:15:00",
+            "data": {
+                "run_id": 1054,
+                "template_id": 1,
+                "template_code": "DTP_HOA_DON_TAC_NGHIEP",
+                "cnt_matched": 195,
+                "cnt_mismatch": 3,
+                "cnt_missing_in_db": 2,
+                "cnt_missing_in_excel": 0,
+                "discrepancy_count": 5,
+            },
+        }
+    return {
+        "event_type": "INGEST_COMPLETED",
+        "event_key": "ingest-batch-13",
+        "emitted_at": "2026-12-07T21:17:23",
+        "data": {
+            "batch_id": 13,
+            "dataset_id": 1,
+            "dataset_code": "DS_ACT_ASSET_DEPR",
+            "table_name": "RECON_DS_DS_ACT_ASSET_DEPR",
+            "flow_id": 1,
+            "source_type": "REST_API",
+            "source_ref": "MANUAL:FLOW_ACT_ASSET_DEPRECIATION",
+            "write_mode": "TRUNCATE_LOAD",
+            "total_rows": 200,
+            "inserted_rows": 200,
+            "updated_rows": 0,
+            "deleted_rows": 13003,
+            "rejected_rows": 0,
+            "range_from": None,
+            "range_to": None,
+            "row_count_cached": 200,
+        },
+    }

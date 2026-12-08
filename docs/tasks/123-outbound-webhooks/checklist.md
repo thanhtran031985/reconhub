@@ -13,6 +13,8 @@ Mục đích: Ghi nhận và cập nhật danh sách test case chi tiết cho ta
 | **TC-FN-03** | Ping Test & Gửi lại thủ công trên UI | Gửi lại thành công bản ghi `DEAD_LETTER` | ✅ |
 | **TC-FN-04** | Xác thực đích 2 lớp (`API_KEY`, `BEARER`, `BASIC`, `CONNECTOR` `SESSION_TOKEN`/`OAUTH2` + Custom Headers) kèm chữ ký HMAC | Đích nhận đủ cả header xác thực của hệ thống ngoài lẫn chữ ký `X-ReconHub-Signature`; tự refresh token 1 lần khi gặp `401` | ✅ |
 | **TC-FN-05** | Phân loại lỗi `4xx` tĩnh (`401`/`403`/`404`) so với lỗi tạm thời (`429`/`5xx`/timeout) | Lỗi `403` sai API Key chuyển ngay vào `DEAD_LETTER` sau lần đầu, không spam retry | ✅ |
+| **TC-FN-06** | Biến đổi định dạng Payload (`DATA_ONLY`, `SLACK_CHAT`, `TEAMS_CARD`, `CUSTOM_JSON` AST) + sửa mẫu & Gửi lại `DEAD_LETTER` | Render đúng kiểu dữ liệu số/object/chuỗi + fallback `|`, chữ ký `X-ReconHub-Signature` khớp với body sau biến đổi, chống JSON Injection & SSTI | ✅ |
+| **TC-FN-06** | Biến đổi JSON Payload (`DATA_ONLY`, `SLACK_CHAT`, `TEAMS_CARD`, `CUSTOM_JSON` AST `{{... | default}}`), nút **Xem thử JSON** và re-render khi **Gửi lại** | Render đúng kiểu dữ liệu số/chuỗi/object, chữ ký `X-ReconHub-Signature` khớp đúng byte sau biến đổi, sửa mẫu rồi bấm `Gửi lại` phát đúng mẫu mới | ✅ |
 
 ---
 
@@ -41,3 +43,4 @@ Mục đích: Ghi nhận và cập nhật danh sách test case chi tiết cho ta
 | **TC-SEC-01** | `uv run poe security-check` | Đạt 100% | ✅ |
 | **TC-SEC-02** | Phân quyền `ADMIN` & chống SSRF cho URL nhận | Chặn non-admin tạo subscription; chặn URL trỏ loopback/metadata nội bộ | ✅ |
 | **TC-SEC-03** | Bảo vệ secret ký Webhook & khóa xác thực đích (`DEST_AUTH_CONFIG_ENC`, `CUSTOM_HEADERS_ENC`) | Mã hóa Fernet toàn bộ, chặn ghi đè header chữ ký hệ thống dành riêng, không lộ trong payload/UI/`dcc.Store`/log/`RECON_AUDIT_LOG` | ✅ |
+| **TC-SEC-04** | Chống JSON Injection & SSTI trong `PAYLOAD_TEMPLATE` | Chặn truy cập thuộc tính `_`/`__class__`, tự động escape dấu ngoặc kép/xuống dòng qua JSON AST, không thể chèn trường JSON trái phép từ dữ liệu sự kiện | ✅ |

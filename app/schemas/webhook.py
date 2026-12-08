@@ -9,6 +9,8 @@ from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.engine.webhook_payload import MAX_PAYLOAD_TEMPLATE_CHARS, validate_payload_template
+
 WebhookAuthMode = Literal["HMAC_SHA256", "BEARER_TOKEN"]
 WEBHOOK_AUTH_MODES: tuple[WebhookAuthMode, ...] = ("HMAC_SHA256", "BEARER_TOKEN")
 
@@ -19,6 +21,15 @@ OUTBOUND_DEST_AUTH_TYPES: tuple[OutboundDestAuthType, ...] = (
     "BEARER",
     "BASIC",
     "CONNECTOR",
+)
+
+OutboundPayloadMode = Literal["STANDARD", "DATA_ONLY", "SLACK_CHAT", "TEAMS_CARD", "CUSTOM_JSON"]
+OUTBOUND_PAYLOAD_MODES: tuple[OutboundPayloadMode, ...] = (
+    "STANDARD",
+    "DATA_ONLY",
+    "SLACK_CHAT",
+    "TEAMS_CARD",
+    "CUSTOM_JSON",
 )
 
 WebhookEventType = Literal[
@@ -296,6 +307,8 @@ class WebhookSubscriptionCreateDTO(BaseModel):
     api_connector_id: int | None = Field(default=None, gt=0)
     dest_auth_config: OutboundDestAuthConfig | None = Field(default=None, repr=False)
     custom_headers: dict[str, str] | None = Field(default=None, repr=False)
+    payload_mode: OutboundPayloadMode = "STANDARD"
+    payload_template: str | None = Field(default=None, max_length=MAX_PAYLOAD_TEMPLATE_CHARS)
     event_filter: WebhookEventFilter | None = Field(
         default=None,
         validation_alias=AliasChoices("event_filter", "filter_json", "filters"),
@@ -349,6 +362,11 @@ class WebhookSubscriptionCreateDTO(BaseModel):
             if self.dest_auth_config is None:
                 raise ValueError(f"Chế độ xác thực đích '{self.dest_auth_type}' yêu cầu cấu hình dest_auth_config.")
             self.dest_auth_config.validate_for_dest_auth_type(self.dest_auth_type, require_secret=True)
+
+        if self.payload_mode == "CUSTOM_JSON":
+            self.payload_template = validate_payload_template(self.payload_template or "")
+        else:
+            self.payload_template = None
         return self
 
 
@@ -363,6 +381,8 @@ class WebhookSubscriptionUpdateDTO(BaseModel):
     api_connector_id: int | None = Field(default=None, gt=0)
     dest_auth_config: OutboundDestAuthConfig | None = Field(default=None, repr=False)
     custom_headers: dict[str, str] | None = Field(default=None, repr=False)
+    payload_mode: OutboundPayloadMode | None = None
+    payload_template: str | None = Field(default=None, max_length=MAX_PAYLOAD_TEMPLATE_CHARS)
     event_filter: WebhookEventFilter | None = Field(
         default=None,
         validation_alias=AliasChoices("event_filter", "filter_json", "filters"),
@@ -398,6 +418,13 @@ class WebhookSubscriptionUpdateDTO(BaseModel):
     def _check_custom_headers(cls, v: dict[str, str] | None) -> dict[str, str] | None:
         return _validate_outbound_custom_headers(v)
 
+    @field_validator("payload_template")
+    @classmethod
+    def _check_payload_template(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        return validate_payload_template(v)
+
 
 class WebhookSubscriptionResponse(BaseModel):
     """Thông tin Outbound Webhook Subscription trả về UI (không bao gồm secret gốc/mã hóa)."""
@@ -413,6 +440,8 @@ class WebhookSubscriptionResponse(BaseModel):
     has_dest_auth_secret: bool = False
     dest_auth_meta: dict[str, Any] = Field(default_factory=dict)
     custom_header_names: list[str] = Field(default_factory=list)
+    payload_mode: OutboundPayloadMode = "STANDARD"
+    payload_template: str | None = None
     event_filter: WebhookEventFilter | None = None
     timeout_sec: int = 10
     max_retries: int = 5

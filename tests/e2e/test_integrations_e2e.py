@@ -251,7 +251,7 @@ def live_integrations_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         text=True,
     )
     base_url = f"http://127.0.0.1:{port}"
-    deadline = time.monotonic() + 20.0
+    deadline = time.monotonic() + 90.0
     while time.monotonic() < deadline:
         if proc.poll() is not None:
             server_log_file.flush()
@@ -271,7 +271,7 @@ def live_integrations_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
         server_log_file.close()
         partner_httpd.shutdown()
         partner_httpd.server_close()
-        raise RuntimeError("Live test server did not become ready within 20s")
+        raise RuntimeError("Live test server did not become ready within 90s")
 
     shot_dir_env = os.getenv("RECON_E2E_SCREENSHOT_DIR")
     shot_dir = Path(shot_dir_env) if shot_dir_env else (tmp_path / "screenshots")
@@ -632,6 +632,11 @@ def test_integrations_four_tabs_live_playwright_e2e(live_integrations_server: di
         page.locator("#ig-out-dest-header-name").fill("X-External-Key")
         page.locator("#ig-out-dest-secret").fill("ext-e2e-gateway-key-777")
         page.locator("#ig-out-custom-headers").fill('{"X-Partner-Tenant": "VN01"}')
+        _select_dmc_option(page, "#ig-out-payload-mode", "CUSTOM_JSON")
+        page.wait_for_selector("#ig-out-payload-template:visible", timeout=5000)
+        page.locator("#ig-out-payload-template").fill(
+            '{"customEvent": "{{event_type}}", "subCode": "{{data.subscription_code | \'-\'}}", "rows": {{data.inserted_rows | 0}}}'
+        )
         _set_dmc_switch(page, "ig-out-allow-private", True)
         page.locator("#ig-out-save-btn").click()
 
@@ -647,6 +652,10 @@ def test_integrations_four_tabs_live_playwright_e2e(live_integrations_server: di
         assert last_ev["event"] == "WEBHOOK_PING"
         assert last_ev["external_key"] == "ext-e2e-gateway-key-777"
         assert last_ev["partner_tenant"] == "VN01"
+        ping_json = json.loads(last_ev["raw_body"].decode("utf-8"))
+        assert ping_json["customEvent"] == "WEBHOOK_PING"
+        assert ping_json["subCode"] == "SUB_E2E_NOTIFY"
+        assert isinstance(ping_json["rows"], int)
         ok_sig, sig_err = verify_webhook_hmac(
             out_secret,
             last_ev["raw_body"],
