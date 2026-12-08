@@ -13,15 +13,12 @@ studio_reports_to_grid_rows ở app/ui/pages/report_studio_center.py.
 
 from __future__ import annotations
 
-import html
 from datetime import datetime
 from typing import Any, Callable
 
 from app.core.audit import write_audit_log
 from app.core.context import Ctx
 from app.db.engine import get_recon_engine
-from app.engine.email_template import render_email_body, render_email_subject
-from app.engine.mail_renderer import render_html_email, resolve_tokens
 from app.engine.mailer import AttachmentSpec, send_smtp_email
 from app.engine.report_center_export import (
     build_models_list_docx,
@@ -33,12 +30,11 @@ from app.engine.report_center_export import (
 )
 from app.schemas.errors import ErrorCode, ServiceError
 from app.services import service
-from app.services.email_template import get_email_template_internal
-from app.services.mail_template_studio import get_active_template_for_event
+from app.services.mail_dispatcher import dispatch_event_mail
 from app.services.perm import requires_menu
 from app.services.report_studio import list_studio_reports
 from app.services.semantic_model import list_models
-from app.services.smtp_settings import build_app_url, get_smtp_config_internal
+from app.services.smtp_settings import get_smtp_config_internal
 
 _MODEL_STATUS_LABELS: dict[str, str] = {
     "DRAFT": "Bản nháp",
@@ -256,74 +252,37 @@ def _send_list_email(
     sender_name = ctx.full_name or ctx.username
     filenames = [att.filename for att in attachments]
     notes_text = notes.strip() if notes and notes.strip() else ""
-    escaped_notes = html.escape(notes_text).replace("\n", "<br>")
-    safe_notes_html = (
-        f"""
-    <div style="background-color: #f8f9fa; border-left: 4px solid #1971c2; padding: 12px 16px; margin: 16px 0; border-radius: 4px;">
-        <strong style="font-size: 13px;">Lời nhắn từ người gửi:</strong>
-        <p style="margin: 4px 0 0 0; color: #495057; font-size: 13px;">{escaped_notes}</p>
-    </div>
-    """
-        if notes_text
-        else ""
-    )
-    context = {
-        "actor.name": sender_name,
-        "user_name": sender_name,
-        "username": ctx.username,
-        "module_name": module_name,
-        "created_at": now_str,
-        "items_count": len(items),
-        "notes": safe_notes_html,
-        "files_list": filenames,
-        "filters_info": filters_info or "",
-        "links.template": build_app_url(list_url),
-        "links.login": build_app_url("/login"),
-    }
 
-    studio_tpl = get_active_template_for_event("TEMPLATE_LIST_EXPORT")
-    if studio_tpl and studio_tpl.get("design_json"):
-        if custom_subject and custom_subject.strip():
-            subject = custom_subject.strip()
-        else:
-            subject = resolve_tokens(studio_tpl.get("subject_template", ""), context, escape_html=False)
-            if not subject:
-                subject = f"[ReconHub] {list_title} — {now_str}"
-        html_body = render_html_email(
-            studio_tpl["design_json"],
-            context,
-            preheader=studio_tpl.get("preheader_template", ""),
-        )
-    else:
-        tmpl_data = get_email_template_internal("TEMPLATE_LIST_EXPORT")
-        if custom_subject and custom_subject.strip():
-            subject = custom_subject.strip()
-        else:
-            subject = render_email_subject(tmpl_data.get("subject_pattern") or "", context)
-            if not subject:
-                subject = f"[ReconHub] {list_title} — {now_str}"
-        html_body = render_email_body(tmpl_data.get("body_html") or "", context)
-
-    from_name = smtp_cfg.get("from_name", "").strip()
-    from_email = smtp_cfg.get("from_email", "").strip() or "reconhub@noreply.com"
-    from_header = f"{from_name} <{from_email}>" if from_name else from_email
-    send_res = send_smtp_email(
-        host=smtp_cfg["host"],
-        port=smtp_cfg.get("port", 587),
-        security=smtp_cfg.get("security", "STARTTLS"),
-        username=smtp_cfg.get("username", ""),
-        password=smtp_cfg.get("password", ""),
-        from_addr=from_header,
-        to_addrs=clean_to_emails,
-        subject=subject,
-        body_html=html_body,
+    send_res = dispatch_event_mail(
+        "TEMPLATE_LIST_EXPORT",
+        recipients=clean_to_emails,
+        payload={
+            "actor.name": sender_name,
+            "user_name": sender_name,
+            "username": ctx.username,
+            "module_name": module_name,
+            "created_at": now_str,
+            "items_count": len(items),
+            "notes": notes_text,
+            "files_list": filenames,
+            "filters_info": filters_info or "Không có bộ lọc",
+            "links.template": list_url,
+            "links.download": list_url,
+            "links.login": "/login",
+        },
+        custom_subject=custom_subject,
+        fallback_subject=f"[ReconHub] {list_title} — {now_str}",
+        fallback_event_code="GENERAL_EXPORT",
         attachments=attachments,
+        smtp_cfg=smtp_cfg,
+        send_fn=send_smtp_email,
     )
     if not send_res.get("ok"):
         raise ServiceError(
             ErrorCode.VALIDATION_ERROR,
             f"Không thể gửi email: {send_res.get('message')}",
         )
+    subject = str(send_res.get("subject") or "")
 
     engine = get_recon_engine()
     with engine.begin() as conn:

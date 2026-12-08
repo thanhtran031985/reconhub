@@ -569,6 +569,37 @@ def layout(**kwargs: Any) -> Any:
                                     dmc.Stack(
                                         [
                                             dcc.Store(id="settings-tmpl-selected-fn", data="GENERAL_EXPORT"),
+                                            dmc.Alert(
+                                                title="Quản lý mẫu email đã hợp nhất sang Mail Template Studio",
+                                                children=dmc.Group(
+                                                    [
+                                                        dmc.Text(
+                                                            "Toàn bộ thiết kế mẫu thư đa phiên bản, xem trước HTML cô lập và quy tắc gắn sự kiện nghiệp vụ hiện được quản lý tập trung tại Mail Template Studio.",
+                                                            size="xs",
+                                                            style={"flex": 1},
+                                                        ),
+                                                        dmc.Anchor(
+                                                            dmc.Button(
+                                                                "Mở Mail Template Studio",
+                                                                size="xs",
+                                                                variant="filled",
+                                                                color="primary",
+                                                                leftSection=DashIconify(
+                                                                    icon="lucide:external-link", width=14
+                                                                ),
+                                                            ),
+                                                            href="/mail-template-studio",
+                                                            underline=False,
+                                                        ),
+                                                    ],
+                                                    justify="space-between",
+                                                    align="center",
+                                                    gap="sm",
+                                                ),
+                                                color="blue",
+                                                variant="light",
+                                                icon=DashIconify(icon="lucide:mail-check", width=18),
+                                            ),
                                             dmc.Group(
                                                 [
                                                     dmc.Stack(

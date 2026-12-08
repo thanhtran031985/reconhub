@@ -45,7 +45,10 @@ Trạng thái: ⬜ chưa làm · 🔄 đang làm · ❓ có code chưa rà soát
 
 ## Quy trình khi làm một task (chi tiết: skill `lam-task`)
 - Mở phiên mới hoặc sau khi ngữ cảnh bị nén: đọc `docs/tasks/README.md` → `task.md` → `progress.md` → `decisions.md`, tiếp tục từ bước dở, không làm lại bước ✅.
-- Luôn lập **Implementation Plan** trước (kèm khối kiểm soát `ponytail-review`: liệt kê helper/component sẵn có để tái sử dụng, chống N+1/reflection thừa và kiểm quyền server-side). Khi được duyệt: chép nguyên văn vào `plan.md`, tạo nhánh `feat/NN-slug`, đổi trạng thái 🔄.
+- Trước khi tạo task mới (`tao-task`) hoặc lập **Implementation Plan** (`lam-task`): bắt buộc **tra cứu 2 chiều** rồi mới đề xuất giải pháp:
+  1. **Nội bộ codebase**: các chức năng, màn hình, service và component tương tự đã có trong ReconHub để đồng bộ UX pattern và tái sử dụng tối đa.
+  2. **Chuẩn ngành / Big Tech**: cách các hãng công nghệ lớn và sản phẩm dẫn đầu xử lý bài toán tương đương (phân tách tầng kiến trúc, UX workflow, data schema, DX/API contract), chắt lọc phần tinh gọn phù hợp stack ReconHub (tránh over-engineering).
+- Luôn lập **Implementation Plan** trước (kèm khối đối chiếu Benchmark Nội bộ + Big Tech và khối kiểm soát `ponytail-review`: liệt kê helper/component sẵn có để tái sử dụng, chống N+1/reflection thừa và kiểm quyền server-side). Khi được duyệt: chép nguyên văn vào `plan.md`, tạo nhánh `feat/NN-slug`, đổi trạng thái 🔄.
 - Làm đúng thứ tự các bước trong task.md. Viết test hành vi trước (thấy đỏ) rồi code cho xanh.
 - Sau MỖI bước: chạy phần "Kiểm tra"; tự rà soát diff theo `ponytail-review`; cập nhật `progress.md`; chạy `uv run poe tasks-dashboard`; báo cáo ngắn; đề xuất commit `NN-slug: step N — <mô tả>`; **DỪNG** chờ "continue". Chỉ commit khi được đồng ý.
 - Khác task.md/spec/thiết kế: ghi `decisions.md`. Mơ hồ hoặc mâu thuẫn: DỪNG và hỏi. Chi tiết nhỏ: tự suy ra từ spec, báo đã suy ra gì.

@@ -1,16 +1,21 @@
 """Mail Token Inspector Engine.
 
 Cung cấp cơ chế Dynamic Token Introspection:
-Tự động quét cấu trúc trường dữ liệu (fields) của các bảng từ SQLAlchemy Core Metadata
-theo từng Màn hình/Phân hệ (Page / Menu), kết hợp với System Tokens và Mock Scenarios
-phục vụ cho Mail Template Studio và các dịch vụ gửi email tự động.
+- Kết hợp hợp đồng sự kiện kiểu mạnh (`app.schemas.mail_events`) với quét tự động
+  cấu trúc trường dữ liệu an toàn từ SQLAlchemy Core Metadata theo từng Màn hình/Phân hệ.
+- Loại trừ hoàn toàn các cột nhạy cảm (`SENSITIVE_COLUMNS`).
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from app.db.metadata import metadata as app_metadata
+from app.schemas.mail_events import (
+    get_mail_event_contract,
+    list_mail_event_contracts,
+)
 
 # Danh sách cột nhạy cảm cần loại trừ vì lý do an toàn thông tin
 SENSITIVE_COLUMNS = {
@@ -162,6 +167,25 @@ PAGE_CONFIG: dict[str, dict[str, Any]] = {
             "created_at": "18/11/2026 14:30",
         },
     },
+    "report": {
+        "label": "Báo cáo (/reports)",
+        "table_name": None,
+        "prefix": "report",
+        "page_url": "/reports",
+        "virtual_fields": [
+            {
+                "key": "name",
+                "label": "Tên báo cáo",
+                "data_type": "string",
+                "example": "Báo cáo tổng hợp chênh lệch",
+                "description": "Tên báo cáo được kết xuất",
+            }
+        ],
+        "mock_defaults": {
+            "name": "Báo cáo tổng hợp chênh lệch",
+            "created_at": "18/11/2026 15:00",
+        },
+    },
     "data_source": {
         "label": "Nguồn dữ liệu (/datasources)",
         "table_name": "RECON_DATA_SOURCE",
@@ -280,6 +304,23 @@ SYSTEM_TOKENS: list[dict[str, Any]] = [
     },
 ]
 
+_COMMON_SYSTEM_KEYS = {"actor.name", "actor.username", "created_at", "system.app_name"}
+_TOKEN_SUFFIX_RE = re.compile(r"\s*\(\{\{.*?\}\}\)\s*$")
+
+
+def _clean_label(raw_label: str) -> str:
+    """Làm sạch nhãn tiếng Việt, loại bỏ phần hậu tố ({{...}}) dài dòng."""
+    return _TOKEN_SUFFIX_RE.sub("", raw_label).strip()
+
+
+def _infer_col_data_type(col_type_str: str) -> str:
+    low = col_type_str.lower()
+    if "int" in low or "bigint" in low:
+        return "integer"
+    if "num" in low or "decimal" in low or "float" in low:
+        return "number"
+    return "string"
+
 
 def get_available_pages() -> list[dict[str, str]]:
     """Trả về danh sách các Page hỗ trợ kết nối Mail Template Studio."""
@@ -312,16 +353,8 @@ def introspect_tokens_for_page(page_code: str) -> dict[str, list[dict[str, Any]]
 
             low_name = c_name.lower()
             lbl = COLUMN_LABELS.get(c_name.upper(), f"Trường {c_name}")
-            col_type = str(col.type).lower()
-            data_type = "string"
-            if "int" in col_type or "bigint" in col_type:
-                data_type = "integer"
-            elif "num" in col_type or "decimal" in col_type or "float" in col_type:
-                data_type = "number"
-            elif "date" in col_type or "time" in col_type:
-                data_type = "string"
+            data_type = _infer_col_data_type(str(col.type))
 
-            # Cung cấp cả token có tiền tố (user.username) và token ngắn (username)
             table_tokens.append(
                 {
                     "key": f"{prefix}.{low_name}",
@@ -337,6 +370,8 @@ def introspect_tokens_for_page(page_code: str) -> dict[str, list[dict[str, Any]]
     # 2. Thêm các virtual fields đặc thù của page (như roles, temp_password...)
     for vf in virtual_fields:
         k = vf["key"]
+        if str(k).upper() in SENSITIVE_COLUMNS:
+            continue
         table_tokens.append(
             {
                 "key": f"{prefix}.{k}",
@@ -367,6 +402,137 @@ def introspect_tokens_for_page(page_code: str) -> dict[str, list[dict[str, Any]]
     }
 
 
+def introspect_tokens_for_event(
+    event_code: str,
+    page_code: str | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Trả về danh mục biến phân tách rõ 3 nhóm cho Mail Template Studio V2:
+
+    - 'event_fields': Các biến đặc thù từ MailEventContract của event_code (trừ biến hệ thống chung),
+      nhãn tiếng Việt sạch không lẫn {{...}}, category='event'.
+    - 'table_fields': Các trường quét tự động từ bảng SQLAlchemy của page_code (hoặc contract.menu_code),
+      loại bỏ SENSITIVE_COLUMNS và không trùng key với event_fields.
+    - 'system_fields': Các biến hệ thống dùng chung & links.*.
+    """
+    contract = get_mail_event_contract(event_code)
+    resolved_page = page_code or (contract.menu_code if contract else "common")
+    cfg = PAGE_CONFIG.get(resolved_page, PAGE_CONFIG["common"])
+    table_name = cfg.get("table_name")
+    prefix = cfg.get("prefix", "data")
+    page_url = cfg.get("page_url", "/")
+
+    event_fields: list[dict[str, Any]] = []
+    system_fields: list[dict[str, Any]] = []
+    event_keys: set[str] = set()
+    sys_keys: set[str] = set()
+
+    if contract is not None:
+        for tok in contract.tokens:
+            is_sys_or_link = (
+                tok.category in ("system", "links")
+                or tok.key.startswith(("system.", "links."))
+                or tok.key in _COMMON_SYSTEM_KEYS
+            )
+            if is_sys_or_link:
+                if tok.key not in sys_keys:
+                    sys_keys.add(tok.key)
+                    system_fields.append(
+                        {
+                            "key": tok.key,
+                            "label": _clean_label(tok.label),
+                            "data_type": tok.data_type,
+                            "category": "links" if tok.key.startswith("links.") else "system",
+                            "description": tok.description,
+                            "example_value": tok.example_value,
+                        }
+                    )
+            else:
+                if tok.key not in event_keys:
+                    event_keys.add(tok.key)
+                    event_fields.append(
+                        {
+                            "key": tok.key,
+                            "label": _clean_label(tok.label),
+                            "data_type": tok.data_type,
+                            "category": "event",
+                            "description": tok.description,
+                            "example_value": tok.example_value,
+                        }
+                    )
+
+    # Bổ sung các biến hệ thống chung còn thiếu
+    for sf in SYSTEM_TOKENS:
+        s_key = str(sf["key"])
+        if s_key in event_keys or s_key in sys_keys:
+            continue
+        sys_keys.add(s_key)
+        example_val = page_url if s_key == "links.page" else sf.get("example")
+        system_fields.append(
+            {
+                "key": s_key,
+                "label": _clean_label(str(sf["label"])),
+                "data_type": sf.get("data_type", "string"),
+                "category": "links" if s_key.startswith("links.") else "system",
+                "description": sf.get("description", ""),
+                "example_value": example_val,
+            }
+        )
+
+    # Quét bảng SQLAlchemy của page_code / contract.menu_code, ẩn cột nhạy cảm & tránh trùng event_fields
+    table_fields: list[dict[str, Any]] = []
+    seen_table_keys: set[str] = set()
+
+    if table_name and table_name in app_metadata.tables:
+        table = app_metadata.tables[table_name]
+        for col in table.columns:
+            c_name = col.name
+            if c_name.upper() in SENSITIVE_COLUMNS:
+                continue
+            low_name = c_name.lower()
+            full_key = f"{prefix}.{low_name}"
+            if full_key in event_keys or full_key in sys_keys or full_key in seen_table_keys:
+                continue
+            seen_table_keys.add(full_key)
+            lbl = COLUMN_LABELS.get(c_name.upper(), f"Trường {c_name}")
+            table_fields.append(
+                {
+                    "key": full_key,
+                    "alias": low_name,
+                    "label": _clean_label(lbl),
+                    "data_type": _infer_col_data_type(str(col.type)),
+                    "category": "table",
+                    "description": f"Cột {c_name} trong bảng {table_name}",
+                    "example_value": cfg.get("mock_defaults", {}).get(low_name, f"[{lbl}]"),
+                }
+            )
+
+    for vf in cfg.get("virtual_fields", []):
+        v_key = str(vf["key"])
+        if v_key.upper() in SENSITIVE_COLUMNS:
+            continue
+        full_key = f"{prefix}.{v_key}"
+        if full_key in event_keys or full_key in sys_keys or full_key in seen_table_keys:
+            continue
+        seen_table_keys.add(full_key)
+        table_fields.append(
+            {
+                "key": full_key,
+                "alias": v_key,
+                "label": _clean_label(str(vf["label"])),
+                "data_type": vf.get("data_type", "string"),
+                "category": "table",
+                "description": vf.get("description", ""),
+                "example_value": vf.get("example", cfg.get("mock_defaults", {}).get(v_key, "")),
+            }
+        )
+
+    return {
+        "event_fields": event_fields,
+        "table_fields": table_fields,
+        "system_fields": system_fields,
+    }
+
+
 def get_flat_tokens_for_page(page_code: str) -> list[dict[str, Any]]:
     """Trả về danh sách phẳng toàn bộ tokens của Page để nạp vào Badges hoặc Event Registry."""
     grouped = introspect_tokens_for_page(page_code)
@@ -382,8 +548,7 @@ def get_all_valid_tokens_set(
     Bao gồm:
     - Biến của trang cụ thể (cả tiền tố lẫn tên ngắn).
     - Biến hệ thống chung.
-    - Biến sự kiện cứng từ EVENT_REGISTRY (nếu có).
-    - Toàn bộ biến từ tất cả các trang đã đăng ký (user, template, batch_run, v.v.).
+    - Biến từ hợp đồng sự kiện MailEventContract (nếu có).
     """
     keys: set[str] = set()
 
@@ -395,7 +560,7 @@ def get_all_valid_tokens_set(
             if "." in k:
                 keys.add(k.split(".", 1)[1])
 
-    # 2. Thêm biến từ page_code cụ thể nếu được chỉ định
+    # 2. Thêm biến từ page_code cụ thể (hoặc tất cả trang nếu không chỉ định)
     target_pages = [page_code] if page_code and page_code in PAGE_CONFIG else list(PAGE_CONFIG.keys())
     for p_code in target_pages:
         grouped = introspect_tokens_for_page(p_code)
@@ -413,15 +578,14 @@ def get_all_valid_tokens_set(
                 if "." in k:
                     keys.add(k.split(".", 1)[1])
 
-    # 3. Lấy biến từ EVENT_REGISTRY nếu có event_code
+    # 3. Thêm biến từ hợp đồng sự kiện MailEventContract
     if event_code:
-        try:
-            from app.engine.mail_event_registry import get_allowed_variable_keys
-
-            evt_keys = get_allowed_variable_keys(event_code)
-            keys.update(evt_keys)
-        except Exception:
-            pass
+        contract = get_mail_event_contract(event_code)
+        if contract is not None:
+            keys.update(contract.allowed_keys)
+    else:
+        for contract in list_mail_event_contracts():
+            keys.update(contract.allowed_keys)
 
     return keys
 
@@ -452,12 +616,14 @@ def get_mock_payload_for_page(page_code: str, scenario: str = "success") -> dict
         payload["links.result"] = build_app_url("/batch-runs/preview")
         payload["links.download"] = build_app_url("/download/sample")
         payload["links.template"] = build_app_url("/templates")
+        payload["links.reset"] = build_app_url("/reset-password?token=sample-reset-token")
     except Exception:
         payload["links.login"] = "http://127.0.0.1:8050/login"
         payload["links.page"] = f"http://127.0.0.1:8050{cfg.get('page_url', '/users')}"
         payload["links.result"] = "http://127.0.0.1:8050/batch-runs/preview"
         payload["links.download"] = "http://127.0.0.1:8050/download/sample"
         payload["links.template"] = "http://127.0.0.1:8050/templates"
+        payload["links.reset"] = "http://127.0.0.1:8050/reset-password?token=sample-reset-token"
     payload["notes"] = "Thông báo tự động từ hệ thống ReconHub."
 
     if scenario == "error":
@@ -575,7 +741,7 @@ def get_table_columns_options_for_page(page_code: str) -> list[tuple[str, str]]:
     exclude_keys = {"id", "password_hash", "temp_password", "session_version", "telegram_chat_id"}
     for f in res.get("table_fields", []):
         raw_k = f.get("alias") or f.get("key", "").split(".", 1)[-1]
-        lbl = f.get("label", raw_k)
+        lbl = _clean_label(str(f.get("label", raw_k)))
         if raw_k not in exclude_keys and raw_k not in [c[0] for c in cols]:
             cols.append((raw_k, lbl))
     return cols or [("name", "Tên"), ("status", "Trạng thái"), ("detail", "Chi tiết")]

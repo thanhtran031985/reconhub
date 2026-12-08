@@ -7,16 +7,19 @@ description: Làm một task trong docs/tasks theo quy trình từng bước (pl
 
 Đầu vào: `NN-slug` (nếu chỉ nói "tiếp tục", lấy task đang 🔄 trong `docs/tasks/README.md`).
 
-## Đọc & Tra cứu bài học (`/bai-hoc tra-cuu`)
+## Đọc, Tra cứu bài học & Đối chiếu chuẩn ngành
 1. `docs/tasks/README.md` → `docs/tasks/NN-slug/task.md` → `progress.md` → `decisions.md`.
 2. Chỉ các spec và thiết kế mà task.md liệt kê. Task có giao diện: đọc trang DMC của component sẽ dùng.
 3. Đọc `docs/ai-memory/README.md`, liệt kê file/module dự kiến sửa, công nghệ và vùng rủi ro; chạy tra cứu `/bai-hoc tra-cuu` (`uv run python .agents/skills/bai-hoc/scripts/search_lessons.py --path ... --tech ...`), chỉ mở các lesson `active` liên quan. Nếu lesson xung đột với code hoặc yêu cầu hiện tại, DỪNG và nêu rõ xung đột, không âm thầm bỏ qua.
-4. Bước đã ✅ không làm lại.
+4. **Tra cứu 2 chiều trước khi đề xuất giải pháp**:
+   - **Nội bộ codebase**: tìm các chức năng, màn hình, helper, service tương tự đã có trong repo để kế thừa UX pattern và dùng lại hạ tầng chung.
+   - **Chuẩn ngành / Big Tech**: khảo sát cách các hãng Big Tech hoặc sản phẩm dẫn đầu giải quyết vấn đề tương đương (tách tầng kiến trúc, UX layout, data contract, DX nhúng vào code), rồi rút gọn thành thiết kế vừa vặn với stack dự án.
+5. Bước đã ✅ không làm lại.
 
 ## Lập kế hoạch (khi chưa có plan.md)
 Implementation Plan:
 - Đọc `.agents/skills/ponytail-review/SKILL.md` trước khi chốt thiết kế để đưa kiểm soát **Lean / chống trùng lặp**, **Scale** và **Security** ngay vào kế hoạch.
-- Ghi rõ khối tra cứu bài học & kiểm soát `ponytail-review` đầu kế hoạch (nếu không có bài học phù hợp, ghi rõ `Không tìm thấy lesson đã xác minh phù hợp với scope hiện tại.`):
+- Ghi rõ khối tra cứu bài học, đối chiếu Benchmark (Nội bộ + Big Tech) & kiểm soát `ponytail-review` đầu kế hoạch (nếu không có bài học phù hợp, ghi rõ `Không tìm thấy lesson đã xác minh phù hợp với scope hiện tại.`):
   ```text
   Applicable lessons:
   - <ID>: <tóm tắt>
@@ -24,6 +27,9 @@ Implementation Plan:
   - ...
   Planned regression guards:
   - ...
+  Benchmark & Reference (Internal + Big Tech):
+  - Chức năng tương tự trong codebase: <màn hình / service / component tham chiếu & cách đồng bộ>
+  - Chuẩn ngành / Big Tech tham chiếu: <cách các hãng lớn giải quyết & phần tinh gọn áp dụng cho ReconHub>
   Ponytail design checks (Lean / Scale / Security):
   - Reuse / merge helpers & components sẵn có: <đường dẫn cụ thể, không viết trùng>
   - Scale & tải thực tế: <0 N+1 query, 0 reflection lặp trên Oracle VPN, giao dịch nguyên tử>

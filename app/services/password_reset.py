@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import html
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -14,6 +13,7 @@ from app.core.session import invalidate_user_session_cache
 from app.db.metadata import recon_password_reset_token, recon_user
 from app.engine.mailer import send_smtp_email
 from app.schemas.errors import ErrorCode, ServiceResult
+from app.services.mail_dispatcher import dispatch_event_mail
 from app.services.smtp_settings import get_smtp_config_internal
 
 RESET_TOKEN_TTL_MINUTES = 20
@@ -27,45 +27,24 @@ def _is_sso_managed_user(user_row: Any) -> bool:
 
 
 def send_password_reset_email(to_email: str, full_name: str, reset_url: str) -> bool:
-    """Gửi email chứa liên kết đặt lại mật khẩu an toàn."""
+    """Gửi email chứa liên kết đặt lại mật khẩu an toàn qua Unified Mail Dispatcher."""
     smtp_cfg = get_smtp_config_internal()
     if not smtp_cfg.get("host"):
         # Nếu chưa cấu hình máy chủ SMTP, không raise error để tránh làm sập flow
         return False
 
-    sender_name = smtp_cfg.get("from_name") or "ReconHub Security"
-    sender_email = smtp_cfg.get("from_email") or smtp_cfg.get("username") or "no-reply@reconhub.local"
-    from_addr = f"{sender_name} <{sender_email}>" if sender_name else sender_email
-
-    safe_name = html.escape(full_name)
-    safe_url = html.escape(reset_url, quote=True)
-    subject = "[ReconHub] Yêu cầu đặt lại mật khẩu"
-    body_html = f"""
-    <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; max-width: 580px; margin: 0 auto; padding: 24px; border: 1px solid #e5e7eb; border-radius: 8px; background: #ffffff;">
-        <h2 style="color: #106ebe; margin-top: 0;">ReconHub — Đặt lại mật khẩu</h2>
-        <p>Xin chào <strong>{safe_name}</strong>,</p>
-        <p>Hệ thống nhận được yêu cầu đặt lại mật khẩu cho tài khoản của bạn trên ReconHub. Vui lòng bấm vào liên kết bên dưới để thiết lập mật khẩu mới:</p>
-        <div style="margin: 24px 0; text-align: center;">
-            <a href="{safe_url}" style="background-color: #106ebe; color: #ffffff; padding: 12px 24px; text-decoration: none; border-radius: 6px; font-weight: 600; display: inline-block;">Đặt lại mật khẩu</a>
-        </div>
-        <p style="font-size: 13px; color: #6b7280;">Liên kết này có hiệu lực trong vòng <strong>{RESET_TOKEN_TTL_MINUTES} phút</strong> và chỉ sử dụng được 1 lần duy nhất.</p>
-        <p style="font-size: 13px; color: #6b7280;">Nếu bạn không thực hiện yêu cầu này, vui lòng bỏ qua email hoặc liên hệ với Quản trị viên hệ thống để được hỗ trợ.</p>
-        <hr style="border: none; border-top: 1px solid #e5e7eb; margin: 24px 0;" />
-        <p style="font-size: 12px; color: #9ca3af; text-align: center;">ReconHub — Hệ thống Đối soát Dữ liệu Nội bộ</p>
-    </div>
-    """
-
     try:
-        res = send_smtp_email(
-            host=str(smtp_cfg["host"]),
-            port=int(smtp_cfg.get("port", 587)),
-            security=str(smtp_cfg.get("security", "STARTTLS")),
-            username=str(smtp_cfg.get("username", "")),
-            password=str(smtp_cfg.get("password", "")),
-            from_addr=from_addr,
-            to_addrs=[to_email],
-            subject=subject,
-            body_html=body_html,
+        res = dispatch_event_mail(
+            "PASSWORD_RESET",
+            recipients=[to_email],
+            payload={
+                "user.full_name": full_name,
+                "links.reset": reset_url,
+                "reset_ttl_minutes": RESET_TOKEN_TTL_MINUTES,
+            },
+            fallback_subject="[ReconHub] Yêu cầu đặt lại mật khẩu",
+            smtp_cfg=smtp_cfg,
+            send_fn=send_smtp_email,
         )
         return bool(res.get("ok", False))
     except Exception:

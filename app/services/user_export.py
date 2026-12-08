@@ -6,14 +6,12 @@ Ghi nhận đầy đủ Audit Log khi xuất hoặc gửi danh sách tài khoả
 
 from __future__ import annotations
 
-import html
 from datetime import datetime, timezone
 from typing import Any
 
 from app.core.audit import write_audit_log
 from app.core.context import Ctx
 from app.db.engine import get_recon_engine
-from app.engine.mail_renderer import render_html_email, resolve_tokens
 from app.engine.mailer import AttachmentSpec, send_smtp_email
 from app.engine.user_export import (
     build_users_list_docx,
@@ -22,9 +20,9 @@ from app.engine.user_export import (
 )
 from app.schemas.errors import ErrorCode, ServiceError
 from app.services import service
-from app.services.mail_template_studio import get_active_template_for_event
+from app.services.mail_dispatcher import dispatch_event_mail
 from app.services.perm import requires_menu
-from app.services.smtp_settings import build_app_url, get_smtp_config_internal
+from app.services.smtp_settings import get_smtp_config_internal
 from app.services.user import list_users
 
 
@@ -231,94 +229,40 @@ def send_users_list_email(
             )
         )
 
-    # 5. Dựng email body và subject qua Mail Template Studio
+    # 5. Biên dịch và gửi email qua Unified Mail Dispatcher
     sender_name = ctx.full_name or ctx.username
     filenames = [att.filename for att in attachments]
-
     notes_text = notes.strip() if notes and notes.strip() else ""
-    escaped_notes = html.escape(notes_text).replace("\n", "<br>")
-    safe_notes_html = (
-        f"""
-    <div style="background-color: #f8f9fa; border-left: 4px solid #1971c2; padding: 12px 16px; margin: 16px 0; border-radius: 4px;">
-        <strong style="font-size: 13px;">Lời nhắn từ người gửi:</strong>
-        <p style="margin: 4px 0 0 0; color: #495057; font-size: 13px;">{escaped_notes}</p>
-    </div>
-    """
-        if notes_text
-        else ""
-    )
 
-    context = {
-        "actor.name": sender_name,
-        "actor.username": ctx.username,
-        "module_name": "Danh sách người dùng",
-        "created_at": now_str,
-        "items_count": len(items),
-        "notes": safe_notes_html,
-        "files_list": filenames,
-        "filters_info": filters_info or "Tất cả",
-        "links.page": build_app_url("/users"),
-        "links.login": build_app_url("/login"),
-    }
-
-    # Ưu tiên mẫu ACTIVE từ Mail Template Studio cho USER_LIST_EXPORT hoặc GENERAL_EXPORT
-    studio_tpl = get_active_template_for_event("USER_LIST_EXPORT")
-    if not studio_tpl:
-        studio_tpl = get_active_template_for_event("GENERAL_EXPORT")
-
-    if studio_tpl and studio_tpl.get("design_json"):
-        if custom_subject and custom_subject.strip():
-            subject = custom_subject.strip()
-        else:
-            subject = resolve_tokens(studio_tpl.get("subject_template", ""), context, escape_html=False)
-            if not subject:
-                subject = f"[ReconHub] Danh sách tài khoản người dùng — {now_str}"
-
-        html_body = render_html_email(
-            studio_tpl["design_json"],
-            context,
-            preheader=studio_tpl.get("preheader_template", ""),
-        )
-    else:
-        # Fallback HTML cơ bản nếu chưa có template
-        subject = custom_subject.strip() if custom_subject and custom_subject.strip() else f"[ReconHub] Danh sách tài khoản người dùng — {now_str}"
-        files_html = "".join(f"<li>{html.escape(f)}</li>" for f in filenames)
-        html_body = f"""
-        <div style="font-family: Arial, sans-serif; color: #2D3748; line-height: 1.6; max-width: 600px; margin: 0 auto; padding: 20px;">
-            <h2 style="color: #1A365D; border-bottom: 2px solid #E2E8F0; padding-bottom: 8px;">ReconHub — Danh sách người dùng</h2>
-            <p>Xin chào,</p>
-            <p>Hệ thống gửi kèm danh sách gồm <strong>{len(items)}</strong> tài khoản người dùng theo yêu cầu của <strong>{html.escape(sender_name)}</strong>.</p>
-            {safe_notes_html}
-            <p><strong>Tệp đính kèm:</strong></p>
-            <ul>{files_html}</ul>
-            <p style="font-size: 12px; color: #718096; margin-top: 30px; border-top: 1px solid #E2E8F0; padding-top: 10px;">
-                Email tự động từ hệ thống ReconHub. Vui lòng không trả lời thư này.
-            </p>
-        </div>
-        """
-
-    # 6. Gửi thư qua SMTP
-    from_name = smtp_cfg.get("from_name", "").strip()
-    from_email = smtp_cfg.get("from_email", "").strip() or "reconhub@noreply.com"
-    from_header = f"{from_name} <{from_email}>" if from_name else from_email
-
-    send_res = send_smtp_email(
-        host=smtp_cfg["host"],
-        port=smtp_cfg.get("port", 587),
-        security=smtp_cfg.get("security", "STARTTLS"),
-        username=smtp_cfg.get("username", ""),
-        password=smtp_cfg.get("password", ""),
-        from_addr=from_header,
-        to_addrs=clean_to_emails,
-        subject=subject,
-        body_html=html_body,
+    send_res = dispatch_event_mail(
+        "USER_LIST_EXPORT",
+        recipients=clean_to_emails,
+        payload={
+            "actor.name": sender_name,
+            "actor.username": ctx.username,
+            "module_name": "Danh sách người dùng",
+            "created_at": now_str,
+            "items_count": len(items),
+            "notes": notes_text,
+            "files_list": filenames,
+            "filters_info": filters_info or "Tất cả",
+            "links.page": "/users",
+            "links.download": "/users",
+            "links.login": "/login",
+        },
+        custom_subject=custom_subject,
+        fallback_subject=f"[ReconHub] Danh sách tài khoản người dùng — {now_str}",
+        fallback_event_code="GENERAL_EXPORT",
         attachments=attachments,
+        smtp_cfg=smtp_cfg,
+        send_fn=send_smtp_email,
     )
     if not send_res.get("ok"):
         raise ServiceError(
             ErrorCode.VALIDATION_ERROR,
             f"Không thể gửi email: {send_res.get('message')}",
         )
+    subject = str(send_res.get("subject") or "")
 
     # Ghi audit log
     engine = get_recon_engine()

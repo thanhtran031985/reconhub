@@ -68,6 +68,7 @@ Bảng tổng các task, chia theo giai đoạn GĐ0–GĐ3 (docs/PRD.md Phần 
 | 121 | [121-api-integration-flows](121-api-integration-flows/task.md) — RESTful API Connector, Quản lý Luồng Tích Hợp (WRITE_MODE theo nguồn) & Lập lịch Worker | ✅ | 120 | feat/121-api-integration-flows |
 | 122 | [122-inbound-webhooks](122-inbound-webhooks/task.md) — Inbound Webhook (HMAC-SHA256, Idempotency, Inbox Queue → Integration Flow) | ✅ | 121 | feat/122-inbound-webhooks |
 | 123 | [123-outbound-webhooks](123-outbound-webhooks/task.md) — Outbound Webhook (Outbox Queue, HMAC Signing, Exponential Backoff & Event Hooks) | ✅ | 121 | feat/123-outbound-webhooks |
+| 124 | [124-mail-studio-v2](124-mail-studio-v2/task.md) — Tái kiến trúc Mail Template Studio V2, Master Brand Layout & Unified Event Mail Dispatcher | ✅ | 96, 98, 99, 103, 117 | feat/124-mail-studio-v2 |
 
 Thiết kế: 11 màn (designs/components/Screen01–Screen11), 13 thành phần, Gallery. Giao diện dựng bằng Dash Mantine Components.
 

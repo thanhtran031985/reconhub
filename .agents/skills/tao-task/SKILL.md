@@ -6,10 +6,13 @@ description: Tạo task mới trong docs/tasks từ mẫu _template. Dùng khi n
 # Tạo task mới
 
 1. Đọc `docs/tasks/README.md`, lấy số lớn nhất + 1 làm NN.
-2. Đề xuất slug (kebab-case, tiếng Anh, ngắn); hỏi xác nhận nếu chưa rõ.
-3. Copy `docs/tasks/_template/` sang `docs/tasks/NN-slug/` (phải luôn có `task.md`, `progress.md`, `plan.md`, `decisions.md`, `checklist.md`, `_archive/`), điền tiêu đề, ngày, giai đoạn, phụ thuộc.
-4. Có nội dung thì ghi vào task.md theo khung; chưa có thì để khung trống.
-5. Luôn soạn thảo `checklist.md` với mục đích ghi và cập nhật danh sách test case (chức năng, UI, hồi quy) cho task.
-6. Task có giao diện: liệt kê `designs/components/*` liên quan.
-7. Thêm dòng vào bảng README (⬜), chạy `uv run poe tasks-dashboard`.
-8. Không bắt đầu làm khi chưa được yêu cầu.
+2. **Tra cứu 2 chiều trước khi đề xuất giải pháp & viết `task.md`**:
+   - **Nội bộ codebase**: rà soát các chức năng, màn hình, component (`app/ui/components/`), service/engine tương tự đã có trong ReconHub để đồng bộ trải nghiệm (Fluent Compact, Master–Detail, Tabulator, DFF, RBAC) và tránh tạo hai hệ thống chồng chéo.
+   - **Chuẩn ngành / Big Tech**: nghiên cứu (kết hợp `search_web` khi cần) cách các hãng Big Tech hoặc nền tảng chuyên sâu dẫn đầu xử lý bài toán tương đương về kiến trúc tầng dữ liệu, UX bố cục và DX tích hợp vào code; chắt lọc giải pháp gọn nhẹ, thực dụng đúng stack ReconHub.
+3. Đề xuất slug (kebab-case, tiếng Anh, ngắn); hỏi xác nhận nếu chưa rõ.
+4. Copy `docs/tasks/_template/` sang `docs/tasks/NN-slug/` (phải luôn có `task.md`, `progress.md`, `plan.md`, `decisions.md`, `checklist.md`, `_archive/`), điền tiêu đề, ngày, giai đoạn, phụ thuộc.
+5. Ghi kết quả đối chiếu vào mục `## Tham chiếu chuẩn ngành & nội bộ` và chốt phương án tại `## Quyết định kiến trúc` trong `task.md` (chưa có nội dung chi tiết thì giữ khung trống).
+6. Luôn soạn thảo `checklist.md` với mục đích ghi và cập nhật danh sách test case (chức năng, UI, hồi quy, bảo mật) cho task.
+7. Task có giao diện: liệt kê `designs/components/*` liên quan.
+8. Thêm dòng vào bảng README (⬜), chạy `uv run poe tasks-dashboard`.
+9. Không bắt đầu làm khi chưa được yêu cầu.

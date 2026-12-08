@@ -272,11 +272,21 @@ def test_render_indicator_components():
     assert "border-radius:50%" in html_out
     # Kiểm tra thanh viền xanh dương
     assert "border-left:4px solid #2563eb" in html_out
-    # Kiểm tra huy hiệu màu đỏ
+    # Kiểm tra huy hiệu màu đỏ bo hình viên thuốc (999px thay vì elip 50%)
     assert "CẢNH BÁO" in html_out
     assert "#ef4444" in html_out
+    assert "border-radius:999px" in html_out
     # Kiểm tra chỉ báo độc lập
     assert "Chỉ báo độc lập" in html_out
+
+    # Kiểm tra Single Source of Truth fragment cho Edit Canvas khớp 100% với HTML email
+    from app.engine.mail_renderer import render_block_fragment_html
+
+    badge_frag = render_block_fragment_html(design["blocks"][2], context)
+    assert badge_frag.startswith("<table ")
+    assert "\n\n" not in badge_frag
+    assert "border-radius:999px" in badge_frag
+    assert "</span>Nội dung có huy hiệu" in badge_frag
 
     # Kiểm tra Plain text
     text_out = render_plain_text(design, context)
@@ -401,5 +411,184 @@ def test_render_table_scope_target_only_and_all():
     assert "nguyenvana" in html_all
     assert "tranthib" in html_all
     assert "lequangc" in html_all
+
+
+def test_v2_renderer_version_and_format_safe_inline_text():
+    from app.engine.mail_renderer import RENDERER_VERSION, format_safe_inline_text
+
+    assert RENDERER_VERSION == "2.0.0"
+
+    ctx = {
+        "actor.name": "<script>alert('xss_ctx')</script>",
+        "batch.run_code": "BR-202612-99",
+    }
+    raw = (
+        "Xin chào **{{actor.name}}**, mã phiên `{{batch.run_code}}` "
+        "và <strong>V1 bold</strong>\n"
+        "<script>alert('xss_tpl')</script>"
+        '<img src=x onerror="alert(1)">'
+        '<a href="javascript:evil()">bad</a>'
+    )
+    rendered = format_safe_inline_text(raw, ctx)
+
+    assert "<strong>&lt;script&gt;alert(&#x27;xss_ctx&#x27;)&lt;/script&gt;</strong>" in rendered
+    assert "<code " in rendered and "BR-202612-99</code>" in rendered
+    assert "<strong>V1 bold</strong>" in rendered
+    assert "<br>" in rendered
+    assert "<script" not in rendered
+    assert "<img" not in rendered
+    assert "onerror=" not in rendered
+    assert "javascript:" not in rendered
+
+
+def test_v2_brand_shell_toggle():
+    context = {"system.app_name": "ReconHub", "batch.period": "12/2026"}
+    base_blocks = [{"id": 1, "type": "text", "text": "Nội dung thân thư"}]
+
+    # Mặc định tắt brandShell để giữ tương thích V1
+    design_off = {"blocks": base_blocks}
+    html_off = render_html_email(design_off, context)
+    assert "4px solid #0F6CBD" not in html_off
+    txt_off = render_plain_text(design_off, context)
+    assert txt_off.strip() == "Nội dung thân thư"
+
+    # Bật brandShell V2
+    design_on = {
+        "schemaVersion": 2,
+        "brandShell": {
+            "enabled": True,
+            "title": "ReconHub",
+            "subtitle": "Kỳ {{batch.period}}",
+            "footerText": "Bản quyền thuộc {{system.app_name}} — Nội bộ",
+        },
+        "blocks": base_blocks,
+    }
+    html_on = render_html_email(design_on, context)
+    assert "4px solid #0F6CBD" in html_on
+    assert "Kỳ 12/2026" in html_on
+    assert "Bản quyền thuộc ReconHub — Nội bộ" in html_on
+    assert "#f8fafc" in html_on
+
+    txt_on = render_plain_text(design_on, context)
+    assert "ReconHub" in txt_on
+    assert "Kỳ 12/2026" in txt_on
+    assert "Bản quyền thuộc ReconHub — Nội bộ" in txt_on
+
+
+def test_v2_dynamic_info_key_value_block_and_validation():
+    design = {
+        "schemaVersion": 2,
+        "blocks": [
+            {
+                "id": 1,
+                "type": "info",
+                "text": "Thông tin tài khoản",
+                "items": [
+                    {"key": "Tên đăng nhập", "value": "{{user.username}}", "mono": True},
+                    {"key": "Họ và tên", "value": "{{user.full_name}}", "mono": False},
+                ],
+            }
+        ],
+    }
+    ctx = {"user.username": "ann_dev", "user.full_name": "Nguyễn Thị An"}
+    html_out = render_html_email(design, ctx)
+    assert "#f8fafc" in html_out
+    assert "1px solid #e2e8f0" in html_out
+    assert "38%" in html_out
+    assert "62%" in html_out
+    assert "Consolas" in html_out
+    assert "ann_dev" in html_out
+    assert "Nguyễn Thị An" in html_out
+
+    plain_out = render_plain_text(design, ctx)
+    assert "- Tên đăng nhập: ann_dev" in plain_out
+    assert "- Họ và tên: Nguyễn Thị An" in plain_out
+
+    assert validate_design(design, "USER_CREATED", subject="Chào {{user.username}}", name="Mẫu User") == []
+
+    bad_design = {
+        "blocks": [
+            {
+                "id": 1,
+                "type": "info",
+                "items": [{"key": "{{bad.key_var}}", "value": "{{bad.val_var}}"}],
+            }
+        ]
+    }
+    errs = validate_design(bad_design, "USER_CREATED", subject="Chào", name="Mẫu lỗi")
+    assert any("bad.key_var" in e for e in errs)
+    assert any("bad.val_var" in e for e in errs)
+
+
+def test_v2_dynamic_kpi_metrics_and_validation():
+    design_4 = {
+        "schemaVersion": 2,
+        "blocks": [
+            {
+                "id": 1,
+                "type": "kpi",
+                "text": "Tổng hợp đối soát",
+                "metrics": [
+                    {"label": "Tổng số", "value": "{{summary.total}}", "tone": "neutral"},
+                    {"label": "Đang xử lý", "value": "summary.total", "tone": "info"},
+                    {"label": "Thành công", "value": "{{summary.success}}", "tone": "success"},
+                    {"label": "Có lỗi", "value": "{{summary.failed}}", "tone": "danger"},
+                ],
+            }
+        ],
+    }
+    ctx = {"summary.total": 40, "summary.success": 38, "summary.failed": 2}
+    html_out = render_html_email(design_4, ctx)
+    assert "40" in html_out
+    assert "38" in html_out
+    assert "#ecfdf5" in html_out
+    assert "#fef2f2" in html_out
+    assert "#eff6ff" in html_out
+
+    plain_out = render_plain_text(design_4, ctx)
+    assert "[KẾT QUẢ] Tổng hợp đối soát: Tổng số: 40 | Đang xử lý: 40 | Thành công: 38 | Có lỗi: 2" in plain_out
+
+    assert validate_design(design_4, "BATCH_RUN_COMPLETED", subject="KQ", name="Mẫu KPI") == []
+
+    bad_kpi = {
+        "blocks": [
+            {
+                "id": 1,
+                "type": "kpi",
+                "metrics": [{"label": "Nhãn {{unknown.lbl}}", "value": "{{unknown.metric}}"}],
+            }
+        ]
+    }
+    errs = validate_design(bad_kpi, "BATCH_RUN_COMPLETED", subject="KQ", name="Mẫu KPI lỗi")
+    assert any("unknown.lbl" in e for e in errs)
+    assert any("unknown.metric" in e for e in errs)
+
+
+def test_v2_callout_tones_and_password_reset_table_guard():
+    design = {
+        "schemaVersion": 2,
+        "blocks": [
+            {"id": 1, "type": "callout", "tone": "info", "title": "Thông tin", "text": "Chi tiết thông tin"},
+            {"id": 2, "type": "callout", "tone": "success", "title": "Hoàn tất", "text": "Đã khớp 100%"},
+            {"id": 3, "type": "callout", "tone": "warning", "title": "Lưu ý", "text": "Cần rà soát"},
+            {"id": 4, "type": "callout", "tone": "danger", "title": "Cảnh báo đỏ", "text": "Có lỗi kết nối"},
+        ],
+    }
+    html_out = render_html_email(design, {})
+    for expected_hex in ("#eff6ff", "#2563eb", "#ecfdf5", "#059669", "#fffbeb", "#d97706", "#fef2f2", "#dc2626"):
+        assert expected_hex in html_out
+    assert "Cảnh báo đỏ" in html_out
+
+    plain_out = render_plain_text(design, {})
+    assert "[Thông tin] Chi tiết thông tin" in plain_out
+    assert "[Cảnh báo đỏ] Có lỗi kết nối" in plain_out
+
+    # PASSWORD_RESET có supports_table=False -> chặn khối table
+    incompat_design = {
+        "blocks": [{"id": 1, "type": "table", "text": "Bảng", "columns": ["username"]}]
+    }
+    errs = validate_design(incompat_design, "PASSWORD_RESET", subject="Reset", name="Mẫu Reset")
+    assert any("không tương thích" in e for e in errs)
+
 
 

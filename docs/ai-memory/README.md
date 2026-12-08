@@ -30,6 +30,7 @@ Kho tri thức kỹ thuật có kiểm soát của dự án ReconHub (Git-native
 | [UI-007](lessons/UI-007-clean-field-labels-without-sample-values.md) | Python | `app/ui/pages/**`, `app/ui/components/**` | Tiêu đề nhãn ô nhập (label) chỉ ghi ý nghĩa nội dung, không ghi tên biến hay giá trị mẫu | Medium | 2026-12-06 |
 | [UI-008](lessons/UI-008-inline-switch-checkbox-vertical-center-alignment.md) | Python | `app/ui/pages/**`, `app/ui/components/**` | Canh giữa hàng dọc cho Checkbox và Switch khi đứng cùng hàng với TextInput hoặc Select có nhãn | Medium | 2026-12-06 |
 | [UI-009](lessons/UI-009-prefer-tabulator-for-tabular-data.md) | Python | `app/ui/pages/**`, `app/ui/assets/*tabulator*.js` | Ưu tiên dùng lưới tương tác Tabulator như /report-models cho mọi vùng hiển thị dữ liệu dạng bảng | Medium | 2026-12-06 |
+| [UI-010](lessons/UI-010-inner-card-scroll-grid-minmax-and-e2e-scroll-verify.md) | Css | `app/ui/pages/**`, `app/ui/assets/*.css` | Khóa chiều cao hàng CSS Grid bằng minmax(0, 1fr) và kiểm thử thực tế scrollTop của từng card nội bộ khi có nhiều phần tử | High | 2026-12-08 |
 <!-- LESSON_INDEX_END -->
 
 ## 5. Candidate & draft lessons (chờ thêm bằng chứng hoặc duyệt kích hoạt)

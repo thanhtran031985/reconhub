@@ -19,6 +19,10 @@
 ## Spec liên quan
 - docs/specs/...
 
+## Tham chiếu chuẩn ngành & nội bộ
+- Chức năng tương tự trong ReconHub: 
+- Chuẩn ngành / Big Tech tham chiếu: 
+
 ## Quyết định kiến trúc
 - 
 
