@@ -107,6 +107,7 @@ testpaths = ["tests"]
 pythonpath = ["."]
 markers = [
     "oracle: test tích hợp với Oracle qua VPN",
+    "ollama: test tích hợp với máy chủ Ollama Local thật (tự skip nếu thiếu OLLAMA_LIVE_TEST_URL)",
     "slow: test tốn nhiều thời gian",
     "bench: benchmark test hiệu năng",
 ]

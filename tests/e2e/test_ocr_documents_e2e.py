@@ -22,14 +22,17 @@ Kiểm thử trên Chromium thật với live Dash server:
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from collections.abc import Iterator
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -266,7 +269,134 @@ def _assert_no_horizontal_overflow(page: Page, label: str) -> None:
     )
 
 
-def test_ocr_documents_full_e2e(live_ocr_server: dict[str, Any]) -> None:
+@pytest.fixture(scope="module")
+def mock_ollama_server() -> Iterator[dict[str, Any]]:
+    """Chạy Mock Ollama HTTP server trên loopback để E2E test thật 100% flow Task 129."""
+    state: dict[str, Any] = {
+        "running": [
+            {
+                "name": "qwen2.5:7b",
+                "size": 5_100_000_000,
+                "size_vram": 0,
+                "expires_at": "2026-12-09T12:00:00Z",
+                "context_length": 8192,
+            }
+        ],
+        "chat_calls": 0,
+    }
+
+    class _OllamaHandler(BaseHTTPRequestHandler):
+        def log_message(self, _format: str, *_args: Any) -> None:
+            return
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/api/version":
+                self._send_json(200, {"version": "0.6.5"})
+                return
+            if self.path == "/api/tags":
+                self._send_json(
+                    200,
+                    {
+                        "models": [
+                            {
+                                "name": "qwen2.5:7b",
+                                "size": 4_683_087_332,
+                                "details": {"parameter_size": "7.6B", "quantization_level": "Q4_K_M", "family": "qwen2"},
+                            },
+                            {
+                                "name": "qwen2.5vl:7b",
+                                "size": 5_990_000_000,
+                                "details": {"parameter_size": "8.3B", "quantization_level": "Q4_K_M", "family": "qwen25vl"},
+                            },
+                        ]
+                    },
+                )
+                return
+            if self.path == "/api/ps":
+                self._send_json(200, {"models": list(state["running"])})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+            if self.path == "/api/show":
+                model = str(body.get("model") or "")
+                caps = ["completion", "vision"] if "vl" in model else ["completion"]
+                self._send_json(200, {"capabilities": caps, "details": {"family": "qwen2"}})
+                return
+            if self.path == "/api/generate":
+                if body.get("keep_alive") == 0:
+                    target = str(body.get("model") or "")
+                    state["running"] = [m for m in state["running"] if m["name"] != target]
+                self._send_json(200, {"done": True})
+                return
+            if self.path == "/api/chat":
+                state["chat_calls"] += 1
+                model = str(body.get("model") or "qwen2.5:7b")
+                extracted = {
+                    "doc_type_code": "INVOICE",
+                    "header": {
+                        "doc_no": "00007788",
+                        "doc_date": "2026-12-09",
+                        "seller_name": "CONG TY OLLAMA E2E",
+                        "seller_tax_code": "0100109106",
+                        "subtotal_amount": "2000000",
+                        "tax_amount": "200000",
+                        "total_amount": "2200000",
+                    },
+                    "lines": [
+                        {
+                            "line_no": 1,
+                            "item_code": "OL01",
+                            "item_name": "Dich vu tri tue nhan tao noi bo",
+                            "unit": "Goi",
+                            "qty": "2",
+                            "unit_price": "1000000",
+                            "discount": "0",
+                            "tax_rate": "10",
+                            "line_amount": "2000000",
+                        }
+                    ],
+                }
+                self._send_json(
+                    200,
+                    {
+                        "model": model,
+                        "message": {"role": "assistant", "content": json.dumps(extracted, ensure_ascii=False)},
+                        "done": True,
+                        "total_duration": 1_800_000_000,
+                        "prompt_eval_count": 250,
+                        "eval_count": 95,
+                    },
+                )
+                return
+            self._send_json(404, {"error": "not found"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _OllamaHandler)
+    port = int(srv.server_address[1])
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        yield {"base_url": f"http://127.0.0.1:{port}", "state": state}
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_ocr_documents_full_e2e(
+    live_ocr_server: dict[str, Any],
+    mock_ollama_server: dict[str, Any],
+    tmp_path: Path,
+) -> None:
     base_url = live_ocr_server["base_url"]
     sample_xml: Path = live_ocr_server["sample_xml"]
     console_errors: list[str] = []
@@ -630,8 +760,9 @@ def test_ocr_documents_full_e2e(live_ocr_server: dict[str, Any]) -> None:
         _assert_ui_responsive(page, "tab2:btn-del-hint")
 
         # ===================================================================
-        # TAB 3 — CẤU HÌNH MULTI-LLM PROVIDER
+        # TAB 3 — CẤU HÌNH MULTI-LLM PROVIDER & OLLAMA LOCAL RUNTIME (Task 129)
         # ===================================================================
+        ollama_url = str(mock_ollama_server["base_url"])
         page.get_by_role("tab", name="Cấu hình Multi-LLM Provider").click()
         page.locator("#ocr-btn-new-provider").wait_for(state="visible", timeout=8000)
         _assert_ui_responsive(page, "tab3:switch-tab")
@@ -642,24 +773,110 @@ def test_ocr_documents_full_e2e(live_ocr_server: dict[str, Any]) -> None:
         page.locator("#ocr-pv-code").fill("OLLAMA_E2E")
         page.locator("#ocr-pv-name").fill("Ollama Local E2E")
         _select_dmc_option(page, "#ocr-pv-type", "OLLAMA_LOCAL")
-        page.locator("#ocr-pv-base-url").fill("http://127.0.0.1:11434")
-        page.locator("#ocr-pv-model-name").fill("qwen2.5:7b")
+        # Khối điều khiển Ollama Local tự mở và tự gợi ý Base URL mặc định
+        page.locator("#ocr-btn-ollama-sync-models").wait_for(state="visible", timeout=8000)
+        _assert_ui_responsive(page, "tab3:toggle-ollama-panel")
+
+        # Trỏ vào mock Ollama loopback server -> bấm Đồng bộ Model Ollama
+        page.locator("#ocr-pv-base-url").fill(ollama_url)
+        page.locator("#ocr-btn-ollama-sync-models").click()
+        page.wait_for_function(
+            "() => ((document.getElementById('ocr-pv-ollama-status')?.textContent) || '').includes('Ollama v0.6.5')",
+            timeout=10000,
+        )
+        page.wait_for_function(
+            "() => document.getElementById('ocr-processing-bar')?.classList.contains('ocr-hidden') === true",
+            timeout=10000,
+        )
+        _assert_ui_responsive(page, "tab3:btn-ollama-sync-models")
+
+        # Chọn nhanh model từ dropdown động nạp từ /api/tags -> tự điền vào ocr-pv-model-name
+        _select_dmc_option(page, "#ocr-pv-ollama-installed-select", "qwen2.5:7b")
+        page.wait_for_function(
+            "() => (document.getElementById('ocr-pv-model-name')?.value || '') === 'qwen2.5:7b'",
+            timeout=6000,
+        )
+        _select_dmc_option(page, "#ocr-pv-ollama-keep-alive", "30 phút")
+        _assert_ui_responsive(page, "tab3:select-ollama-model-and-keep-alive")
+
         page.locator("#ocr-btn-save-provider").click()
         pv_card = page.locator("#ocr-provider-list button", has_text="OLLAMA_E2E")
         pv_card.wait_for(state="visible", timeout=10000)
         _assert_ui_responsive(page, "tab3:btn-save-provider")
 
-        # Ping thử kết nối -> xác nhận thông báo tiếng Việt rõ ràng về Task 129 (không crash)
+        # F5 tải lại trang xác nhận Provider Ollama + extra_config lưu bền vững trong DB
+        page.reload(wait_until="domcontentloaded")
+        page.locator("#ocr-main-tabs").wait_for(state="visible", timeout=15000)
+        page.get_by_role("tab", name="Cấu hình Multi-LLM Provider").click()
+        pv_card = page.locator("#ocr-provider-list button", has_text="OLLAMA_E2E")
+        pv_card.wait_for(state="visible", timeout=10000)
+        pv_card.click()
+        page.wait_for_function(
+            "() => (document.getElementById('ocr-pv-model-name')?.value || '') === 'qwen2.5:7b'",
+            timeout=8000,
+        )
+        _assert_ui_responsive(page, "tab3:reload-persist-ollama-provider")
+
+        # Ping thử kết nối thật tới mock Ollama -> xác nhận Ping thành công v0.6.5
         page.locator("#ocr-btn-ping-provider").click()
         page.wait_for_function(
-            "() => ((document.getElementById('ocr-pv-ping-result')?.textContent) || '').length > 0",
+            "() => ((document.getElementById('ocr-pv-ping-result')?.textContent) || '').includes('0.6.5')",
             timeout=10000,
         )
         _assert_ui_responsive(page, "tab3:btn-ping-provider")
         ping_text = page.locator("#ocr-pv-ping-result").inner_text()
-        assert "129" in ping_text or "Ollama" in ping_text, f"Thông báo Ping OllamaLocal không rõ ràng: {ping_text}"
+        assert "Ping thành công" in ping_text and "qwen2.5:7b" in ping_text, f"Ping Ollama không đạt: {ping_text}"
 
-        # Xóa Provider OLLAMA_E2E
+        # Giải phóng RAM (Unload) -> cập nhật trạng thái /api/ps sang chưa nạp model
+        page.locator("#ocr-btn-ollama-unload").click()
+        page.wait_for_function(
+            "() => ((document.getElementById('ocr-pv-ollama-status')?.textContent) || '').includes('Chưa nạp model vào RAM')",
+            timeout=10000,
+        )
+        _assert_ui_responsive(page, "tab3:btn-ollama-unload")
+
+        # Quay sang Tab 1 -> Upload 1 file CSV hóa đơn chạy bằng Provider OLLAMA_E2E -> xác nhận badge Ollama telemetry
+        page.get_by_role("tab", name="Quét & Duyệt chứng từ").click()
+        page.locator("#ocr-upload-provider").wait_for(state="visible", timeout=8000)
+        _select_dmc_option(page, "#ocr-upload-provider", "OLLAMA_E2E")
+        ollama_csv_file = tmp_path / "hoa_don_ollama_e2e.csv"
+        ollama_csv_file.write_text(
+            "STT,Ma hang,Ten hang hoa,DVT,So luong,Don gia,Thanh tien\n1,OL01,Dich vu AI noi bo,Goi,2,1000000,2000000\n",
+            encoding="utf-8",
+        )
+        page.locator("#ocr-upload-files input[type='file']").set_input_files(str(ollama_csv_file))
+        page.wait_for_function(
+            "() => ((document.getElementById('ocr-doc-badges-bar')?.textContent) || '').includes('Ollama: qwen2.5:7b')",
+            timeout=20000,
+        )
+        page.wait_for_function(
+            "() => document.getElementById('ocr-processing-bar')?.classList.contains('ocr-hidden') === true",
+            timeout=10000,
+        )
+        _assert_ui_responsive(page, "tab1:upload-with-ollama-local")
+        assert mock_ollama_server["state"]["chat_calls"] >= 1, "Mock Ollama /api/chat phải được gọi ít nhất 1 lần"
+
+        # Kiểm tra chip tổng thời gian xử lý & bấm mở Modal hiển thị Step 1, Step 2...
+        page.wait_for_function(
+            "() => ((document.getElementById('ocr-btn-open-trace-modal')?.textContent) || '').includes('s')",
+            timeout=8000,
+        )
+        page.locator("#ocr-btn-open-trace-modal").click()
+        page.locator("#ocr-trace-modal-content").wait_for(state="visible", timeout=8000)
+        page.wait_for_function(
+            "() => { const t = (document.getElementById('ocr-trace-modal-content')?.textContent) || ''; return t.includes('Step 1') && t.includes('Step 2') && t.includes('Tổng thời gian:'); }",
+            timeout=8000,
+        )
+        _assert_ui_responsive(page, "tab1:open-processing-trace-modal")
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(200)
+
+        # Quay lại Tab 3 xóa Provider OLLAMA_E2E để kiểm chứng đủ vòng đời CRUD
+        page.get_by_role("tab", name="Cấu hình Multi-LLM Provider").click()
+        pv_card = page.locator("#ocr-provider-list button", has_text="OLLAMA_E2E")
+        pv_card.wait_for(state="visible", timeout=10000)
+        pv_card.click()
+        page.wait_for_timeout(200)
         page.locator("#ocr-btn-del-provider").click()
         pv_card.wait_for(state="hidden", timeout=10000)
         _assert_ui_responsive(page, "tab3:btn-del-provider")

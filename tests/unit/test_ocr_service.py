@@ -38,6 +38,7 @@ from app.services.ocr_studio import (
     delete_ocr_provider,
     export_ocr_doc_excel,
     get_ocr_doc_detail,
+    inspect_ollama_runtime,
     list_ocr_doc_types,
     list_ocr_docs,
     list_ocr_partner_hints,
@@ -48,6 +49,7 @@ from app.services.ocr_studio import (
     purge_ocr_doc_file,
     push_ocr_doc_to_dataset,
     reprocess_ocr_doc,
+    unload_ollama_model,
     update_ocr_doc_review,
     update_ocr_doc_type,
     update_ocr_provider,
@@ -206,7 +208,7 @@ def test_provider_crud_fernet_no_secret_leak_and_ollama_ping(ocr_env: tuple[Any,
     res_ping = ping_ocr_provider(admin_ctx, pid, transport=transport, engine=engine)
     assert res_ping.ok and res_ping.data["ok"] is True
 
-    # Tạo Ollama Local provider -> ping trả OCR_OLLAMA_NOT_ENABLED
+    # Tạo Ollama Local provider -> ping thật qua MockTransport + test khi Ollama tắt
     res_ol = create_ocr_provider(
         admin_ctx,
         OcrProviderCreateDTO(
@@ -219,9 +221,34 @@ def test_provider_crud_fernet_no_secret_leak_and_ollama_ping(ocr_env: tuple[Any,
         ),
         engine=engine,
     )
-    assert res_ol.ok
-    res_ol_ping = ping_ocr_provider(admin_ctx, int(res_ol.data["id"]), engine=engine)
-    assert not res_ol_ping.ok and res_ol_ping.code == ErrorCode.OCR_OLLAMA_NOT_ENABLED
+    assert res_ol.ok and res_ol.data is not None
+
+    def _ollama_ok_handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/version":
+            return httpx.Response(200, json={"version": "0.6.5"})
+        if req.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "qwen2.5:7b", "size": 4_600_000_000}]})
+        return httpx.Response(200, json={})
+
+    res_ol_ping = ping_ocr_provider(
+        admin_ctx,
+        int(res_ol.data["id"]),
+        transport=httpx.MockTransport(_ollama_ok_handler),
+        engine=engine,
+    )
+    assert res_ol_ping.ok and res_ol_ping.data is not None and res_ol_ping.data["ok"] is True
+
+    def _ollama_down_handler(_req: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("Connection refused")
+
+    res_ol_down = ping_ocr_provider(
+        admin_ctx,
+        int(res_ol.data["id"]),
+        transport=httpx.MockTransport(_ollama_down_handler),
+        engine=engine,
+    )
+    assert res_ol_down.ok and res_ol_down.data is not None and res_ol_down.data["ok"] is False
+    assert "11434" in str(res_ol_down.data["message"])
 
     # Update & Delete
     res_upd = update_ocr_provider(admin_ctx, pid, OcrProviderUpdateDTO(name="OpenAI Updated", row_version=1), engine=engine)
@@ -379,3 +406,189 @@ def test_worker_processes_pending_ocr_docs(ocr_env: tuple[Any, Ctx, Ctx]) -> Non
     assert processed == 1
     doc = get_ocr_doc_detail(admin_ctx, int(res_up.data["docs"][0]["id"]), engine=engine).data
     assert doc["review_status"] == "AUTO_OK"
+
+
+def test_ollama_runtime_inspect_unload_and_two_tier_extraction(ocr_env: tuple[Any, Ctx, Ctx]) -> None:
+    import json
+
+    import cv2
+    import numpy as np
+
+    engine, admin_ctx, op_ctx = ocr_env
+
+    # Tạo Provider Ollama Local
+    res_pv = create_ocr_provider(
+        admin_ctx,
+        OcrProviderCreateDTO(
+            code="OLLAMA_TWO_TIER",
+            name="Ollama Local 2 Tầng",
+            provider_type="OLLAMA_LOCAL",
+            base_url="http://127.0.0.1:11434",
+            model_name="qwen2.5:7b",
+            exec_mode="TEXT_ONLY",
+            timeout_sec=420,
+            allow_private_net=True,
+            extra_config={
+                "local_privacy_mode": True,
+                "enable_vision_fallback": True,
+                "auto_lightweight_fallback": True,
+                "keep_alive": "10m",
+            },
+        ),
+        engine=engine,
+    )
+    assert res_pv.ok and res_pv.data is not None
+    pv_id = int(res_pv.data["id"])
+
+    calls: list[tuple[str, dict[str, Any] | None]] = []
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8")) if req.content else None
+        calls.append((req.url.path, body))
+        if req.url.path == "/api/version":
+            return httpx.Response(200, json={"version": "0.6.5"})
+        if req.url.path == "/api/tags":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "qwen2.5:7b", "size": 4_600_000_000, "details": {"parameter_size": "7.6B", "quantization_level": "Q4_K_M"}},
+                        {"name": "qwen2.5vl:7b", "size": 5_900_000_000, "details": {"parameter_size": "8.3B", "quantization_level": "Q4_K_M"}},
+                    ]
+                },
+            )
+        if req.url.path == "/api/ps":
+            return httpx.Response(
+                200,
+                json={"models": [{"name": "qwen2.5:7b", "size": 5_000_000_000, "size_vram": 0, "expires_at": "2026-12-09T11:00:00Z"}]},
+            )
+        if req.url.path == "/api/generate":
+            return httpx.Response(200, json={"done": True})
+        if req.url.path == "/api/chat":
+            model = str((body or {}).get("model") or "")
+            msgs = (body or {}).get("messages") or []
+            has_images = any(isinstance(m, dict) and bool(m.get("images")) for m in msgs)
+            if has_images or "vl" in model:
+                # Vòng Vision Fallback trả về kết quả đúng toán học
+                payload = {
+                    "doc_type_code": "INVOICE",
+                    "header": {
+                        "doc_no": "00008899",
+                        "doc_date": "2026-12-09",
+                        "seller_name": "CONG TY ABC",
+                        "seller_tax_code": "0100109106",
+                        "subtotal_amount": "1000000",
+                        "tax_amount": "100000",
+                        "total_amount": "1100000",
+                    },
+                    "lines": [
+                        {
+                            "line_no": 1,
+                            "item_code": "SP01",
+                            "item_name": "Phan mem ke toan",
+                            "unit": "Goi",
+                            "qty": "2",
+                            "unit_price": "500000",
+                            "discount": "0",
+                            "tax_rate": "10",
+                            "line_amount": "1000000",
+                        }
+                    ],
+                }
+            else:
+                # Vòng text trả về lệch thành tiền để kích hoạt Self-Correction rồi Vision Fallback
+                payload = {
+                    "doc_type_code": "INVOICE",
+                    "header": {
+                        "doc_no": "00008899",
+                        "doc_date": "2026-12-09",
+                        "subtotal_amount": "1000000",
+                        "tax_amount": "100000",
+                        "total_amount": "9999999",
+                    },
+                    "lines": [
+                        {
+                            "line_no": 1,
+                            "item_name": "Phan mem ke toan",
+                            "qty": "2",
+                            "unit_price": "500000",
+                            "line_amount": "1000000",
+                        }
+                    ],
+                }
+            return httpx.Response(
+                200,
+                json={
+                    "model": model,
+                    "message": {"role": "assistant", "content": json.dumps(payload, ensure_ascii=False)},
+                    "done": True,
+                    "total_duration": 1_500_000_000,
+                    "prompt_eval_count": 300,
+                    "eval_count": 90,
+                },
+            )
+        return httpx.Response(404, json={"error": "not found"})
+
+    transport = httpx.MockTransport(_handler)
+
+    # 1. RBAC: Operator không được inspect/unload Ollama runtime
+    assert not inspect_ollama_runtime(op_ctx, provider_id=pv_id, transport=transport, engine=engine).ok
+    assert not unload_ollama_model(op_ctx, model_name="qwen2.5:7b", provider_id=pv_id, transport=transport, engine=engine).ok
+
+    # 2. Admin inspect & unload thành công + ghi RECON_AUDIT_LOG
+    insp = inspect_ollama_runtime(admin_ctx, provider_id=pv_id, transport=transport, engine=engine)
+    assert insp.ok and insp.data is not None
+    assert insp.data["version"] == "0.6.5"
+    assert len(insp.data["installed_models"]) == 2
+    assert len(insp.data["running_models"]) == 1
+
+    unloaded = unload_ollama_model(admin_ctx, model_name="qwen2.5:7b", provider_id=pv_id, transport=transport, engine=engine)
+    assert unloaded.ok and unloaded.data is not None
+    assert "qwen2.5:7b" in unloaded.data["unloaded_models"]
+    with engine.connect() as conn:
+        pv_audits = [
+            r[0]
+            for r in conn.execute(
+                select(recon_audit_log.c.ACTION).where(recon_audit_log.c.ENTITY == "RECON_OCR_PROVIDER")
+            ).fetchall()
+        ]
+    assert "OLLAMA_UNLOAD" in pv_audits
+
+    # 3. Upload ảnh PNG & chạy với Ollama Local -> text lệch -> tự chuyển Vision Fallback -> AUTO_OK + lưu ollama_metrics
+    img = np.full((120, 360, 3), 255, dtype=np.uint8)
+    cv2.putText(img, "HOA DON GTGT 00008899", (12, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 2)
+    ok_enc, buf = cv2.imencode(".png", img)
+    assert ok_enc
+    res_up = create_ocr_upload_batch(
+        admin_ctx,
+        files=[("scan_ollama.png", buf.tobytes())],
+        doc_type_code="INVOICE",
+        provider_id=pv_id,
+        process_immediately=True,
+        transport=transport,
+        engine=engine,
+    )
+    assert res_up.ok and res_up.data is not None
+    doc_id = int(res_up.data["docs"][0]["id"])
+    detail = get_ocr_doc_detail(admin_ctx, doc_id, engine=engine).data
+    assert detail is not None
+    assert detail["review_status"] == "AUTO_OK"
+    assert detail["header"]["doc_no"] == "00008899"
+    metrics = (detail.get("raw_ocr") or {}).get("ollama_metrics") or {}
+    assert metrics.get("used_vision_fallback") is True
+    assert metrics.get("model_used") == "qwen2.5vl:7b"
+    assert int(metrics.get("duration_ms") or 0) > 0
+    trace = (detail.get("raw_ocr") or {}).get("processing_trace") or {}
+    assert int(trace.get("total_duration_ms") or 0) >= 1
+    step_codes = [s["code"] for s in trace.get("steps") or []]
+    assert "DETECT_FORMAT" in step_codes
+    assert "VISION_OCR" in step_codes
+    assert "OLLAMA_TEXT" in step_codes
+    assert "OLLAMA_VISION_FALLBACK" in step_codes
+    assert "VALIDATE_DECIMAL" in step_codes
+
+    # 4. Xóa Provider đã từng dùng trong batch vẫn thành công và giữ nguyên chứng từ lịch sử
+    res_del_pv = delete_ocr_provider(admin_ctx, pv_id, engine=engine)
+    assert res_del_pv.ok
+    detail_after = get_ocr_doc_detail(admin_ctx, doc_id, engine=engine).data
+    assert detail_after is not None and detail_after["review_status"] == "AUTO_OK"

@@ -343,6 +343,17 @@ def update_provider(
 
 
 def delete_provider(conn: Connection, provider_id: int) -> int:
+    # Gỡ liên kết FK ở batch lịch sử và fallback provider trước khi xóa (giữ nguyên dữ liệu chứng từ)
+    conn.execute(
+        recon_ocr_batch.update()
+        .where(recon_ocr_batch.c.PROVIDER_ID == provider_id)
+        .values(PROVIDER_ID=None)
+    )
+    conn.execute(
+        recon_ocr_provider.update()
+        .where(recon_ocr_provider.c.FALLBACK_PROVIDER_ID == provider_id)
+        .values(FALLBACK_PROVIDER_ID=None)
+    )
     res = conn.execute(delete(recon_ocr_provider).where(recon_ocr_provider.c.ID == provider_id))
     return int(res.rowcount or 0)
 

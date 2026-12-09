@@ -11,7 +11,6 @@ import httpx
 import pytest
 
 from app.engine.ocr_llm import (
-    OLLAMA_NOT_ENABLED_MESSAGE,
     AnthropicProvider,
     GeminiNativeProvider,
     LlmProviderConfig,
@@ -317,7 +316,45 @@ def test_anthropic_text_vision_and_headers() -> None:
     assert captured[-1]["body"]["max_tokens"] == 16
 
 
-def test_ollama_local_stub_raises_not_enabled() -> None:
+def test_ollama_local_runtime_extract_vision_and_ping() -> None:
+    captured: list[tuple[str, str, dict[str, Any] | None]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        captured.append((request.method, request.url.path, body))
+        if request.url.path == "/api/version":
+            return httpx.Response(200, json={"version": "0.6.5"})
+        if request.url.path == "/api/tags":
+            return httpx.Response(
+                200,
+                json={
+                    "models": [
+                        {"name": "qwen2.5:7b", "size": 4_600_000_000, "details": {"family": "qwen2"}},
+                        {"name": "qwen2.5vl:7b", "size": 5_900_000_000, "details": {"family": "qwen25vl"}},
+                    ]
+                },
+            )
+        if request.url.path == "/api/show":
+            m = str((body or {}).get("model") or "")
+            return httpx.Response(
+                200,
+                json={"capabilities": ["completion", "vision"] if "vl" in m else ["completion"]},
+            )
+        if request.url.path == "/api/chat":
+            return httpx.Response(
+                200,
+                json={
+                    "model": (body or {}).get("model", "qwen2.5:7b"),
+                    "message": {"role": "assistant", "content": json.dumps(_sample_invoice_json(), ensure_ascii=False)},
+                    "done": True,
+                    "total_duration": 1_200_000_000,
+                    "prompt_eval_count": 210,
+                    "eval_count": 85,
+                },
+            )
+        return httpx.Response(404, json={"error": "not found"})
+
+    transport = httpx.MockTransport(handler)
     provider = build_llm_provider(
         LlmProviderConfig(
             code="OLLAMA_LOCAL",
@@ -325,24 +362,90 @@ def test_ollama_local_stub_raises_not_enabled() -> None:
             provider_type="OLLAMA_LOCAL",
             base_url="http://127.0.0.1:11434",
             model_name="qwen2.5:7b",
+            exec_mode="TEXT_ONLY",
             allow_private_net=True,
-        )
+            extra_config={"local_privacy_mode": True, "keep_alive": "15m"},
+        ),
+        transport=transport,
     )
     assert isinstance(provider, OllamaLocalProvider)
-    assert OllamaLocalProvider.CAPABILITIES["runtime_enabled"] is False
-    assert OllamaLocalProvider.CAPABILITIES["planned_task"] == "129"
+    assert OllamaLocalProvider.CAPABILITIES["runtime_enabled"] is True
     assert OllamaLocalProvider.CAPABILITIES["recommended_text_model"] == "qwen2.5:7b"
     assert OllamaLocalProvider.CAPABILITIES["recommended_vision_model"] == "qwen2.5vl:7b"
 
-    with pytest.raises(OcrLlmError) as exc_extract:
-        provider.extract(_sample_prompt("TEXT_ONLY"))
-    assert exc_extract.value.code == ErrorCode.OCR_OLLAMA_NOT_ENABLED.value
-    assert exc_extract.value.message == OLLAMA_NOT_ENABLED_MESSAGE
+    # 1. Ping thật: model đã cài -> ok=True
+    ping_res = provider.ping()
+    assert ping_res.ok is True
+    assert "0.6.5" in ping_res.message
+    assert "qwen2.5:7b" in ping_res.message
 
-    with pytest.raises(OcrLlmError) as exc_ping:
-        provider.ping()
-    assert exc_ping.value.code == ErrorCode.OCR_OLLAMA_NOT_ENABLED.value
-    assert exc_ping.value.message == OLLAMA_NOT_ENABLED_MESSAGE
+    # 2. Extract TEXT_ONLY với JSON Schema rút gọn trong tham số format + compact prompt + dynamic num_ctx + keep_alive + think=False
+    data = provider.extract(_sample_prompt("TEXT_ONLY"))
+    assert data["header"]["doc_no"] == "0001234"
+    chat_call = [c for c in captured if c[1] == "/api/chat"][-1][2]
+    assert chat_call is not None
+    assert isinstance(chat_call["format"], dict)
+    assert "description" not in json.dumps(chat_call["format"])
+    assert len(chat_call["messages"][0]["content"]) < 3000
+    assert chat_call["options"]["num_ctx"] <= 4096
+    assert chat_call["keep_alive"] == "15m"
+    assert chat_call["think"] is False
+    assert provider.last_metrics is not None
+    assert provider.last_metrics.duration_ms == 1200
+
+    # 3. Extract VISION truyền images base64
+    vis_provider = build_llm_provider(
+        LlmProviderConfig(
+            code="OLLAMA_VISION",
+            name="Ollama Vision",
+            provider_type="OLLAMA_LOCAL",
+            base_url="http://127.0.0.1:11434",
+            model_name="qwen2.5vl:7b",
+            exec_mode="VISION",
+            allow_private_net=True,
+        ),
+        transport=transport,
+    )
+    vis_ping = vis_provider.ping()
+    assert vis_ping.ok is True
+    vis_provider.extract(_sample_prompt("VISION"), images_b64=["data:image/png;base64,AAAA"])
+    vis_call = [c for c in captured if c[1] == "/api/chat"][-1][2]
+    assert vis_call is not None
+    assert vis_call["messages"][1]["images"] == ["AAAA"]
+
+    # 4. Ping với model chưa tải -> ok=False kèm lệnh ollama pull
+    missing_provider = build_llm_provider(
+        LlmProviderConfig(
+            code="OLLAMA_MISS",
+            name="Ollama Missing",
+            provider_type="OLLAMA_LOCAL",
+            base_url="http://127.0.0.1:11434",
+            model_name="llama3.3:70b",
+            allow_private_net=True,
+        ),
+        transport=transport,
+    )
+    miss_ping = missing_provider.ping()
+    assert miss_ping.ok is False
+    assert "ollama pull llama3.3:70b" in miss_ping.message
+
+    # 5. Local Privacy Mode chặn Public Internet
+    pub_provider = build_llm_provider(
+        LlmProviderConfig(
+            code="OLLAMA_PUB",
+            name="Ollama Public",
+            provider_type="OLLAMA_LOCAL",
+            base_url="https://ollama.public.example",
+            model_name="qwen2.5:7b",
+            allow_private_net=True,
+            extra_config={"local_privacy_mode": True},
+        ),
+        transport=transport,
+        resolver=_PUBLIC_IP_RESOLVER,
+    )
+    with pytest.raises(OcrLlmError) as exc_priv:
+        pub_provider.extract(_sample_prompt("TEXT_ONLY"))
+    assert exc_priv.value.code == ErrorCode.SSRF_BLOCKED.value
 
 
 def test_ssrf_guard_blocks_metadata_and_controls_private_net() -> None:

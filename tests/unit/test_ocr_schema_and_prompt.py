@@ -11,6 +11,7 @@ from app.engine.ocr_prompt import (
     build_doc_type_json_schema,
     build_ocr_prompt,
     build_self_correction_prompt,
+    strip_schema_descriptions,
 )
 from app.schemas.ocr import (
     DEFAULT_OCR_DOC_TYPES,
@@ -134,3 +135,24 @@ class TestOcrPromptEngine:
         )
         assert "INVOICE" in prompt
         assert "lệch 50" in prompt
+
+    def test_compact_prompt_and_strip_schema_descriptions_reduce_ollama_payload(self) -> None:
+        inv = next(d for d in DEFAULT_OCR_DOC_TYPES if d["code"] == "INVOICE")
+        extra_hdr = [*inv["header_schema"], {"name": "custom_contract_no", "label": "Số hợp đồng", "data_type": "string"}]
+        built = build_ocr_prompt(
+            doc_type_code="INVOICE",
+            doc_type_name=inv["name"],
+            header_schema=extra_hdr,
+            line_schema=inv["line_schema"],
+            prompt_addendum=inv["prompt_addendum"],
+            raw_text="HOA DON GTGT So: 00001589",
+        )
+        assert built.compact_system_prompt
+        assert len(built.compact_system_prompt) < len(built.system_prompt) * 0.4
+        assert "custom_contract_no" in built.compact_system_prompt
+        assert "doc_no" in built.compact_system_prompt
+
+        stripped = strip_schema_descriptions(built.json_schema)
+        assert "description" not in str(stripped)
+        assert "custom_contract_no" in stripped["properties"]["header"]["properties"]
+        assert stripped["properties"]["doc_type_code"]["enum"] == ["INVOICE"]

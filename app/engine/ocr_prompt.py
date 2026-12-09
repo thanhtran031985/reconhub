@@ -42,6 +42,20 @@ class BuiltOcrPrompt:
     partner_hints_block: str
     ollama_extension: dict[str, Any]
     ollama_request_options: dict[str, Any]
+    compact_system_prompt: str = ""
+
+
+def strip_schema_descriptions(node: Any) -> Any:
+    """Loại bỏ đệ quy ``description``/``title`` khỏi JSON Schema để Ollama/llama.cpp biên dịch grammar nhanh hơn."""
+    if isinstance(node, dict):
+        return {
+            k: strip_schema_descriptions(v)
+            for k, v in node.items()
+            if k not in ("description", "title")
+        }
+    if isinstance(node, list):
+        return [strip_schema_descriptions(item) for item in node]
+    return node
 
 
 def _normalize_field_specs(raw_fields: list[dict[str, Any]] | list[OcrFieldSpec]) -> list[OcrFieldSpec]:
@@ -245,6 +259,29 @@ def build_ocr_prompt(
             alias_txt = f" | bí danh: {', '.join(sp.aliases[:6])}" if sp.aliases else ""
             system_lines.append(f"- {sp.name} ({sp.data_type}, {req_tag}): {sp.label}{alias_txt}")
 
+    compact_lines = [
+        f"Trích xuất chứng từ {code} ({doc_type_name}) thành DUY NHẤT 1 đối tượng JSON hợp lệ.",
+        "Quy tắc: không bịa số liệu (thiếu để null); số tiền/số lượng dạng số thập phân thuần không dấu phân cách hàng nghìn; ngày YYYY-MM-DD; giữ số 0 đầu mã/MST/số chứng từ; đủ mọi dòng line_no từ 1.",
+        f'Khung JSON: {{"doc_type_code":"{code}","header":{{...}},"lines":[{{"line_no":1,...}}],"confidence_score":0.95,"warnings":[]}}',
+    ]
+    if prompt_addendum and prompt_addendum.strip():
+        compact_lines.append(f"Ghi chú loại chứng từ: {prompt_addendum.strip()}")
+    if hints_block:
+        compact_lines.append(hints_block)
+    if header_specs:
+        hdr_items = [
+            f"{sp.name}({sp.data_type}{',*' if sp.required else ''}: {sp.label})"
+            for sp in header_specs
+        ]
+        compact_lines.append("Header: " + "; ".join(hdr_items))
+    if line_specs:
+        ln_items = [
+            f"{sp.name}({sp.data_type}{',*' if sp.required else ''}: {sp.label})"
+            for sp in line_specs
+        ]
+        compact_lines.append("Lines: " + "; ".join(ln_items))
+    compact_system_prompt = "\n".join(compact_lines)
+
     schema_str = json.dumps(json_schema, ensure_ascii=False, indent=2)
     system_lines.append("")
     system_lines.append("[JSON SCHEMA BẮT BUỘC]")
@@ -281,6 +318,7 @@ def build_ocr_prompt(
         partner_hints_block=hints_block,
         ollama_extension=ollama_cfg,
         ollama_request_options=ollama_opts,
+        compact_system_prompt=compact_system_prompt,
     )
 
 

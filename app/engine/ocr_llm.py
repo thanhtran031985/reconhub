@@ -4,7 +4,7 @@ Hỗ trợ thống nhất 4 loại provider:
 - ``OPENAI_COMPATIBLE`` (OpenAI, Azure OpenAI, vLLM, LiteLLM, OpenRouter, ...)
 - ``GEMINI`` (Google Gemini Native API, truyền key qua header ``x-goog-api-key``)
 - ``ANTHROPIC`` (Claude Messages API)
-- ``OLLAMA_LOCAL`` (Stub sẵn sàng cho Task 129 — trả mã lỗi ``OCR_OLLAMA_NOT_ENABLED``)
+- ``OLLAMA_LOCAL`` (Runtime Ollama Local qua ``OllamaRuntimeClient`` — Task 129)
 
 Mọi HTTP request đều đi qua ``ssrf_guard.validate_url`` trước khi kết nối, không bao giờ
 ghi/lộ ``api_key`` vào exception hay log, và bảo toàn header tùy chỉnh người dùng khai báo.
@@ -23,7 +23,14 @@ from typing import Any, ClassVar
 
 import httpx
 
-from app.engine.ocr_prompt import BuiltOcrPrompt, build_self_correction_prompt
+from app.engine.ocr_prompt import BuiltOcrPrompt, build_self_correction_prompt, strip_schema_descriptions
+from app.engine.ollama_client import (
+    DEFAULT_OLLAMA_BASE_URL,
+    OllamaChatMetrics,
+    OllamaClientError,
+    OllamaRuntimeClient,
+    model_name_matches,
+)
 from app.engine.ssrf_guard import ResolverFn, SSRFViolationError, validate_url
 from app.schemas.errors import ErrorCode
 from app.schemas.ocr import (
@@ -85,6 +92,7 @@ class LlmPingResult:
     message: str
     model_name: str
     status_code: int | None = None
+    details: dict[str, Any] = field(default_factory=dict)
 
 
 def _split_data_uri(img_b64: str) -> tuple[str, str]:
@@ -579,14 +587,48 @@ class AnthropicProvider(BaseLLMProvider):
 
 
 class OllamaLocalProvider(BaseLLMProvider):
-    """Stub sẵn sàng cho Ollama Local (Task 129)."""
+    """Adapter runtime thật kết nối Ollama Local Native API (Task 129)."""
 
     CAPABILITIES: ClassVar[dict[str, Any]] = {
-        "runtime_enabled": False,
-        "planned_task": "129",
+        "runtime_enabled": True,
+        "implemented_task": "129",
         "recommended_text_model": "qwen2.5:7b",
         "recommended_vision_model": "qwen2.5vl:7b",
+        "supports_structured_schema": True,
+        "supports_vision": True,
+        "supports_local_privacy": True,
     }
+
+    def __init__(
+        self,
+        config: LlmProviderConfig,
+        *,
+        transport: httpx.BaseTransport | None = None,
+        resolver: ResolverFn | None = None,
+    ) -> None:
+        super().__init__(config, transport=transport, resolver=resolver)
+        self.last_metrics: OllamaChatMetrics | None = None
+
+    def _resolve_local_privacy(self, prompt: BuiltOcrPrompt | None = None) -> bool:
+        extra = self.config.extra_config or {}
+        if "local_privacy_mode" in extra:
+            return _coerce_bool_flag(extra.get("local_privacy_mode"))
+        if prompt is not None and isinstance(prompt.ollama_extension, dict):
+            if "local_privacy_mode" in prompt.ollama_extension:
+                return _coerce_bool_flag(prompt.ollama_extension.get("local_privacy_mode"))
+        return True
+
+    def _make_client(self, *, local_privacy_mode: bool) -> OllamaRuntimeClient:
+        return OllamaRuntimeClient(
+            self.config.base_url or DEFAULT_OLLAMA_BASE_URL,
+            timeout_sec=self.config.timeout_sec,
+            allow_private_net=self.config.allow_private_net,
+            local_privacy_mode=local_privacy_mode,
+            headers=self.config.headers,
+            api_key=self.config.api_key,
+            transport=self._transport,
+            resolver=self._resolver,
+        )
 
     def extract(
         self,
@@ -594,18 +636,147 @@ class OllamaLocalProvider(BaseLLMProvider):
         *,
         images_b64: list[str] | None = None,
     ) -> dict[str, Any]:
-        del prompt, images_b64
-        raise OcrLlmError(
-            OLLAMA_NOT_ENABLED_MESSAGE,
-            code=ErrorCode.OCR_OLLAMA_NOT_ENABLED.value,
-            details={"capabilities": dict(self.CAPABILITIES)},
-        )
+        extra = self.config.extra_config or {}
+        ollama_opts = prompt.ollama_request_options if isinstance(prompt.ollama_request_options, dict) else {}
+        local_privacy = self._resolve_local_privacy(prompt)
+        client = self._make_client(local_privacy_mode=local_privacy)
+
+        model_name = (self.config.model_name or "").strip() or str(ollama_opts.get("model") or "qwen2.5:7b").strip()
+        effective_system = (prompt.compact_system_prompt or "").strip() or prompt.system_prompt
+        compact_schema = strip_schema_descriptions(prompt.json_schema)
+
+        base_options = dict(ollama_opts.get("options") or {})
+        if "temperature" not in base_options:
+            base_options["temperature"] = 0.0
+        explicit_num_ctx = False
+        if extra.get("num_ctx"):
+            try:
+                num_ctx_val = int(extra["num_ctx"])
+                if num_ctx_val >= 1024:
+                    base_options["num_ctx"] = num_ctx_val
+                    explicit_num_ctx = True
+            except (TypeError, ValueError):
+                pass
+        if not explicit_num_ctx and "num_ctx" in base_options:
+            try:
+                cap_ctx = int(base_options["num_ctx"])
+                # Tự co num_ctx vừa đủ theo độ dài thực tế (bội số 1024, min 3072, max cap_ctx) để tối ưu tốc độ CPU
+                est_tokens = max(512, (len(effective_system) + len(prompt.user_prompt)) // 2) + 1536
+                needed_ctx = ((est_tokens + 1023) // 1024) * 1024
+                base_options["num_ctx"] = min(cap_ctx, max(3072, needed_ctx))
+            except (TypeError, ValueError):
+                pass
+
+        keep_alive = extra.get("keep_alive")
+        if keep_alive is None or str(keep_alive).strip() == "":
+            keep_alive = ollama_opts.get("keep_alive", "10m")
+
+        disable_thinking = _coerce_bool_flag(extra.get("disable_thinking", True))
+        think_flag: bool | None = False if disable_thinking else None
+
+        use_vision = (self.config.exec_mode == "VISION" or prompt.exec_mode == "VISION") and bool(images_b64)
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": effective_system},
+            {"role": "user", "content": prompt.user_prompt},
+        ]
+        try:
+            resp = client.chat(
+                model=model_name,
+                messages=messages,
+                images_b64=images_b64 if use_vision else None,
+                format_schema=compact_schema,
+                options=base_options,
+                keep_alive=keep_alive,
+                think=think_flag,
+            )
+        except OllamaClientError as exc:
+            raise OcrLlmError(exc.message, code=exc.code, details=exc.details) from exc
+
+        self.last_metrics = resp.metrics
+        return self._parse_json_object(resp.content)
 
     def ping(self) -> LlmPingResult:
-        raise OcrLlmError(
-            OLLAMA_NOT_ENABLED_MESSAGE,
-            code=ErrorCode.OCR_OLLAMA_NOT_ENABLED.value,
-            details={"capabilities": dict(self.CAPABILITIES)},
+        local_privacy = self._resolve_local_privacy(None)
+        client = self._make_client(local_privacy_mode=local_privacy)
+        model_name = (self.config.model_name or "").strip()
+        started = time.perf_counter()
+        try:
+            version = client.get_version()
+            installed = client.list_installed_models()
+        except OllamaClientError as exc:
+            if exc.code == ErrorCode.SSRF_BLOCKED.value:
+                raise OcrLlmError(exc.message, code=exc.code, details=exc.details) from exc
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            return LlmPingResult(
+                ok=False,
+                latency_ms=elapsed_ms,
+                message=exc.message,
+                model_name=model_name,
+                details={"code": exc.code, "base_url": client.base_url},
+            )
+
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+        installed_names = [m.name for m in installed]
+        if not model_name:
+            return LlmPingResult(
+                ok=True,
+                latency_ms=elapsed_ms,
+                message=f"Kết nối thành công Ollama v{version} ({len(installed)} model đã cài). Chưa chọn tên model mặc định.",
+                model_name="",
+                status_code=200,
+                details={"version": version, "installed_count": len(installed), "installed_models": installed_names},
+            )
+
+        if not model_name_matches(model_name, installed_names):
+            return LlmPingResult(
+                ok=False,
+                latency_ms=elapsed_ms,
+                message=(
+                    f"Đã kết nối Ollama v{version} ({len(installed)} model), nhưng chưa có model '{model_name}'. "
+                    f"Chạy lệnh: ollama pull {model_name}"
+                ),
+                model_name=model_name,
+                status_code=404,
+                details={
+                    "version": version,
+                    "installed_count": len(installed),
+                    "installed_models": installed_names,
+                    "pull_command": f"ollama pull {model_name}",
+                },
+            )
+
+        supports_vision: bool | None = None
+        if self.config.exec_mode == "VISION":
+            try:
+                caps = client.show_model_info(model_name)
+                supports_vision = caps.supports_vision
+            except OllamaClientError:
+                supports_vision = None
+
+        if self.config.exec_mode == "VISION" and supports_vision is False:
+            return LlmPingResult(
+                ok=False,
+                latency_ms=elapsed_ms,
+                message=(
+                    f"Đã kết nối Ollama v{version}, model '{model_name}' đã cài nhưng không hỗ trợ chế độ VISION. "
+                    "Hãy chọn model multimodal (như qwen2.5vl:7b) hoặc chuyển chế độ sang TEXT_ONLY."
+                ),
+                model_name=model_name,
+                status_code=200,
+                details={"version": version, "installed_count": len(installed), "supports_vision": False},
+            )
+
+        return LlmPingResult(
+            ok=True,
+            latency_ms=elapsed_ms,
+            message=f"Kết nối thành công Ollama v{version} — model '{model_name}' sẵn sàng ({len(installed)} model đã cài).",
+            model_name=model_name,
+            status_code=200,
+            details={
+                "version": version,
+                "installed_count": len(installed),
+                "supports_vision": supports_vision,
+            },
         )
 
 

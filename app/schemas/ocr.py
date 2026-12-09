@@ -184,7 +184,7 @@ class OcrProviderCreateDTO(BaseModel):
     exec_mode: OcrExecMode = "TEXT_ONLY"
     api_key: str | None = Field(default=None, max_length=2000)
     headers: dict[str, str] | None = None
-    timeout_sec: int = Field(default=60, ge=5, le=300)
+    timeout_sec: int = Field(default=60, ge=5, le=600)
     priority: int = Field(default=10, ge=1, le=1000)
     fallback_provider_id: int | None = None
     allow_private_net: bool = False
@@ -209,7 +209,7 @@ class OcrProviderUpdateDTO(BaseModel):
     exec_mode: OcrExecMode | None = None
     api_key: str | None = Field(default=None, max_length=2000)
     headers: dict[str, str] | None = None
-    timeout_sec: int | None = Field(default=None, ge=5, le=300)
+    timeout_sec: int | None = Field(default=None, ge=5, le=600)
     priority: int | None = Field(default=None, ge=1, le=1000)
     fallback_provider_id: int | None = None
     allow_private_net: bool | None = None

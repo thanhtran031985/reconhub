@@ -35,6 +35,7 @@ from dash_iconify import DashIconify
 from pydantic import ValidationError
 
 from app.core.session import get_current_ctx
+from app.engine.ollama_client import DEFAULT_OLLAMA_BASE_URL
 from app.schemas.ocr import (
     OcrDocReviewUpdateDTO,
     OcrDocTypeCreateDTO,
@@ -57,6 +58,7 @@ from app.services.ocr_studio import (
     delete_ocr_partner_hint,
     delete_ocr_provider,
     get_ocr_doc_detail,
+    inspect_ollama_runtime,
     list_ocr_doc_types,
     list_ocr_docs,
     list_ocr_partner_hints,
@@ -66,6 +68,7 @@ from app.services.ocr_studio import (
     purge_ocr_doc_file,
     push_ocr_doc_to_dataset,
     reprocess_ocr_doc,
+    unload_ollama_model,
     update_ocr_doc_review,
     update_ocr_doc_type,
     update_ocr_partner_hint,
@@ -104,7 +107,20 @@ PROVIDER_TYPE_OPTIONS: list[dict[str, str]] = [
     {"label": "OPENAI_COMPATIBLE — OpenAI / vLLM / Azure", "value": "OPENAI_COMPATIBLE"},
     {"label": "GEMINI — Google Gemini API", "value": "GEMINI"},
     {"label": "ANTHROPIC — Anthropic Claude API", "value": "ANTHROPIC"},
-    {"label": "OLLAMA_LOCAL — Ollama nội bộ (Task 129)", "value": "OLLAMA_LOCAL"},
+    {"label": "OLLAMA_LOCAL — Ollama nội bộ", "value": "OLLAMA_LOCAL"},
+]
+
+OLLAMA_STRATEGY_OPTIONS: list[dict[str, str]] = [
+    {"label": "Đọc văn bản trước, Vision dự phòng", "value": "text_layout_primary"},
+    {"label": "Ưu tiên đọc trực tiếp ảnh", "value": "vision_first"},
+]
+
+OLLAMA_KEEP_ALIVE_OPTIONS: list[dict[str, str]] = [
+    {"label": "5 phút", "value": "5m"},
+    {"label": "10 phút", "value": "10m"},
+    {"label": "30 phút", "value": "30m"},
+    {"label": "Giải phóng ngay", "value": "0"},
+    {"label": "Giữ cố định trong RAM", "value": "-1"},
 ]
 
 EXEC_MODE_OPTIONS: list[dict[str, str]] = [
@@ -527,7 +543,27 @@ def _build_scan_tab(
             html.Div(
                 className="ocr-card-header",
                 children=[
-                    html.Div(id="ocr-doc-badges-bar"),
+                    dmc.Group(
+                        [
+                            html.Div(id="ocr-doc-badges-bar"),
+                            dmc.Tooltip(
+                                label="Bấm để xem chi tiết từng bước xử lý và thời gian",
+                                withArrow=True,
+                                children=dmc.Button(
+                                    "Tổng: —",
+                                    id="ocr-btn-open-trace-modal",
+                                    size="compact-xs",
+                                    variant="light",
+                                    color="cyan",
+                                    radius="xl",
+                                    leftSection=DashIconify(icon="lucide:timer", width=13),
+                                ),
+                            ),
+                        ],
+                        gap="xs",
+                        wrap="wrap",
+                        align="center",
+                    ),
                     dmc.Group(
                         [
                             dmc.Button(
@@ -773,6 +809,17 @@ def _build_scan_tab(
         ],
     )
 
+    trace_modal = dmc.Modal(
+        id="ocr-trace-modal",
+        title="Chi tiết thời gian xử lý chứng từ",
+        opened=False,
+        size="lg",
+        centered=True,
+        children=[
+            html.Div(id="ocr-trace-modal-content"),
+        ],
+    )
+
     return html.Div(
         className="ocr-tab-inner",
         children=[
@@ -782,6 +829,7 @@ def _build_scan_tab(
             html.Div(className="ocr-workspace-grid", children=[master_card, detail_card]),
             purge_modal,
             preview_modal,
+            trace_modal,
         ],
     )
 
@@ -1017,15 +1065,23 @@ def _build_doctypes_tab(is_admin_user: bool) -> html.Div:
                                 wrap="wrap",
                             ),
                             dmc.Divider(my=4),
-                            dmc.Text("Cấu hình mở rộng Ollama Local (Task 129)", size="xs", fw=600),
+                            dmc.Text("Cấu hình thực thi Ollama Local", size="xs", fw=600),
                             dmc.SimpleGrid(
-                                cols=4,
+                                cols=3,
                                 spacing="xs",
                                 children=[
                                     dmc.TextInput(
                                         id="ocr-dt-ollama-text-model",
                                         label="Model Text chính",
                                         value="qwen2.5:7b",
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                        className="ocr-mono-input",
+                                    ),
+                                    dmc.TextInput(
+                                        id="ocr-dt-ollama-light-model",
+                                        label="Model Text nhẹ dự phòng",
+                                        value="qwen2.5:3b",
                                         size="xs",
                                         disabled=disabled_edit,
                                         className="ocr-mono-input",
@@ -1038,19 +1094,43 @@ def _build_doctypes_tab(is_admin_user: bool) -> html.Div:
                                         disabled=disabled_edit,
                                         className="ocr-mono-input",
                                     ),
+                                ],
+                            ),
+                            dmc.SimpleGrid(
+                                cols=4,
+                                spacing="xs",
+                                children=[
+                                    dmc.Select(
+                                        id="ocr-dt-ollama-strategy",
+                                        label="Chiến lược trích xuất",
+                                        data=OLLAMA_STRATEGY_OPTIONS,
+                                        value="text_layout_primary",
+                                        allowDeselect=False,
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                    ),
                                     dmc.NumberInput(
                                         id="ocr-dt-ollama-num-ctx",
-                                        label="Cửa sổ ngữ cảnh (num_ctx)",
+                                        label="Cửa sổ ngữ cảnh",
                                         value=8192,
                                         min=2048,
                                         max=65536,
                                         size="xs",
                                         disabled=disabled_edit,
                                     ),
+                                    dmc.Select(
+                                        id="ocr-dt-ollama-keep-alive",
+                                        label="Thời gian giữ RAM",
+                                        data=OLLAMA_KEEP_ALIVE_OPTIONS,
+                                        value="10m",
+                                        allowDeselect=False,
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                    ),
                                     _inline_switch(
                                         dmc.Switch(
                                             id="ocr-dt-ollama-privacy",
-                                            label="Chế độ bảo mật nội bộ",
+                                            label="Chỉ dùng mạng nội bộ",
                                             size="xs",
                                             checked=True,
                                             disabled=disabled_edit,
@@ -1363,7 +1443,7 @@ def _build_providers_tab(is_admin_user: bool) -> html.Div:
                                         label="Timeout (giây)",
                                         value=60,
                                         min=5,
-                                        max=300,
+                                        max=600,
                                         size="xs",
                                         disabled=disabled_edit,
                                     ),
@@ -1410,6 +1490,108 @@ def _build_providers_tab(is_admin_user: bool) -> html.Div:
                                 ],
                                 gap="md",
                                 wrap="wrap",
+                            ),
+                            html.Div(
+                                id="ocr-pv-ollama-panel",
+                                className="ocr-ollama-panel ocr-hidden",
+                                children=[
+                                    dmc.Group(
+                                        [
+                                            dmc.Group(
+                                                [
+                                                    DashIconify(icon="lucide:cpu", width=15),
+                                                    dmc.Text("Điều khiển Ollama Local", size="xs", fw=600),
+                                                ],
+                                                gap="xs",
+                                            ),
+                                            dmc.Group(
+                                                [
+                                                    dmc.Button(
+                                                        "Đồng bộ Model Ollama",
+                                                        id="ocr-btn-ollama-sync-models",
+                                                        size="compact-xs",
+                                                        variant="light",
+                                                        color="blue",
+                                                        disabled=disabled_edit,
+                                                        leftSection=DashIconify(icon="lucide:refresh-cw", width=13),
+                                                    ),
+                                                    dmc.Button(
+                                                        "Giải phóng RAM",
+                                                        id="ocr-btn-ollama-unload",
+                                                        size="compact-xs",
+                                                        variant="light",
+                                                        color="orange",
+                                                        disabled=disabled_edit,
+                                                        leftSection=DashIconify(icon="lucide:trash", width=13),
+                                                    ),
+                                                ],
+                                                gap="xs",
+                                            ),
+                                        ],
+                                        justify="space-between",
+                                        align="center",
+                                        wrap="wrap",
+                                    ),
+                                    html.Div(id="ocr-pv-ollama-status"),
+                                    dmc.SimpleGrid(
+                                        cols=2,
+                                        spacing="xs",
+                                        children=[
+                                            dmc.Select(
+                                                id="ocr-pv-ollama-installed-select",
+                                                label="Chọn nhanh model đã cài",
+                                                placeholder="Bấm Đồng bộ Model để tải danh sách",
+                                                data=[],
+                                                searchable=True,
+                                                clearable=True,
+                                                size="xs",
+                                                disabled=disabled_edit,
+                                            ),
+                                            dmc.Select(
+                                                id="ocr-pv-ollama-keep-alive",
+                                                label="Thời gian giữ RAM",
+                                                data=OLLAMA_KEEP_ALIVE_OPTIONS,
+                                                value="10m",
+                                                allowDeselect=False,
+                                                size="xs",
+                                                disabled=disabled_edit,
+                                            ),
+                                        ],
+                                    ),
+                                    dmc.Group(
+                                        [
+                                            _inline_switch(
+                                                dmc.Switch(
+                                                    id="ocr-pv-ollama-privacy",
+                                                    label="Chỉ dùng mạng nội bộ",
+                                                    size="xs",
+                                                    checked=True,
+                                                    disabled=disabled_edit,
+                                                )
+                                            ),
+                                            _inline_switch(
+                                                dmc.Switch(
+                                                    id="ocr-pv-ollama-vision-fallback",
+                                                    label="Tự đối chiếu Vision khi lệch",
+                                                    size="xs",
+                                                    checked=True,
+                                                    disabled=disabled_edit,
+                                                )
+                                            ),
+                                            _inline_switch(
+                                                dmc.Switch(
+                                                    id="ocr-pv-ollama-lightweight-fallback",
+                                                    label="Tự chuyển model nhẹ khi thiếu",
+                                                    size="xs",
+                                                    checked=True,
+                                                    disabled=disabled_edit,
+                                                )
+                                            ),
+                                        ],
+                                        gap="md",
+                                        wrap="wrap",
+                                    ),
+                                ],
                             ),
                         ],
                         gap="xs",
@@ -1681,11 +1863,21 @@ def handle_upload_ocr_files(
     )
 
 
+def _format_duration_sec(ms: int | float | None) -> str:
+    if ms is None:
+        return "—"
+    sec = max(0.0, float(ms) / 1000.0)
+    if sec < 10.0:
+        return f"{sec:.2f}s"
+    return f"{sec:.1f}s"
+
+
 @callback(
     Output("ocr-doc-empty-state", "className"),
     Output("ocr-doc-detail-panel", "className"),
     Output("ocr-active-doc-meta", "data"),
     Output("ocr-doc-badges-bar", "children"),
+    Output("ocr-btn-open-trace-modal", "children"),
     Output("ocr-doc-preview-body", "children"),
     Output("ocr-validation-alert-slot", "children"),
     Output("ocr-header-form-fields", "children"),
@@ -1706,6 +1898,7 @@ def load_ocr_doc_detail_view(
         "ocr-detail-panel ocr-hidden",
         None,
         [],
+        "Tổng: —",
         [],
         [],
         [],
@@ -1729,28 +1922,59 @@ def load_ocr_doc_detail_view(
     conf = doc.get("confidence_score")
     conf_label = f"{round(float(conf) * 100)}%" if conf is not None else "—"
 
-    badges = dmc.Group(
-        [
-            dmc.Text(str(doc.get("file_name") or ""), size="xs", fw=600, lineClamp=1),
-            dmc.Badge(str(doc.get("doc_type_code") or "INVOICE"), size="sm", variant="light", color="blue"),
-            _status_badge(str(doc.get("review_status") or "PENDING")),
+    raw_ocr = doc.get("raw_ocr") if isinstance(doc.get("raw_ocr"), dict) else {}
+    badge_items: list[Any] = [
+        dmc.Text(str(doc.get("file_name") or ""), size="xs", fw=600, lineClamp=1),
+        dmc.Badge(str(doc.get("doc_type_code") or "INVOICE"), size="sm", variant="light", color="blue"),
+        _status_badge(str(doc.get("review_status") or "PENDING")),
+        dmc.Badge(
+            f"Tin cậy: {conf_label}",
+            size="sm",
+            variant="outline",
+            color="gray",
+            leftSection=DashIconify(icon="lucide:gauge", width=12),
+        ),
+    ]
+    ollama_metrics = raw_ocr.get("ollama_metrics") if isinstance(raw_ocr, dict) else None
+    if isinstance(ollama_metrics, dict) and ollama_metrics.get("model_used"):
+        ol_model = str(ollama_metrics.get("model_used") or "")
+        dur_ms = int(ollama_metrics.get("duration_ms") or 0)
+        dur_txt = f" · {dur_ms / 1000:.1f}s" if dur_ms > 0 else ""
+        vis_tag = " · Vision" if ollama_metrics.get("used_vision_fallback") else ""
+        badge_items.append(
             dmc.Badge(
-                f"Tin cậy: {conf_label}",
+                f"Ollama: {ol_model}{vis_tag}{dur_txt}",
                 size="sm",
-                variant="outline",
-                color="gray",
-                leftSection=DashIconify(icon="lucide:gauge", width=12),
-            ),
-        ],
+                variant="light",
+                color="violet",
+                leftSection=DashIconify(icon="lucide:cpu", width=12),
+            )
+        )
+
+    badges = dmc.Group(
+        badge_items,
         gap="xs",
         wrap="wrap",
     )
+
+    trace = raw_ocr.get("processing_trace") if isinstance(raw_ocr, dict) else None
+    total_ms: int | None = None
+    if isinstance(trace, dict) and trace.get("total_duration_ms") is not None:
+        total_ms = int(trace["total_duration_ms"])
+    elif isinstance(ollama_metrics, dict) and ollama_metrics.get("duration_ms"):
+        total_ms = int(ollama_metrics["duration_ms"])
+    trace_chip_label = f"Tổng: {_format_duration_sec(total_ms)}"
 
     meta = {
         "id": int(doc["id"]),
         "row_version": int(doc.get("row_version") or 1),
         "doc_type_code": str(doc.get("doc_type_code") or "INVOICE"),
         "is_purged": bool(doc.get("is_purged")),
+        "file_name": str(doc.get("file_name") or ""),
+        "source_kind": str(doc.get("source_kind") or ""),
+        "extraction_method": str(doc.get("extraction_method") or ""),
+        "processing_trace": trace if isinstance(trace, dict) else None,
+        "ollama_metrics": ollama_metrics if isinstance(ollama_metrics, dict) else None,
     }
     doc_id = int(doc["id"])
     dt_schema = doc.get("doc_type_schema") or {}
@@ -1760,6 +1984,7 @@ def load_ocr_doc_detail_view(
         "ocr-detail-panel",
         meta,
         badges,
+        trace_chip_label,
         _render_doc_preview(doc),
         _render_validation_alert(doc),
         _render_header_form_fields(doc),
@@ -1769,6 +1994,92 @@ def load_ocr_doc_detail_view(
         f"/download/ocr-export/{doc_id}",
         f"/download/ocr-doc/{doc_id}",
     )
+
+
+@callback(
+    Output("ocr-trace-modal", "opened"),
+    Output("ocr-trace-modal", "title"),
+    Output("ocr-trace-modal-content", "children"),
+    Input("ocr-btn-open-trace-modal", "n_clicks"),
+    State("ocr-active-doc-meta", "data"),
+    prevent_initial_call=True,
+)
+def open_processing_trace_modal(
+    n_clicks: int | None,
+    meta: dict[str, Any] | None,
+) -> tuple[bool, str, Any]:
+    if not n_clicks or not isinstance(meta, dict):
+        return False, "Chi tiết thời gian xử lý chứng từ", []
+
+    fname = str(meta.get("file_name") or f"Chứng từ #{meta.get('id', '')}")
+    method = str(meta.get("extraction_method") or "OFFLINE_RULE")
+    source_kind = str(meta.get("source_kind") or "")
+    trace = meta.get("processing_trace")
+    steps: list[dict[str, Any]] = list(trace.get("steps") or []) if isinstance(trace, dict) else []
+    total_ms = int(trace.get("total_duration_ms") or 0) if isinstance(trace, dict) else 0
+
+    if not steps:
+        fallback_body = dmc.Alert(
+            "Chứng từ này được quét trước khi bật ghi nhận chi tiết từng bước. Hãy bấm Quét lại để xem thời gian chi tiết Step 1, Step 2...",
+            title="Chưa có dữ liệu từng bước",
+            color="blue",
+            icon=DashIconify(icon="lucide:info", width=16),
+        )
+        return True, f"Chi tiết thời gian xử lý — {fname}", fallback_body
+
+    denom_ms = max(1, total_ms, sum(int(s.get("duration_ms") or 0) for s in steps))
+    step_cards: list[Any] = []
+    for idx, st in enumerate(steps, start=1):
+        step_no = int(st.get("step_no") or idx)
+        st_ms = int(st.get("duration_ms") or 0)
+        st_status = str(st.get("status") or "ok")
+        badge_color = "teal" if st_status == "ok" else ("orange" if st_status == "fallback" else "gray")
+        pct = min(100, max(1 if st_ms > 0 else 0, round((st_ms / denom_ms) * 100)))
+        detail_txt = str(st.get("detail") or "")
+        step_cards.append(
+            html.Div(
+                className="ocr-trace-step-card",
+                children=[
+                    dmc.Group(
+                        [
+                            dmc.Group(
+                                [
+                                    dmc.Badge(f"Step {step_no}", size="xs", variant="filled", color=badge_color),
+                                    dmc.Text(str(st.get("label") or f"Bước {step_no}"), size="xs", fw=600),
+                                ],
+                                gap="xs",
+                            ),
+                            dmc.Group(
+                                [
+                                    dmc.Text(_format_duration_sec(st_ms), size="xs", fw=700, className="ocr-mono-text"),
+                                    dmc.Badge(f"{pct}%", size="xs", variant="outline", color="gray"),
+                                ],
+                                gap=6,
+                            ),
+                        ],
+                        justify="space-between",
+                        align="center",
+                        wrap="wrap",
+                    ),
+                    dmc.Text(detail_txt, size="xs", c="dimmed") if detail_txt else None,
+                    dmc.Progress(value=pct, size="xs", color=badge_color, radius="xl"),
+                ],
+            )
+        )
+
+    summary = dmc.Group(
+        [
+            dmc.Badge(f"Tổng thời gian: {_format_duration_sec(total_ms)}", size="sm", variant="light", color="cyan", leftSection=DashIconify(icon="lucide:timer", width=13)),
+            dmc.Badge(f"Số bước: {len(steps)}", size="sm", variant="light", color="blue"),
+            dmc.Badge(f"Nguồn: {source_kind or '—'}", size="sm", variant="outline", color="gray"),
+            dmc.Badge(f"Phương thức: {method}", size="sm", variant="outline", color="violet"),
+        ],
+        gap="xs",
+        wrap="wrap",
+    )
+
+    content = dmc.Stack([summary, dmc.Stack(step_cards, gap="xs")], gap="sm")
+    return True, f"Chi tiết thời gian xử lý — {fname}", content
 
 
 @callback(
@@ -2017,8 +2328,11 @@ def select_doctype_card(
     Output("ocr-dt-chk-tax-code", "checked"),
     Output("ocr-dt-tolerance", "value"),
     Output("ocr-dt-ollama-text-model", "value"),
+    Output("ocr-dt-ollama-light-model", "value"),
     Output("ocr-dt-ollama-vision-model", "value"),
+    Output("ocr-dt-ollama-strategy", "value"),
     Output("ocr-dt-ollama-num-ctx", "value"),
+    Output("ocr-dt-ollama-keep-alive", "value"),
     Output("ocr-dt-ollama-privacy", "checked"),
     Output("ocr-hints-store", "data"),
     Input("ocr-selected-doctype-id", "data"),
@@ -2046,8 +2360,11 @@ def populate_doctype_form(
             False,
             1,
             "qwen2.5:7b",
+            "qwen2.5:3b",
             "qwen2.5vl:7b",
+            "text_layout_primary",
             8192,
+            "10m",
             True,
             [],
         )
@@ -2067,6 +2384,13 @@ def populate_doctype_form(
     except (TypeError, ValueError):
         tol_num = 1.0
 
+    ol_strategy = str(ol.get("strategy") or "text_layout_primary")
+    if ol_strategy not in ("text_layout_primary", "vision_first"):
+        ol_strategy = "text_layout_primary"
+    ol_keep_alive = str(ol.get("keep_alive") or "10m")
+    if ol_keep_alive not in {"5m", "10m", "30m", "0", "-1"}:
+        ol_keep_alive = "10m"
+
     return (
         str(target.get("code") or ""),
         str(target.get("name") or ""),
@@ -2081,8 +2405,11 @@ def populate_doctype_form(
         bool(vr.get("check_tax_code_format", False)),
         tol_num,
         str(ol.get("primary_text_model") or "qwen2.5:7b"),
+        str(ol.get("lightweight_text_model") or "qwen2.5:3b"),
         str(ol.get("vision_fallback_model") or "qwen2.5vl:7b"),
+        ol_strategy,
         int(ol.get("num_ctx") or 8192),
+        ol_keep_alive,
         bool(ol.get("local_privacy_mode", True)),
         hints,
     )
@@ -2109,8 +2436,11 @@ def populate_doctype_form(
     State("ocr-dt-chk-tax-code", "checked"),
     State("ocr-dt-tolerance", "value"),
     State("ocr-dt-ollama-text-model", "value"),
+    State("ocr-dt-ollama-light-model", "value"),
     State("ocr-dt-ollama-vision-model", "value"),
+    State("ocr-dt-ollama-strategy", "value"),
     State("ocr-dt-ollama-num-ctx", "value"),
+    State("ocr-dt-ollama-keep-alive", "value"),
     State("ocr-dt-ollama-privacy", "checked"),
     State("ocr-refresh-seq", "data"),
     prevent_initial_call=True,
@@ -2133,8 +2463,11 @@ def handle_doctype_crud(
     chk_tax_code: bool | None,
     tolerance: Any,
     ollama_text_model: str | None,
+    ollama_light_model: str | None,
     ollama_vision_model: str | None,
+    ollama_strategy: str | None,
     ollama_num_ctx: Any,
+    ollama_keep_alive: str | None,
     ollama_privacy: bool | None,
     seq: int | None,
 ) -> tuple[Any, Any, list[dict[str, Any]]]:
@@ -2166,10 +2499,16 @@ def handle_doctype_crud(
             check_tax_code_format=bool(chk_tax_code),
             tolerance=Decimal(str(tolerance)) if tolerance is not None and str(tolerance).strip() != "" else Decimal("1"),
         )
+        eff_strategy: Literal["text_layout_primary", "vision_first"] = (
+            "vision_first" if ollama_strategy == "vision_first" else "text_layout_primary"
+        )
         ollama_ext = OllamaExtensionConfig(
             primary_text_model=(ollama_text_model or "qwen2.5:7b").strip(),
+            lightweight_text_model=(ollama_light_model or "qwen2.5:3b").strip(),
             vision_fallback_model=(ollama_vision_model or "qwen2.5vl:7b").strip(),
+            strategy=eff_strategy,
             num_ctx=int(ollama_num_ctx or 8192),
+            keep_alive=(ollama_keep_alive or "10m").strip(),
             local_privacy_mode=bool(ollama_privacy),
         )
     except (json.JSONDecodeError, ValidationError, ValueError) as exc:
@@ -2585,6 +2924,11 @@ def select_provider_card(
     Output("ocr-pv-allow-private", "checked"),
     Output("ocr-pv-is-default", "checked"),
     Output("ocr-pv-is-active", "checked"),
+    Output("ocr-pv-ollama-keep-alive", "value"),
+    Output("ocr-pv-ollama-privacy", "checked"),
+    Output("ocr-pv-ollama-vision-fallback", "checked"),
+    Output("ocr-pv-ollama-lightweight-fallback", "checked"),
+    Output("ocr-pv-ollama-status", "children", allow_duplicate=True),
     Output("ocr-pv-ping-result", "children", allow_duplicate=True),
     Input("ocr-selected-provider-id", "data"),
     State("ocr-providers-store", "data"),
@@ -2611,6 +2955,11 @@ def populate_provider_form(
             False,
             False,
             True,
+            "10m",
+            True,
+            True,
+            True,
+            [],
             [],
         )
     key_placeholder = (
@@ -2618,6 +2967,11 @@ def populate_provider_form(
         if target.get("has_api_key")
         else "Nhập API Key mới"
     )
+    raw_extra = target.get("extra_config")
+    extra: dict[str, Any] = raw_extra if isinstance(raw_extra, dict) else {}
+    keep_alive_val = str(extra.get("keep_alive") or "10m")
+    if keep_alive_val not in {"5m", "10m", "30m", "0", "-1"}:
+        keep_alive_val = "10m"
     return (
         str(target.get("code") or ""),
         str(target.get("name") or ""),
@@ -2633,7 +2987,160 @@ def populate_provider_form(
         bool(target.get("allow_private_net")),
         bool(target.get("is_default")),
         bool(target.get("is_active", True)),
+        keep_alive_val,
+        bool(extra.get("local_privacy_mode", True)),
+        bool(extra.get("enable_vision_fallback", True)),
+        bool(extra.get("auto_lightweight_fallback", True)),
         [],
+        [],
+    )
+
+
+@callback(
+    Output("ocr-pv-ollama-panel", "className"),
+    Output("ocr-pv-base-url", "value", allow_duplicate=True),
+    Output("ocr-pv-timeout", "value", allow_duplicate=True),
+    Input("ocr-pv-type", "value"),
+    State("ocr-pv-base-url", "value"),
+    State("ocr-pv-timeout", "value"),
+    prevent_initial_call=True,
+)
+def toggle_ollama_panel_visibility(
+    provider_type: str | None,
+    current_base_url: str | None,
+    current_timeout: Any,
+) -> tuple[str, Any, Any]:
+    if provider_type == "OLLAMA_LOCAL":
+        suggested_url = DEFAULT_OLLAMA_BASE_URL if not (current_base_url or "").strip() else no_update
+        try:
+            cur_to = int(current_timeout) if current_timeout is not None else 0
+        except (TypeError, ValueError):
+            cur_to = 0
+        suggested_timeout = 300 if cur_to <= 60 else no_update
+        return "ocr-ollama-panel", suggested_url, suggested_timeout
+    return "ocr-ollama-panel ocr-hidden", no_update, no_update
+
+
+@callback(
+    Output("ocr-pv-model-name", "value", allow_duplicate=True),
+    Input("ocr-pv-ollama-installed-select", "value"),
+    prevent_initial_call=True,
+)
+def apply_selected_ollama_model(selected_model: str | None) -> Any:
+    if selected_model and str(selected_model).strip():
+        return str(selected_model).strip()
+    return no_update
+
+
+def _render_ollama_status_badges(data: dict[str, Any]) -> Any:
+    version = str(data.get("version") or "unknown")
+    installed = data.get("installed_models") or []
+    running = data.get("running_models") or []
+    total_gb = data.get("total_running_gb", 0.0)
+    latency_ms = data.get("latency_ms")
+
+    chips: list[Any] = [
+        dmc.Badge(f"Ollama v{version}", size="xs", variant="light", color="teal"),
+        dmc.Badge(f"{len(installed)} model đã cài", size="xs", variant="light", color="blue"),
+    ]
+    if running:
+        names_txt = ", ".join(str(r.get("name") or "") for r in running[:3])
+        chips.append(
+            dmc.Badge(
+                f"Đang nạp RAM: {names_txt} ({total_gb} GB)",
+                size="xs",
+                variant="light",
+                color="orange",
+            )
+        )
+    else:
+        chips.append(dmc.Badge("Chưa nạp model vào RAM", size="xs", variant="outline", color="gray"))
+    if latency_ms is not None:
+        chips.append(dmc.Badge(f"{latency_ms} ms", size="xs", variant="outline", color="gray"))
+    return dmc.Group(chips, gap="xs", wrap="wrap")
+
+
+@callback(
+    Output("ocr-pv-ollama-installed-select", "data"),
+    Output("ocr-pv-ollama-status", "children", allow_duplicate=True),
+    Output("ocr-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("ocr-btn-ollama-sync-models", "n_clicks"),
+    Input("ocr-btn-ollama-unload", "n_clicks"),
+    State("ocr-selected-provider-id", "data"),
+    State("ocr-pv-base-url", "value"),
+    State("ocr-pv-allow-private", "checked"),
+    State("ocr-pv-ollama-privacy", "checked"),
+    prevent_initial_call=True,
+)
+def handle_ollama_runtime_actions(
+    _sync_clicks: int | None,
+    _unload_clicks: int | None,
+    selected_id: int | None,
+    base_url: str | None,
+    allow_private: bool | None,
+    local_privacy: bool | None,
+) -> tuple[Any, Any, list[dict[str, Any]]]:
+    ctx = get_current_ctx()
+    if ctx is None:
+        return no_update, no_update, [toast_error("Phiên đăng nhập đã hết hạn.")]
+
+    trig = str(dash_ctx.triggered_id or "")
+    eff_url = (base_url or "").strip() or DEFAULT_OLLAMA_BASE_URL
+    eff_private = bool(allow_private)
+    eff_privacy = True if local_privacy is None else bool(local_privacy)
+
+    if trig == "ocr-btn-ollama-unload":
+        res_un = unload_ollama_model(
+            ctx,
+            model_name="__ALL__",
+            provider_id=int(selected_id) if selected_id else None,
+            base_url=eff_url,
+            allow_private_net=eff_private,
+            local_privacy_mode=eff_privacy,
+        )
+        if not res_un.ok or not isinstance(res_un.data, dict):
+            msg = _clean_msg(res_un.message or "Không thể giải phóng RAM Ollama.")
+            err_alert = dmc.Alert(msg, color="red", icon=DashIconify(icon="lucide:wifi-off", width=15))
+            return no_update, err_alert, [toast_error(msg)]
+        res_insp = inspect_ollama_runtime(
+            ctx,
+            provider_id=int(selected_id) if selected_id else None,
+            base_url=eff_url,
+            allow_private_net=eff_private,
+            local_privacy_mode=eff_privacy,
+        )
+        status_ui = _render_ollama_status_badges(res_insp.data) if (res_insp.ok and isinstance(res_insp.data, dict)) else []
+        return no_update, status_ui, [toast_success(_clean_msg(str(res_un.data.get("message") or "Đã giải phóng RAM.")))]
+
+    res = inspect_ollama_runtime(
+        ctx,
+        provider_id=int(selected_id) if selected_id else None,
+        base_url=eff_url,
+        allow_private_net=eff_private,
+        local_privacy_mode=eff_privacy,
+    )
+    if not res.ok or not isinstance(res.data, dict):
+        msg = _clean_msg(res.message or "Không kết nối được tới Ollama Local.")
+        err_alert = dmc.Alert(msg, color="red", icon=DashIconify(icon="lucide:wifi-off", width=15))
+        return [], err_alert, [toast_error(msg)]
+
+    installed = res.data.get("installed_models") or []
+    select_data = [
+        {
+            "label": (
+                f"{m['name']} ({m.get('parameter_size') or ''} {m.get('quantization_level') or ''} · {m.get('size_gb', 0)} GB)"
+                .replace("  ", " ")
+                .replace("( · ", "(")
+            ),
+            "value": str(m["name"]),
+        }
+        for m in installed
+        if isinstance(m, dict) and m.get("name")
+    ]
+    return (
+        select_data,
+        _render_ollama_status_badges(res.data),
+        [toast_success(_clean_msg(str(res.data.get("message") or "Đã đồng bộ danh sách model Ollama.")))],
     )
 
 
@@ -2660,6 +3167,10 @@ def populate_provider_form(
     State("ocr-pv-allow-private", "checked"),
     State("ocr-pv-is-default", "checked"),
     State("ocr-pv-is-active", "checked"),
+    State("ocr-pv-ollama-keep-alive", "value"),
+    State("ocr-pv-ollama-privacy", "checked"),
+    State("ocr-pv-ollama-vision-fallback", "checked"),
+    State("ocr-pv-ollama-lightweight-fallback", "checked"),
     State("ocr-refresh-seq", "data"),
     prevent_initial_call=True,
 )
@@ -2682,6 +3193,10 @@ def handle_provider_crud(
     allow_private: bool | None,
     is_default: bool | None,
     is_active: bool | None,
+    ollama_keep_alive: str | None,
+    ollama_privacy: bool | None,
+    ollama_vision_fallback: bool | None,
+    ollama_lightweight_fallback: bool | None,
     seq: int | None,
 ) -> tuple[Any, Any, Any, list[dict[str, Any]]]:
     ctx = get_current_ctx()
@@ -2689,17 +3204,48 @@ def handle_provider_crud(
         return no_update, no_update, no_update, [toast_error("Phiên đăng nhập đã hết hạn.")]
 
     trig = str(dash_ctx.triggered_id or "")
+    p_type: Literal["OFFLINE_RULE", "OPENAI_COMPATIBLE", "GEMINI", "ANTHROPIC", "OLLAMA_LOCAL"] = (
+        provider_type  # type: ignore[assignment]
+        if provider_type in {"OFFLINE_RULE", "OPENAI_COMPATIBLE", "GEMINI", "ANTHROPIC", "OLLAMA_LOCAL"}
+        else "OPENAI_COMPATIBLE"
+    )
+    e_mode: Literal["TEXT_ONLY", "VISION"] = "VISION" if exec_mode == "VISION" else "TEXT_ONLY"
+
+    extra_cfg: dict[str, Any] = {}
+    if p_type == "OLLAMA_LOCAL":
+        extra_cfg = {
+            "local_privacy_mode": True if ollama_privacy is None else bool(ollama_privacy),
+            "enable_vision_fallback": True if ollama_vision_fallback is None else bool(ollama_vision_fallback),
+            "auto_lightweight_fallback": True if ollama_lightweight_fallback is None else bool(ollama_lightweight_fallback),
+            "keep_alive": (ollama_keep_alive or "10m").strip(),
+        }
 
     if trig == "ocr-btn-ping-provider":
         if not selected_id:
             return no_update, no_update, no_update, [toast_warning("Vui lòng lưu hoặc chọn Provider trước khi Ping.")]
-        res = ping_ocr_provider(ctx, int(selected_id))
+        res = ping_ocr_provider(
+            ctx,
+            int(selected_id),
+            override_base_url=(base_url or "").strip() or None,
+            override_model_name=(model_name or "").strip(),
+            override_exec_mode=e_mode,
+            override_allow_private_net=bool(allow_private),
+            override_extra_config=extra_cfg if p_type == "OLLAMA_LOCAL" else None,
+        )
         if not res.ok or not isinstance(res.data, dict):
             msg = _clean_msg(res.message or "Ping kết nối thất bại.")
             alert = dmc.Alert(msg, title="Kết nối thất bại", color="red", icon=DashIconify(icon="lucide:wifi-off", width=16))
             return no_update, no_update, alert, [toast_error(msg)]
         latency = res.data.get("latency_ms", 0)
         msg = _clean_msg(str(res.data.get("message") or "Kết nối thành công."))
+        if not res.data.get("ok"):
+            alert = dmc.Alert(
+                f"{msg} (Độ trễ: {latency} ms)",
+                title="Kiểm tra kết nối chưa đạt",
+                color="orange",
+                icon=DashIconify(icon="lucide:alert-triangle", width=16),
+            )
+            return no_update, no_update, alert, [toast_warning(msg)]
         alert = dmc.Alert(
             f"{msg} (Độ trễ: {latency} ms)",
             title="Ping thành công",
@@ -2726,15 +3272,11 @@ def handle_provider_crud(
         except json.JSONDecodeError as exc:
             return no_update, no_update, no_update, [toast_error(f"Headers JSON không hợp lệ: {exc}")]
 
-    p_type: Literal["OFFLINE_RULE", "OPENAI_COMPATIBLE", "GEMINI", "ANTHROPIC", "OLLAMA_LOCAL"] = (
-        provider_type  # type: ignore[assignment]
-        if provider_type in {"OFFLINE_RULE", "OPENAI_COMPATIBLE", "GEMINI", "ANTHROPIC", "OLLAMA_LOCAL"}
-        else "OPENAI_COMPATIBLE"
-    )
-    e_mode: Literal["TEXT_ONLY", "VISION"] = "VISION" if exec_mode == "VISION" else "TEXT_ONLY"
-
     if selected_id:
         existing = next((p for p in (providers or []) if int(p["id"]) == int(selected_id)), None)
+        merged_extra = dict(existing.get("extra_config") or {}) if (existing and isinstance(existing.get("extra_config"), dict)) else {}
+        if p_type == "OLLAMA_LOCAL":
+            merged_extra.update(extra_cfg)
         try:
             dto_upd = OcrProviderUpdateDTO(
                 name=(name or "").strip() or None,
@@ -2747,6 +3289,7 @@ def handle_provider_crud(
                 timeout_sec=int(timeout_sec or 60),
                 priority=int(priority or 10),
                 allow_private_net=bool(allow_private),
+                extra_config=merged_extra,
                 is_default=bool(is_default),
                 is_active=bool(is_active),
                 row_version=int(existing["row_version"]) if existing and existing.get("row_version") else None,
@@ -2765,13 +3308,14 @@ def handle_provider_crud(
             name=(name or "").strip(),
             provider_type=p_type,
             exec_mode=e_mode,
-            base_url=base_url,
+            base_url=base_url or (DEFAULT_OLLAMA_BASE_URL if p_type == "OLLAMA_LOCAL" else None),
             model_name=model_name,
             api_key=api_key if (api_key and api_key.strip()) else None,
             headers=headers_dict,
             timeout_sec=int(timeout_sec or 60),
             priority=int(priority or 10),
             allow_private_net=bool(allow_private),
+            extra_config=extra_cfg,
             is_default=bool(is_default),
             is_active=bool(is_active),
         )

@@ -17,10 +17,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
+import time
 import uuid
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import xlsxwriter
 from sqlalchemy import Engine
@@ -36,6 +39,7 @@ from app.db.engine import get_recon_engine
 from app.engine.ocr_llm import (
     LlmProviderConfig,
     OcrLlmError,
+    OllamaLocalProvider,
     build_llm_provider,
     extract_with_self_correction,
 )
@@ -45,6 +49,12 @@ from app.engine.ocr_router import detect_source_kind, validate_file_extension
 from app.engine.ocr_rule_extractor import extract_by_rules
 from app.engine.ocr_validator import validate_ocr_extraction
 from app.engine.ocr_vision import run_vision_ocr
+from app.engine.ollama_client import (
+    DEFAULT_OLLAMA_BASE_URL,
+    OllamaClientError,
+    OllamaRuntimeClient,
+    model_name_matches,
+)
 from app.repo import ocr as ocr_repo
 from app.schemas.errors import ErrorCode, ServiceError
 from app.schemas.ocr import (
@@ -56,6 +66,7 @@ from app.schemas.ocr import (
     OcrPartnerHintDTO,
     OcrProviderCreateDTO,
     OcrProviderUpdateDTO,
+    OllamaExtensionConfig,
     parse_decimal_opt,
 )
 from app.services import service
@@ -67,6 +78,8 @@ logger = get_logger(__name__)
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MAX_OCR_FILE_MB = 30
 _MAX_FILES_PER_BATCH = 50
+# Khóa tuần tự hóa thực thi Ollama Local chống OOM khi nhiều chứng từ chạy song song trên CPU Windows
+_OLLAMA_EXEC_LOCK = threading.Lock()
 
 
 def _require_admin(ctx: Ctx, engine: Engine) -> None:
@@ -513,6 +526,11 @@ def ping_ocr_provider(
     ctx: Ctx,
     provider_id: int,
     *,
+    override_base_url: str | None = None,
+    override_model_name: str | None = None,
+    override_exec_mode: str | None = None,
+    override_allow_private_net: bool | None = None,
+    override_extra_config: dict[str, Any] | None = None,
     transport: Any | None = None,
     engine: Engine | None = None,
 ) -> dict[str, Any]:
@@ -530,9 +548,25 @@ def ping_ocr_provider(
             "message": "Chế độ Offline Rule + RapidOCR ONNX sẵn sàng hoạt động cục bộ.",
             "model_name": "rapidocr-onnxruntime",
             "status_code": 200,
+            "details": {},
         }
 
     cfg = _build_provider_config(raw)
+    if override_base_url is not None and override_base_url.strip():
+        cfg = replace(cfg, base_url=override_base_url.strip())
+    if override_model_name is not None:
+        cfg = replace(cfg, model_name=override_model_name.strip())
+    if override_exec_mode == "VISION":
+        cfg = replace(cfg, exec_mode="VISION")
+    elif override_exec_mode == "TEXT_ONLY":
+        cfg = replace(cfg, exec_mode="TEXT_ONLY")
+    if override_allow_private_net is not None:
+        cfg = replace(cfg, allow_private_net=bool(override_allow_private_net))
+    if override_extra_config is not None:
+        merged_extra = dict(cfg.extra_config)
+        merged_extra.update(override_extra_config)
+        cfg = replace(cfg, extra_config=merged_extra)
+
     provider = build_llm_provider(cfg, transport=transport)
     try:
         res = provider.ping()
@@ -542,10 +576,188 @@ def ping_ocr_provider(
             "message": res.message,
             "model_name": res.model_name,
             "status_code": res.status_code,
+            "details": dict(res.details or {}),
         }
     except OcrLlmError as exc:
-        code = ErrorCode.OCR_OLLAMA_NOT_ENABLED if exc.code == "OCR_OLLAMA_NOT_ENABLED" else ErrorCode.OCR_PROVIDER_CALL_FAILED
-        raise ServiceError(code, exc.message, details=exc.details) from exc
+        if exc.code == ErrorCode.SSRF_BLOCKED.value:
+            err_code = ErrorCode.SSRF_BLOCKED
+        elif exc.code == ErrorCode.OCR_OLLAMA_NOT_ENABLED.value:
+            err_code = ErrorCode.OCR_OLLAMA_NOT_ENABLED
+        else:
+            err_code = ErrorCode.OCR_PROVIDER_CALL_FAILED
+        raise ServiceError(err_code, exc.message, details=exc.details) from exc
+
+
+def _resolve_ollama_client_params(
+    eng: Engine,
+    *,
+    provider_id: int | None,
+    base_url: str | None,
+    allow_private_net: bool | None,
+    local_privacy_mode: bool | None,
+    headers: dict[str, str] | None,
+    transport: Any | None,
+    resolver: Any | None,
+) -> tuple[OllamaRuntimeClient, int]:
+    """Dựng ``OllamaRuntimeClient`` từ Provider DB hoặc override trên form đang chỉnh (API-001)."""
+    eff_url = (base_url or "").strip()
+    eff_private = allow_private_net
+    eff_privacy = local_privacy_mode
+    eff_headers = dict(headers or {})
+    eff_api_key: str | None = None
+    eff_timeout = 60
+    audit_entity_id = int(provider_id or 0)
+
+    if provider_id is not None:
+        with eng.connect() as conn:
+            raw = ocr_repo.get_provider_raw_by_id(conn, provider_id)
+        if raw is not None:
+            cfg = _build_provider_config(raw)
+            if not eff_url:
+                eff_url = cfg.base_url
+            if eff_private is None:
+                eff_private = cfg.allow_private_net
+            if eff_privacy is None:
+                eff_privacy = bool(cfg.extra_config.get("local_privacy_mode", True))
+            if not eff_headers:
+                eff_headers = dict(cfg.headers)
+            eff_api_key = cfg.api_key
+            eff_timeout = cfg.timeout_sec
+
+    client = OllamaRuntimeClient(
+        eff_url or DEFAULT_OLLAMA_BASE_URL,
+        timeout_sec=eff_timeout,
+        allow_private_net=bool(eff_private) if eff_private is not None else False,
+        local_privacy_mode=bool(eff_privacy) if eff_privacy is not None else True,
+        headers=eff_headers,
+        api_key=eff_api_key,
+        transport=transport,
+        resolver=resolver,
+    )
+    return client, audit_entity_id
+
+
+@service
+@requires_menu("ocr_documents")
+def inspect_ollama_runtime(
+    ctx: Ctx,
+    *,
+    provider_id: int | None = None,
+    base_url: str | None = None,
+    allow_private_net: bool | None = None,
+    local_privacy_mode: bool | None = None,
+    headers: dict[str, str] | None = None,
+    transport: Any | None = None,
+    resolver: Any | None = None,
+    engine: Engine | None = None,
+) -> dict[str, Any]:
+    """Kiểm kê động phiên bản, danh sách model đã cài (/api/tags) và model đang nạp RAM (/api/ps)."""
+    eng = engine if engine is not None else get_recon_engine()
+    _require_admin(ctx, eng)
+    client, _ = _resolve_ollama_client_params(
+        eng,
+        provider_id=provider_id,
+        base_url=base_url,
+        allow_private_net=allow_private_net,
+        local_privacy_mode=local_privacy_mode,
+        headers=headers,
+        transport=transport,
+        resolver=resolver,
+    )
+    started = time.perf_counter()
+    try:
+        version = client.get_version()
+        installed = client.list_installed_models()
+        try:
+            running = client.list_running_models()
+        except OllamaClientError:
+            running = []
+    except OllamaClientError as exc:
+        err_code = ErrorCode.SSRF_BLOCKED if exc.code == ErrorCode.SSRF_BLOCKED.value else ErrorCode.OCR_OLLAMA_UNREACHABLE
+        raise ServiceError(err_code, exc.message, details=exc.details) from exc
+
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+    total_running_bytes = sum(r.size_bytes for r in running)
+    return {
+        "ok": True,
+        "base_url": client.base_url,
+        "version": version,
+        "latency_ms": elapsed_ms,
+        "installed_models": [m.to_dict() for m in installed],
+        "running_models": [r.to_dict() for r in running],
+        "total_running_gb": round(total_running_bytes / (1024**3), 2) if total_running_bytes > 0 else 0.0,
+        "message": f"Đã đồng bộ Ollama v{version}: {len(installed)} model đã cài, {len(running)} model đang nạp RAM.",
+    }
+
+
+@service
+@requires_menu("ocr_documents")
+def unload_ollama_model(
+    ctx: Ctx,
+    *,
+    model_name: str,
+    provider_id: int | None = None,
+    base_url: str | None = None,
+    allow_private_net: bool | None = None,
+    local_privacy_mode: bool | None = None,
+    headers: dict[str, str] | None = None,
+    transport: Any | None = None,
+    resolver: Any | None = None,
+    engine: Engine | None = None,
+) -> dict[str, Any]:
+    """Giải phóng RAM/VRAM của 1 model hoặc toàn bộ model đang nạp (__ALL__) kèm RECON_AUDIT_LOG."""
+    eng = engine if engine is not None else get_recon_engine()
+    _require_admin(ctx, eng)
+    client, audit_entity_id = _resolve_ollama_client_params(
+        eng,
+        provider_id=provider_id,
+        base_url=base_url,
+        allow_private_net=allow_private_net,
+        local_privacy_mode=local_privacy_mode,
+        headers=headers,
+        transport=transport,
+        resolver=resolver,
+    )
+    target = (model_name or "").strip()
+    unloaded: list[str] = []
+    try:
+        if not target or target == "__ALL__":
+            running_now = client.list_running_models()
+            for rm in running_now:
+                client.unload_model(rm.name)
+                unloaded.append(rm.name)
+        else:
+            client.unload_model(target)
+            unloaded.append(target)
+        try:
+            remaining = [r.to_dict() for r in client.list_running_models()]
+        except OllamaClientError:
+            remaining = []
+    except OllamaClientError as exc:
+        err_code = ErrorCode.SSRF_BLOCKED if exc.code == ErrorCode.SSRF_BLOCKED.value else ErrorCode.OCR_OLLAMA_UNREACHABLE
+        raise ServiceError(err_code, exc.message, details=exc.details) from exc
+
+    now = utc_now_naive()
+    with eng.begin() as conn:
+        write_audit_log(
+            conn,
+            "RECON_OCR_PROVIDER",
+            audit_entity_id,
+            "OLLAMA_UNLOAD",
+            ctx.username,
+            new_data={"base_url": client.base_url, "unloaded_models": unloaded},
+            now=now,
+        )
+    msg = (
+        f"Đã giải phóng RAM cho {len(unloaded)} model ({', '.join(unloaded)})."
+        if unloaded
+        else "Hiện không có model nào đang nạp trong RAM của Ollama."
+    )
+    return {
+        "unloaded_models": unloaded,
+        "running_models": remaining,
+        "message": msg,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -747,6 +959,203 @@ def preview_ocr_prompt(
 # ---------------------------------------------------------------------------
 
 
+def _run_ollama_extraction(
+    cfg: LlmProviderConfig,
+    *,
+    dt_spec: dict[str, Any],
+    hints: list[dict[str, Any]],
+    raw_text: str,
+    page_images_b64: list[str],
+    transport: Any | None = None,
+) -> tuple[OcrExtractionResult, list[str], dict[str, Any], list[dict[str, Any]]]:
+    """Thực thi chiến lược 2 tầng Ollama Local dưới khóa tuần tự hóa chống OOM CPU Windows."""
+    ollama_ext = OllamaExtensionConfig.model_validate(dt_spec.get("ollama_extension") or {})
+    extra = dict(cfg.extra_config or {})
+    local_privacy = bool(extra.get("local_privacy_mode", ollama_ext.local_privacy_mode))
+    enable_vision_fallback = bool(extra.get("enable_vision_fallback", True))
+    auto_lightweight_fallback = bool(extra.get("auto_lightweight_fallback", True))
+    max_retries = max(0, min(2, int(ollama_ext.max_self_correction_rounds)))
+
+    exec_warnings: list[str] = []
+    sub_steps: list[dict[str, Any]] = []
+    used_vision_fallback = False
+    used_lightweight_fallback = False
+
+    def _invoke(model_name: str, mode: str, retries: int) -> tuple[OcrExtractionResult, list[str], OllamaLocalProvider]:
+        eff_mode: Literal["TEXT_ONLY", "VISION"] = "VISION" if mode == "VISION" else "TEXT_ONLY"
+        eff_cfg = replace(
+            cfg,
+            model_name=model_name,
+            exec_mode=eff_mode,
+            extra_config={**extra, "local_privacy_mode": local_privacy},
+        )
+        prompt = build_ocr_prompt(
+            doc_type_code=dt_spec["code"],
+            doc_type_name=dt_spec["name"],
+            header_schema=dt_spec["header_schema"],
+            line_schema=dt_spec["line_schema"],
+            prompt_addendum=dt_spec["prompt_addendum"],
+            partner_hints=hints,
+            raw_text=raw_text,
+            exec_mode=eff_mode,
+            ollama_extension=ollama_ext,
+        )
+        provider = OllamaLocalProvider(eff_cfg, transport=transport)
+        res, errs = extract_with_self_correction(
+            provider,
+            prompt,
+            validation_rules=dt_spec["validation_rules"],
+            images_b64=page_images_b64 if eff_mode == "VISION" else None,
+            max_retries=retries,
+        )
+        return res, errs, provider
+
+    def _tok_detail(prov: OllamaLocalProvider, extra_note: str = "") -> str:
+        pm = prov.last_metrics
+        if pm is None:
+            return extra_note
+        parts = [f"model {pm.model}"]
+        if pm.prompt_tokens or pm.eval_tokens:
+            parts.append(f"{pm.prompt_tokens} token đọc / {pm.eval_tokens} token sinh")
+        if extra_note:
+            parts.append(extra_note)
+        return " · ".join(parts)
+
+    with _OLLAMA_EXEC_LOCK:
+        # Chế độ vision_first (hoặc Provider đặt cứng VISION) trên ảnh/PDF scan
+        if (cfg.exec_mode == "VISION" or ollama_ext.strategy == "vision_first") and page_images_b64:
+            vision_model = (cfg.model_name or "").strip() or ollama_ext.vision_fallback_model
+            t_vis = time.perf_counter()
+            result, errs, active_provider = _invoke(vision_model, "VISION", max_retries)
+            sub_steps.append(
+                {
+                    "code": "OLLAMA_VISION",
+                    "label": f"Trích xuất trực tiếp từ ảnh qua Ollama ({vision_model})",
+                    "duration_ms": int((time.perf_counter() - t_vis) * 1000),
+                    "status": "ok",
+                    "detail": _tok_detail(active_provider, f"{len(page_images_b64)} trang ảnh"),
+                }
+            )
+            exec_warnings.extend(errs)
+            mode_used = "VISION"
+            model_used = vision_model
+        else:
+            primary_model = (cfg.model_name or "").strip() or ollama_ext.primary_text_model
+            t_txt = time.perf_counter()
+            try:
+                result, errs, active_provider = _invoke(primary_model, "TEXT_ONLY", max_retries)
+                model_used = primary_model
+                sub_steps.append(
+                    {
+                        "code": "OLLAMA_TEXT",
+                        "label": f"Trích xuất JSON qua Ollama Local ({primary_model})",
+                        "duration_ms": int((time.perf_counter() - t_txt) * 1000),
+                        "status": "ok",
+                        "detail": _tok_detail(active_provider, "chế độ TEXT_ONLY + Schema"),
+                    }
+                )
+            except OcrLlmError as exc:
+                lightweight_model = (ollama_ext.lightweight_text_model or "").strip()
+                if (
+                    exc.code == ErrorCode.OCR_OLLAMA_MODEL_NOT_FOUND.value
+                    and auto_lightweight_fallback
+                    and lightweight_model
+                    and lightweight_model != primary_model
+                ):
+                    exec_warnings.append(
+                        f"Model chính '{primary_model}' chưa cài — tự chuyển sang model nhẹ '{lightweight_model}'."
+                    )
+                    t_lw = time.perf_counter()
+                    result, errs, active_provider = _invoke(lightweight_model, "TEXT_ONLY", max_retries)
+                    used_lightweight_fallback = True
+                    model_used = lightweight_model
+                    sub_steps.append(
+                        {
+                            "code": "OLLAMA_LIGHTWEIGHT",
+                            "label": f"Chuyển dự phòng sang model nhẹ ({lightweight_model})",
+                            "duration_ms": int((time.perf_counter() - t_lw) * 1000),
+                            "status": "fallback",
+                            "detail": _tok_detail(active_provider, f"thiếu model chính {primary_model}"),
+                        }
+                    )
+                else:
+                    raise
+            exec_warnings.extend(errs)
+            mode_used = "TEXT_ONLY"
+
+            # Tầng 2: Vision Fallback khi hậu kiểm Decimal vẫn lỗi trên ảnh/PDF scan
+            val_after_text = validate_ocr_extraction(result, dt_spec["validation_rules"])
+            vision_model = (ollama_ext.vision_fallback_model or "").strip()
+            if (
+                not val_after_text.is_valid
+                and enable_vision_fallback
+                and page_images_b64
+                and vision_model
+            ):
+                check_client = OllamaRuntimeClient(
+                    cfg.base_url or DEFAULT_OLLAMA_BASE_URL,
+                    timeout_sec=min(20, cfg.timeout_sec),
+                    allow_private_net=cfg.allow_private_net,
+                    local_privacy_mode=local_privacy,
+                    headers=cfg.headers,
+                    api_key=cfg.api_key,
+                    transport=transport,
+                )
+                try:
+                    installed = [m.name for m in check_client.list_installed_models()]
+                except OllamaClientError:
+                    installed = []
+                if model_name_matches(vision_model, installed):
+                    t_fb = time.perf_counter()
+                    try:
+                        vis_res, vis_errs, vis_provider = _invoke(vision_model, "VISION", 0)
+                        val_after_vis = validate_ocr_extraction(vis_res, dt_spec["validation_rules"])
+                        if val_after_vis.is_valid or len(val_after_vis.errors) < len(val_after_text.errors):
+                            result = vis_res
+                            active_provider = vis_provider
+                            used_vision_fallback = True
+                            mode_used = "VISION_FALLBACK"
+                            model_used = vision_model
+                            exec_warnings.append(
+                                f"Đã tự động đối chiếu lại bằng Vision Fallback ({vision_model}) để sửa lỗi hậu kiểm."
+                            )
+                            exec_warnings.extend(vis_errs)
+                            sub_steps.append(
+                                {
+                                    "code": "OLLAMA_VISION_FALLBACK",
+                                    "label": f"Đối chiếu Vision Fallback ({vision_model})",
+                                    "duration_ms": int((time.perf_counter() - t_fb) * 1000),
+                                    "status": "fallback",
+                                    "detail": _tok_detail(vis_provider, "cải thiện kết quả hậu kiểm"),
+                                }
+                            )
+                    except OcrLlmError as vis_exc:
+                        exec_warnings.append(f"Vision Fallback ({vision_model}) không thành công: {vis_exc.message}")
+                        sub_steps.append(
+                            {
+                                "code": "OLLAMA_VISION_FALLBACK",
+                                "label": f"Đối chiếu Vision Fallback ({vision_model})",
+                                "duration_ms": int((time.perf_counter() - t_fb) * 1000),
+                                "status": "fallback",
+                                "detail": f"không thành công: {vis_exc.message[:140]}",
+                            }
+                        )
+
+    m = active_provider.last_metrics
+    metrics_payload: dict[str, Any] = {
+        "model_used": m.model if m else model_used,
+        "mode_used": mode_used,
+        "duration_ms": m.duration_ms if m else 0,
+        "prompt_tokens": m.prompt_tokens if m else 0,
+        "eval_tokens": m.eval_tokens if m else 0,
+        "used_schema_format": m.used_schema_format if m else True,
+        "used_vision_fallback": used_vision_fallback,
+        "used_lightweight_fallback": used_lightweight_fallback,
+        "local_privacy_mode": local_privacy,
+    }
+    return result, exec_warnings, metrics_payload, sub_steps
+
+
 def _run_doc_extraction_pipeline(
     eng: Engine,
     doc_id: int,
@@ -757,6 +1166,8 @@ def _run_doc_extraction_pipeline(
     transport: Any | None = None,
 ) -> dict[str, Any]:
     """Chạy toàn bộ pipeline trích xuất cho 1 chứng từ và lưu kết quả xuống DB."""
+    pipeline_started = time.perf_counter()
+    raw_steps: list[dict[str, Any]] = []
     now = utc_now_naive()
     with eng.begin() as conn:
         ocr_repo.seed_default_doc_types_if_empty(conn)
@@ -802,12 +1213,32 @@ def _run_doc_extraction_pipeline(
     page_images_b64: list[str] = []
     source_confidence = Decimal("1.0000")
     structured_result: OcrExtractionResult | None = None
+    ollama_metrics: dict[str, Any] | None = None
 
     try:
+        # Step 1: Nhận diện định dạng tệp chứng từ
+        t_step = time.perf_counter()
         source_kind = detect_source_kind(storage_path)
-        want_images = bool(
-            raw_provider is not None and str(raw_provider.get("EXEC_MODE") or "").upper() == "VISION"
+        raw_steps.append(
+            {
+                "code": "DETECT_FORMAT",
+                "label": "Nhận diện định dạng tệp",
+                "duration_ms": int((time.perf_counter() - t_step) * 1000),
+                "status": "ok",
+                "detail": f"Loại nguồn: {source_kind} ({storage_path.suffix.lower() or 'file'})",
+            }
         )
+
+        pv_type = str(raw_provider.get("PROVIDER_TYPE") or "").upper() if raw_provider is not None else ""
+        pv_exec_mode = str(raw_provider.get("EXEC_MODE") or "").upper() if raw_provider is not None else ""
+        pv_extra = (raw_provider.get("EXTRA_CONFIG_JSON") or {}) if raw_provider is not None else {}
+        want_ollama_images = raw_provider is not None and pv_type == "OLLAMA_LOCAL" and (
+            pv_exec_mode == "VISION" or bool(pv_extra.get("enable_vision_fallback", True))
+        )
+        want_images = bool(raw_provider is not None and (pv_exec_mode == "VISION" or want_ollama_images))
+
+        # Step 2: Đọc nội dung tệp / Tiền xử lý ảnh & RapidOCR ONNX
+        t_step = time.perf_counter()
         if source_kind in ("PDF_SCAN", "IMAGE"):
             vis = run_vision_ocr(storage_path, source_kind, include_images_b64=want_images)
             raw_text = vis.raw_text
@@ -816,6 +1247,15 @@ def _run_doc_extraction_pipeline(
             if vis.avg_confidence > Decimal("0"):
                 source_confidence = vis.avg_confidence
             warnings.extend(vis.warnings)
+            raw_steps.append(
+                {
+                    "code": "VISION_OCR",
+                    "label": "Tiền xử lý ảnh (OpenCV) & Đọc chữ RapidOCR ONNX",
+                    "duration_ms": int((time.perf_counter() - t_step) * 1000),
+                    "status": "ok",
+                    "detail": f"{page_count} trang · {len(raw_text)} ký tự · độ tin cậy OCR {round(float(source_confidence) * 100)}%",
+                }
+            )
         else:
             direct = extract_direct_content(
                 storage_path,
@@ -826,12 +1266,30 @@ def _run_doc_extraction_pipeline(
             page_count = direct.page_count
             structured_result = direct.structured_result
             warnings.extend(direct.warnings)
+            raw_steps.append(
+                {
+                    "code": "DIRECT_PARSE",
+                    "label": f"Đọc trực tiếp nội dung tệp ({source_kind})",
+                    "duration_ms": int((time.perf_counter() - t_step) * 1000),
+                    "status": "ok",
+                    "detail": f"{page_count} trang · {len(raw_text)} ký tự",
+                }
+            )
 
-        # Ưu tiên kết quả XML trực tiếp (độ chính xác 100%, không cần tốn token LLM)
+        # Step 3+: Trích xuất & chuẩn hóa dữ liệu theo schema loại chứng từ
         if structured_result is not None and source_kind == "XML":
             result = structured_result
-        elif raw_provider is not None and str(raw_provider["PROVIDER_TYPE"]).upper() != "OFFLINE_RULE":
-            # Chọn loại chứng từ cho Prompt Engine
+            raw_steps.append(
+                {
+                    "code": "XML_STRUCTURED",
+                    "label": "Ánh xạ trực tiếp XML hóa đơn điện tử",
+                    "duration_ms": 0,
+                    "status": "ok",
+                    "detail": f"Loại {result.doc_type_code} · {len(result.lines)} dòng hàng (không cần gọi LLM)",
+                }
+            )
+        elif raw_provider is not None and pv_type != "OFFLINE_RULE":
+            t_pre = time.perf_counter()
             rule_preview = extract_by_rules(
                 raw_text,
                 doc_type_code=None if target_type == "AUTO" else target_type,
@@ -841,33 +1299,74 @@ def _run_doc_extraction_pipeline(
             dt_spec = doc_types_by_code.get(resolved_type) or next(iter(doc_types_by_code.values()))
             with eng.connect() as conn:
                 hints = ocr_repo.list_partner_hints(conn, doc_type_code=dt_spec["code"], only_active=True)
-            built_prompt = build_ocr_prompt(
-                doc_type_code=dt_spec["code"],
-                doc_type_name=dt_spec["name"],
-                header_schema=dt_spec["header_schema"],
-                line_schema=dt_spec["line_schema"],
-                prompt_addendum=dt_spec["prompt_addendum"],
-                partner_hints=hints,
-                raw_text=raw_text,
-                exec_mode=str(raw_provider.get("EXEC_MODE") or "TEXT_ONLY"),
-                ollama_extension=dt_spec["ollama_extension"],
+            raw_steps.append(
+                {
+                    "code": "PREPARE_SCHEMA_HINTS",
+                    "label": "Phân loại chứng từ & Nạp Schema / Quy tắc đối tác",
+                    "duration_ms": int((time.perf_counter() - t_pre) * 1000),
+                    "status": "ok",
+                    "detail": f"Loại {dt_spec['code']} · {len(hints)} quy tắc đối tác",
+                }
             )
             cfg = _build_provider_config(raw_provider)
-            llm_provider = build_llm_provider(cfg, transport=transport)
             try:
-                result, llm_errs = extract_with_self_correction(
-                    llm_provider,
-                    built_prompt,
-                    validation_rules=dt_spec["validation_rules"],
-                    images_b64=page_images_b64 if cfg.exec_mode == "VISION" else None,
-                    max_retries=1,
-                )
-                warnings.extend(llm_errs)
+                if pv_type == "OLLAMA_LOCAL":
+                    result, ol_warnings, ollama_metrics, ol_steps = _run_ollama_extraction(
+                        cfg,
+                        dt_spec=dt_spec,
+                        hints=hints,
+                        raw_text=raw_text,
+                        page_images_b64=page_images_b64,
+                        transport=transport,
+                    )
+                    warnings.extend(ol_warnings)
+                    raw_steps.extend(ol_steps)
+                else:
+                    t_llm = time.perf_counter()
+                    built_prompt = build_ocr_prompt(
+                        doc_type_code=dt_spec["code"],
+                        doc_type_name=dt_spec["name"],
+                        header_schema=dt_spec["header_schema"],
+                        line_schema=dt_spec["line_schema"],
+                        prompt_addendum=dt_spec["prompt_addendum"],
+                        partner_hints=hints,
+                        raw_text=raw_text,
+                        exec_mode=str(raw_provider.get("EXEC_MODE") or "TEXT_ONLY"),
+                        ollama_extension=dt_spec["ollama_extension"],
+                    )
+                    llm_provider = build_llm_provider(cfg, transport=transport)
+                    result, llm_errs = extract_with_self_correction(
+                        llm_provider,
+                        built_prompt,
+                        validation_rules=dt_spec["validation_rules"],
+                        images_b64=page_images_b64 if cfg.exec_mode == "VISION" else None,
+                        max_retries=1,
+                    )
+                    warnings.extend(llm_errs)
+                    raw_steps.append(
+                        {
+                            "code": f"LLM_{pv_type}",
+                            "label": f"Trích xuất JSON qua {cfg.name} ({cfg.model_name})",
+                            "duration_ms": int((time.perf_counter() - t_llm) * 1000),
+                            "status": "ok",
+                            "detail": f"Chế độ {cfg.exec_mode} · {len(result.lines)} dòng hàng",
+                        }
+                    )
             except OcrLlmError as llm_exc:
-                # Fallback an toàn sang Offline Rule kèm cảnh báo rõ ràng (đặc biệt với OLLAMA_LOCAL stub)
+                # Fallback an toàn sang Offline Rule kèm cảnh báo rõ ràng khi LLM/Ollama lỗi hoặc chưa chạy
                 warnings.append(f"[{llm_exc.code}] {llm_exc.message} — Đã tự chuyển sang chế độ Offline Rule.")
                 result = rule_preview
+                raw_steps.append(
+                    {
+                        "code": "LLM_FALLBACK_OFFLINE",
+                        "label": "Chuyển dự phòng sang chế độ Offline Rule",
+                        "duration_ms": int((time.perf_counter() - t_pre) * 1000),
+                        "status": "fallback",
+                        "detail": f"[{llm_exc.code}] {llm_exc.message[:180]}",
+                    }
+                )
         else:
+            t_rule = time.perf_counter()
             if structured_result is not None:
                 result = structured_result
             else:
@@ -876,8 +1375,18 @@ def _run_doc_extraction_pipeline(
                     doc_type_code=None if target_type == "AUTO" else target_type,
                     doc_type_specs=doc_types_by_code,
                 )
+            raw_steps.append(
+                {
+                    "code": "OFFLINE_RULE",
+                    "label": "Trích xuất theo quy tắc Offline & Fuzzy Matching",
+                    "duration_ms": int((time.perf_counter() - t_rule) * 1000),
+                    "status": "ok",
+                    "detail": f"Loại {result.doc_type_code} · {len(result.lines)} dòng hàng",
+                }
+            )
 
         # Hậu kiểm Decimal theo quy tắc của loại chứng từ
+        t_val = time.perf_counter()
         final_type_code = result.doc_type_code.upper()
         dt_for_val = doc_types_by_code.get(final_type_code)
         val_rules = dt_for_val["validation_rules"] if dt_for_val else None
@@ -886,6 +1395,28 @@ def _run_doc_extraction_pipeline(
         # Tính điểm tin cậy tổng hợp động: độ tin cậy nguồn đọc × tỷ lệ phủ trích xuất - phạt lỗi hậu kiểm
         raw_composite = source_confidence * result.confidence_score - Decimal("0.10") * Decimal(len(report.errors))
         composite_confidence = min(Decimal("1.0000"), max(Decimal("0.1000"), raw_composite)).quantize(Decimal("0.0001"))
+        raw_steps.append(
+            {
+                "code": "VALIDATE_DECIMAL",
+                "label": "Hậu kiểm toán học & nghiệp vụ (Decimal)",
+                "duration_ms": int((time.perf_counter() - t_val) * 1000),
+                "status": "ok" if report.is_valid else "fallback",
+                "detail": f"Kết quả {report.review_status} · {len(report.errors)} lỗi · Tin cậy {round(float(composite_confidence) * 100)}%",
+            }
+        )
+
+        total_duration_ms = max(1, int((time.perf_counter() - pipeline_started) * 1000))
+        numbered_steps = [
+            {
+                "step_no": idx,
+                "code": str(st.get("code") or f"STEP_{idx}"),
+                "label": str(st.get("label") or f"Bước {idx}"),
+                "duration_ms": max(0, int(st.get("duration_ms") or 0)),
+                "status": str(st.get("status") or "ok"),
+                "detail": str(st.get("detail") or ""),
+            }
+            for idx, st in enumerate(raw_steps, start=1)
+        ]
 
         all_warnings = list(dict.fromkeys([*warnings, *result.warnings, *report.warnings]))
         validation_payload = {
@@ -894,11 +1425,17 @@ def _run_doc_extraction_pipeline(
             "warnings": all_warnings,
             "flagged_line_nos": sorted(report.flagged_line_nos),
         }
-        raw_ocr_payload = {
+        raw_ocr_payload: dict[str, Any] = {
             "page_count": page_count,
             "raw_text": raw_text[:60000],
             "source_confidence": format(source_confidence, "f"),
+            "processing_trace": {
+                "total_duration_ms": total_duration_ms,
+                "steps": numbered_steps,
+            },
         }
+        if ollama_metrics is not None:
+            raw_ocr_payload["ollama_metrics"] = ollama_metrics
         line_dicts = [
             _line_dto_to_repo_dict(ln, idx, flagged_line_nos=report.flagged_line_nos)
             for idx, ln in enumerate(result.lines, start=1)

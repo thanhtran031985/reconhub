@@ -3892,6 +3892,30 @@ tr.menus-drop-into > td {
   resize: vertical;
 }
 
+.ocr-ollama-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--mantine-radius-sm);
+  background: var(--surface-2);
+}
+
+.ocr-trace-step-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--mantine-radius-xs);
+  background: var(--surface-2);
+}
+
+.ocr-mono-text {
+  font-family: var(--font-mono, monospace);
+}
+
 @media (max-width: 1120px) {
   .ocr-workspace-grid,
   .ocr-config-grid,

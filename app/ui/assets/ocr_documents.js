@@ -84,6 +84,12 @@
             if (!target || !target.closest) return;
             if (target.closest("#ocr-btn-reprocess-doc")) {
                 showProcessingBar("Đang chạy lại OCR và trích xuất dữ liệu chứng từ...");
+            } else if (target.closest("#ocr-btn-ollama-sync-models")) {
+                showProcessingBar("Đang kết nối Ollama Local và đồng bộ danh sách model...");
+            } else if (target.closest("#ocr-btn-ollama-unload")) {
+                showProcessingBar("Đang gửi lệnh giải phóng RAM cho Ollama Local...");
+            } else if (target.closest("#ocr-btn-ping-provider")) {
+                showProcessingBar("Đang kiểm tra kết nối tới LLM Provider...");
             }
         }, true);
     }
