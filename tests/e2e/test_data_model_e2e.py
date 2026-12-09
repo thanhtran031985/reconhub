@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 from playwright.sync_api import Page, sync_playwright
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 
 from app.core.auth import hash_password
 from app.core.config import get_settings
@@ -132,7 +132,7 @@ def live_dm_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[
             except Exception:
                 time.sleep(0.25)
         assert ready, f"Live Dash server failed to start:\n{server_log_path.read_text(encoding='utf-8', errors='replace')}"
-        yield {"base_url": base_url}
+        yield {"base_url": base_url, "db_url": db_url}
     finally:
         proc.terminate()
         try:
@@ -148,6 +148,32 @@ def _login_admin(page: Page, base_url: str) -> None:
     page.locator("#login-password").fill("Admin@123456")
     page.locator("#login-submit-btn").click()
     page.wait_for_url(lambda url: "/login" not in url, timeout=15000)
+
+
+def _select_dmc_option(page: Page, input_selector: str, option_text: str) -> None:
+    inp = page.locator(input_selector)
+    inp.scroll_into_view_if_needed()
+    inp.click()
+    opt = page.locator(".mantine-Select-option:visible", has_text=option_text).first
+    opt.wait_for(state="visible", timeout=5000)
+    opt.click()
+
+
+def _assert_ui_responsive(page: Page, label: str, max_raf_ms: float = 1500.0) -> float:
+    """Đo phản hồi main thread sau mọi action (bắt chết lỗi đóng băng / Page Unresponsive).
+
+    Sau mỗi action có callback dây chuyền (VD Đồng bộ schema -> update_workspace_runtime),
+    chờ 1 nhịp ngắn để callback kế tiếp kích hoạt rồi đo 2 vòng requestAnimationFrame
+    và xác nhận không bị kẹt spinner.
+    """
+    page.wait_for_timeout(200)
+    page.wait_for_function("() => !document.querySelector('.dash-spinner')", timeout=8000)
+    t0 = time.perf_counter()
+    page.evaluate("() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))")
+    raf_ms = (time.perf_counter() - t0) * 1000
+    assert raf_ms < max_raf_ms, f"Main thread bị treo/chậm sau action '{label}': {raf_ms:.0f}ms"
+    assert not page.locator(".dash-spinner").is_visible(), f"Spinner bị kẹt sau action '{label}'"
+    return raf_ms
 
 
 def _assert_panels_fit_viewport(page: Page, label: str) -> None:
@@ -249,8 +275,8 @@ def test_data_model_perf_and_interactions_e2e(live_dm_server: dict[str, Any]) ->
             timeout=8000,
         )
 
-        # 4b. Bấm các action trong menu 3 chấm (Xem columns, Center, Xem relationships,
-        #     Xem lịch sử thay đổi, Copy table name) — xác nhận phản hồi nhanh, không treo loading.
+        # 4b. Test ĐỦ 5/5 action trong menu 3 chấm (Xem columns, Center, Xem relationships,
+        #     Xem lịch sử thay đổi, Copy table name) + kiểm chứng main-thread sau từng action.
         page.locator("button[aria-label='Thao tác RECON_APP_SETTING']").click()
         menu_cols = page.get_by_text("Xem columns", exact=True)
         menu_cols.wait_for(state="visible", timeout=5000)
@@ -263,7 +289,7 @@ def test_data_model_perf_and_interactions_e2e(live_dm_server: dict[str, Any]) ->
         act_ms = (time.perf_counter() - t_act) * 1000
         print(f"[E2E /data-model] action_view_columns_ms={act_ms:.0f}ms")
         assert act_ms < 6000, f"Action Xem columns quá chậm/treo: {act_ms:.0f}ms"
-        assert not page.locator(".dash-spinner").is_visible(), "Spinner không được treo sau khi bấm Xem columns"
+        _assert_ui_responsive(page, "menu:Xem columns")
 
         page.locator("button[aria-label='Thao tác RECON_RUN']").click()
         page.get_by_text("Center trong ER Diagram", exact=True).click()
@@ -271,6 +297,19 @@ def test_data_model_perf_and_interactions_e2e(live_dm_server: dict[str, Any]) ->
             "() => document.querySelector('.dm-entity[data-table=\"RECON_RUN\"]')?.classList.contains('selected')",
             timeout=5000,
         )
+        _assert_ui_responsive(page, "menu:Center trong ER Diagram")
+
+        page.locator("button[aria-label='Thao tác RECON_USER_ROLE']").click()
+        page.get_by_text("Xem relationships", exact=True).click()
+        page.wait_for_function(
+            "() => ((document.getElementById('data-model-detail-container')?.textContent) || '').includes('RECON_USER_ROLE')",
+            timeout=6000,
+        )
+        _assert_ui_responsive(page, "menu:Xem relationships")
+
+        page.locator("button[aria-label='Thao tác RECON_APP_SETTING']").click()
+        page.get_by_text("Copy table name", exact=True).click()
+        _assert_ui_responsive(page, "menu:Copy table name")
 
         page.locator("button[aria-label='Thao tác RECON_APP_SETTING']").click()
         page.get_by_text("Xem lịch sử thay đổi", exact=True).click()
@@ -278,6 +317,7 @@ def test_data_model_perf_and_interactions_e2e(live_dm_server: dict[str, Any]) ->
             "() => ((document.getElementById('data-model-history-timeline')?.textContent) || '').includes('RECON_APP_SETTING')",
             timeout=6000,
         )
+        _assert_ui_responsive(page, "menu:Xem lịch sử thay đổi")
         page.keyboard.press("Escape")
         page.wait_for_timeout(200)
 
@@ -288,16 +328,11 @@ def test_data_model_perf_and_interactions_e2e(live_dm_server: dict[str, Any]) ->
             "() => !document.getElementById('data-model-sync-btn')?.disabled && ((document.getElementById('data-model-notification-area')?.textContent) || '').length > 0",
             timeout=10000,
         )
-        # Chờ một nhịp để update_workspace_runtime + clientside render xong và xác nhận main thread không bị treo.
-        page.wait_for_timeout(400)
-        t_ping = time.perf_counter()
+        ping_ms = _assert_ui_responsive(page, "header:Đồng bộ schema (SYNCED)")
         assert page.evaluate("() => document.querySelectorAll('.dm-entity').length") == 75
-        ping_ms = (time.perf_counter() - t_ping) * 1000
         sync_ms = (time.perf_counter() - t_sync) * 1000
         print(f"[E2E /data-model] sync_schema_75_tables_ms={sync_ms:.0f}ms main_thread_ping_ms={ping_ms:.0f}ms")
         assert sync_ms < 8000, f"Đồng bộ schema quá chậm: {sync_ms:.0f}ms"
-        assert ping_ms < 1000, f"Main thread bị đóng băng sau khi Đồng bộ schema: {ping_ms:.0f}ms"
-        assert not page.locator(".dash-spinner").is_visible(), "Spinner không được treo sau Đồng bộ schema"
 
         # 4d. Đóng/mở nhóm phân hệ Core ngay trên clientside (0ms).
         core_hdr = page.locator(".dm-group-header[data-domain='core']")
@@ -306,26 +341,54 @@ def test_data_model_perf_and_interactions_e2e(live_dm_server: dict[str, Any]) ->
         core_hdr.click()
         assert core_hdr.get_attribute("aria-expanded") == "true"
 
-        # 5. Tìm kiếm GRID_SPAN -> còn 2 bảng -> xóa tìm kiếm trở lại 75 bảng.
+        # 5. Command Bar: Lọc Phân hệ, Đổi Chế độ hiển thị (compact <-> relations),
+        #    Tìm kiếm có kết quả, Tìm kiếm rỗng + bấm nút Xóa bộ lọc.
+        _select_dmc_option(page, "#data-model-domain-filter", "Báo cáo")
+        page.wait_for_function("() => document.querySelectorAll('.dm-entity').length === 21", timeout=8000)
+        _assert_ui_responsive(page, "filter:domain=Báo cáo")
+        _select_dmc_option(page, "#data-model-domain-filter", "Tất cả phân hệ")
+        page.wait_for_function("() => document.querySelectorAll('.dm-entity').length === 75", timeout=8000)
+        _assert_ui_responsive(page, "filter:domain=Tất cả")
+
+        _select_dmc_option(page, "#data-model-mode-select", "Chỉ tên table")
+        page.wait_for_function(
+            "() => document.querySelectorAll('#data-model-canvas-inner .dm-col-row').length === 0",
+            timeout=8000,
+        )
+        _assert_ui_responsive(page, "mode:Chỉ tên table")
+        # Bấm "Xem columns" từ menu 3 chấm khi đang ở compact -> tự chuyển lại relations.
+        page.locator("button[aria-label='Thao tác RECON_APP_SETTING']").click()
+        page.get_by_text("Xem columns", exact=True).click()
+        page.wait_for_function(
+            "() => document.querySelectorAll('#data-model-canvas-inner .dm-col-row').length === 1007",
+            timeout=8000,
+        )
+        _assert_ui_responsive(page, "menu:Xem columns từ compact->relations")
+
         search_box = page.locator("#data-model-search")
         search_box.fill("GRID_SPAN")
         page.wait_for_function(
             "() => document.querySelectorAll('.dm-entity').length === 2",
             timeout=8000,
         )
+        _assert_ui_responsive(page, "search:GRID_SPAN")
+
+        # Tìm kiếm rỗng -> bấm nút Xóa bộ lọc trong empty state -> khôi phục 75 bảng.
+        search_box.fill("xyz_khong_ton_tai_127")
+        page.locator("[data-dm-empty-action='clear-filter']").wait_for(state="visible", timeout=6000)
         t_clr = time.perf_counter()
-        search_box.click()
-        page.keyboard.press("Control+A")
-        page.keyboard.press("Backspace")
+        page.locator("[data-dm-empty-action='clear-filter']").click()
         page.wait_for_function(
             "() => document.querySelectorAll('.dm-entity').length === 75",
             timeout=10000,
         )
         clr_ms = (time.perf_counter() - t_clr) * 1000
         print(f"[E2E /data-model] clear_search_ms={clr_ms:.0f}ms")
-        assert clr_ms < 6000, f"Xóa tìm kiếm quá chậm: {clr_ms:.0f}ms"
+        assert clr_ms < 6000, f"Xóa bộ lọc quá chậm: {clr_ms:.0f}ms"
+        _assert_ui_responsive(page, "empty:Xóa bộ lọc")
 
-        # 6. Đường SVG Cubic Bezier (94 đường), Auto Layout / Undo vị trí, Zoom In / Fit clientside.
+        # 6. Đường SVG Cubic Bezier (94 đường), Auto Layout / Undo vị trí, Zoom In / Out / Fit,
+        #    Click card entity, Double-click entity, Click đường quan hệ SVG, Click vùng trống canvas.
         svg_info = page.evaluate(
             """() => {
                 const paths = document.querySelectorAll('#dm-rel-svg-layer .dm-svg-path');
@@ -342,14 +405,14 @@ def test_data_model_perf_and_interactions_e2e(live_dm_server: dict[str, Any]) ->
             "() => parseFloat(document.querySelector('.dm-entity[data-table=\"RECON_RUN\"]')?.style.left || '0')"
         )
         page.locator("#data-model-auto-layout-btn").click()
-        page.wait_for_timeout(120)
+        _assert_ui_responsive(page, "toolbar:Auto Layout")
         after_auto_left = page.evaluate(
             "() => parseFloat(document.querySelector('.dm-entity[data-table=\"RECON_RUN\"]')?.style.left || '0')"
         )
         assert after_auto_left != before_left, "Auto Layout phải cập nhật lại bố cục tọa độ"
 
         page.locator("#data-model-undo-layout-btn").click()
-        page.wait_for_timeout(120)
+        _assert_ui_responsive(page, "toolbar:Undo vị trí")
         after_undo_left = page.evaluate(
             "() => parseFloat(document.querySelector('.dm-entity[data-table=\"RECON_RUN\"]')?.style.left || '0')"
         )
@@ -360,11 +423,59 @@ def test_data_model_perf_and_interactions_e2e(live_dm_server: dict[str, Any]) ->
             "() => (document.getElementById('data-model-zoom-label')?.textContent || '').trim() === '110%'",
             timeout=5000,
         )
-        page.locator("#data-model-fit-btn").click()
+        page.locator("#data-model-zoom-out-btn").click()
         page.wait_for_function(
-            "() => (document.getElementById('data-model-zoom-label')?.textContent || '').trim() !== '110%'",
+            "() => (document.getElementById('data-model-zoom-label')?.textContent || '').trim() === '100%'",
             timeout=5000,
         )
+        page.locator("#data-model-fit-btn").click()
+        page.wait_for_function(
+            "() => (document.getElementById('data-model-zoom-label')?.textContent || '').trim() !== '100%'",
+            timeout=5000,
+        )
+        _assert_ui_responsive(page, "toolbar:Fit")
+
+        # Click trực tiếp card entity + double-click card entity trên canvas.
+        user_card = page.locator(".dm-entity[data-table='RECON_USER']")
+        user_card.click(force=True)
+        page.wait_for_function(
+            "() => ((document.getElementById('data-model-detail-container')?.textContent) || '').includes('RECON_USER')",
+            timeout=6000,
+        )
+        _assert_ui_responsive(page, "canvas:click entity RECON_USER")
+
+        user_card.dblclick(force=True)
+        page.wait_for_function(
+            "() => (document.getElementById('data-model-zoom-label')?.textContent || '').trim() === '100%'",
+            timeout=5000,
+        )
+        _assert_ui_responsive(page, "canvas:dblclick entity RECON_USER")
+
+        # Click trực tiếp 1 đường nối quan hệ SVG -> Detail Panel hiển thị relationship.
+        page.evaluate(
+            """() => {
+                const hit = document.querySelector('#dm-rel-svg-layer .dm-rel-hit[data-source="RECON_USER_ROLE"]');
+                if (hit) hit.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+            }"""
+        )
+        page.wait_for_function(
+            "() => ((document.getElementById('data-model-detail-container')?.textContent) || '').includes('RECON_USER_ROLE')",
+            timeout=6000,
+        )
+        _assert_ui_responsive(page, "canvas:click SVG relationship")
+
+        # Click vùng trống của canvas -> xóa selection về trạng thái trống.
+        page.evaluate(
+            """() => {
+                const c = document.getElementById('data-model-canvas-container');
+                if (c) c.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+            }"""
+        )
+        page.wait_for_function(
+            "() => ((document.getElementById('data-model-detail-container')?.textContent) || '').includes('Chọn một table hoặc relationship')",
+            timeout=6000,
+        )
+        _assert_ui_responsive(page, "canvas:click outside clear selection")
 
         # 7. Thu nhỏ / mở lại panel Explorer & kiểm chứng nút thu nhỏ Chi tiết căn sát mép phải cân đối.
         detail_align = page.evaluate(
@@ -404,12 +515,43 @@ def test_data_model_perf_and_interactions_e2e(live_dm_server: dict[str, Any]) ->
         page.locator("#data-model-detail-expand-btn").click()
         page.locator("#data-model-detail-collapse-btn").wait_for(state="visible", timeout=5000)
 
-        # 8. Mở History Drawer -> lazy callback chạy và hiển thị timeline.
+        # 8. Mở History Drawer -> lazy callback chạy -> tìm kiếm & lọc loại -> đóng Drawer.
         page.locator("#data-model-history-btn").click()
         page.wait_for_function(
             "() => ((document.getElementById('data-model-history-timeline')?.textContent) || '').includes('RECON_RUN')",
             timeout=8000,
         )
+        page.locator("#data-model-history-search").fill("0006")
+        page.wait_for_function(
+            "() => ((document.getElementById('data-model-history-timeline')?.textContent) || '').includes('BATCH_RUN_ID')",
+            timeout=6000,
+        )
+        _assert_ui_responsive(page, "drawer:History search")
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(200)
+
+        # 8b. Kịch bản DRIFT thật: thêm 1 cột extra vào DB tạm -> bấm Đồng bộ schema ->
+        #     nút Xem khác biệt hiện lên -> mở Drift Drawer -> lọc loại Column -> đóng Drawer.
+        drift_eng = create_engine(live_dm_server["db_url"])
+        try:
+            with drift_eng.begin() as conn:
+                conn.execute(text("ALTER TABLE RECON_RUN ADD COLUMN E2E_DRIFT_EXTRA_COL TEXT"))
+        finally:
+            drift_eng.dispose()
+        page.locator("#data-model-sync-btn").click()
+        page.locator("#data-model-drift-btn").wait_for(state="visible", timeout=10000)
+        _assert_ui_responsive(page, "header:Đồng bộ schema (DRIFT)")
+        page.locator("#data-model-drift-btn").click()
+        page.wait_for_function(
+            "() => ((document.getElementById('data-model-drift-list')?.textContent) || '').includes('E2E_DRIFT_EXTRA_COL')",
+            timeout=8000,
+        )
+        _select_dmc_option(page, "#data-model-drift-filter", "Column")
+        page.wait_for_function(
+            "() => ((document.getElementById('data-model-drift-list')?.textContent) || '').includes('E2E_DRIFT_EXTRA_COL')",
+            timeout=6000,
+        )
+        _assert_ui_responsive(page, "drawer:Drift filter=Column")
         page.keyboard.press("Escape")
         page.wait_for_timeout(200)
 

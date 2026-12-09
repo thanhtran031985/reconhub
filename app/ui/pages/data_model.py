@@ -1259,6 +1259,7 @@ def layout(**kwargs: Any) -> Any:
             ),
             dcc.Store(id="data-model-dblclick-store", data=None),
             dcc.Store(id="data-model-menu-action-store", data=None),
+            dcc.Store(id="data-model-clear-filter-store", data=None),
             dcc.Store(id="data-model-center-store", data=None),
             dcc.Store(id="data-model-workspace-spec-store", data=None),
             dcc.Store(id="data-model-zoom-store", data=1.0),
@@ -2320,12 +2321,12 @@ def handle_dblclick(
 @callback(
     Output("data-model-search", "value"),
     Output("data-model-domain-filter", "value"),
-    Input("data-model-clear-filter-btn", "n_clicks"),
+    Input("data-model-clear-filter-store", "data"),
     prevent_initial_call=True,
 )
-def handle_clear_filter(n_clicks: int | None) -> tuple[str, str]:
+def handle_clear_filter(trigger: Any) -> tuple[str, str]:
     """Nút Xóa bộ lọc ở empty search: xóa search + domain về Tất cả."""
-    if not n_clicks:
+    if not trigger:
         raise dash.exceptions.PreventUpdate
     return "", "all"
 

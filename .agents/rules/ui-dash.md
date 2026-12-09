@@ -55,5 +55,9 @@ Mẫu đối chiếu: designs/reference/preview-fluent.html (CHỈ ĐỌC). Mọ
 
 ### Nghiệm thu giao diện (bổ sung cho mục kiểm tra ở trên)
 - Playwright e2e ở 1366×768 và 1440×900: document.documentElement.scrollHeight <= innerHeight và không có cuộn ngang, với mọi page trong task.
+- **Kiểm thử E2E đủ 100% component có action (bắt buộc với mọi task UI mới)**:
+  - Lập bảng kiểm kê mọi component có action trên màn hình trong `checklist.md` (nút header/toolbar, ô tìm kiếm, dropdown/select, tab, nút trên từng dòng & toàn bộ mục trong context menu 3 chấm, nút mở/lọc/lưu/đóng trong Modal & Drawer, nút ở trạng thái trống/lỗi, click/dblclick tương tác trên canvas/grid).
+  - Trong Playwright E2E, phải bấm thử nghiệm **toàn bộ 100% action đã kiểm kê** trên trình duyệt thật (không chỉ mở trang hay test 1–2 nút mẫu).
+  - **Chống false-positive với callback dây chuyền**: sau mỗi action kích hoạt callback đa pha (như Đồng bộ, Lưu, Áp dụng, Đổi bộ lọc/chế độ), phải chờ đủ để callback kế tiếp chạy xong, xác nhận `.dash-spinner` biến mất và đo phản hồi main thread (`requestAnimationFrame` 2 vòng `< 1500 ms`) để phát hiện sớm mọi lỗi đóng băng / "Page Unresponsive" (xem bài học `UI-012`).
 - Đối chiếu ảnh chụp với designs/reference/preview-fluent.html: mật độ, vị trí command bar, master–detail, footer wizard.
 - Báo cáo bước liệt kê ngắn phần giao diện đã đổi; không đổi gì ngoài phạm vi task.

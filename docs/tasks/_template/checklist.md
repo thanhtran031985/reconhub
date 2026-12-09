@@ -12,11 +12,14 @@ Mục đích: Ghi nhận và cập nhật danh sách test case chi tiết cho ta
 
 ---
 
-## 2. Kiểm thử giao diện & Trải nghiệm (UI/UX Test Cases)
+## 2. Kiểm thử giao diện & Trải nghiệm (UI/UX & E2E Full-Action)
 
-| Mã TC | Nội dung kiểm thử | Kết quả mong đợi | Trạng thái |
-|---|---|---|---|
-| **TC-UI-01** |  |  | ⬜ |
+### 2.1 Bảng kiểm kê 100% component có action trên màn hình (bắt buộc cho task UI)
+> Mọi nút header/toolbar, dropdown/select, tab, nút trên dòng & từng mục trong context menu 3 chấm, nút trong Modal/Drawer/Empty state đều phải được liệt kê và bấm thử thật trong Playwright E2E kèm đo phản hồi main thread (`requestAnimationFrame` `< 1500 ms` + không kẹt `.dash-spinner`).
+
+| Mã TC | Vùng màn hình | Component / Action | Kết quả mong đợi & kiểm tra không treo | Trạng thái |
+|---|---|---|---|---|
+| **TC-UI-01** | Header / Toolbar / Menu |  | Phản hồi đúng, main thread không treo, 0 lỗi console/HTTP ≥ 400 | ⬜ |
 
 ---
 

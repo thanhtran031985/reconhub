@@ -12,7 +12,7 @@ description: Tạo task mới trong docs/tasks từ mẫu _template. Dùng khi n
 3. Đề xuất slug (kebab-case, tiếng Anh, ngắn); hỏi xác nhận nếu chưa rõ.
 4. Copy `docs/tasks/_template/` sang `docs/tasks/NN-slug/` (phải luôn có `task.md`, `progress.md`, `plan.md`, `decisions.md`, `checklist.md`, `_archive/`), điền tiêu đề, ngày, giai đoạn, phụ thuộc.
 5. Ghi kết quả đối chiếu vào mục `## Tham chiếu chuẩn ngành & nội bộ` và chốt phương án tại `## Quyết định kiến trúc` trong `task.md` (chưa có nội dung chi tiết thì giữ khung trống).
-6. Luôn soạn thảo `checklist.md` với mục đích ghi và cập nhật danh sách test case (chức năng, UI, hồi quy, bảo mật) cho task.
+6. Luôn soạn thảo `checklist.md` với mục đích ghi và cập nhật danh sách test case (chức năng, UI, hồi quy, bảo mật) cho task. **Riêng task có giao diện**: bắt buộc thêm bảng **Kiểm kê 100% component có action trên màn hình** (mọi nút header/toolbar, dropdown/filter, context menu, modal/drawer, empty/error action) để E2E Playwright phải bấm thử nghiệm đủ 100% không bỏ sót.
 7. Task có giao diện: liệt kê `designs/components/*` liên quan.
 8. Thêm dòng vào bảng README (⬜), chạy `uv run poe tasks-dashboard`.
 9. Không bắt đầu làm khi chưa được yêu cầu.

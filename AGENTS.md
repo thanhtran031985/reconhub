@@ -63,7 +63,7 @@ Trạng thái: ⬜ chưa làm · 🔄 đang làm · ❓ có code chưa rà soát
 - Không có secret trong component, `dcc.Store`, log, audit. Mật khẩu người dùng băm argon2; mật khẩu Data Source mã hóa Fernet.
 - Chỉ dùng design token (theme DMC sinh từ `designs/tokens.json`); không viết hex/px trong page.
 - Chỉ sửa trong phạm vi task. Không thêm tính năng ngoài task.md.
-- Trước khi báo xong: `uv run poe typecheck`, `uv run poe lint`, `uv run poe test` xanh; task có giao diện chạy thêm `uv run poe e2e`.
+- Trước khi báo xong: `uv run poe typecheck`, `uv run poe lint`, `uv run poe test` xanh; task có giao diện chạy thêm `uv run poe e2e` và bắt buộc **kiểm kê + bấm thử 100% component có action trên màn hình** (mọi nút header/toolbar, dropdown/filter, context menu 3 chấm, nút trong modal/drawer/empty state, click/dblclick tương tác) kèm đo phản hồi main thread (`requestAnimationFrame` `< 1500 ms` + hết `.dash-spinner`, không thoát sớm trước khi callback dây chuyền chạy xong).
 
 ## Quy tắc cập nhật Data Model Explorer (task 31)
 Khi task tạo/xóa/thay đổi TABLE, COLUMN, DATATYPE, NULLABILITY, PK, FK, UNIQUE, INDEX hoặc CONSTRAINT, AI bắt buộc:

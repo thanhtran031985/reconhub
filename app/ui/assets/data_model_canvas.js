@@ -869,8 +869,7 @@
       if (emptyAct) {
         var actKind = emptyAct.getAttribute('data-dm-empty-action');
         if (actKind === 'clear-filter') {
-          setStoreProps('data-model-search', { value: '' });
-          setStoreProps('data-model-domain-filter', { value: 'all' });
+          setStoreProps('data-model-clear-filter-store', { ts: Date.now() });
         } else if (actKind === 'resync') {
           var syncBtn = document.getElementById('data-model-sync-btn');
           if (syncBtn) syncBtn.click();

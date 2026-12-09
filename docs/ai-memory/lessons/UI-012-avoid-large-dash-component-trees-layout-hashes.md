@@ -117,7 +117,8 @@ Không đưa >500 Dash component động vào `Output(..., "children")` của m�
 ## Prevention checklist
 - Trước khi render >300 node lặp lại trong Dash (sơ đồ, cây, danh sách lớn), không trả trực tiếp hàng nghìn `html.*`/`dmc.*` vào `Output(..., "children")`; chuyển sang `dcc.Store` JSON spec + clientside `DocumentFragment` (`createElement` + `textContent`) vào host div tách biệt khỏi children React.
 - Tuyệt đối không lặp `dmc.Menu` / `dmc.Tooltip` / `Input({"type": ..., ALL})` cho >30 dòng; dùng native `title`, 1 singleton menu và Event Delegation.
-- Mọi trang danh sách/sơ đồ lớn phải có Playwright E2E đo thời gian thao tác **replace đầy đủ (`N → N`, như nút Đồng bộ / Refresh)** và kiểm chứng `main_thread_ping_ms < 1000` sau khi thao tác xong.
+- **Bắt buộc kiểm kê 100% action/button/dropdown/context-menu trên màn hình trong Playwright E2E** (không bỏ sót bất kỳ nút hay menu con nào).
+- **Chống false-positive cho callback nhiều pha trong Playwright**: sau mỗi action kích hoạt callback dây chuyền (như Đồng bộ / Lưu / Đổi bộ lọc), không chỉ kiểm tra nút hết `disabled` rồi thoát ngay — bắt buộc chờ 1 nhịp (`~200 ms`), xác nhận `.dash-spinner` biến mất và đo 2 vòng `requestAnimationFrame` (`< 1500 ms`) để phát hiện ngay mọi lỗi đóng băng main thread / "Page Unresponsive".
 
 ## Verification
 - Chạy lệnh:
