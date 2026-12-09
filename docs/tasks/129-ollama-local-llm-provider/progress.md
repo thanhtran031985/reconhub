@@ -1,6 +1,6 @@
 # Tiến độ — 129-ollama-local-llm-provider
 
-Trạng thái: 🔄 Hoàn tất 4/4 bước + tối ưu CPU Windows (`compact_system_prompt` giảm 85.6% ký tự, `strip_schema_descriptions`, `num_ctx` động, gợi ý `Timeout=300s`) + chip tổng thời gian xử lý & Modal chi tiết `Step 1..N` (`69 passed` unit/dark-mode + Playwright E2E 100%-action với Mock Ollama server + Security 6/6 + `ponytail-review: Verdict: Ship.`; sẵn sàng đóng task khi người dùng xác nhận).
+Trạng thái: 🔄 Hoàn tất 4/4 bước + tối ưu CPU Windows (`compact_system_prompt`, `strip_schema_descriptions`, `num_ctx` động, gợi ý `Timeout=300s`) + chip tổng thời gian & Modal `Step 1..N` + nhận dạng tiếng Việt có dấu thật từ ảnh/PDF scan (`RapidOCR Detection + AsterNet v1.0 ONNX`, MIT License, CLI `download-ocr-vi-model`) (`71 passed` unit/dark-mode + Playwright E2E 100%-action + Security 6/6 + `ponytail-review: Verdict: Ship.`; sẵn sàng đóng task khi người dùng xác nhận).
 
 ## Bảng theo dõi bước
 | Bước | Nội dung | Trạng thái | Ghi chú |

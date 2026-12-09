@@ -1247,10 +1247,15 @@ def _run_doc_extraction_pipeline(
             if vis.avg_confidence > Decimal("0"):
                 source_confidence = vis.avg_confidence
             warnings.extend(vis.warnings)
+            rec_lbl = (
+                "Tiền xử lý ảnh (OpenCV) & OCR tiếng Việt (AsterNet ONNX)"
+                if vis.rec_engine == "asternet-vi-onnx"
+                else "Tiền xử lý ảnh (OpenCV) & Đọc chữ RapidOCR ONNX"
+            )
             raw_steps.append(
                 {
                     "code": "VISION_OCR",
-                    "label": "Tiền xử lý ảnh (OpenCV) & Đọc chữ RapidOCR ONNX",
+                    "label": rec_lbl,
                     "duration_ms": int((time.perf_counter() - t_step) * 1000),
                     "status": "ok",
                     "detail": f"{page_count} trang · {len(raw_text)} ký tự · độ tin cậy OCR {round(float(source_confidence) * 100)}%",

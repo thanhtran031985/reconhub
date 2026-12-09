@@ -629,3 +629,75 @@ def test_rule_extractor_fuzzy_matches_ocr_diacritic_noise_without_hardcoding() -
     assert res.lines[0].qty == Decimal("15")
     assert res.lines[1].qty == Decimal("2")
     assert validate_ocr_extraction(res).review_status == "AUTO_OK"
+
+
+def test_vi_onnx_ctc_decode_preserves_vietnamese_nfc_and_auto_polarity() -> None:
+    import numpy as np
+
+    from app.engine.ocr_vision import _auto_polarity_rgb, _ctc_greedy_decode
+
+    vocab = ["<blank>", "H", "ó", "a", " ", "đ", "ơ", "n"]
+    # Chuỗi CTC lặp + blank: H, H, blank, ó, a, space, đ, ơ, ơ, n
+    seq = [1, 1, 0, 2, 3, 4, 5, 6, 6, 7]
+    lp = np.full((len(seq), len(vocab)), -10.0, dtype=np.float32)
+    for t, idx in enumerate(seq):
+        lp[t, idx] = -0.05
+    text, score = _ctc_greedy_decode(lp, vocab)
+    assert text == "Hóa đơn"
+    assert score > 0.90
+
+    # Chữ sáng trên nền tối -> auto-polarity đảo thành chữ tối nền sáng
+    dark_bg = np.full((32, 80, 3), 20, dtype=np.uint8)
+    dark_bg[10:22, 20:60, :] = 240
+    inverted = _auto_polarity_rgb(dark_bg)
+    assert int(inverted[0, 0, 0]) > 200
+    assert int(inverted[16, 40, 0]) < 50
+
+
+def test_rule_extractor_preserves_vietnamese_diacritics_with_merged_price_header() -> None:
+    vi_text = (
+        "HÓA ĐƠN GIÁ TRỊ GIA TĂNG | Ký hiệu: 1C26TAA\n"
+        "Số hóa đơn: 00001589\n"
+        "Ngày lập: 09/12/2026\n"
+        "Đơn vị bán hàng: CÔNG TY TNHH THIẾT BỊ VĂN PHÒNG MINH PHÁT\n"
+        "Mã số thuế: 0100109106\n"
+        "STT Mã hàng | Tên hàng hóa, dịch vụ | ĐVT | Số lượng Đơn giá | Thành tiền\n"
+        "1 | 00123 | Giấy in A4 Double A 80gsm | Ram | 20 | 75.000 | 1.500.000\n"
+        "2 00456 | Mực in laser HP 85A chính hãng | Hộp | 3 | 450.000 | 1.350.000\n"
+        "Cộng tiền hàng: 2.850.000\n"
+        "Tiền thuế GTGT (10%): 285.000\n"
+        "Tổng cộng tiền thanh toán: 3.135.000\n"
+    )
+    res = extract_by_rules(vi_text, "INVOICE")
+    assert res.header["seller_name"] == "CÔNG TY TNHH THIẾT BỊ VĂN PHÒNG MINH PHÁT"
+    assert len(res.lines) == 2
+    assert res.lines[0].line_no == 1
+    assert res.lines[0].item_code == "00123"
+    assert res.lines[0].item_name == "Giấy in A4 Double A 80gsm"
+    assert res.lines[0].unit == "Ram"
+    assert res.lines[1].line_no == 2
+    assert res.lines[1].item_code == "00456"
+    assert res.lines[1].item_name == "Mực in laser HP 85A chính hãng"
+    assert res.lines[1].unit == "Hộp"
+    assert res.lines[1].qty == Decimal("3")
+    assert res.lines[1].unit_price == Decimal("450000")
+    assert res.lines[1].line_amount == Decimal("1350000")
+    assert validate_ocr_extraction(res).review_status == "AUTO_OK"
+
+    # Trường hợp dòng thiếu STT và bắt đầu thẳng bằng mã hàng có số 0 đầu ('00201') -> không nhầm là STT
+    no_stt_text = (
+        "HÓA ĐƠN GIÁ TRỊ GIA TĂNG | Số hóa đơn: 00001602 | Ngày lập: 09/12/2026 | MST: 0309876543\n"
+        "STT Mã hàng | Tên hàng hóa, dịch vụ | ĐVT | Số lượng Đơn giá | Thành tiền\n"
+        "00201 | Cáp mạng CAT6 AMP bấm sẵn 5m | Sợi | 15 | 80.000 | 1.200.000\n"
+        "Cộng tiền hàng: 1.200.000\n"
+        "Tiền thuế GTGT: 120.000\n"
+        "Tổng cộng tiền thanh toán: 1.320.000\n"
+    )
+    res_no_stt = extract_by_rules(no_stt_text, "INVOICE")
+    assert len(res_no_stt.lines) == 1
+    assert res_no_stt.lines[0].item_code == "00201"
+    assert res_no_stt.lines[0].item_name == "Cáp mạng CAT6 AMP bấm sẵn 5m"
+    assert res_no_stt.lines[0].unit == "Sợi"
+    assert res_no_stt.lines[0].qty == Decimal("15")
+    assert res_no_stt.lines[0].unit_price == Decimal("80000")
+    assert res_no_stt.lines[0].line_amount == Decimal("1200000")

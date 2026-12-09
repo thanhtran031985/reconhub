@@ -496,10 +496,17 @@ def _extract_lines_from_text(
                 table_line_indices.add(idx)
                 continue
 
-            # Nếu tiêu đề bị gộp 'STT Ma hang' thành 1 ô còn dòng dữ liệu tách '1 | 00123' thành 2 ô -> căn lại cột
+            # Nếu tiêu đề bị gộp 'STT Mã hàng' (và có thể gộp thêm cặp cột số) thành ít ô hơn dòng dữ liệu -> rút STT chuẩn
+            # STT là số thứ tự dương nhỏ (1..999) không bắt đầu bằng '0' (tránh nhầm mã hàng '00201')
             inferred_stt: str | None = None
-            if len(cells) == header_len + 1 and "stt" not in col_map and cells[0].strip().isdigit():
-                inferred_stt = cells[0].strip()
+            first_cell = cells[0].strip() if cells else ""
+            is_stt_token = (
+                first_cell.isdigit()
+                and not first_cell.startswith("0")
+                and 1 <= int(first_cell) <= 999
+            )
+            if len(cells) > header_len and "stt" not in col_map and is_stt_token:
+                inferred_stt = first_cell
                 cells = cells[1:]
 
             def _cell(name: str, current_cells: list[str] = cells) -> str | None:
@@ -520,8 +527,8 @@ def _extract_lines_from_text(
             unit_price = _safe_dec(_cell("unit_price"), treat_dot_as_thousands=True)
             line_amount = _safe_dec(_cell("line_amount"), treat_dot_as_thousands=True)
 
-            # Fallback căn cột số từ phải sang trái nếu dòng lệch cột do OCR/PDF tách hoặc gộp ô
-            if (qty is None or line_amount is None) and len(cells) >= 4:
+            # Fallback căn cột số từ phải sang trái nếu dòng lệch cột hoặc thiếu đơn giá do gộp ô tiêu đề
+            if (qty is None or unit_price is None or line_amount is None or len(cells) > header_len) and len(cells) >= 4:
                 trailing_nums: list[tuple[int, Decimal]] = []
                 for c_idx in range(len(cells) - 1, 0, -1):
                     d_val = _safe_dec(cells[c_idx], treat_dot_as_thousands=True)

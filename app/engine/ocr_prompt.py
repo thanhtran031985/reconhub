@@ -230,6 +230,7 @@ def build_ocr_prompt(
         "- Không bao giờ bịa đặt hoặc tự suy diễn số liệu không có trên chứng từ; trường nào không thấy để null.",
         "- Mọi số lượng, đơn giá, chiết khấu, tiền thuế, thành tiền phải chuẩn hóa thành số thập phân thuần (dùng dấu chấm cho phần thập phân, không có dấu phân cách hàng nghìn hay ký hiệu tiền tệ).",
         "- Mọi ngày tháng chuẩn hóa sang định dạng ISO YYYY-MM-DD.",
+        "- Giữ nguyên đầy đủ tiếng Việt có dấu (UTF-8 NFC) từ chứng từ gốc, tuyệt đối không bỏ dấu tiếng Việt.",
         "- Giữ nguyên các số 0 ở đầu của mã hàng, số hóa đơn, mã số thuế, số chứng từ.",
         "- Trích xuất ĐẦY ĐỦ tất cả các dòng hàng hóa trên mọi trang, giữ đúng thứ tự line_no từ 1.",
     ]
@@ -261,7 +262,7 @@ def build_ocr_prompt(
 
     compact_lines = [
         f"Trích xuất chứng từ {code} ({doc_type_name}) thành DUY NHẤT 1 đối tượng JSON hợp lệ.",
-        "Quy tắc: không bịa số liệu (thiếu để null); số tiền/số lượng dạng số thập phân thuần không dấu phân cách hàng nghìn; ngày YYYY-MM-DD; giữ số 0 đầu mã/MST/số chứng từ; đủ mọi dòng line_no từ 1.",
+        "Quy tắc: không bịa số liệu (thiếu để null); giữ nguyên đầy đủ dấu tiếng Việt có dấu (UTF-8); số tiền/số lượng dạng số thập phân thuần không dấu phân cách hàng nghìn; ngày YYYY-MM-DD; giữ số 0 đầu mã/MST/số chứng từ; đủ mọi dòng line_no từ 1.",
         f'Khung JSON: {{"doc_type_code":"{code}","header":{{...}},"lines":[{{"line_no":1,...}}],"confidence_score":0.95,"warnings":[]}}',
     ]
     if prompt_addendum and prompt_addendum.strip():

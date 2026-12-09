@@ -688,6 +688,38 @@ def restore_cmd(args: argparse.Namespace) -> None:
     print(f"Thành công: Đã khôi phục cơ sở dữ liệu từ '{backup_path.name}' vào '{target_db}'.")
 
 
+def download_ocr_vi_model_cmd(args: argparse.Namespace) -> None:
+    """Tải mô hình nhận dạng tiếng Việt có dấu AsterNet v1.0 ONNX (MIT License) về local."""
+    import httpx
+
+    from app.engine.ocr_vision import (
+        ASTERNET_HF_BASE_URL,
+        ASTERNET_MODEL_FILES,
+        reset_vi_recognizer_cache,
+        resolve_vi_ocr_model_dir,
+    )
+
+    target_dir = resolve_vi_ocr_model_dir()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    force = bool(getattr(args, "force", False))
+
+    for fname in ASTERNET_MODEL_FILES:
+        dest = target_dir / fname
+        if dest.is_file() and dest.stat().st_size > 0 and not force:
+            print(f"[Bỏ qua] Đã có sẵn {dest}")
+            continue
+        url = f"{ASTERNET_HF_BASE_URL}/{fname}"
+        print(f"Đang tải {fname} từ {url} ...")
+        with httpx.Client(timeout=180.0, follow_redirects=True) as client:
+            resp = client.get(url)
+            resp.raise_for_status()
+            dest.write_bytes(resp.content)
+        print(f"Đã lưu {dest} ({dest.stat().st_size / (1024 * 1024):.2f} MB)")
+
+    reset_vi_recognizer_cache()
+    print(f"Hoàn tất cài đặt mô hình OCR tiếng Việt tại: {target_dir}")
+
+
 def main() -> None:
     if sys.platform == "win32":
         try:
@@ -755,6 +787,14 @@ def main() -> None:
     p_restore = subparsers.add_parser("restore", help="Khôi phục cơ sở dữ liệu SQLite từ file backup")
     p_restore.add_argument("--file", required=True, help="Đường dẫn file sao lưu .db")
     p_restore.set_defaults(func=restore_cmd)
+
+    # download-ocr-vi-model
+    p_ocr_vi = subparsers.add_parser(
+        "download-ocr-vi-model",
+        help="Tải bộ model nhận dạng tiếng Việt có dấu (AsterNet ONNX, MIT License) về thư mục storage",
+    )
+    p_ocr_vi.add_argument("--force", action="store_true", help="Tải lại ngay cả khi tệp đã tồn tại")
+    p_ocr_vi.set_defaults(func=download_ocr_vi_model_cmd)
 
     args = parser.parse_args()
     if hasattr(args, "func"):
