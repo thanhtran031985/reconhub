@@ -115,3 +115,66 @@ def download_export(run_id: int) -> Any:
         download_name=f"ReconHub_Run_{run_id}.xlsx",
         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+
+
+@file_bp.route("/download/ocr-doc/<int:doc_id>", methods=["GET"])
+def download_ocr_doc(doc_id: int) -> Any:
+    """Phục vụ tệp chứng từ gốc an toàn cho khung xem Side-by-Side (Task 128)."""
+    ctx = get_current_ctx()
+    if ctx is None:
+        abort(401)
+
+    from app.services.ocr_studio import get_ocr_doc_detail
+
+    res = get_ocr_doc_detail(ctx, doc_id)
+    if not res.ok or not isinstance(res.data, dict):
+        if res.code == ErrorCode.OCR_DOC_NOT_FOUND:
+            abort(404)
+        abort(403)
+
+    doc_info: dict[str, Any] = res.data
+    if doc_info.get("is_purged"):
+        return "Tệp chứng từ gốc đã được xóa theo yêu cầu người dùng.", 410
+
+    storage_path = _resolve_confined_storage_path(str(doc_info.get("storage_path") or ""))
+    if storage_path is None:
+        abort(403)
+    if not storage_path.exists():
+        return "Tệp chứng từ gốc không còn trên máy chủ.", 410
+
+    ext = str(doc_info.get("file_ext") or "").lower()
+    inline_exts = {".pdf", ".png", ".jpg", ".jpeg", ".webp", ".xml"}
+    return send_file(
+        storage_path,
+        as_attachment=ext not in inline_exts,
+        download_name=str(doc_info.get("file_name") or storage_path.name),
+    )
+
+
+@file_bp.route("/download/ocr-export/<int:doc_id>", methods=["GET"])
+def download_ocr_export(doc_id: int) -> Any:
+    """Xuất và tải file Excel (.xlsx) 2 sheet cho chứng từ OCR (Task 128)."""
+    ctx = get_current_ctx()
+    if ctx is None:
+        abort(401)
+
+    from app.services.ocr_studio import export_ocr_doc_excel
+
+    res = export_ocr_doc_excel(ctx, doc_id)
+    if not res.ok or not isinstance(res.data, dict):
+        if res.code == ErrorCode.OCR_DOC_NOT_FOUND:
+            abort(404)
+        abort(403)
+
+    export_path = _resolve_confined_storage_path(str(res.data.get("export_path") or ""))
+    if export_path is None:
+        abort(403)
+    if not export_path.exists():
+        abort(404)
+
+    return send_file(
+        export_path,
+        as_attachment=True,
+        download_name=str(res.data.get("file_name") or f"OCR_Doc_{doc_id}.xlsx"),
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )

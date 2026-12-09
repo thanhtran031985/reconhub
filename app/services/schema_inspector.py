@@ -122,6 +122,12 @@ TABLE_DESCRIPTIONS: dict[str, str] = {
     "RECON_WEBHOOK_SUBSCRIPTION": "Đăng ký nhận thông báo Outbound Webhook ra hệ thống ngoài",
     "RECON_WEBHOOK_OUTBOX": "Hàng đợi gửi Outbound Webhook kèm retry lũy tiến",
     "RECON_FLOW_REQUEST_LOG": "Nhật ký request phân trang của lần chạy luồng tích hợp",
+    "RECON_OCR_DOC_TYPE": "Danh mục loại chứng từ cấu hình động cho OCR Document Studio",
+    "RECON_OCR_PROVIDER": "Cấu hình nhà cung cấp OCR/LLM (Offline, OpenAI-compatible, Gemini, Anthropic, Ollama Local)",
+    "RECON_OCR_PARTNER_HINT": "Ghi chú và few-shot theo đối tác/MST tăng độ chính xác trích xuất OCR",
+    "RECON_OCR_BATCH": "Lô upload nhiều file chứng từ chờ OCR xử lý",
+    "RECON_OCR_DOC": "Hồ sơ chứng từ đã trích xuất, trạng thái duyệt và liên kết Dataset",
+    "RECON_OCR_LINE": "Chi tiết dòng hàng hóa của chứng từ OCR (lưu Decimal)",
 }
 
 _SQLITE_DIALECT = sqlite_dialect.dialect()

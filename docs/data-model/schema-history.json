@@ -1132,5 +1132,59 @@
     "migration_id": "0033_outbound_webhook_payload_template",
     "task_id": null,
     "timestamp": "2026-12-07T14:25:41.960852+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_OCR_BATCH",
+    "migration_id": "0034_ocr_document_studio",
+    "task_id": null,
+    "timestamp": "2026-12-09T07:18:19.499509+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_OCR_DOC",
+    "migration_id": "0034_ocr_document_studio",
+    "task_id": null,
+    "timestamp": "2026-12-09T07:18:19.499509+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_OCR_DOC_TYPE",
+    "migration_id": "0034_ocr_document_studio",
+    "task_id": null,
+    "timestamp": "2026-12-09T07:18:19.499509+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_OCR_LINE",
+    "migration_id": "0034_ocr_document_studio",
+    "task_id": null,
+    "timestamp": "2026-12-09T07:18:19.499509+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_OCR_PARTNER_HINT",
+    "migration_id": "0034_ocr_document_studio",
+    "task_id": null,
+    "timestamp": "2026-12-09T07:18:19.499509+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_OCR_PROVIDER",
+    "migration_id": "0034_ocr_document_studio",
+    "task_id": null,
+    "timestamp": "2026-12-09T07:18:19.499509+00:00"
   }
 ]

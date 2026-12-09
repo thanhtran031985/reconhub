@@ -72,6 +72,7 @@ Bảng tổng các task, chia theo giai đoạn GĐ0–GĐ3 (docs/PRD.md Phần 
 | 125 | [125-universal-webhook-bus](125-universal-webhook-bus/task.md) — Universal Outbound Event Bus (Audit-Driven Transactional Outbox, Dynamic Event Catalog & Content Filtering) | ✅ | 121, 123 | feat/125-universal-webhook-bus |
 | 126 | [126-visual-webhook-payload-mapper](126-visual-webhook-payload-mapper/task.md) — Trình thiết kế Mapping kéo thả Field → JSON (Visual Webhook Payload Mapper) | ✅ | 123, 125 | feat/126-visual-webhook-payload-mapper |
 | 127 | [127-data-model-perf-optimization](127-data-model-perf-optimization/task.md) — Tối ưu hiệu năng trang Mô hình dữ liệu (`/data-model`): Reflection 1-connection, Caching & Slim DOM/Lazy Drawers | ✅ | 31, 118 | feat/127-data-model-perf-optimization |
+| 128 | [128-ocr-document-studio](128-ocr-document-studio/task.md) — OCR Document Studio đa chứng từ (Hóa đơn, PO, SO, Phiếu kho & Chứng từ tùy chỉnh · Offline-First + Multi-LLM + Mở rộng Ollama) | ✅ | 120, 121, 127 | feat/128-ocr-document-studio |
 
 Thiết kế: 11 màn (designs/components/Screen01–Screen11), 13 thành phần, Gallery. Giao diện dựng bằng Dash Mantine Components.
 

@@ -21,7 +21,15 @@
 
 ## Tham chiếu chuẩn ngành & nội bộ
 - Chức năng tương tự trong ReconHub: 
-- Chuẩn ngành / Big Tech tham chiếu: 
+- So sánh ưu / nhược điểm (Big Tech & hãng chuyên dụng):
+
+| Giải pháp / Hãng | Ưu điểm | Nhược điểm | Phần chọn áp dụng cho ReconHub |
+|---|---|---|---|
+| | | | |
+
+- Thiết kế tái sử dụng & chống hardcode:
+  - Thành phần tách dùng chung cho module khác: 
+  - Điểm buộc hardcode (nếu có) & lý do không có cách tối ưu hơn: 
 
 ## Quyết định kiến trúc
 - 

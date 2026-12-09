@@ -16,6 +16,7 @@ from app.db.engine import get_db_engine
 from app.db.metadata import recon_run, recon_run_queue
 from app.services.integration_flow import claim_and_run_due_flows
 from app.services.notification import notify_for_run
+from app.services.ocr_studio import process_pending_ocr_docs
 from app.services.run_executor import execute_run
 from app.services.telegram_notify import notify_telegram_for_run
 from app.services.webhook_inbound import process_pending_webhook_inbox
@@ -144,6 +145,7 @@ class ReconWorker:
         """Thực thi an toàn 1 chu kỳ tích hợp: Cron Flows -> Inbound Webhook Inbox -> Outbound Webhook Outbox."""
         flows_run = 0
         inbox_processed = 0
+        ocr_processed = 0
         outbox_stats: dict[str, int] = {"claimed": 0, "delivered": 0, "retried": 0, "dead_letter": 0}
 
         try:
@@ -181,9 +183,20 @@ class ReconWorker:
         except Exception as exc:  # noqa: BLE001
             logger.warn("Lỗi chu kỳ gửi hàng đợi Outbound Webhook Outbox", error=str(exc))
 
+        try:
+            ocr_processed = int(
+                process_pending_ocr_docs(
+                    worker_id=self.worker_id,
+                    engine=self.engine,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warn("Lỗi chu kỳ xử lý hàng đợi OCR Document Studio", error=str(exc))
+
         return {
             "flows_run": flows_run,
             "inbox_processed": inbox_processed,
+            "ocr_processed": ocr_processed,
             "outbox_claimed": outbox_stats["claimed"],
             "outbox_delivered": outbox_stats["delivered"],
             "outbox_retried": outbox_stats["retried"],

@@ -13,7 +13,8 @@ description: Làm một task trong docs/tasks theo quy trình từng bước (pl
 3. Đọc `docs/ai-memory/README.md`, liệt kê file/module dự kiến sửa, công nghệ và vùng rủi ro; chạy tra cứu `/bai-hoc tra-cuu` (`uv run python .agents/skills/bai-hoc/scripts/search_lessons.py --path ... --tech ...`), chỉ mở các lesson `active` liên quan. Nếu lesson xung đột với code hoặc yêu cầu hiện tại, DỪNG và nêu rõ xung đột, không âm thầm bỏ qua.
 4. **Tra cứu 2 chiều trước khi đề xuất giải pháp**:
    - **Nội bộ codebase**: tìm các chức năng, màn hình, helper, service tương tự đã có trong repo để kế thừa UX pattern và dùng lại hạ tầng chung.
-   - **Chuẩn ngành / Big Tech**: khảo sát cách các hãng Big Tech hoặc sản phẩm dẫn đầu giải quyết vấn đề tương đương (tách tầng kiến trúc, UX layout, data contract, DX nhúng vào code), rồi rút gọn thành thiết kế vừa vặn với stack dự án.
+   - **Chuẩn ngành / Big Tech & hãng chuyên dụng**: khảo sát tối thiểu 2–3 giải pháp tương đương từ các hãng Big Tech hoặc sản phẩm chuyên dụng dẫn đầu, **bắt buộc so sánh rõ ưu điểm và nhược điểm** của từng giải pháp (tách tầng kiến trúc, UX layout, data contract, chi phí vận hành, khả năng mở rộng), rồi rút gọn thành thiết kế vừa vặn với stack dự án.
+   - **Thiết kế tái sử dụng & chống hardcode**: xác định rõ phần nào có thể tổng quát hóa (helper, adapter, registry/cấu hình DB, UI component dùng chung) để các module khác tái sử dụng; tránh hardcode trừ khi chứng minh không có cách nào tối ưu hơn.
 5. Bước đã ✅ không làm lại.
 
 ## Lập kế hoạch (khi chưa có plan.md)
@@ -29,7 +30,15 @@ Implementation Plan:
   - ...
   Benchmark & Reference (Internal + Big Tech):
   - Chức năng tương tự trong codebase: <màn hình / service / component tham chiếu & cách đồng bộ>
-  - Chuẩn ngành / Big Tech tham chiếu: <cách các hãng lớn giải quyết & phần tinh gọn áp dụng cho ReconHub>
+  - So sánh ưu / nhược điểm (Big Tech & hãng chuyên dụng):
+    | Giải pháp / Hãng | Ưu điểm | Nhược điểm | Phần chọn áp dụng cho ReconHub |
+    |---|---|---|---|
+    | <Giải pháp A> | ... | ... | ... |
+    | <Giải pháp B> | ... | ... | ... |
+  - Phương án chốt & lý do chọn: <vì sao tối ưu nhất với stack ReconHub>
+  - Thiết kế tái sử dụng & chống hardcode:
+    - Thành phần thiết kế tổng quát cho module khác dùng lại: <engine / service / component / registry cấu hình>
+    - Điểm buộc phải hardcode (nếu có) & lý do không có cách tối ưu hơn: <không có / nêu rõ lý do>
   Ponytail design checks (Lean / Scale / Security):
   - Reuse / merge helpers & components sẵn có: <đường dẫn cụ thể, không viết trùng>
   - Scale & tải thực tế: <0 N+1 query, 0 reflection lặp trên Oracle VPN, giao dịch nguyên tử>

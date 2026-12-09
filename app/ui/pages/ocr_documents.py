@@ -1,0 +1,2784 @@
+"""Trang OCR Chứng từ (/ocr-documents) — OCR Document Studio đa chứng từ (Task 128).
+
+Giao diện 3 Tab chuẩn Fluent Compact + Master–Detail:
+1. Quét & Duyệt chứng từ: upload lô tệp (XML/PDF/Ảnh/Excel/DOCX), lọc & chọn trên bảng
+   Tabulator, duyệt Side-by-Side (tệp gốc có zoom bên trái, form Header động + bảng
+   Line Items editable đồng bộ 0ms bên phải), xuất Excel, đẩy sang Dataset và xóa file gốc chủ động.
+2. Loại chứng từ & Quy tắc đối tác: cấu hình schema Header/Line, quy tắc hậu kiểm Decimal,
+   khối mở rộng Ollama Local (Task 129), xem trước Prompt và bảng Partner Hints.
+3. Cấu hình Multi-LLM Provider: quản trị API Key mã hóa Fernet, kiểm tra Ping kết nối.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+from decimal import Decimal
+from typing import Any, Literal
+
+import dash
+import dash_mantine_components as dmc
+from dash import (
+    ALL,
+    ClientsideFunction,
+    Input,
+    Output,
+    State,
+    callback,
+    clientside_callback,
+    dcc,
+    html,
+    no_update,
+)
+from dash import ctx as dash_ctx
+from dash_iconify import DashIconify
+from pydantic import ValidationError
+
+from app.core.session import get_current_ctx
+from app.schemas.ocr import (
+    OcrDocReviewUpdateDTO,
+    OcrDocTypeCreateDTO,
+    OcrDocTypeUpdateDTO,
+    OcrFieldSpec,
+    OcrLineDTO,
+    OcrPartnerHintDTO,
+    OcrProviderCreateDTO,
+    OcrProviderUpdateDTO,
+    OcrValidationRules,
+    OllamaExtensionConfig,
+)
+from app.services.dataset import list_active_dataset_options
+from app.services.ocr_studio import (
+    create_ocr_doc_type,
+    create_ocr_partner_hint,
+    create_ocr_provider,
+    create_ocr_upload_batch,
+    delete_ocr_doc_type,
+    delete_ocr_partner_hint,
+    delete_ocr_provider,
+    get_ocr_doc_detail,
+    list_ocr_doc_types,
+    list_ocr_docs,
+    list_ocr_partner_hints,
+    list_ocr_providers,
+    ping_ocr_provider,
+    preview_ocr_prompt,
+    purge_ocr_doc_file,
+    push_ocr_doc_to_dataset,
+    reprocess_ocr_doc,
+    update_ocr_doc_review,
+    update_ocr_doc_type,
+    update_ocr_partner_hint,
+    update_ocr_provider,
+)
+from app.services.perm import has_role, page_gate
+from app.ui.components.empty_state import empty_state
+from app.ui.components.notification import toast_error, toast_success, toast_warning
+from app.ui.components.page_header import page_header
+
+try:
+    dash.register_page(  # type: ignore[no-untyped-call]
+        __name__,
+        path="/ocr-documents",
+        name="OCR Chứng từ",
+        title="OCR Chứng từ — ReconHub",
+    )
+except Exception:
+    pass
+
+MENU_CODE = "ocr_documents"
+
+OCR_ACCEPT_EXTENSIONS = ".xml,.pdf,.jpg,.jpeg,.png,.tiff,.tif,.webp,.xlsx,.xls,.csv,.docx"
+
+REVIEW_STATUS_OPTIONS: list[dict[str, str]] = [
+    {"label": "Chờ quét", "value": "PENDING"},
+    {"label": "Tự động khớp", "value": "AUTO_OK"},
+    {"label": "Cần duyệt", "value": "NEEDS_REVIEW"},
+    {"label": "Đã duyệt", "value": "APPROVED"},
+    {"label": "Từ chối", "value": "REJECTED"},
+    {"label": "Lỗi quét", "value": "FAILED"},
+]
+
+PROVIDER_TYPE_OPTIONS: list[dict[str, str]] = [
+    {"label": "OFFLINE_RULE — Nội bộ (Rule + RapidOCR)", "value": "OFFLINE_RULE"},
+    {"label": "OPENAI_COMPATIBLE — OpenAI / vLLM / Azure", "value": "OPENAI_COMPATIBLE"},
+    {"label": "GEMINI — Google Gemini API", "value": "GEMINI"},
+    {"label": "ANTHROPIC — Anthropic Claude API", "value": "ANTHROPIC"},
+    {"label": "OLLAMA_LOCAL — Ollama nội bộ (Task 129)", "value": "OLLAMA_LOCAL"},
+]
+
+EXEC_MODE_OPTIONS: list[dict[str, str]] = [
+    {"label": "TEXT_ONLY — Văn bản chuẩn hóa", "value": "TEXT_ONLY"},
+    {"label": "VISION — Đọc trực tiếp ảnh trang", "value": "VISION"},
+]
+
+_STATUS_BADGE_MAP: dict[str, tuple[str, str, str]] = {
+    "AUTO_OK": ("Tự động khớp", "teal", "lucide:check-circle-2"),
+    "APPROVED": ("Đã duyệt", "teal", "lucide:badge-check"),
+    "NEEDS_REVIEW": ("Cần duyệt", "orange", "lucide:alert-triangle"),
+    "PENDING": ("Chờ quét", "blue", "lucide:clock"),
+    "REJECTED": ("Từ chối", "red", "lucide:x-circle"),
+    "FAILED": ("Lỗi quét", "red", "lucide:alert-octagon"),
+}
+
+
+# ---------------------------------------------------------------------------
+# Helpers trình bày & chuẩn hóa
+# ---------------------------------------------------------------------------
+
+
+def _clean_msg(text: str) -> str:
+    return text.replace("!", ".").strip()
+
+
+def _format_validation_error(exc: ValidationError) -> str:
+    parts: list[str] = []
+    for err in exc.errors()[:3]:
+        loc = ".".join(str(x) for x in err.get("loc", []))
+        msg = _clean_msg(str(err.get("msg") or "Dữ liệu không hợp lệ").replace("Value error, ", ""))
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    return "; ".join(parts) if parts else "Dữ liệu nhập chưa hợp lệ."
+
+
+def _inline_switch(switch_el: Any) -> html.Div:
+    return html.Div(className="rh-inline-switch-cell", children=[switch_el])
+
+
+def _status_badge(status: str) -> dmc.Badge:
+    label, color, icon = _STATUS_BADGE_MAP.get(
+        str(status or "PENDING").upper(),
+        (str(status or "PENDING"), "gray", "lucide:help-circle"),
+    )
+    return dmc.Badge(
+        label,
+        color=color,
+        variant="light",
+        size="sm",
+        leftSection=DashIconify(icon=icon, width=13),
+    )
+
+
+def _decode_upload_contents(
+    contents: str | list[str] | None,
+    filenames: str | list[str] | None,
+) -> list[tuple[str, bytes]]:
+    if not contents or not filenames:
+        return []
+    c_list = contents if isinstance(contents, list) else [contents]
+    f_list = filenames if isinstance(filenames, list) else [filenames]
+    out: list[tuple[str, bytes]] = []
+    for fname, raw_b64 in zip(f_list, c_list, strict=False):
+        if not raw_b64 or "," not in raw_b64:
+            continue
+        _, encoded = raw_b64.split(",", 1)
+        out.append((str(fname), base64.b64decode(encoded)))
+    return out
+
+
+def _normalize_doc_row(doc: dict[str, Any]) -> dict[str, Any]:
+    header = doc.get("header") or {}
+    return {
+        "id": doc["id"],
+        "file_name": doc.get("file_name") or "",
+        "doc_type_code": doc.get("doc_type_code") or "INVOICE",
+        "source_kind": doc.get("source_kind") or "",
+        "review_status": doc.get("review_status") or "PENDING",
+        "confidence_score": doc.get("confidence_score"),
+        "doc_no": str(header.get("doc_no") or ""),
+        "is_purged": bool(doc.get("is_purged")),
+    }
+
+
+def _render_doc_preview(doc: dict[str, Any], *, fullscreen: bool = False) -> Any:
+    if doc.get("is_purged"):
+        purged_at = str(doc.get("purged_at") or "—")
+        purged_by = str(doc.get("purged_by") or "—")
+        return dmc.Alert(
+            f"Dữ liệu chứng từ gốc đã xóa lúc {purged_at} bởi {purged_by}. Dữ liệu trích xuất JSON và các dòng hàng hóa vẫn được lưu giữ.",
+            title="Tệp chứng từ gốc đã xóa",
+            color="orange",
+            icon=DashIconify(icon="lucide:trash-2", width=18),
+            w="100%",
+        )
+
+    doc_id = doc["id"]
+    source_kind = str(doc.get("source_kind") or "").upper()
+    file_ext = str(doc.get("file_ext") or "").lower()
+    raw_ocr = doc.get("raw_ocr") or {}
+    raw_text = str(raw_ocr.get("raw_text") or "")
+
+    if source_kind == "IMAGE" or file_ext in {".jpg", ".jpeg", ".png", ".tiff", ".tif", ".webp"}:
+        return html.Img(
+            id="ocr-preview-image-full" if fullscreen else "ocr-preview-image",
+            src=f"/download/ocr-doc/{doc_id}",
+            alt=str(doc.get("file_name") or "Chứng từ"),
+            className="ocr-preview-img-full" if fullscreen else "ocr-preview-img",
+        )
+    if source_kind in {"PDF_TEXT", "PDF_SCAN"} or file_ext == ".pdf":
+        return html.Iframe(
+            src=f"/download/ocr-doc/{doc_id}",
+            title=str(doc.get("file_name") or "Tệp PDF"),
+            className="ocr-preview-frame-full" if fullscreen else "ocr-preview-frame",
+        )
+
+    preview_text = raw_text.strip() or "Chưa có nội dung văn bản trích xuất cho tệp này."
+    return html.Pre(
+        preview_text,
+        className="rh-code ocr-code-block-full" if fullscreen else "rh-code ocr-code-block",
+    )
+
+
+def _render_validation_alert(doc: dict[str, Any]) -> Any:
+    val = doc.get("validation") or {}
+    errors = list(val.get("errors") or [])
+    warnings = list(val.get("warnings") or [])
+    err_msg = doc.get("error_message")
+    if err_msg:
+        errors = [str(err_msg), *errors]
+
+    if errors:
+        return dmc.Alert(
+            dmc.Stack(
+                [dmc.Text(_clean_msg(str(e)), size="xs") for e in errors[:6]],
+                gap=2,
+            ),
+            title="Phát hiện sai lệch hậu kiểm Decimal",
+            color="red",
+            icon=DashIconify(icon="lucide:alert-circle", width=16),
+            p="xs",
+        )
+    if warnings:
+        return dmc.Alert(
+            dmc.Stack(
+                [dmc.Text(_clean_msg(str(w)), size="xs") for w in warnings[:6]],
+                gap=2,
+            ),
+            title="Cảnh báo hậu kiểm cần rà soát",
+            color="orange",
+            icon=DashIconify(icon="lucide:alert-triangle", width=16),
+            p="xs",
+        )
+    return dmc.Group(
+        [
+            dmc.Badge(
+                "Khớp toán học",
+                color="teal",
+                variant="light",
+                size="sm",
+                leftSection=DashIconify(icon="lucide:check-circle-2", width=13),
+            ),
+            dmc.Text("Hậu kiểm số học Decimal đạt yêu cầu.", size="xs", c="dimmed"),
+        ],
+        gap="xs",
+    )
+
+
+def _render_header_form_fields(doc: dict[str, Any]) -> list[Any]:
+    header: dict[str, Any] = doc.get("header") or {}
+    dt_schema = doc.get("doc_type_schema") or {}
+    schema_fields: list[dict[str, Any]] = list(dt_schema.get("header_schema") or [])
+    seen: set[str] = set()
+    inputs: list[Any] = []
+
+    for f in schema_fields:
+        fname = str(f.get("name") or "").strip()
+        if not fname:
+            continue
+        seen.add(fname)
+        label = str(f.get("label") or fname)
+        raw_val = header.get(fname)
+        val_str = "" if raw_val is None else str(raw_val)
+        is_mono = str(f.get("data_type") or "") in {"decimal", "integer", "date"} or "code" in fname or "no" in fname
+        inputs.append(
+            dmc.TextInput(
+                id={"type": "ocr-hdr-input", "field": fname},
+                label=label,
+                value=val_str,
+                size="xs",
+                withAsterisk=bool(f.get("required")),
+                className="ocr-mono-input" if is_mono else None,
+            )
+        )
+
+    for k, v in header.items():
+        if k in seen:
+            continue
+        inputs.append(
+            dmc.TextInput(
+                id={"type": "ocr-hdr-input", "field": str(k)},
+                label=str(k),
+                value="" if v is None else str(v),
+                size="xs",
+            )
+        )
+
+    if not inputs:
+        return [dmc.Text("Chưa có trường thông tin đầu trang.", size="xs", c="dimmed")]
+    return inputs
+
+
+def _render_doctype_list_cards(doc_types: list[dict[str, Any]], selected_id: int | None) -> list[Any]:
+    if not doc_types:
+        return [dmc.Text("Chưa có loại chứng từ.", size="xs", c="dimmed")]
+    cards: list[Any] = []
+    for dt in doc_types:
+        is_active = selected_id is not None and int(dt["id"]) == int(selected_id)
+        badges: list[Any] = [
+            dmc.Badge(str(dt["code"]), size="xs", variant="light", color="blue"),
+        ]
+        if dt.get("is_system"):
+            badges.append(dmc.Badge("Hệ thống", size="xs", variant="outline", color="gray"))
+        if not dt.get("is_active", True):
+            badges.append(dmc.Badge("Đã tắt", size="xs", variant="light", color="red"))
+        cards.append(
+            html.Button(
+                id={"type": "ocr-dt-card", "id": int(dt["id"])},
+                type="button",
+                className="ocr-list-item is-active" if is_active else "ocr-list-item",
+                children=[
+                    dmc.Group(badges, gap="xs"),
+                    dmc.Text(str(dt.get("name") or dt["code"]), size="xs", fw=600, lineClamp=1),
+                ],
+            )
+        )
+    return cards
+
+
+def _render_provider_list_cards(providers: list[dict[str, Any]], selected_id: int | None) -> list[Any]:
+    if not providers:
+        return [
+            dmc.Text(
+                "Chưa cấu hình Provider ngoài. Hệ thống đang dùng chế độ Offline Rule + RapidOCR mặc định.",
+                size="xs",
+                c="dimmed",
+            )
+        ]
+    cards: list[Any] = []
+    for pv in providers:
+        is_active = selected_id is not None and int(pv["id"]) == int(selected_id)
+        badges: list[Any] = [
+            dmc.Badge(str(pv["provider_type"]), size="xs", variant="light", color="blue"),
+        ]
+        if pv.get("is_default"):
+            badges.append(dmc.Badge("Mặc định", size="xs", variant="light", color="teal"))
+        if not pv.get("is_active", True):
+            badges.append(dmc.Badge("Đã tắt", size="xs", variant="light", color="gray"))
+        cards.append(
+            html.Button(
+                id={"type": "ocr-pv-card", "id": int(pv["id"])},
+                type="button",
+                className="ocr-list-item is-active" if is_active else "ocr-list-item",
+                children=[
+                    dmc.Group(badges, gap="xs"),
+                    dmc.Text(f"{pv['code']} — {pv['name']}", size="xs", fw=600, lineClamp=1),
+                    dmc.Text(str(pv.get("model_name") or "Mặc định"), size="xs", c="dimmed", lineClamp=1),
+                ],
+            )
+        )
+    return cards
+
+
+# ---------------------------------------------------------------------------
+# Builders từng Tab
+# ---------------------------------------------------------------------------
+
+
+def _build_scan_tab(
+    doctype_options: list[dict[str, str]],
+    provider_options: list[dict[str, str]],
+    dataset_options: list[dict[str, str]],
+) -> html.Div:
+    upload_dt_options = [{"label": "AUTO — Tự nhận diện", "value": "AUTO"}, *doctype_options]
+    upload_pv_options = [{"label": "OFFLINE — Offline Rule + RapidOCR", "value": "OFFLINE"}, *provider_options]
+
+    toolbar = html.Div(
+        className="ocr-toolbar-card",
+        children=[
+            dcc.Upload(
+                id="ocr-upload-files",
+                multiple=True,
+                accept=OCR_ACCEPT_EXTENSIONS,
+                children=dmc.Button(
+                    "Tải tệp chứng từ",
+                    leftSection=DashIconify(icon="lucide:upload", width=15),
+                    size="xs",
+                ),
+            ),
+            dmc.Select(
+                id="ocr-upload-doctype",
+                data=upload_dt_options,
+                value="AUTO",
+                size="xs",
+                w=210,
+                allowDeselect=False,
+                **{"aria-label": "Loại chứng từ khi tải lên"},
+            ),
+            dmc.Select(
+                id="ocr-upload-provider",
+                data=upload_pv_options,
+                value="OFFLINE",
+                size="xs",
+                w=240,
+                allowDeselect=False,
+                **{"aria-label": "Provider xử lý OCR"},
+            ),
+            dmc.Button(
+                "Làm mới",
+                id="ocr-btn-refresh",
+                variant="default",
+                size="xs",
+                leftSection=DashIconify(icon="lucide:refresh-cw", width=14),
+            ),
+        ],
+    )
+
+    processing_bar = html.Div(
+        id="ocr-processing-bar",
+        className="ocr-processing-bar ocr-hidden",
+        children=[
+            dmc.Group(
+                [
+                    dmc.Loader(size="xs", type="oval"),
+                    dmc.Text(
+                        "Đang đọc tệp và trích xuất dữ liệu chứng từ...",
+                        id="ocr-processing-label",
+                        size="xs",
+                        fw=500,
+                    ),
+                ],
+                gap="xs",
+            ),
+            dmc.Progress(value=100, animated=True, striped=True, size="xs", radius="xs"),
+        ],
+    )
+
+    filter_bar = html.Div(
+        className="ocr-filter-bar",
+        children=[
+            dmc.TextInput(
+                id="ocr-filter-search",
+                placeholder="Tìm theo tên tệp hoặc số chứng từ...",
+                size="xs",
+                w=260,
+                leftSection=DashIconify(icon="lucide:search", width=14),
+            ),
+            dmc.Select(
+                id="ocr-filter-doctype",
+                data=doctype_options,
+                placeholder="Loại chứng từ",
+                clearable=True,
+                size="xs",
+                w=190,
+            ),
+            dmc.Select(
+                id="ocr-filter-status",
+                data=REVIEW_STATUS_OPTIONS,
+                placeholder="Trạng thái duyệt",
+                clearable=True,
+                size="xs",
+                w=160,
+            ),
+            dmc.Button(
+                "Xóa bộ lọc",
+                id="ocr-btn-clear-filter",
+                variant="subtle",
+                size="xs",
+                leftSection=DashIconify(icon="lucide:x", width=14),
+            ),
+        ],
+    )
+
+    master_card = html.Div(
+        className="ocr-card",
+        children=[
+            html.Div(
+                className="ocr-card-header",
+                children=[
+                    dmc.Group(
+                        [
+                            DashIconify(icon="lucide:files", width=15),
+                            dmc.Text("Danh sách chứng từ", size="xs", fw=600),
+                        ],
+                        gap="xs",
+                    ),
+                    dmc.Badge("0", id="ocr-doc-count-badge", size="xs", variant="light", color="blue"),
+                ],
+            ),
+            html.Div(id="ocr-doc-list-grid", className="ocr-tabulator-host"),
+        ],
+    )
+
+    detail_empty = html.Div(
+        id="ocr-doc-empty-state",
+        className="ocr-pane-scroll",
+        children=[
+            empty_state(
+                title="Chưa chọn chứng từ",
+                description="Tải lên tệp chứng từ mới hoặc chọn một dòng ở danh sách bên trái để xem tệp gốc và duyệt dữ liệu trích xuất.",
+                icon="lucide:scan-text",
+            )
+        ],
+    )
+
+    detail_panel = html.Div(
+        id="ocr-doc-detail-panel",
+        className="ocr-detail-panel ocr-hidden",
+        children=[
+            html.Div(
+                className="ocr-card-header",
+                children=[
+                    html.Div(id="ocr-doc-badges-bar"),
+                    dmc.Group(
+                        [
+                            dmc.Button(
+                                "Lưu nháp",
+                                id="ocr-btn-save-doc",
+                                size="xs",
+                                variant="default",
+                                leftSection=DashIconify(icon="lucide:save", width=14),
+                            ),
+                            dmc.Button(
+                                "Duyệt",
+                                id="ocr-btn-approve-doc",
+                                size="xs",
+                                color="teal",
+                                leftSection=DashIconify(icon="lucide:check", width=14),
+                            ),
+                            dmc.Button(
+                                "Từ chối",
+                                id="ocr-btn-reject-doc",
+                                size="xs",
+                                color="red",
+                                variant="light",
+                                leftSection=DashIconify(icon="lucide:x", width=14),
+                            ),
+                            dmc.Button(
+                                "Quét lại",
+                                id="ocr-btn-reprocess-doc",
+                                size="xs",
+                                variant="default",
+                                leftSection=DashIconify(icon="lucide:rotate-cw", width=14),
+                            ),
+                            html.A(
+                                dmc.Button(
+                                    "Xuất Excel",
+                                    id="ocr-btn-export-excel",
+                                    size="xs",
+                                    variant="default",
+                                    leftSection=DashIconify(icon="lucide:file-spreadsheet", width=14),
+                                ),
+                                id="ocr-export-excel-link",
+                                href="#",
+                                target="_blank",
+                            ),
+                            dmc.Select(
+                                id="ocr-push-dataset-select",
+                                data=dataset_options,
+                                placeholder="Chọn Dataset đích",
+                                clearable=True,
+                                searchable=True,
+                                size="xs",
+                                w=180,
+                            ),
+                            dmc.Button(
+                                "Đẩy Dataset",
+                                id="ocr-btn-push-dataset",
+                                size="xs",
+                                variant="light",
+                                color="blue",
+                                leftSection=DashIconify(icon="lucide:database-zap", width=14),
+                            ),
+                            dmc.Button(
+                                "Xóa file gốc",
+                                id="ocr-btn-open-purge",
+                                size="xs",
+                                variant="subtle",
+                                color="red",
+                                leftSection=DashIconify(icon="lucide:trash-2", width=14),
+                            ),
+                        ],
+                        gap="xs",
+                        wrap="wrap",
+                    ),
+                ],
+            ),
+            html.Div(
+                className="ocr-side-by-side",
+                children=[
+                    # Cột trái: Tệp chứng từ gốc + Zoom
+                    html.Div(
+                        className="ocr-pane",
+                        children=[
+                            html.Div(
+                                className="ocr-pane-header",
+                                children=[
+                                    dmc.Group(
+                                        [
+                                            DashIconify(icon="lucide:file-search", width=14),
+                                            dmc.Text("Tệp chứng từ gốc", size="xs", fw=600),
+                                        ],
+                                        gap="xs",
+                                    ),
+                                    dmc.Group(
+                                        [
+                                            dmc.Tooltip(
+                                                label="Xem toàn màn hình chứng từ",
+                                                withArrow=True,
+                                                children=dmc.ActionIcon(
+                                                    DashIconify(icon="lucide:maximize-2", width=14),
+                                                    id="ocr-btn-expand-preview",
+                                                    size="sm",
+                                                    variant="default",
+                                                    **{"aria-label": "Xem toàn màn hình chứng từ"},
+                                                ),
+                                            ),
+                                            dmc.Anchor(
+                                                dmc.Group(
+                                                    [
+                                                        DashIconify(icon="lucide:download", width=13),
+                                                        dmc.Text("Tải tệp", size="xs"),
+                                                    ],
+                                                    gap=4,
+                                                ),
+                                                id="ocr-download-orig-link",
+                                                href="#",
+                                                target="_blank",
+                                                underline="hover",
+                                            ),
+                                        ],
+                                        gap="xs",
+                                    ),
+                                ],
+                            ),
+                            html.Div(id="ocr-doc-preview-body", className="ocr-preview-stage"),
+                        ],
+                    ),
+                    # Cột phải: Dữ liệu trích xuất & Duyệt
+                    html.Div(
+                        className="ocr-pane",
+                        children=[
+                            html.Div(
+                                className="ocr-pane-header",
+                                children=[
+                                    dmc.Group(
+                                        [
+                                            DashIconify(icon="lucide:clipboard-check", width=14),
+                                            dmc.Text("Dữ liệu trích xuất & Duyệt", size="xs", fw=600),
+                                        ],
+                                        gap="xs",
+                                    ),
+                                ],
+                            ),
+                            html.Div(
+                                className="ocr-pane-scroll",
+                                children=[
+                                    dmc.Stack(
+                                        [
+                                            html.Div(id="ocr-validation-alert-slot"),
+                                            dmc.Text("Thông tin chung (Header)", size="xs", fw=600),
+                                            html.Div(id="ocr-header-form-fields", className="ocr-header-grid"),
+                                            dmc.TextInput(
+                                                id="ocr-review-note",
+                                                label="Ghi chú duyệt",
+                                                placeholder="Nhập ghi chú đối chiếu hoặc lý do từ chối...",
+                                                size="xs",
+                                            ),
+                                            dmc.Divider(my=4),
+                                            dmc.Group(
+                                                [
+                                                    dmc.Text("Chi tiết dòng hàng hóa (Line Items)", size="xs", fw=600),
+                                                    dmc.Group(
+                                                        [
+                                                            dmc.Button(
+                                                                "Thêm dòng",
+                                                                id="ocr-btn-add-line",
+                                                                size="compact-xs",
+                                                                variant="light",
+                                                                leftSection=DashIconify(icon="lucide:plus", width=13),
+                                                            ),
+                                                            dmc.Button(
+                                                                "Xóa dòng chọn",
+                                                                id="ocr-btn-del-line",
+                                                                size="compact-xs",
+                                                                variant="subtle",
+                                                                color="red",
+                                                                leftSection=DashIconify(icon="lucide:trash", width=13),
+                                                            ),
+                                                        ],
+                                                        gap="xs",
+                                                    ),
+                                                ],
+                                                justify="space-between",
+                                            ),
+                                            html.Div(id="ocr-lines-grid", className="ocr-tabulator-host-sm"),
+                                        ],
+                                        gap="xs",
+                                    )
+                                ],
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+        ],
+    )
+
+    detail_card = html.Div(
+        id="ocr-doc-detail-shell",
+        className="ocr-card ocr-detail-shell",
+        children=[detail_empty, detail_panel],
+    )
+
+    purge_modal = dmc.Modal(
+        id="ocr-purge-modal",
+        title="Xác nhận xóa tệp chứng từ gốc",
+        opened=False,
+        centered=True,
+        children=[
+            dmc.Stack(
+                [
+                    dmc.Alert(
+                        "Tệp vật lý gốc trên máy chủ sẽ bị xóa vĩnh viễn theo yêu cầu của bạn. Toàn bộ dữ liệu JSON đầu trang và bảng dòng hàng hóa đã trích xuất vẫn được giữ nguyên để phục vụ đối soát.",
+                        color="orange",
+                        icon=DashIconify(icon="lucide:alert-triangle", width=18),
+                    ),
+                    dmc.Group(
+                        [
+                            dmc.Button("Hủy", id="ocr-btn-cancel-purge", variant="default", size="xs"),
+                            dmc.Button(
+                                "Xác nhận xóa file gốc",
+                                id="ocr-btn-confirm-purge",
+                                color="red",
+                                size="xs",
+                                leftSection=DashIconify(icon="lucide:trash-2", width=14),
+                            ),
+                        ],
+                        justify="flex-end",
+                        gap="xs",
+                    ),
+                ],
+                gap="md",
+            )
+        ],
+    )
+
+    preview_modal = dmc.Modal(
+        id="ocr-preview-modal",
+        title="Xem toàn màn hình tệp chứng từ gốc",
+        opened=False,
+        size="95%",
+        centered=True,
+        children=[
+            html.Div(id="ocr-preview-modal-content", className="ocr-preview-modal-stage"),
+        ],
+    )
+
+    return html.Div(
+        className="ocr-tab-inner",
+        children=[
+            toolbar,
+            processing_bar,
+            filter_bar,
+            html.Div(className="ocr-workspace-grid", children=[master_card, detail_card]),
+            purge_modal,
+            preview_modal,
+        ],
+    )
+
+
+def _build_doctypes_tab(is_admin_user: bool) -> html.Div:
+    disabled_edit = not is_admin_user
+    left_card = html.Div(
+        className="ocr-card",
+        children=[
+            html.Div(
+                className="ocr-card-header",
+                children=[
+                    dmc.Text("Loại chứng từ", size="xs", fw=600),
+                    dmc.Button(
+                        "Thêm loại mới",
+                        id="ocr-btn-new-doctype",
+                        size="compact-xs",
+                        variant="light",
+                        disabled=disabled_edit,
+                        leftSection=DashIconify(icon="lucide:plus", width=13),
+                    ),
+                ],
+            ),
+            html.Div(id="ocr-doctype-list", className="ocr-pane-scroll"),
+        ],
+    )
+
+    right_card = html.Div(
+        className="ocr-card",
+        children=[
+            html.Div(
+                className="ocr-card-header",
+                children=[
+                    dmc.Text("Cấu hình Loại chứng từ & Quy tắc đối tác", size="xs", fw=600),
+                    dmc.Group(
+                        [
+                            dmc.Button(
+                                "Xem trước Prompt",
+                                id="ocr-btn-preview-prompt",
+                                size="xs",
+                                variant="default",
+                                leftSection=DashIconify(icon="lucide:eye", width=14),
+                            ),
+                            dmc.Button(
+                                "Lưu loại chứng từ",
+                                id="ocr-btn-save-doctype",
+                                size="xs",
+                                disabled=disabled_edit,
+                                leftSection=DashIconify(icon="lucide:save", width=14),
+                            ),
+                            dmc.Button(
+                                "Xóa loại chứng từ",
+                                id="ocr-btn-del-doctype",
+                                size="xs",
+                                color="red",
+                                variant="light",
+                                disabled=disabled_edit,
+                                leftSection=DashIconify(icon="lucide:trash-2", width=14),
+                            ),
+                        ],
+                        gap="xs",
+                    ),
+                ],
+            ),
+            html.Div(
+                className="ocr-pane-scroll",
+                children=[
+                    dmc.Stack(
+                        [
+                            dmc.SimpleGrid(
+                                cols=2,
+                                spacing="xs",
+                                children=[
+                                    dmc.TextInput(
+                                        id="ocr-dt-code",
+                                        label="Mã loại chứng từ",
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                        className="ocr-mono-input",
+                                    ),
+                                    dmc.TextInput(
+                                        id="ocr-dt-name",
+                                        label="Tên loại chứng từ",
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                    ),
+                                ],
+                            ),
+                            dmc.TextInput(
+                                id="ocr-dt-desc",
+                                label="Mô tả nghiệp vụ",
+                                size="xs",
+                                disabled=disabled_edit,
+                            ),
+                            dmc.Textarea(
+                                id="ocr-dt-prompt-addendum",
+                                label="Hướng dẫn bổ sung cho Prompt",
+                                minRows=2,
+                                autosize=True,
+                                size="xs",
+                                disabled=disabled_edit,
+                            ),
+                            dmc.SimpleGrid(
+                                cols=2,
+                                spacing="xs",
+                                children=[
+                                    dmc.Stack(
+                                        [
+                                            dmc.Group(
+                                                [
+                                                    dmc.Text("Schema Header (JSON)", size="xs", fw=500),
+                                                    dmc.Tooltip(
+                                                        label="Mở rộng xem và chỉnh sửa toàn bộ JSON",
+                                                        withArrow=True,
+                                                        children=dmc.ActionIcon(
+                                                            DashIconify(icon="lucide:maximize-2", width=13),
+                                                            id="ocr-btn-expand-hdr-json",
+                                                            size="xs",
+                                                            variant="subtle",
+                                                            **{"aria-label": "Mở rộng Schema Header JSON"},
+                                                        ),
+                                                    ),
+                                                ],
+                                                justify="space-between",
+                                                align="center",
+                                            ),
+                                            dmc.Textarea(
+                                                id="ocr-dt-header-schema-json",
+                                                minRows=5,
+                                                maxRows=10,
+                                                size="xs",
+                                                disabled=disabled_edit,
+                                                className="ocr-mono-input",
+                                                **{"aria-label": "Schema Header JSON"},
+                                            ),
+                                        ],
+                                        gap=4,
+                                    ),
+                                    dmc.Stack(
+                                        [
+                                            dmc.Group(
+                                                [
+                                                    dmc.Text("Schema Line Items (JSON)", size="xs", fw=500),
+                                                    dmc.Tooltip(
+                                                        label="Mở rộng xem và chỉnh sửa toàn bộ JSON",
+                                                        withArrow=True,
+                                                        children=dmc.ActionIcon(
+                                                            DashIconify(icon="lucide:maximize-2", width=13),
+                                                            id="ocr-btn-expand-line-json",
+                                                            size="xs",
+                                                            variant="subtle",
+                                                            **{"aria-label": "Mở rộng Schema Line Items JSON"},
+                                                        ),
+                                                    ),
+                                                ],
+                                                justify="space-between",
+                                                align="center",
+                                            ),
+                                            dmc.Textarea(
+                                                id="ocr-dt-line-schema-json",
+                                                minRows=5,
+                                                maxRows=10,
+                                                size="xs",
+                                                disabled=disabled_edit,
+                                                className="ocr-mono-input",
+                                                **{"aria-label": "Schema Line Items JSON"},
+                                            ),
+                                        ],
+                                        gap=4,
+                                    ),
+                                ],
+                            ),
+                            dmc.Text("Quy tắc hậu kiểm Decimal", size="xs", fw=600),
+                            dmc.Group(
+                                [
+                                    _inline_switch(
+                                        dmc.Switch(
+                                            id="ocr-dt-chk-line-math",
+                                            label="SL x Đơn giá = Thành tiền",
+                                            size="xs",
+                                            checked=True,
+                                            disabled=disabled_edit,
+                                        )
+                                    ),
+                                    _inline_switch(
+                                        dmc.Switch(
+                                            id="ocr-dt-chk-subtotal",
+                                            label="Tổng dòng = Tiền hàng",
+                                            size="xs",
+                                            checked=True,
+                                            disabled=disabled_edit,
+                                        )
+                                    ),
+                                    _inline_switch(
+                                        dmc.Switch(
+                                            id="ocr-dt-chk-grand-total",
+                                            label="Tiền hàng + Thuế = Tổng tiền",
+                                            size="xs",
+                                            checked=True,
+                                            disabled=disabled_edit,
+                                        )
+                                    ),
+                                    _inline_switch(
+                                        dmc.Switch(
+                                            id="ocr-dt-chk-qty-sum",
+                                            label="Kiểm tổng số lượng",
+                                            size="xs",
+                                            checked=False,
+                                            disabled=disabled_edit,
+                                        )
+                                    ),
+                                    _inline_switch(
+                                        dmc.Switch(
+                                            id="ocr-dt-chk-tax-code",
+                                            label="Kiểm định dạng MST",
+                                            size="xs",
+                                            checked=False,
+                                            disabled=disabled_edit,
+                                        )
+                                    ),
+                                    dmc.NumberInput(
+                                        id="ocr-dt-tolerance",
+                                        label="Sai số cho phép",
+                                        value=1,
+                                        min=0,
+                                        size="xs",
+                                        w=130,
+                                        disabled=disabled_edit,
+                                    ),
+                                ],
+                                gap="sm",
+                                align="flex-end",
+                                wrap="wrap",
+                            ),
+                            dmc.Divider(my=4),
+                            dmc.Text("Cấu hình mở rộng Ollama Local (Task 129)", size="xs", fw=600),
+                            dmc.SimpleGrid(
+                                cols=4,
+                                spacing="xs",
+                                children=[
+                                    dmc.TextInput(
+                                        id="ocr-dt-ollama-text-model",
+                                        label="Model Text chính",
+                                        value="qwen2.5:7b",
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                        className="ocr-mono-input",
+                                    ),
+                                    dmc.TextInput(
+                                        id="ocr-dt-ollama-vision-model",
+                                        label="Model Vision dự phòng",
+                                        value="qwen2.5vl:7b",
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                        className="ocr-mono-input",
+                                    ),
+                                    dmc.NumberInput(
+                                        id="ocr-dt-ollama-num-ctx",
+                                        label="Cửa sổ ngữ cảnh (num_ctx)",
+                                        value=8192,
+                                        min=2048,
+                                        max=65536,
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                    ),
+                                    _inline_switch(
+                                        dmc.Switch(
+                                            id="ocr-dt-ollama-privacy",
+                                            label="Chế độ bảo mật nội bộ",
+                                            size="xs",
+                                            checked=True,
+                                            disabled=disabled_edit,
+                                        )
+                                    ),
+                                ],
+                            ),
+                            dmc.Divider(my=4),
+                            dmc.Group(
+                                [
+                                    dmc.Text("Quy tắc đối tác (Partner Hints)", size="xs", fw=600),
+                                    dmc.Button(
+                                        "Tạo quy tắc mới",
+                                        id="ocr-btn-new-hint",
+                                        size="compact-xs",
+                                        variant="subtle",
+                                        disabled=disabled_edit,
+                                        leftSection=DashIconify(icon="lucide:plus", width=13),
+                                    ),
+                                ],
+                                justify="space-between",
+                            ),
+                            html.Div(id="ocr-hints-grid", className="ocr-tabulator-host-sm"),
+                            dmc.SimpleGrid(
+                                cols=2,
+                                spacing="xs",
+                                children=[
+                                    dmc.TextInput(
+                                        id="ocr-hint-partner-key",
+                                        label="Mã hoặc MST đối tác",
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                        className="ocr-mono-input",
+                                    ),
+                                    dmc.TextInput(
+                                        id="ocr-hint-partner-name",
+                                        label="Tên đối tác",
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                    ),
+                                ],
+                            ),
+                            dmc.Textarea(
+                                id="ocr-hint-text",
+                                label="Nội dung quy tắc trích xuất riêng",
+                                minRows=2,
+                                autosize=True,
+                                size="xs",
+                                disabled=disabled_edit,
+                            ),
+                            dmc.Group(
+                                [
+                                    dmc.Button(
+                                        "Lưu quy tắc",
+                                        id="ocr-btn-save-hint",
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                        leftSection=DashIconify(icon="lucide:save", width=14),
+                                    ),
+                                    dmc.Button(
+                                        "Xóa quy tắc",
+                                        id="ocr-btn-del-hint",
+                                        size="xs",
+                                        color="red",
+                                        variant="light",
+                                        disabled=disabled_edit,
+                                        leftSection=DashIconify(icon="lucide:trash-2", width=14),
+                                    ),
+                                ],
+                                gap="xs",
+                            ),
+                        ],
+                        gap="xs",
+                    )
+                ],
+            ),
+        ],
+    )
+
+    prompt_modal = dmc.Modal(
+        id="ocr-prompt-preview-modal",
+        title="Xem trước Prompt trích xuất đa chứng từ",
+        opened=False,
+        size="xl",
+        centered=True,
+        children=[
+            dmc.Stack(
+                [
+                    dmc.SegmentedControl(
+                        id="ocr-prompt-preview-mode",
+                        data=[
+                            {"label": "TEXT_ONLY", "value": "TEXT_ONLY"},
+                            {"label": "VISION", "value": "VISION"},
+                        ],
+                        value="TEXT_ONLY",
+                        size="xs",
+                    ),
+                    html.Div(id="ocr-prompt-preview-body"),
+                ],
+                gap="sm",
+            )
+        ],
+    )
+
+    schema_editor_modal = dmc.Modal(
+        id="ocr-schema-editor-modal",
+        title="Chỉnh sửa Schema JSON",
+        opened=False,
+        size="lg",
+        centered=True,
+        children=[
+            dmc.Stack(
+                [
+                    html.Div(id="ocr-schema-editor-alert"),
+                    dmc.Textarea(
+                        id="ocr-schema-editor-text",
+                        size="xs",
+                        disabled=disabled_edit,
+                        className="ocr-mono-input ocr-schema-editor-textarea",
+                        **{"aria-label": "Nội dung Schema JSON đầy đủ"},
+                    ),
+                    dmc.Group(
+                        [
+                            dmc.Button(
+                                "Định dạng JSON",
+                                id="ocr-btn-schema-format",
+                                size="xs",
+                                variant="default",
+                                disabled=disabled_edit,
+                                leftSection=DashIconify(icon="lucide:braces", width=14),
+                            ),
+                            dmc.Group(
+                                [
+                                    dmc.Button(
+                                        "Hủy",
+                                        id="ocr-btn-schema-cancel",
+                                        size="xs",
+                                        variant="default",
+                                    ),
+                                    dmc.Button(
+                                        "Áp dụng và Lưu",
+                                        id="ocr-btn-schema-save",
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                        leftSection=DashIconify(icon="lucide:save", width=14),
+                                    ),
+                                ],
+                                gap="xs",
+                            ),
+                        ],
+                        justify="space-between",
+                        gap="xs",
+                    ),
+                ],
+                gap="sm",
+            )
+        ],
+    )
+
+    return html.Div(
+        className="ocr-tab-inner",
+        children=[
+            html.Div(className="ocr-config-grid", children=[left_card, right_card]),
+            prompt_modal,
+            schema_editor_modal,
+        ],
+    )
+
+
+def _build_providers_tab(is_admin_user: bool) -> html.Div:
+    disabled_edit = not is_admin_user
+    left_card = html.Div(
+        className="ocr-card",
+        children=[
+            html.Div(
+                className="ocr-card-header",
+                children=[
+                    dmc.Text("Danh sách Provider", size="xs", fw=600),
+                    dmc.Button(
+                        "Thêm Provider",
+                        id="ocr-btn-new-provider",
+                        size="compact-xs",
+                        variant="light",
+                        disabled=disabled_edit,
+                        leftSection=DashIconify(icon="lucide:plus", width=13),
+                    ),
+                ],
+            ),
+            html.Div(id="ocr-provider-list", className="ocr-pane-scroll"),
+        ],
+    )
+
+    right_card = html.Div(
+        className="ocr-card",
+        children=[
+            html.Div(
+                className="ocr-card-header",
+                children=[
+                    dmc.Text("Cấu hình Multi-LLM Provider", size="xs", fw=600),
+                    dmc.Group(
+                        [
+                            dmc.Button(
+                                "Ping thử kết nối",
+                                id="ocr-btn-ping-provider",
+                                size="xs",
+                                variant="default",
+                                disabled=disabled_edit,
+                                leftSection=DashIconify(icon="lucide:activity", width=14),
+                            ),
+                            dmc.Button(
+                                "Lưu Provider",
+                                id="ocr-btn-save-provider",
+                                size="xs",
+                                disabled=disabled_edit,
+                                leftSection=DashIconify(icon="lucide:save", width=14),
+                            ),
+                            dmc.Button(
+                                "Xóa Provider",
+                                id="ocr-btn-del-provider",
+                                size="xs",
+                                color="red",
+                                variant="light",
+                                disabled=disabled_edit,
+                                leftSection=DashIconify(icon="lucide:trash-2", width=14),
+                            ),
+                        ],
+                        gap="xs",
+                    ),
+                ],
+            ),
+            html.Div(
+                className="ocr-pane-scroll",
+                children=[
+                    dmc.Stack(
+                        [
+                            html.Div(id="ocr-pv-ping-result"),
+                            dmc.SimpleGrid(
+                                cols=2,
+                                spacing="xs",
+                                children=[
+                                    dmc.TextInput(
+                                        id="ocr-pv-code",
+                                        label="Mã Provider",
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                        className="ocr-mono-input",
+                                    ),
+                                    dmc.TextInput(
+                                        id="ocr-pv-name",
+                                        label="Tên hiển thị",
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                    ),
+                                    dmc.Select(
+                                        id="ocr-pv-type",
+                                        label="Loại Provider",
+                                        data=PROVIDER_TYPE_OPTIONS,
+                                        value="OPENAI_COMPATIBLE",
+                                        size="xs",
+                                        allowDeselect=False,
+                                        disabled=disabled_edit,
+                                    ),
+                                    dmc.Select(
+                                        id="ocr-pv-exec-mode",
+                                        label="Chế độ thực thi",
+                                        data=EXEC_MODE_OPTIONS,
+                                        value="TEXT_ONLY",
+                                        size="xs",
+                                        allowDeselect=False,
+                                        disabled=disabled_edit,
+                                    ),
+                                    dmc.TextInput(
+                                        id="ocr-pv-base-url",
+                                        label="Base URL API",
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                        className="ocr-mono-input",
+                                    ),
+                                    dmc.TextInput(
+                                        id="ocr-pv-model-name",
+                                        label="Tên Model",
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                        className="ocr-mono-input",
+                                    ),
+                                ],
+                            ),
+                            dmc.PasswordInput(
+                                id="ocr-pv-api-key",
+                                label="API Key (mã hóa Fernet khi lưu)",
+                                placeholder="Nhập API Key mới (để trống nếu giữ nguyên)",
+                                size="xs",
+                                disabled=disabled_edit,
+                            ),
+                            dmc.Textarea(
+                                id="ocr-pv-headers-json",
+                                label="Headers tùy chỉnh (JSON)",
+                                minRows=2,
+                                autosize=True,
+                                size="xs",
+                                disabled=disabled_edit,
+                                className="ocr-mono-input",
+                            ),
+                            dmc.SimpleGrid(
+                                cols=2,
+                                spacing="xs",
+                                children=[
+                                    dmc.NumberInput(
+                                        id="ocr-pv-timeout",
+                                        label="Timeout (giây)",
+                                        value=60,
+                                        min=5,
+                                        max=300,
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                    ),
+                                    dmc.NumberInput(
+                                        id="ocr-pv-priority",
+                                        label="Độ ưu tiên",
+                                        value=10,
+                                        min=1,
+                                        max=1000,
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                    ),
+                                ],
+                            ),
+                            dmc.Group(
+                                [
+                                    _inline_switch(
+                                        dmc.Switch(
+                                            id="ocr-pv-allow-private",
+                                            label="Cho phép mạng nội bộ",
+                                            size="xs",
+                                            checked=False,
+                                            disabled=disabled_edit,
+                                        )
+                                    ),
+                                    _inline_switch(
+                                        dmc.Switch(
+                                            id="ocr-pv-is-default",
+                                            label="Provider mặc định",
+                                            size="xs",
+                                            checked=False,
+                                            disabled=disabled_edit,
+                                        )
+                                    ),
+                                    _inline_switch(
+                                        dmc.Switch(
+                                            id="ocr-pv-is-active",
+                                            label="Đang kích hoạt",
+                                            size="xs",
+                                            checked=True,
+                                            disabled=disabled_edit,
+                                        )
+                                    ),
+                                ],
+                                gap="md",
+                                wrap="wrap",
+                            ),
+                        ],
+                        gap="xs",
+                    )
+                ],
+            ),
+        ],
+    )
+
+    return html.Div(
+        className="ocr-tab-inner",
+        children=[html.Div(className="ocr-config-grid", children=[left_card, right_card])],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Layout chính
+# ---------------------------------------------------------------------------
+
+
+def layout() -> Any:
+    """Layout chính của màn hình OCR Chứng từ (/ocr-documents)."""
+    ctx = get_current_ctx()
+    gate = page_gate(ctx, MENU_CODE)
+    if gate:
+        return html.Div(
+            children=[
+                dcc.Location(id="ocr-gate-redirect", href=gate),
+                dmc.Text("Đang chuyển hướng...", size="xs", c="dimmed"),
+            ]
+        )
+
+    is_admin_user = bool(ctx is not None and has_role(ctx, "ADMIN", "AD"))
+
+    doctype_options: list[dict[str, str]] = []
+    provider_options: list[dict[str, str]] = []
+    dataset_options: list[dict[str, str]] = []
+
+    if ctx is not None:
+        dt_res = list_ocr_doc_types(ctx, only_active=True)
+        if dt_res.ok and isinstance(dt_res.data, list):
+            doctype_options = [
+                {"label": f"{d['code']} — {d['name']}", "value": str(d["code"])}
+                for d in dt_res.data
+            ]
+        pv_res = list_ocr_providers(ctx, only_active=True)
+        if pv_res.ok and isinstance(pv_res.data, list):
+            provider_options = [
+                {"label": f"{p['code']} — {p['name']}", "value": str(p["id"])}
+                for p in pv_res.data
+            ]
+        ds_res = list_active_dataset_options(ctx)
+        if ds_res.ok and isinstance(ds_res.data, list):
+            dataset_options = [
+                {"label": f"{ds['code']} — {ds['name']}", "value": str(ds["id"])}
+                for ds in ds_res.data
+            ]
+
+    return html.Div(
+        className="ocr-page-root",
+        children=[
+            dmc.NotificationContainer(id="ocr-toast-slot", position="top-right", zIndex=9999),
+            dcc.Store(id="ocr-refresh-seq", data=0),
+            dcc.Store(id="ocr-docs-store", data=[]),
+            dcc.Store(id="ocr-selected-doc-id", data=None),
+            dcc.Store(id="ocr-active-doc-meta", data=None),
+            dcc.Store(id="ocr-lines-initial-store", data=[]),
+            dcc.Store(id="ocr-lines-schema-store", data=[]),
+            dcc.Store(id="ocr-lines-draft-store", data=[]),
+            dcc.Store(id="ocr-schema-editor-target", data="header"),
+            dcc.Store(id="ocr-doctypes-store", data=[]),
+            dcc.Store(id="ocr-selected-doctype-id", data=None),
+            dcc.Store(id="ocr-hints-store", data=[]),
+            dcc.Store(id="ocr-selected-hint-id", data=None),
+            dcc.Store(id="ocr-providers-store", data=[]),
+            dcc.Store(id="ocr-selected-provider-id", data=None),
+            html.Div(id="ocr-js-sink-docs", className="ocr-hidden"),
+            html.Div(id="ocr-js-sink-lines", className="ocr-hidden"),
+            html.Div(id="ocr-js-sink-line-act", className="ocr-hidden"),
+            html.Div(id="ocr-js-sink-hints", className="ocr-hidden"),
+            html.Div(id="ocr-js-sink-progress", className="ocr-hidden"),
+            page_header(
+                title="OCR Chứng từ",
+                subtitle="Quét bóc tách đa chứng từ, hậu kiểm Decimal, duyệt Side-by-Side và đẩy dữ liệu vào Dataset",
+            ),
+            dmc.Tabs(
+                id="ocr-main-tabs",
+                value="scan",
+                className="ocr-tabs-root",
+                children=[
+                    dmc.TabsList(
+                        [
+                            dmc.TabsTab(
+                                "Quét & Duyệt chứng từ",
+                                value="scan",
+                                leftSection=DashIconify(icon="lucide:scan-text", width=15),
+                            ),
+                            dmc.TabsTab(
+                                "Loại chứng từ & Quy tắc đối tác",
+                                value="doctypes",
+                                leftSection=DashIconify(icon="lucide:file-cog", width=15),
+                            ),
+                            dmc.TabsTab(
+                                "Cấu hình Multi-LLM Provider",
+                                value="providers",
+                                leftSection=DashIconify(icon="lucide:cpu", width=15),
+                            ),
+                        ]
+                    ),
+                    dmc.TabsPanel(
+                        value="scan",
+                        className="ocr-tab-panel",
+                        children=_build_scan_tab(doctype_options, provider_options, dataset_options),
+                    ),
+                    dmc.TabsPanel(
+                        value="doctypes",
+                        className="ocr-tab-panel",
+                        children=_build_doctypes_tab(is_admin_user),
+                    ),
+                    dmc.TabsPanel(
+                        value="providers",
+                        className="ocr-tab-panel",
+                        children=_build_providers_tab(is_admin_user),
+                    ),
+                ],
+            ),
+        ],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Clientside Callbacks (Tabulator & Zoom)
+# ---------------------------------------------------------------------------
+
+clientside_callback(
+    ClientsideFunction(namespace="ocr_studio", function_name="renderDocList"),
+    Output("ocr-js-sink-docs", "children"),
+    Input("ocr-docs-store", "data"),
+    Input("ocr-selected-doc-id", "data"),
+)
+
+clientside_callback(
+    ClientsideFunction(namespace="ocr_studio", function_name="renderLinesGrid"),
+    Output("ocr-js-sink-lines", "children"),
+    Input("ocr-lines-initial-store", "data"),
+    Input("ocr-lines-schema-store", "data"),
+    State("ocr-selected-doc-id", "data"),
+)
+
+clientside_callback(
+    ClientsideFunction(namespace="ocr_studio", function_name="handleLineButtons"),
+    Output("ocr-js-sink-line-act", "children"),
+    Input("ocr-btn-add-line", "n_clicks"),
+    Input("ocr-btn-del-line", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    ClientsideFunction(namespace="ocr_studio", function_name="renderHintsGrid"),
+    Output("ocr-js-sink-hints", "children"),
+    Input("ocr-hints-store", "data"),
+    Input("ocr-selected-hint-id", "data"),
+    Input("ocr-main-tabs", "value"),
+)
+
+clientside_callback(
+    ClientsideFunction(namespace="ocr_studio", function_name="syncProcessingBar"),
+    Output("ocr-js-sink-progress", "children"),
+    Input("ocr-refresh-seq", "data"),
+    Input("ocr-toast-slot", "sendNotifications"),
+)
+
+
+# ---------------------------------------------------------------------------
+# Server Callbacks — Tab 1: Quét & Duyệt chứng từ
+# ---------------------------------------------------------------------------
+
+
+@callback(
+    Output("ocr-filter-search", "value"),
+    Output("ocr-filter-doctype", "value"),
+    Output("ocr-filter-status", "value"),
+    Input("ocr-btn-clear-filter", "n_clicks"),
+    prevent_initial_call=True,
+)
+def clear_doc_filters(_n_clicks: int | None) -> tuple[str, None, None]:
+    return "", None, None
+
+
+@callback(
+    Output("ocr-docs-store", "data"),
+    Output("ocr-doc-count-badge", "children"),
+    Input("ocr-refresh-seq", "data"),
+    Input("ocr-btn-refresh", "n_clicks"),
+    Input("ocr-filter-search", "value"),
+    Input("ocr-filter-doctype", "value"),
+    Input("ocr-filter-status", "value"),
+)
+def load_ocr_docs_list(
+    _seq: int | None,
+    _refresh_clicks: int | None,
+    search: str | None,
+    doctype: str | None,
+    status: str | None,
+) -> tuple[list[dict[str, Any]], str]:
+    ctx = get_current_ctx()
+    if ctx is None:
+        return [], "0"
+    res = list_ocr_docs(
+        ctx,
+        doc_type_code=doctype or None,
+        review_status=status or None,
+        search=(search or "").strip() or None,
+    )
+    if not res.ok or not isinstance(res.data, list):
+        return [], "0"
+    rows = [_normalize_doc_row(d) for d in res.data]
+    return rows, str(len(rows))
+
+
+@callback(
+    Output("ocr-refresh-seq", "data", allow_duplicate=True),
+    Output("ocr-selected-doc-id", "data", allow_duplicate=True),
+    Output("ocr-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("ocr-upload-files", "contents"),
+    State("ocr-upload-files", "filename"),
+    State("ocr-upload-doctype", "value"),
+    State("ocr-upload-provider", "value"),
+    State("ocr-refresh-seq", "data"),
+    prevent_initial_call=True,
+)
+def handle_upload_ocr_files(
+    contents: str | list[str] | None,
+    filenames: str | list[str] | None,
+    doctype_code: str | None,
+    provider_val: str | None,
+    seq: int | None,
+) -> tuple[Any, Any, list[dict[str, Any]]]:
+    ctx = get_current_ctx()
+    if ctx is None:
+        return no_update, no_update, [toast_error("Phiên đăng nhập đã hết hạn.")]
+    files = _decode_upload_contents(contents, filenames)
+    if not files:
+        return no_update, no_update, [toast_warning("Không đọc được nội dung tệp tải lên.")]
+
+    provider_id: int | None = None
+    if provider_val and provider_val != "OFFLINE":
+        try:
+            provider_id = int(provider_val)
+        except ValueError:
+            provider_id = None
+
+    res = create_ocr_upload_batch(
+        ctx,
+        files=files,
+        doc_type_code=doctype_code or "AUTO",
+        provider_id=provider_id,
+        process_immediately=True,
+    )
+    if not res.ok or not isinstance(res.data, dict):
+        return no_update, no_update, [toast_error(_clean_msg(res.message or "Không thể tải lên chứng từ."))]
+
+    docs = list(res.data.get("docs") or [])
+    first_id = docs[0]["id"] if docs else no_update
+    return (
+        int(seq or 0) + 1,
+        first_id,
+        [toast_success(f"Đã quét thành công {len(docs)} tệp chứng từ.")],
+    )
+
+
+@callback(
+    Output("ocr-doc-empty-state", "className"),
+    Output("ocr-doc-detail-panel", "className"),
+    Output("ocr-active-doc-meta", "data"),
+    Output("ocr-doc-badges-bar", "children"),
+    Output("ocr-doc-preview-body", "children"),
+    Output("ocr-validation-alert-slot", "children"),
+    Output("ocr-header-form-fields", "children"),
+    Output("ocr-review-note", "value"),
+    Output("ocr-lines-initial-store", "data"),
+    Output("ocr-lines-schema-store", "data"),
+    Output("ocr-export-excel-link", "href"),
+    Output("ocr-download-orig-link", "href"),
+    Input("ocr-selected-doc-id", "data"),
+    Input("ocr-refresh-seq", "data"),
+)
+def load_ocr_doc_detail_view(
+    selected_doc_id: int | None,
+    _seq: int | None,
+) -> tuple[Any, ...]:
+    empty_ret: tuple[Any, ...] = (
+        "ocr-pane-scroll",
+        "ocr-detail-panel ocr-hidden",
+        None,
+        [],
+        [],
+        [],
+        [],
+        "",
+        [],
+        [],
+        "#",
+        "#",
+    )
+    if not selected_doc_id:
+        return empty_ret
+    ctx = get_current_ctx()
+    if ctx is None:
+        return empty_ret
+
+    res = get_ocr_doc_detail(ctx, int(selected_doc_id))
+    if not res.ok or not isinstance(res.data, dict):
+        return empty_ret
+
+    doc = res.data
+    conf = doc.get("confidence_score")
+    conf_label = f"{round(float(conf) * 100)}%" if conf is not None else "—"
+
+    badges = dmc.Group(
+        [
+            dmc.Text(str(doc.get("file_name") or ""), size="xs", fw=600, lineClamp=1),
+            dmc.Badge(str(doc.get("doc_type_code") or "INVOICE"), size="sm", variant="light", color="blue"),
+            _status_badge(str(doc.get("review_status") or "PENDING")),
+            dmc.Badge(
+                f"Tin cậy: {conf_label}",
+                size="sm",
+                variant="outline",
+                color="gray",
+                leftSection=DashIconify(icon="lucide:gauge", width=12),
+            ),
+        ],
+        gap="xs",
+        wrap="wrap",
+    )
+
+    meta = {
+        "id": int(doc["id"]),
+        "row_version": int(doc.get("row_version") or 1),
+        "doc_type_code": str(doc.get("doc_type_code") or "INVOICE"),
+        "is_purged": bool(doc.get("is_purged")),
+    }
+    doc_id = int(doc["id"])
+    dt_schema = doc.get("doc_type_schema") or {}
+    line_schema = list(dt_schema.get("line_schema") or [])
+    return (
+        "ocr-pane-scroll ocr-hidden",
+        "ocr-detail-panel",
+        meta,
+        badges,
+        _render_doc_preview(doc),
+        _render_validation_alert(doc),
+        _render_header_form_fields(doc),
+        str(doc.get("review_note") or ""),
+        list(doc.get("lines") or []),
+        line_schema,
+        f"/download/ocr-export/{doc_id}",
+        f"/download/ocr-doc/{doc_id}",
+    )
+
+
+@callback(
+    Output("ocr-preview-modal", "opened"),
+    Output("ocr-preview-modal", "title"),
+    Output("ocr-preview-modal-content", "children"),
+    Input("ocr-btn-expand-preview", "n_clicks"),
+    State("ocr-active-doc-meta", "data"),
+    prevent_initial_call=True,
+)
+def open_fullscreen_preview_modal(
+    n_clicks: int | None,
+    meta: dict[str, Any] | None,
+) -> tuple[bool, str, Any]:
+    if not n_clicks or not meta or not meta.get("id"):
+        return False, "Xem toàn màn hình tệp chứng từ gốc", []
+    ctx = get_current_ctx()
+    if ctx is None:
+        return False, "Xem toàn màn hình tệp chứng từ gốc", []
+    res = get_ocr_doc_detail(ctx, int(meta["id"]))
+    if not res.ok or not isinstance(res.data, dict):
+        return False, "Xem toàn màn hình tệp chứng từ gốc", []
+    doc = res.data
+    title = f"Tệp chứng từ gốc — {doc.get('file_name') or ('#' + str(doc['id']))}"
+    return True, title, _render_doc_preview(doc, fullscreen=True)
+
+
+@callback(
+    Output("ocr-refresh-seq", "data", allow_duplicate=True),
+    Output("ocr-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("ocr-btn-save-doc", "n_clicks"),
+    Input("ocr-btn-approve-doc", "n_clicks"),
+    Input("ocr-btn-reject-doc", "n_clicks"),
+    Input("ocr-btn-reprocess-doc", "n_clicks"),
+    State("ocr-active-doc-meta", "data"),
+    State({"type": "ocr-hdr-input", "field": ALL}, "value"),
+    State({"type": "ocr-hdr-input", "field": ALL}, "id"),
+    State("ocr-review-note", "value"),
+    State("ocr-lines-draft-store", "data"),
+    State("ocr-upload-provider", "value"),
+    State("ocr-refresh-seq", "data"),
+    prevent_initial_call=True,
+)
+def handle_doc_review_actions(
+    _save_clicks: int | None,
+    _approve_clicks: int | None,
+    _reject_clicks: int | None,
+    _reprocess_clicks: int | None,
+    meta: dict[str, Any] | None,
+    hdr_values: list[Any],
+    hdr_ids: list[dict[str, Any]],
+    review_note: str | None,
+    lines_draft: list[dict[str, Any]] | None,
+    provider_val: str | None,
+    seq: int | None,
+) -> tuple[Any, list[dict[str, Any]]]:
+    ctx = get_current_ctx()
+    if ctx is None:
+        return no_update, [toast_error("Phiên đăng nhập đã hết hạn.")]
+    if not meta or not meta.get("id"):
+        return no_update, [toast_warning("Vui lòng chọn chứng từ trước khi thao tác.")]
+
+    trig = str(dash_ctx.triggered_id or "")
+    doc_id = int(meta["id"])
+
+    if trig == "ocr-btn-reprocess-doc":
+        provider_id: int | None = None
+        if provider_val and provider_val != "OFFLINE":
+            try:
+                provider_id = int(provider_val)
+            except ValueError:
+                provider_id = None
+        res = reprocess_ocr_doc(ctx, doc_id, provider_id=provider_id)
+        if not res.ok:
+            return no_update, [toast_error(_clean_msg(res.message or "Không thể quét lại chứng từ."))]
+        return int(seq or 0) + 1, [toast_success("Đã quét lại chứng từ thành công.")]
+
+    header_dict: dict[str, Any] = {}
+    for cid, val in zip(hdr_ids or [], hdr_values or [], strict=False):
+        fname = str(cid.get("field") or "").strip()
+        if fname:
+            header_dict[fname] = val if (val is not None and str(val).strip() != "") else None
+
+    target_status: Literal["AUTO_OK", "NEEDS_REVIEW", "APPROVED", "REJECTED"] | None = None
+    success_msg = "Đã lưu nháp dữ liệu chứng từ."
+    if trig == "ocr-btn-approve-doc":
+        target_status = "APPROVED"
+        success_msg = "Đã duyệt chứng từ."
+    elif trig == "ocr-btn-reject-doc":
+        target_status = "REJECTED"
+        success_msg = "Đã đánh dấu từ chối chứng từ."
+
+    try:
+        line_dtos = [
+            OcrLineDTO.model_validate({**ln, "line_no": int(ln.get("line_no") or idx)})
+            for idx, ln in enumerate(lines_draft or [], start=1)
+        ]
+        dto = OcrDocReviewUpdateDTO(
+            doc_type_code=str(meta.get("doc_type_code") or "INVOICE"),
+            header=header_dict,
+            lines=line_dtos,
+            review_status=target_status,
+            review_note=(review_note or "").strip() or None,
+            row_version=int(meta.get("row_version") or 1),
+        )
+    except ValidationError as exc:
+        return no_update, [toast_error(_format_validation_error(exc))]
+
+    res = update_ocr_doc_review(ctx, doc_id, dto)
+    if not res.ok:
+        return no_update, [toast_error(_clean_msg(res.message or "Không thể lưu chứng từ."))]
+    return int(seq or 0) + 1, [toast_success(success_msg)]
+
+
+@callback(
+    Output("ocr-refresh-seq", "data", allow_duplicate=True),
+    Output("ocr-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("ocr-btn-push-dataset", "n_clicks"),
+    State("ocr-active-doc-meta", "data"),
+    State("ocr-push-dataset-select", "value"),
+    State("ocr-refresh-seq", "data"),
+    prevent_initial_call=True,
+)
+def handle_push_to_dataset(
+    _clicks: int | None,
+    meta: dict[str, Any] | None,
+    dataset_val: str | None,
+    seq: int | None,
+) -> tuple[Any, list[dict[str, Any]]]:
+    ctx = get_current_ctx()
+    if ctx is None:
+        return no_update, [toast_error("Phiên đăng nhập đã hết hạn.")]
+    if not meta or not meta.get("id"):
+        return no_update, [toast_warning("Vui lòng chọn chứng từ trước.")]
+    if not dataset_val:
+        return no_update, [toast_warning("Vui lòng chọn Dataset đích trước khi đẩy dữ liệu.")]
+
+    res = push_ocr_doc_to_dataset(ctx, int(meta["id"]), int(dataset_val))
+    if not res.ok or not isinstance(res.data, dict):
+        return no_update, [toast_error(_clean_msg(res.message or "Không thể đẩy dữ liệu sang Dataset."))]
+    pushed = int(res.data.get("pushed_rows") or 0)
+    return int(seq or 0) + 1, [toast_success(f"Đã đẩy {pushed} dòng dữ liệu sang Dataset thành công.")]
+
+
+@callback(
+    Output("ocr-purge-modal", "opened"),
+    Output("ocr-refresh-seq", "data", allow_duplicate=True),
+    Output("ocr-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("ocr-btn-open-purge", "n_clicks"),
+    Input("ocr-btn-cancel-purge", "n_clicks"),
+    Input("ocr-btn-confirm-purge", "n_clicks"),
+    State("ocr-active-doc-meta", "data"),
+    State("ocr-refresh-seq", "data"),
+    prevent_initial_call=True,
+)
+def handle_purge_modal(
+    _open_clicks: int | None,
+    _cancel_clicks: int | None,
+    _confirm_clicks: int | None,
+    meta: dict[str, Any] | None,
+    seq: int | None,
+) -> tuple[bool, Any, Any]:
+    trig = str(dash_ctx.triggered_id or "")
+    if trig == "ocr-btn-open-purge":
+        if not meta or not meta.get("id"):
+            return False, no_update, [toast_warning("Vui lòng chọn chứng từ trước.")]
+        if meta.get("is_purged"):
+            return False, no_update, [toast_warning("Tệp gốc của chứng từ này đã được xóa trước đó.")]
+        return True, no_update, no_update
+    if trig == "ocr-btn-cancel-purge":
+        return False, no_update, no_update
+    if trig == "ocr-btn-confirm-purge":
+        ctx = get_current_ctx()
+        if ctx is None or not meta or not meta.get("id"):
+            return False, no_update, [toast_error("Không xác định được chứng từ cần xóa tệp gốc.")]
+        res = purge_ocr_doc_file(ctx, int(meta["id"]))
+        if not res.ok:
+            return False, no_update, [toast_error(_clean_msg(res.message or "Không thể xóa tệp gốc."))]
+        return False, int(seq or 0) + 1, [toast_success("Đã xóa tệp chứng từ gốc và ghi nhật ký kiểm toán.")]
+    return False, no_update, no_update
+
+
+# ---------------------------------------------------------------------------
+# Server Callbacks — Tab 2: Loại chứng từ & Quy tắc đối tác
+# ---------------------------------------------------------------------------
+
+
+@callback(
+    Output("ocr-doctypes-store", "data"),
+    Output("ocr-doctype-list", "children"),
+    Output("ocr-upload-doctype", "data"),
+    Output("ocr-filter-doctype", "data"),
+    Input("ocr-main-tabs", "value"),
+    Input("ocr-refresh-seq", "data"),
+    Input("ocr-selected-doctype-id", "data"),
+)
+def load_doctypes_list(
+    _tab: str | None,
+    _seq: int | None,
+    selected_id: int | None,
+) -> tuple[list[dict[str, Any]], list[Any], list[dict[str, str]], list[dict[str, str]]]:
+    ctx = get_current_ctx()
+    if ctx is None:
+        return [], [], [{"label": "AUTO — Tự nhận diện", "value": "AUTO"}], []
+    res = list_ocr_doc_types(ctx, only_active=False)
+    items = res.data if (res.ok and isinstance(res.data, list)) else []
+    active_opts = [{"label": f"{d['code']} — {d['name']}", "value": str(d["code"])} for d in items if d.get("is_active", True)]
+    upload_opts = [{"label": "AUTO — Tự nhận diện", "value": "AUTO"}, *active_opts]
+    return items, _render_doctype_list_cards(items, selected_id), upload_opts, active_opts
+
+
+@callback(
+    Output("ocr-selected-doctype-id", "data"),
+    Input({"type": "ocr-dt-card", "id": ALL}, "n_clicks"),
+    Input("ocr-btn-new-doctype", "n_clicks"),
+    State("ocr-selected-doctype-id", "data"),
+    prevent_initial_call=True,
+)
+def select_doctype_card(
+    _card_clicks: list[int | None],
+    _new_clicks: int | None,
+    current_id: int | None,
+) -> Any:
+    trig = dash_ctx.triggered_id
+    if trig == "ocr-btn-new-doctype":
+        return None
+    if isinstance(trig, dict) and trig.get("type") == "ocr-dt-card":
+        trig_val = dash_ctx.triggered[0].get("value") if dash_ctx.triggered else None
+        if not trig_val:
+            return no_update
+        return int(trig["id"])
+    return current_id
+
+
+@callback(
+    Output("ocr-dt-code", "value"),
+    Output("ocr-dt-name", "value"),
+    Output("ocr-dt-desc", "value"),
+    Output("ocr-dt-prompt-addendum", "value"),
+    Output("ocr-dt-header-schema-json", "value"),
+    Output("ocr-dt-line-schema-json", "value"),
+    Output("ocr-dt-chk-line-math", "checked"),
+    Output("ocr-dt-chk-subtotal", "checked"),
+    Output("ocr-dt-chk-grand-total", "checked"),
+    Output("ocr-dt-chk-qty-sum", "checked"),
+    Output("ocr-dt-chk-tax-code", "checked"),
+    Output("ocr-dt-tolerance", "value"),
+    Output("ocr-dt-ollama-text-model", "value"),
+    Output("ocr-dt-ollama-vision-model", "value"),
+    Output("ocr-dt-ollama-num-ctx", "value"),
+    Output("ocr-dt-ollama-privacy", "checked"),
+    Output("ocr-hints-store", "data"),
+    Input("ocr-selected-doctype-id", "data"),
+    Input("ocr-doctypes-store", "data"),
+    Input("ocr-refresh-seq", "data"),
+)
+def populate_doctype_form(
+    selected_id: int | None,
+    doctypes: list[dict[str, Any]] | None,
+    _seq: int | None,
+) -> tuple[Any, ...]:
+    target = next((d for d in (doctypes or []) if selected_id is not None and int(d["id"]) == int(selected_id)), None)
+    if target is None:
+        return (
+            "",
+            "",
+            "",
+            "",
+            "[]",
+            "[]",
+            True,
+            True,
+            True,
+            False,
+            False,
+            1,
+            "qwen2.5:7b",
+            "qwen2.5vl:7b",
+            8192,
+            True,
+            [],
+        )
+
+    vr = target.get("validation_rules") or {}
+    ol = target.get("ollama_extension") or {}
+    ctx = get_current_ctx()
+    hints: list[dict[str, Any]] = []
+    if ctx is not None:
+        h_res = list_ocr_partner_hints(ctx, doc_type_code=str(target["code"]))
+        if h_res.ok and isinstance(h_res.data, list):
+            hints = h_res.data
+
+    tol_val = vr.get("tolerance", 1)
+    try:
+        tol_num = float(tol_val)
+    except (TypeError, ValueError):
+        tol_num = 1.0
+
+    return (
+        str(target.get("code") or ""),
+        str(target.get("name") or ""),
+        str(target.get("description") or ""),
+        str(target.get("prompt_addendum") or ""),
+        json.dumps(target.get("header_schema") or [], ensure_ascii=False, indent=2),
+        json.dumps(target.get("line_schema") or [], ensure_ascii=False, indent=2),
+        bool(vr.get("check_line_math", True)),
+        bool(vr.get("check_subtotal_sum", True)),
+        bool(vr.get("check_grand_total", True)),
+        bool(vr.get("check_qty_sum", False)),
+        bool(vr.get("check_tax_code_format", False)),
+        tol_num,
+        str(ol.get("primary_text_model") or "qwen2.5:7b"),
+        str(ol.get("vision_fallback_model") or "qwen2.5vl:7b"),
+        int(ol.get("num_ctx") or 8192),
+        bool(ol.get("local_privacy_mode", True)),
+        hints,
+    )
+
+
+@callback(
+    Output("ocr-refresh-seq", "data", allow_duplicate=True),
+    Output("ocr-selected-doctype-id", "data", allow_duplicate=True),
+    Output("ocr-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("ocr-btn-save-doctype", "n_clicks"),
+    Input("ocr-btn-del-doctype", "n_clicks"),
+    State("ocr-selected-doctype-id", "data"),
+    State("ocr-doctypes-store", "data"),
+    State("ocr-dt-code", "value"),
+    State("ocr-dt-name", "value"),
+    State("ocr-dt-desc", "value"),
+    State("ocr-dt-prompt-addendum", "value"),
+    State("ocr-dt-header-schema-json", "value"),
+    State("ocr-dt-line-schema-json", "value"),
+    State("ocr-dt-chk-line-math", "checked"),
+    State("ocr-dt-chk-subtotal", "checked"),
+    State("ocr-dt-chk-grand-total", "checked"),
+    State("ocr-dt-chk-qty-sum", "checked"),
+    State("ocr-dt-chk-tax-code", "checked"),
+    State("ocr-dt-tolerance", "value"),
+    State("ocr-dt-ollama-text-model", "value"),
+    State("ocr-dt-ollama-vision-model", "value"),
+    State("ocr-dt-ollama-num-ctx", "value"),
+    State("ocr-dt-ollama-privacy", "checked"),
+    State("ocr-refresh-seq", "data"),
+    prevent_initial_call=True,
+)
+def handle_doctype_crud(
+    _save_clicks: int | None,
+    _del_clicks: int | None,
+    selected_id: int | None,
+    doctypes: list[dict[str, Any]] | None,
+    code: str | None,
+    name: str | None,
+    desc: str | None,
+    prompt_addendum: str | None,
+    header_json_str: str | None,
+    line_json_str: str | None,
+    chk_line_math: bool | None,
+    chk_subtotal: bool | None,
+    chk_grand_total: bool | None,
+    chk_qty_sum: bool | None,
+    chk_tax_code: bool | None,
+    tolerance: Any,
+    ollama_text_model: str | None,
+    ollama_vision_model: str | None,
+    ollama_num_ctx: Any,
+    ollama_privacy: bool | None,
+    seq: int | None,
+) -> tuple[Any, Any, list[dict[str, Any]]]:
+    ctx = get_current_ctx()
+    if ctx is None:
+        return no_update, no_update, [toast_error("Phiên đăng nhập đã hết hạn.")]
+
+    trig = str(dash_ctx.triggered_id or "")
+    if trig == "ocr-btn-del-doctype":
+        if not selected_id:
+            return no_update, no_update, [toast_warning("Vui lòng chọn loại chứng từ cần xóa.")]
+        res = delete_ocr_doc_type(ctx, int(selected_id))
+        if not res.ok:
+            return no_update, no_update, [toast_error(_clean_msg(res.message or "Không thể xóa loại chứng từ."))]
+        return int(seq or 0) + 1, None, [toast_success("Đã xóa loại chứng từ.")]
+
+    try:
+        header_raw = json.loads(header_json_str or "[]")
+        line_raw = json.loads(line_json_str or "[]")
+        if not isinstance(header_raw, list) or not isinstance(line_raw, list):
+            return no_update, no_update, [toast_error("Schema Header và Line phải là mảng JSON hợp lệ.")]
+        header_schema = [OcrFieldSpec.model_validate(item) for item in header_raw]
+        line_schema = [OcrFieldSpec.model_validate(item) for item in line_raw]
+        val_rules = OcrValidationRules(
+            check_line_math=bool(chk_line_math),
+            check_subtotal_sum=bool(chk_subtotal),
+            check_grand_total=bool(chk_grand_total),
+            check_qty_sum=bool(chk_qty_sum),
+            check_tax_code_format=bool(chk_tax_code),
+            tolerance=Decimal(str(tolerance)) if tolerance is not None and str(tolerance).strip() != "" else Decimal("1"),
+        )
+        ollama_ext = OllamaExtensionConfig(
+            primary_text_model=(ollama_text_model or "qwen2.5:7b").strip(),
+            vision_fallback_model=(ollama_vision_model or "qwen2.5vl:7b").strip(),
+            num_ctx=int(ollama_num_ctx or 8192),
+            local_privacy_mode=bool(ollama_privacy),
+        )
+    except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+        msg = _format_validation_error(exc) if isinstance(exc, ValidationError) else f"Lỗi JSON cấu hình: {exc}"
+        return no_update, no_update, [toast_error(_clean_msg(msg))]
+
+    if selected_id:
+        existing = next((d for d in (doctypes or []) if int(d["id"]) == int(selected_id)), None)
+        dto_upd = OcrDocTypeUpdateDTO(
+            name=(name or "").strip() or None,
+            description=desc,
+            header_schema=header_schema,
+            line_schema=line_schema,
+            validation_rules=val_rules,
+            prompt_addendum=prompt_addendum,
+            ollama_extension=ollama_ext,
+            row_version=int(existing["row_version"]) if existing and existing.get("row_version") else None,
+        )
+        res = update_ocr_doc_type(ctx, int(selected_id), dto_upd)
+        if not res.ok:
+            return no_update, no_update, [toast_error(_clean_msg(res.message or "Không thể cập nhật loại chứng từ."))]
+        return int(seq or 0) + 1, int(selected_id), [toast_success("Đã cập nhật loại chứng từ.")]
+
+    try:
+        dto_new = OcrDocTypeCreateDTO(
+            code=(code or "").strip(),
+            name=(name or "").strip(),
+            description=desc,
+            header_schema=header_schema,
+            line_schema=line_schema,
+            validation_rules=val_rules,
+            prompt_addendum=prompt_addendum,
+            ollama_extension=ollama_ext,
+        )
+    except ValidationError as exc:
+        return no_update, no_update, [toast_error(_format_validation_error(exc))]
+
+    res = create_ocr_doc_type(ctx, dto_new)
+    if not res.ok or not isinstance(res.data, dict):
+        return no_update, no_update, [toast_error(_clean_msg(res.message or "Không thể tạo loại chứng từ."))]
+    return int(seq or 0) + 1, int(res.data["id"]), [toast_success("Đã tạo loại chứng từ mới.")]
+
+
+@callback(
+    Output("ocr-schema-editor-modal", "opened"),
+    Output("ocr-schema-editor-modal", "title"),
+    Output("ocr-schema-editor-target", "data"),
+    Output("ocr-schema-editor-text", "value"),
+    Output("ocr-schema-editor-alert", "children"),
+    Output("ocr-dt-header-schema-json", "value", allow_duplicate=True),
+    Output("ocr-dt-line-schema-json", "value", allow_duplicate=True),
+    Output("ocr-refresh-seq", "data", allow_duplicate=True),
+    Output("ocr-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("ocr-btn-expand-hdr-json", "n_clicks"),
+    Input("ocr-btn-expand-line-json", "n_clicks"),
+    Input("ocr-btn-schema-format", "n_clicks"),
+    Input("ocr-btn-schema-cancel", "n_clicks"),
+    Input("ocr-btn-schema-save", "n_clicks"),
+    State("ocr-schema-editor-target", "data"),
+    State("ocr-schema-editor-text", "value"),
+    State("ocr-dt-header-schema-json", "value"),
+    State("ocr-dt-line-schema-json", "value"),
+    State("ocr-selected-doctype-id", "data"),
+    State("ocr-doctypes-store", "data"),
+    State("ocr-refresh-seq", "data"),
+    prevent_initial_call=True,
+)
+def handle_schema_editor_modal(
+    _open_hdr: int | None,
+    _open_line: int | None,
+    _fmt_clicks: int | None,
+    _cancel_clicks: int | None,
+    _save_clicks: int | None,
+    target: str | None,
+    editor_text: str | None,
+    hdr_json_str: str | None,
+    line_json_str: str | None,
+    selected_id: int | None,
+    doctypes: list[dict[str, Any]] | None,
+    seq: int | None,
+) -> tuple[Any, ...]:
+    trig = str(dash_ctx.triggered_id or "")
+    if trig == "ocr-btn-expand-hdr-json":
+        return (
+            True,
+            "Chỉnh sửa toàn bộ Schema Header (JSON)",
+            "header",
+            hdr_json_str or "[]",
+            [],
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+        )
+    if trig == "ocr-btn-expand-line-json":
+        return (
+            True,
+            "Chỉnh sửa toàn bộ Schema Line Items (JSON)",
+            "line",
+            line_json_str or "[]",
+            [],
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+        )
+    if trig == "ocr-btn-schema-cancel":
+        return (False, no_update, no_update, no_update, [], no_update, no_update, no_update, no_update)
+
+    try:
+        parsed = json.loads(editor_text or "[]")
+        if not isinstance(parsed, list):
+            raise ValueError("Schema phải là một mảng JSON (danh sách các đối tượng trường).")
+        specs = [OcrFieldSpec.model_validate(item) for item in parsed]
+        pretty = json.dumps([s.model_dump(mode="json") for s in specs], ensure_ascii=False, indent=2)
+    except (json.JSONDecodeError, ValidationError, ValueError) as exc:
+        err_msg = _format_validation_error(exc) if isinstance(exc, ValidationError) else f"JSON không hợp lệ: {exc}"
+        alert = dmc.Alert(
+            _clean_msg(err_msg),
+            color="red",
+            icon=DashIconify(icon="lucide:alert-circle", width=16),
+            p="xs",
+        )
+        return (True, no_update, no_update, no_update, alert, no_update, no_update, no_update, no_update)
+
+    if trig == "ocr-btn-schema-format":
+        ok_alert = dmc.Alert(
+            f"JSON hợp lệ ({len(specs)} trường đã chuẩn hóa).",
+            color="teal",
+            icon=DashIconify(icon="lucide:check-circle-2", width=16),
+            p="xs",
+        )
+        return (True, no_update, no_update, pretty, ok_alert, no_update, no_update, no_update, no_update)
+
+    if trig == "ocr-btn-schema-save":
+        eff_target = (target or "header").lower()
+        out_hdr = pretty if eff_target == "header" else no_update
+        out_line = pretty if eff_target == "line" else no_update
+
+        # Nếu đang sửa loại chứng từ đã có trong DB -> lưu thẳng xuống DB ngay (UI-011)
+        if selected_id:
+            ctx = get_current_ctx()
+            if ctx is None:
+                return (
+                    True,
+                    no_update,
+                    no_update,
+                    pretty,
+                    dmc.Alert("Phiên đăng nhập đã hết hạn.", color="red", p="xs"),
+                    no_update,
+                    no_update,
+                    no_update,
+                    no_update,
+                )
+            existing = next((d for d in (doctypes or []) if int(d["id"]) == int(selected_id)), None)
+            dto_upd = OcrDocTypeUpdateDTO(
+                header_schema=specs if eff_target == "header" else None,
+                line_schema=specs if eff_target == "line" else None,
+                row_version=int(existing["row_version"]) if existing and existing.get("row_version") else None,
+            )
+            res = update_ocr_doc_type(ctx, int(selected_id), dto_upd)
+            if not res.ok:
+                err_alert = dmc.Alert(
+                    _clean_msg(res.message or "Không thể lưu Schema vào cơ sở dữ liệu."),
+                    color="red",
+                    p="xs",
+                )
+                return (True, no_update, no_update, pretty, err_alert, no_update, no_update, no_update, no_update)
+            label_vn = "Schema Header" if eff_target == "header" else "Schema Line Items"
+            return (
+                False,
+                no_update,
+                no_update,
+                pretty,
+                [],
+                out_hdr,
+                out_line,
+                int(seq or 0) + 1,
+                [toast_success(f"Đã lưu {label_vn} ({len(specs)} trường) vào cơ sở dữ liệu.")],
+            )
+
+        return (
+            False,
+            no_update,
+            no_update,
+            pretty,
+            [],
+            out_hdr,
+            out_line,
+            no_update,
+            [toast_success("Đã áp dụng Schema JSON vào biểu mẫu. Bấm Lưu loại chứng từ để tạo mới.")],
+        )
+
+    return (no_update,) * 9
+
+
+@callback(
+    Output("ocr-prompt-preview-modal", "opened"),
+    Output("ocr-prompt-preview-body", "children"),
+    Input("ocr-btn-preview-prompt", "n_clicks"),
+    Input("ocr-prompt-preview-mode", "value"),
+    State("ocr-dt-code", "value"),
+    State("ocr-prompt-preview-modal", "opened"),
+    prevent_initial_call=True,
+)
+def handle_prompt_preview(
+    _btn_clicks: int | None,
+    exec_mode: str | None,
+    dt_code: str | None,
+    is_opened: bool | None,
+) -> tuple[bool, Any]:
+    trig = str(dash_ctx.triggered_id or "")
+    if trig == "ocr-prompt-preview-mode" and not is_opened:
+        return False, no_update
+
+    ctx = get_current_ctx()
+    code = (dt_code or "INVOICE").strip().upper() or "INVOICE"
+    if ctx is None:
+        return True, dmc.Alert("Phiên đăng nhập đã hết hạn.", color="red")
+
+    res = preview_ocr_prompt(ctx, doc_type_code=code, exec_mode=exec_mode or "TEXT_ONLY")
+    if not res.ok or not isinstance(res.data, dict):
+        return True, dmc.Alert(_clean_msg(res.message or "Không thể tạo bản xem trước Prompt."), color="red")
+
+    data = res.data
+    body = dmc.Stack(
+        [
+            dmc.Text("System Prompt", size="xs", fw=600),
+            html.Pre(str(data.get("system_prompt") or ""), className="rh-code ocr-code-block"),
+            dmc.Text("User Prompt", size="xs", fw=600),
+            html.Pre(str(data.get("user_prompt") or ""), className="rh-code ocr-code-block"),
+            dmc.Text("JSON Schema", size="xs", fw=600),
+            html.Pre(
+                json.dumps(data.get("json_schema") or {}, ensure_ascii=False, indent=2),
+                className="rh-code ocr-code-block",
+            ),
+            dmc.Text("Cấu hình mở rộng Ollama Local (Task 129)", size="xs", fw=600),
+            html.Pre(
+                json.dumps(
+                    {
+                        "ollama_extension": data.get("ollama_extension") or {},
+                        "ollama_request_options": data.get("ollama_request_options") or {},
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                className="rh-code ocr-code-block",
+            ),
+        ],
+        gap="xs",
+    )
+    return True, body
+
+
+@callback(
+    Output("ocr-hint-partner-key", "value"),
+    Output("ocr-hint-partner-name", "value"),
+    Output("ocr-hint-text", "value"),
+    Output("ocr-selected-hint-id", "data", allow_duplicate=True),
+    Input("ocr-selected-hint-id", "data"),
+    Input("ocr-btn-new-hint", "n_clicks"),
+    State("ocr-hints-store", "data"),
+    prevent_initial_call=True,
+)
+def populate_hint_form(
+    selected_hint_id: int | None,
+    _new_clicks: int | None,
+    hints: list[dict[str, Any]] | None,
+) -> tuple[str, str, str, Any]:
+    if str(dash_ctx.triggered_id or "") == "ocr-btn-new-hint":
+        return "", "", "", None
+    target = next((h for h in (hints or []) if selected_hint_id is not None and int(h["id"]) == int(selected_hint_id)), None)
+    if target is None:
+        return "", "", "", no_update
+    return (
+        str(target.get("partner_key") or ""),
+        str(target.get("partner_name") or ""),
+        str(target.get("hint_text") or ""),
+        no_update,
+    )
+
+
+@callback(
+    Output("ocr-refresh-seq", "data", allow_duplicate=True),
+    Output("ocr-selected-hint-id", "data", allow_duplicate=True),
+    Output("ocr-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("ocr-btn-save-hint", "n_clicks"),
+    Input("ocr-btn-del-hint", "n_clicks"),
+    State("ocr-selected-hint-id", "data"),
+    State("ocr-dt-code", "value"),
+    State("ocr-hint-partner-key", "value"),
+    State("ocr-hint-partner-name", "value"),
+    State("ocr-hint-text", "value"),
+    State("ocr-refresh-seq", "data"),
+    prevent_initial_call=True,
+)
+def handle_hint_crud(
+    _save_clicks: int | None,
+    _del_clicks: int | None,
+    selected_hint_id: int | None,
+    dt_code: str | None,
+    partner_key: str | None,
+    partner_name: str | None,
+    hint_text: str | None,
+    seq: int | None,
+) -> tuple[Any, Any, list[dict[str, Any]]]:
+    ctx = get_current_ctx()
+    if ctx is None:
+        return no_update, no_update, [toast_error("Phiên đăng nhập đã hết hạn.")]
+
+    trig = str(dash_ctx.triggered_id or "")
+    if trig == "ocr-btn-del-hint":
+        if not selected_hint_id:
+            return no_update, no_update, [toast_warning("Vui lòng chọn quy tắc đối tác cần xóa.")]
+        res = delete_ocr_partner_hint(ctx, int(selected_hint_id))
+        if not res.ok:
+            return no_update, no_update, [toast_error(_clean_msg(res.message or "Không thể xóa quy tắc đối tác."))]
+        return int(seq or 0) + 1, None, [toast_success("Đã xóa quy tắc đối tác.")]
+
+    if not dt_code or not dt_code.strip():
+        return no_update, no_update, [toast_warning("Vui lòng chọn loại chứng từ trước khi lưu quy tắc đối tác.")]
+
+    try:
+        dto = OcrPartnerHintDTO(
+            doc_type_code=dt_code.strip(),
+            partner_key=(partner_key or "").strip(),
+            partner_name=(partner_name or "").strip() or None,
+            hint_text=(hint_text or "").strip(),
+            is_active=True,
+        )
+    except ValidationError as exc:
+        return no_update, no_update, [toast_error(_format_validation_error(exc))]
+
+    if selected_hint_id:
+        res = update_ocr_partner_hint(ctx, int(selected_hint_id), dto)
+        if not res.ok:
+            return no_update, no_update, [toast_error(_clean_msg(res.message or "Không thể cập nhật quy tắc."))]
+        return int(seq or 0) + 1, int(selected_hint_id), [toast_success("Đã cập nhật quy tắc đối tác.")]
+
+    res = create_ocr_partner_hint(ctx, dto)
+    if not res.ok or not isinstance(res.data, dict):
+        return no_update, no_update, [toast_error(_clean_msg(res.message or "Không thể thêm quy tắc đối tác."))]
+    return int(seq or 0) + 1, int(res.data["id"]), [toast_success("Đã thêm quy tắc đối tác mới.")]
+
+
+# ---------------------------------------------------------------------------
+# Server Callbacks — Tab 3: Cấu hình Multi-LLM Provider
+# ---------------------------------------------------------------------------
+
+
+@callback(
+    Output("ocr-providers-store", "data"),
+    Output("ocr-provider-list", "children"),
+    Output("ocr-upload-provider", "data"),
+    Input("ocr-main-tabs", "value"),
+    Input("ocr-refresh-seq", "data"),
+    Input("ocr-selected-provider-id", "data"),
+)
+def load_providers_list(
+    _tab: str | None,
+    _seq: int | None,
+    selected_id: int | None,
+) -> tuple[list[dict[str, Any]], list[Any], list[dict[str, str]]]:
+    ctx = get_current_ctx()
+    default_opt = [{"label": "OFFLINE — Offline Rule + RapidOCR", "value": "OFFLINE"}]
+    if ctx is None:
+        return [], [], default_opt
+    res = list_ocr_providers(ctx, only_active=False)
+    items = res.data if (res.ok and isinstance(res.data, list)) else []
+    active_opts = [
+        {"label": f"{p['code']} — {p['name']}", "value": str(p["id"])}
+        for p in items
+        if p.get("is_active", True)
+    ]
+    return items, _render_provider_list_cards(items, selected_id), [*default_opt, *active_opts]
+
+
+@callback(
+    Output("ocr-selected-provider-id", "data"),
+    Input({"type": "ocr-pv-card", "id": ALL}, "n_clicks"),
+    Input("ocr-btn-new-provider", "n_clicks"),
+    State("ocr-selected-provider-id", "data"),
+    prevent_initial_call=True,
+)
+def select_provider_card(
+    _card_clicks: list[int | None],
+    _new_clicks: int | None,
+    current_id: int | None,
+) -> Any:
+    trig = dash_ctx.triggered_id
+    if trig == "ocr-btn-new-provider":
+        return None
+    if isinstance(trig, dict) and trig.get("type") == "ocr-pv-card":
+        trig_val = dash_ctx.triggered[0].get("value") if dash_ctx.triggered else None
+        if not trig_val:
+            return no_update
+        return int(trig["id"])
+    return current_id
+
+
+@callback(
+    Output("ocr-pv-code", "value"),
+    Output("ocr-pv-name", "value"),
+    Output("ocr-pv-type", "value"),
+    Output("ocr-pv-exec-mode", "value"),
+    Output("ocr-pv-base-url", "value"),
+    Output("ocr-pv-model-name", "value"),
+    Output("ocr-pv-api-key", "value"),
+    Output("ocr-pv-api-key", "placeholder"),
+    Output("ocr-pv-headers-json", "value"),
+    Output("ocr-pv-timeout", "value"),
+    Output("ocr-pv-priority", "value"),
+    Output("ocr-pv-allow-private", "checked"),
+    Output("ocr-pv-is-default", "checked"),
+    Output("ocr-pv-is-active", "checked"),
+    Output("ocr-pv-ping-result", "children", allow_duplicate=True),
+    Input("ocr-selected-provider-id", "data"),
+    State("ocr-providers-store", "data"),
+    prevent_initial_call=True,
+)
+def populate_provider_form(
+    selected_id: int | None,
+    providers: list[dict[str, Any]] | None,
+) -> tuple[Any, ...]:
+    target = next((p for p in (providers or []) if selected_id is not None and int(p["id"]) == int(selected_id)), None)
+    if target is None:
+        return (
+            "",
+            "",
+            "OPENAI_COMPATIBLE",
+            "TEXT_ONLY",
+            "",
+            "",
+            "",
+            "Nhập API Key mới",
+            "",
+            60,
+            10,
+            False,
+            False,
+            True,
+            [],
+        )
+    key_placeholder = (
+        "Đã lưu API Key mã hóa (để trống nếu giữ nguyên)"
+        if target.get("has_api_key")
+        else "Nhập API Key mới"
+    )
+    return (
+        str(target.get("code") or ""),
+        str(target.get("name") or ""),
+        str(target.get("provider_type") or "OPENAI_COMPATIBLE"),
+        str(target.get("exec_mode") or "TEXT_ONLY"),
+        str(target.get("base_url") or ""),
+        str(target.get("model_name") or ""),
+        "",
+        key_placeholder,
+        "",
+        int(target.get("timeout_sec") or 60),
+        int(target.get("priority") or 10),
+        bool(target.get("allow_private_net")),
+        bool(target.get("is_default")),
+        bool(target.get("is_active", True)),
+        [],
+    )
+
+
+@callback(
+    Output("ocr-refresh-seq", "data", allow_duplicate=True),
+    Output("ocr-selected-provider-id", "data", allow_duplicate=True),
+    Output("ocr-pv-ping-result", "children", allow_duplicate=True),
+    Output("ocr-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("ocr-btn-save-provider", "n_clicks"),
+    Input("ocr-btn-del-provider", "n_clicks"),
+    Input("ocr-btn-ping-provider", "n_clicks"),
+    State("ocr-selected-provider-id", "data"),
+    State("ocr-providers-store", "data"),
+    State("ocr-pv-code", "value"),
+    State("ocr-pv-name", "value"),
+    State("ocr-pv-type", "value"),
+    State("ocr-pv-exec-mode", "value"),
+    State("ocr-pv-base-url", "value"),
+    State("ocr-pv-model-name", "value"),
+    State("ocr-pv-api-key", "value"),
+    State("ocr-pv-headers-json", "value"),
+    State("ocr-pv-timeout", "value"),
+    State("ocr-pv-priority", "value"),
+    State("ocr-pv-allow-private", "checked"),
+    State("ocr-pv-is-default", "checked"),
+    State("ocr-pv-is-active", "checked"),
+    State("ocr-refresh-seq", "data"),
+    prevent_initial_call=True,
+)
+def handle_provider_crud(
+    _save_clicks: int | None,
+    _del_clicks: int | None,
+    _ping_clicks: int | None,
+    selected_id: int | None,
+    providers: list[dict[str, Any]] | None,
+    code: str | None,
+    name: str | None,
+    provider_type: str | None,
+    exec_mode: str | None,
+    base_url: str | None,
+    model_name: str | None,
+    api_key: str | None,
+    headers_json_str: str | None,
+    timeout_sec: Any,
+    priority: Any,
+    allow_private: bool | None,
+    is_default: bool | None,
+    is_active: bool | None,
+    seq: int | None,
+) -> tuple[Any, Any, Any, list[dict[str, Any]]]:
+    ctx = get_current_ctx()
+    if ctx is None:
+        return no_update, no_update, no_update, [toast_error("Phiên đăng nhập đã hết hạn.")]
+
+    trig = str(dash_ctx.triggered_id or "")
+
+    if trig == "ocr-btn-ping-provider":
+        if not selected_id:
+            return no_update, no_update, no_update, [toast_warning("Vui lòng lưu hoặc chọn Provider trước khi Ping.")]
+        res = ping_ocr_provider(ctx, int(selected_id))
+        if not res.ok or not isinstance(res.data, dict):
+            msg = _clean_msg(res.message or "Ping kết nối thất bại.")
+            alert = dmc.Alert(msg, title="Kết nối thất bại", color="red", icon=DashIconify(icon="lucide:wifi-off", width=16))
+            return no_update, no_update, alert, [toast_error(msg)]
+        latency = res.data.get("latency_ms", 0)
+        msg = _clean_msg(str(res.data.get("message") or "Kết nối thành công."))
+        alert = dmc.Alert(
+            f"{msg} (Độ trễ: {latency} ms)",
+            title="Ping thành công",
+            color="teal",
+            icon=DashIconify(icon="lucide:wifi", width=16),
+        )
+        return no_update, no_update, alert, [toast_success("Ping Provider thành công.")]
+
+    if trig == "ocr-btn-del-provider":
+        if not selected_id:
+            return no_update, no_update, no_update, [toast_warning("Vui lòng chọn Provider cần xóa.")]
+        res = delete_ocr_provider(ctx, int(selected_id))
+        if not res.ok:
+            return no_update, no_update, no_update, [toast_error(_clean_msg(res.message or "Không thể xóa Provider."))]
+        return int(seq or 0) + 1, None, [], [toast_success("Đã xóa Provider.")]
+
+    headers_dict: dict[str, str] | None = None
+    if headers_json_str and headers_json_str.strip():
+        try:
+            parsed_h = json.loads(headers_json_str)
+            if not isinstance(parsed_h, dict):
+                return no_update, no_update, no_update, [toast_error("Headers tùy chỉnh phải là JSON object.")]
+            headers_dict = {str(k): str(v) for k, v in parsed_h.items()}
+        except json.JSONDecodeError as exc:
+            return no_update, no_update, no_update, [toast_error(f"Headers JSON không hợp lệ: {exc}")]
+
+    p_type: Literal["OFFLINE_RULE", "OPENAI_COMPATIBLE", "GEMINI", "ANTHROPIC", "OLLAMA_LOCAL"] = (
+        provider_type  # type: ignore[assignment]
+        if provider_type in {"OFFLINE_RULE", "OPENAI_COMPATIBLE", "GEMINI", "ANTHROPIC", "OLLAMA_LOCAL"}
+        else "OPENAI_COMPATIBLE"
+    )
+    e_mode: Literal["TEXT_ONLY", "VISION"] = "VISION" if exec_mode == "VISION" else "TEXT_ONLY"
+
+    if selected_id:
+        existing = next((p for p in (providers or []) if int(p["id"]) == int(selected_id)), None)
+        try:
+            dto_upd = OcrProviderUpdateDTO(
+                name=(name or "").strip() or None,
+                provider_type=p_type,
+                exec_mode=e_mode,
+                base_url=base_url,
+                model_name=model_name,
+                api_key=api_key if (api_key and api_key.strip()) else None,
+                headers=headers_dict,
+                timeout_sec=int(timeout_sec or 60),
+                priority=int(priority or 10),
+                allow_private_net=bool(allow_private),
+                is_default=bool(is_default),
+                is_active=bool(is_active),
+                row_version=int(existing["row_version"]) if existing and existing.get("row_version") else None,
+            )
+        except ValidationError as exc:
+            return no_update, no_update, no_update, [toast_error(_format_validation_error(exc))]
+
+        res = update_ocr_provider(ctx, int(selected_id), dto_upd)
+        if not res.ok:
+            return no_update, no_update, no_update, [toast_error(_clean_msg(res.message or "Không thể cập nhật Provider."))]
+        return int(seq or 0) + 1, int(selected_id), no_update, [toast_success("Đã cập nhật cấu hình Provider.")]
+
+    try:
+        dto_new = OcrProviderCreateDTO(
+            code=(code or "").strip(),
+            name=(name or "").strip(),
+            provider_type=p_type,
+            exec_mode=e_mode,
+            base_url=base_url,
+            model_name=model_name,
+            api_key=api_key if (api_key and api_key.strip()) else None,
+            headers=headers_dict,
+            timeout_sec=int(timeout_sec or 60),
+            priority=int(priority or 10),
+            allow_private_net=bool(allow_private),
+            is_default=bool(is_default),
+            is_active=bool(is_active),
+        )
+    except ValidationError as exc:
+        return no_update, no_update, no_update, [toast_error(_format_validation_error(exc))]
+
+    res = create_ocr_provider(ctx, dto_new)
+    if not res.ok or not isinstance(res.data, dict):
+        return no_update, no_update, no_update, [toast_error(_clean_msg(res.message or "Không thể tạo Provider."))]
+    return int(seq or 0) + 1, int(res.data["id"]), [], [toast_success("Đã thêm Provider mới.")]
