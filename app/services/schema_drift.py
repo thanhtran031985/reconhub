@@ -202,12 +202,16 @@ def drift_status(drifts: list[dict[str, Any]]) -> str:
 
 
 def check_live_drift(engine: Engine | None = None) -> dict[str, Any]:
-    """So sánh model với database app thật. Dùng cho UI sau; không dùng ctx."""
+    """So sánh model với database app thật. Dùng cho UI sau; không dùng ctx.
+
+    Không ``dispose()`` singleton engine từ :func:`get_recon_engine`; bỏ qua
+    bảng hệ thống/động ngay trong bước reflection để tiết kiệm chi phí.
+    """
     live_engine = engine or get_recon_engine()
-    try:
-        db_tables = [t for t in inspect_live_db(live_engine) if not _is_dynamic_or_ignored_table(str(t["name"]))]
-    finally:
-        if engine is None:
-            live_engine.dispose()
+    db_tables = [
+        t
+        for t in inspect_live_db(live_engine, skip_tables=_is_dynamic_or_ignored_table)
+        if not _is_dynamic_or_ignored_table(str(t["name"]))
+    ]
     drifts = compare_schemas(extract_model_schema(), db_tables)
     return {"status": drift_status(drifts), "drifts": drifts}

@@ -180,7 +180,14 @@ main > div > div,
   background-color: var(--primary-soft, #ebf3fc);
 }
 
-/* Data Model Explorer (task 31): dòng table, group header, match highlight. */
+/* Data Model Explorer (task 31 & 127): dòng table, group header, match highlight. */
+.dm-explorer-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+  padding: 8px;
+}
+
 .dm-table-row {
   display: flex;
   align-items: center;
@@ -188,13 +195,11 @@ main > div > div,
   min-width: 0;
 }
 
-.dm-table-row .mantine-Tooltip-root {
-  flex: 1;
-  min-width: 0;
-}
-
 .dm-table-item {
   display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
   width: 100%;
   min-width: 0;
   text-align: left;
@@ -204,6 +209,161 @@ main > div > div,
   padding: 4px 6px;
   cursor: pointer;
   font-family: inherit;
+  color: var(--mantine-color-text);
+}
+
+.dm-table-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--mantine-color-text);
+}
+
+.dm-table-item.active .dm-table-name {
+  font-weight: 600;
+}
+
+.dm-table-cnt {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--mantine-color-dimmed);
+}
+
+.dm-table-match {
+  font-size: 11px;
+  max-width: 96px;
+  flex-shrink: 1;
+}
+
+.dm-more-glyph {
+  display: inline-block;
+  font-size: 15px;
+  line-height: 1;
+  font-weight: 700;
+}
+
+.dm-more-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mantine-color-dimmed);
+  cursor: pointer;
+  font-size: 15px;
+  line-height: 1;
+  font-weight: 700;
+  padding: 0;
+}
+
+.dm-more-btn:hover {
+  background-color: var(--mantine-color-default-hover);
+  color: var(--mantine-color-text);
+}
+
+.dm-context-menu {
+  position: fixed;
+  z-index: 400;
+  min-width: 196px;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 6px;
+  background: var(--mantine-color-body);
+  border: 1px solid var(--mantine-color-default-border);
+  box-shadow: var(--mantine-shadow-md);
+}
+
+.dm-table-menu-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  padding: 6px 10px;
+  font-size: 13px;
+  font-family: inherit;
+  color: var(--mantine-color-text);
+  cursor: pointer;
+}
+
+.dm-table-menu-item:hover {
+  background-color: var(--mantine-color-default-hover);
+}
+
+.dm-chevron {
+  display: inline-block;
+  width: 14px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--mantine-color-dimmed);
+}
+
+.dm-empty-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 24px 16px;
+  text-align: center;
+}
+
+.dm-empty-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mantine-color-text);
+}
+
+.dm-empty-desc {
+  font-size: 12px;
+  color: var(--mantine-color-dimmed);
+}
+
+.dm-empty-action-btn {
+  margin-top: 6px;
+  padding: 5px 10px;
+  border-radius: 4px;
+  border: 1px solid var(--mantine-color-default-border);
+  background: var(--mantine-color-body);
+  color: var(--mantine-color-text);
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.dm-empty-action-btn:hover {
+  background-color: var(--mantine-color-default-hover);
+}
+
+.dm-error-box {
+  margin: 8px;
+  padding: 10px 12px;
+  border-radius: 6px;
+  border: 1px solid var(--mantine-color-red-outline);
+  background: var(--mantine-color-red-light);
+  color: var(--mantine-color-red-light-color);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.dm-group-inner {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--mantine-color-text);
 }
 
 .dm-table-item:hover {
@@ -272,16 +432,186 @@ main > div > div,
   }
 }
 
-/* Data Model Explorer (task 31 bước 5): ER Canvas entity + relationship lines. */
+/* Data Model Explorer (task 31 bước 5 & task 127): ER Canvas entity (đồng bộ phong cách /report-models) + SVG Bezier relationship lines. */
+.dm-canvas-toolbar {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--mantine-color-default-border);
+  background-color: var(--mantine-color-body);
+  flex-shrink: 0;
+}
+
+#data-model-canvas-container {
+  background-color: var(--mantine-color-default-hover);
+  padding: 16px;
+}
+
 .dm-entity {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+  box-sizing: border-box;
   text-align: left;
-  background: var(--mantine-color-body, #FFFFFF);
-  border: 1px solid var(--line, #E0E0E0);
+  background-color: var(--mantine-color-body);
+  border: 1px solid var(--mantine-color-default-border);
   border-radius: 6px;
-  padding: 4px 6px;
   cursor: pointer;
   overflow: hidden;
+  user-select: none;
   font-family: inherit;
+  color: var(--mantine-color-text);
+  box-shadow: var(--mantine-shadow-xs);
+}
+
+.dm-entity:hover {
+  border-color: var(--primary, #0F6CBD);
+}
+
+.dm-entity-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0 8px;
+  width: 100%;
+  box-sizing: border-box;
+  border-bottom: 1px solid var(--mantine-color-default-border);
+  background-color: var(--mantine-color-default-hover);
+  cursor: grab;
+}
+
+.dm-entity-head:active {
+  cursor: grabbing;
+}
+
+.dm-entity.is-compact .dm-entity-head {
+  height: 100%;
+  min-height: 0;
+  border-bottom: none;
+}
+
+.dm-entity-head-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.dm-entity-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--mantine-color-text);
+}
+
+.dm-domain-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  white-space: nowrap;
+  background-color: var(--mantine-color-gray-light);
+  color: var(--mantine-color-gray-light-color);
+}
+
+.dm-domain-core {
+  background-color: var(--mantine-color-blue-light);
+  color: var(--mantine-color-blue-light-color);
+}
+
+.dm-domain-recon {
+  background-color: var(--mantine-color-teal-light);
+  color: var(--mantine-color-teal-light-color);
+}
+
+.dm-domain-report {
+  background-color: var(--mantine-color-violet-light);
+  color: var(--mantine-color-violet-light-color);
+}
+
+.dm-domain-admin {
+  background-color: var(--mantine-color-orange-light);
+  color: var(--mantine-color-orange-light-color);
+}
+
+.dm-entity-cnt {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--mantine-color-dimmed);
+}
+
+.dm-entity-cols {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+}
+
+.dm-col-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.dm-col-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.dm-badge-pk {
+  background-color: var(--mantine-color-blue-light);
+  color: var(--mantine-color-blue-light-color);
+}
+
+.dm-badge-fk {
+  background-color: var(--mantine-color-orange-light);
+  color: var(--mantine-color-orange-light-color);
+}
+
+.dm-badge-uq {
+  background-color: var(--mantine-color-violet-light);
+  color: var(--mantine-color-violet-light-color);
+}
+
+.dm-col-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+  font-size: 11px;
+  color: var(--mantine-color-text);
+}
+
+.dm-col-type {
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 10px;
+  color: var(--mantine-color-dimmed);
 }
 
 .dm-entity.selected {
@@ -293,7 +623,57 @@ main > div > div,
 }
 
 .dm-entity.dimmed {
-  opacity: 0.45;
+  opacity: 0.48;
+}
+
+.dm-rel-svg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  z-index: 1;
+  overflow: visible;
+}
+
+.dm-svg-path {
+  stroke: var(--mantine-color-dimmed);
+  stroke-width: 1.65;
+  opacity: 0.55;
+  transition: stroke 120ms ease, opacity 120ms ease;
+}
+
+.dm-svg-path.related,
+.dm-svg-path.selected {
+  stroke: var(--primary, #0F6CBD);
+  stroke-width: 2.5;
+  opacity: 1;
+}
+
+.dm-svg-path.dimmed {
+  opacity: 0.14;
+}
+
+.dm-svg-dot {
+  fill: var(--mantine-color-body);
+  stroke: var(--mantine-color-dimmed);
+  stroke-width: 1.5;
+  opacity: 0.7;
+}
+
+.dm-svg-dot.related,
+.dm-svg-dot.selected {
+  fill: var(--primary, #0F6CBD);
+  stroke: var(--primary, #0F6CBD);
+  opacity: 1;
+}
+
+.dm-svg-dot.dimmed {
+  opacity: 0.14;
+}
+
+.dm-rel-hit {
+  pointer-events: stroke;
+  cursor: pointer;
 }
 
 .dm-rel-line {
@@ -312,10 +692,18 @@ main > div > div,
 
 .dm-col-row {
   display: flex;
-  gap: 4px;
+  justify-content: space-between;
+  gap: 6px;
   align-items: center;
+  height: 24px;
+  padding: 0 8px;
+  box-sizing: border-box;
   font-size: 11px;
   min-width: 0;
+}
+
+.dm-col-row:hover {
+  background-color: var(--mantine-color-primary-light);
 }
 
 .dm-col-row.dm-match {

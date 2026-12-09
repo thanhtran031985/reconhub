@@ -9,6 +9,8 @@ không expose dữ liệu dòng, secret hay connection string.
 from __future__ import annotations
 
 import json
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -23,37 +25,75 @@ DATA_MODEL_DIR = Path(__file__).resolve().parents[2] / "docs" / "data-model"
 MANIFEST_FILE = "schema-manifest.json"
 HISTORY_FILE = "schema-history.json"
 
+DRIFT_CACHE_TTL_SECONDS = 60.0
+_MAX_CACHE_ENTRIES = 32
+
+_CACHE_LOCK = threading.Lock()
+_JSON_FILE_CACHE: dict[Path, tuple[tuple[int, int], Any]] = {}
+_DRIFT_CACHE: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+
+
+def invalidate_data_model_cache() -> None:
+    """Xóa toàn bộ cache manifest/history và kết quả live drift."""
+    with _CACHE_LOCK:
+        _JSON_FILE_CACHE.clear()
+        _DRIFT_CACHE.clear()
+
+
+def _load_cached_json(path: Path) -> Any:
+    """Đọc file JSON kèm cache theo ``(mtime_ns, size)`` (read-only snapshot)."""
+    resolved = path.resolve()
+    stat = resolved.stat()
+    sig = (stat.st_mtime_ns, stat.st_size)
+    with _CACHE_LOCK:
+        cached = _JSON_FILE_CACHE.get(resolved)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    data = json.loads(resolved.read_text(encoding="utf-8"))
+    with _CACHE_LOCK:
+        if len(_JSON_FILE_CACHE) >= _MAX_CACHE_ENTRIES:
+            _JSON_FILE_CACHE.clear()
+        _JSON_FILE_CACHE[resolved] = (sig, data)
+    return data
+
 
 def load_manifest(data_dir: Path | str | None = None) -> dict[str, Any]:
-    """Đọc manifest đã commit. Lỗi file -> FileNotFoundError/JSONDecodeError."""
+    """Đọc manifest đã commit (cache theo mtime/size). Lỗi file -> FileNotFoundError/JSONDecodeError."""
     directory = Path(data_dir) if data_dir is not None else DATA_MODEL_DIR
-    text = (directory / MANIFEST_FILE).read_text(encoding="utf-8")
-    manifest = json.loads(text)
+    manifest = _load_cached_json(directory / MANIFEST_FILE)
     if not isinstance(manifest, dict):
         raise ValueError("Schema manifest không đúng định dạng")
     return manifest
 
 
 def load_history(data_dir: Path | str | None = None) -> list[dict[str, Any]]:
-    """Đọc history đã commit (bare JSON list, không có wrapper)."""
+    """Đọc history đã commit (bare JSON list, cache theo mtime/size)."""
     directory = Path(data_dir) if data_dir is not None else DATA_MODEL_DIR
-    text = (directory / HISTORY_FILE).read_text(encoding="utf-8")
-    history = json.loads(text)
+    history = _load_cached_json(directory / HISTORY_FILE)
     if not isinstance(history, list):
         raise ValueError("Schema history không đúng định dạng")
     return history
 
 
-def _live_drift() -> dict[str, Any]:
-    """Kiểm tra drift live, tự dispose engine mình tạo.
+def _live_drift(*, force_refresh: bool = False) -> dict[str, Any]:
+    """Kiểm tra drift live kèm TTL cache (không dispose singleton engine).
 
     ``get_recon_engine`` nằm ở namespace module để test monkeypatch được.
     """
     engine = get_recon_engine()
-    try:
-        return check_live_drift(engine=engine)
-    finally:
-        engine.dispose()
+    cache_key = (str(engine.url), id(engine))
+    now = time.monotonic()
+    if not force_refresh:
+        with _CACHE_LOCK:
+            cached = _DRIFT_CACHE.get(cache_key)
+            if cached is not None and now < cached[0]:
+                return cached[1]
+    result = check_live_drift(engine=engine)
+    with _CACHE_LOCK:
+        if len(_DRIFT_CACHE) >= _MAX_CACHE_ENTRIES:
+            _DRIFT_CACHE.clear()
+        _DRIFT_CACHE[cache_key] = (time.monotonic() + DRIFT_CACHE_TTL_SECONDS, result)
+    return result
 
 
 def _manifest_diff_counts(prev: dict[str, Any] | None, new: dict[str, Any]) -> dict[str, int]:
@@ -123,8 +163,9 @@ def sync_schema(ctx: Ctx, out_dir: Path | str | None = None) -> dict[str, Any]:
     if manifest_path.exists():
         prev_manifest = load_manifest(directory)
     result = generate_all(directory)
+    invalidate_data_model_cache()
     new_manifest = result["manifest"]
-    drift = _live_drift()
+    drift = _live_drift(force_refresh=True)
     return {
         "changed": _manifest_diff_counts(prev_manifest, new_manifest),
         "drift_status": drift["status"],

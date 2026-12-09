@@ -327,91 +327,82 @@ def _render_table_row(
     matched = matching_columns(table, query)
     label_children: list[Any] = [
         html.Span(className="dm-dot"),
-        dmc.Text(
-            name,
-            className="rh-code",
-            size="sm",
-            fw=600 if is_selected else 500,
-            style={
-                "minWidth": 0,
-                "overflow": "hidden",
-                "textOverflow": "ellipsis",
-                "whiteSpace": "nowrap",
-                "flex": "1 1 auto",
-            },
-        ),
-        dmc.Text(
-            f"{len(table.get('columns', []))} cột",
-            size="xs",
-            c="dimmed",
-            style={"flexShrink": 0, "whiteSpace": "nowrap"},
-        ),
+        html.Span(name, className="dm-table-name rh-code"),
+        html.Span(f"{len(table.get('columns', []))} cột", className="dm-table-cnt"),
     ]
     if matched:
         label_children.append(
-            dmc.Text(
+            html.Span(
                 " · ".join(matched[:3]),
-                size="xs",
-                className="dm-match",
+                className="dm-match dm-table-match",
             )
         )
+    description = str(table.get("description") or name)
     row_button = html.Button(
-        dmc.Group(label_children, gap="xs", align="center", style={"minWidth": 0, "flexWrap": "nowrap"}),
-        id={"type": "dm-table-item", "table": name},
+        label_children,
         className="dm-table-item active" if is_selected else "dm-table-item",
-        # data-table để clientside đồng bộ highlight khi Explorer không dựng lại
+        title=description,
+        # Không gắn dict id (tránh dash-renderer O(N^2) khi replace hàng trăm
+        # dict ID gây Page Unresponsive); click bắt bằng event delegation qua data-table.
         **{"aria-selected": "true" if is_selected else "false", "data-table": name},  # type: ignore[arg-type]
     )
-    menu_items: list[Any] = [
-        dmc.MenuItem(
-            "Center trong ER Diagram",
-            id={"type": "dm-table-menu", "table": name, "action": "center"},
-            leftSection=DashIconify(icon="lucide:crosshair", width=14),
-        ),
-        dmc.MenuItem(
-            "Xem columns",
-            id={"type": "dm-table-menu", "table": name, "action": "columns"},
-            leftSection=DashIconify(icon="lucide:columns-3", width=14),
-        ),
-        dmc.MenuItem(
-            "Xem relationships",
-            id={"type": "dm-table-menu", "table": name, "action": "relationships"},
-            leftSection=DashIconify(icon="lucide:share-2", width=14),
-        ),
-        dmc.MenuItem(
-            "Xem lịch sử thay đổi",
-            id={"type": "dm-table-menu", "table": name, "action": "history"},
-            leftSection=DashIconify(icon="lucide:history", width=14),
-        ),
-        dmc.MenuItem(
-            "Copy table name",
-            id={"type": "dm-table-menu", "table": name, "action": "copy"},
-            leftSection=DashIconify(icon="lucide:copy", width=14),
-        ),
-    ]
-    row_menu = dmc.Menu(
-        [
-            dmc.MenuTarget(
-                dmc.ActionIcon(
-                    DashIconify(icon="lucide:more-vertical", width=14),
-                    variant="subtle",
-                    color="gray",
-                    size="sm",
-                    **{"aria-label": f"Thao tác {name}"},
-                )
-            ),
-            dmc.MenuDropdown(menu_items),
-        ],
-        position="bottom-end",
-        withArrow=True,
+    more_button = html.Button(
+        "⋮",
+        className="dm-more-btn",
+        **{"aria-label": f"Thao tác {name}", "aria-haspopup": "menu", "data-table": name},  # type: ignore[arg-type]
     )
-    description = str(table.get("description") or name)
     return html.Div(
         [
-            dmc.Tooltip(label=description, children=row_button, multiline=True, withArrow=True),
-            row_menu,
+            row_button,
+            more_button,
         ],
         className="dm-table-row",
+    )
+
+
+def _render_singleton_row_menu() -> Any:
+    """Một menu ngữ cảnh HTML thuần dùng chung cho toàn bộ 75 dòng bảng.
+
+    Thay thế 75 dmc.Menu (675 component mang dashChildrenUpdate) để loại bỏ
+    vòng lặp O(N^2) trong dash-renderer khi dựng lại workspace.
+    """
+    return html.Div(
+        [
+            html.Button(
+                "Center trong ER Diagram",
+                className="dm-table-menu-item",
+                role="menuitem",
+                **{"data-action": "center"},  # type: ignore[arg-type]
+            ),
+            html.Button(
+                "Xem columns",
+                className="dm-table-menu-item",
+                role="menuitem",
+                **{"data-action": "columns"},  # type: ignore[arg-type]
+            ),
+            html.Button(
+                "Xem relationships",
+                className="dm-table-menu-item",
+                role="menuitem",
+                **{"data-action": "relationships"},  # type: ignore[arg-type]
+            ),
+            html.Button(
+                "Xem lịch sử thay đổi",
+                className="dm-table-menu-item",
+                role="menuitem",
+                **{"data-action": "history"},  # type: ignore[arg-type]
+            ),
+            html.Button(
+                "Copy table name",
+                className="dm-table-menu-item",
+                role="menuitem",
+                **{"data-action": "copy"},  # type: ignore[arg-type]
+            ),
+        ],
+        id="data-model-row-menu",
+        className="dm-context-menu",
+        style={"display": "none"},
+        role="menu",
     )
 
 
@@ -444,13 +435,12 @@ def render_explorer(
         chevron = "lucide:chevron-down" if expanded else "lucide:chevron-right"
         children.append(
             html.Button(
-                dmc.Group(
+                html.Span(
                     [
                         DashIconify(icon=chevron, width=14),
-                        dmc.Text(f"{label} ({len(group_tables_list)})", fw=600, size="sm"),
+                        html.Span(f"{label} ({len(group_tables_list)})"),
                     ],
-                    gap="xs",
-                    align="center",
+                    className="dm-group-inner",
                 ),
                 id={"type": "dm-group-toggle", "domain": code},
                 className="dm-group-header",
@@ -460,7 +450,8 @@ def render_explorer(
         if expanded:
             for table in group_tables_list:
                 children.append(_render_table_row(table, selection, query))
-    return dmc.Stack(children, gap=0, p="xs")
+    children.append(_render_singleton_row_menu())
+    return html.Div(children, className="dm-explorer-list")
 
 
 def render_canvas(
@@ -518,7 +509,6 @@ def render_canvas(
             cls = "dm-rel-line"
         line_nodes.append(
             html.Div(
-                id={"type": "dm-rel-line", "index": idx},
                 className=cls,
                 title=f"{line['source']}.{line['column']} → {line['target']}.{line['references_column']}",
                 style={
@@ -531,12 +521,15 @@ def render_canvas(
                     "transformOrigin": "left center",
                     "zIndex": 1,
                 },
-                # data-* để clientside tự tính bảng/line liên quan khi đồng bộ
-                # highlight (canvas không dựng lại khi đổi selection).
+                # data-* để clientside tự tính bảng/line liên quan và chọn
+                # relationship qua event delegation (không dùng ALL callback).
                 **{
                     "data-source": line["source"],
                     "data-target": line["target"],
                     "data-column": line["column"],
+                    "data-ref-col": line["references_column"],
+                    "data-constraint": line.get("constraint_name") or "",
+                    "data-on-delete": line.get("on_delete") or "",
                 },
             )
         )
@@ -556,32 +549,13 @@ def render_canvas(
                 cls = "dm-entity dimmed"
         else:
             cls = "dm-entity"
-        header = dmc.Group(
+        header = html.Div(
             [
                 html.Span(className="dm-dot"),
-                dmc.Text(
-                    name,
-                    className="rh-code",
-                    size="xs",
-                    fw=600,
-                    style={
-                        "minWidth": 0,
-                        "overflow": "hidden",
-                        "textOverflow": "ellipsis",
-                        "whiteSpace": "nowrap",
-                        "flex": "1 1 auto",
-                    },
-                ),
-                dmc.Text(
-                    f"{len(columns)} cột",
-                    size="xs",
-                    c="dimmed",
-                    style={"flexShrink": 0, "whiteSpace": "nowrap", "fontSize": "11px"},
-                ),
+                html.Span(name, className="dm-entity-name rh-code"),
+                html.Span(f"{len(columns)} cột", className="dm-entity-cnt"),
             ],
-            gap=4,
-            align="center",
-            style={"minWidth": 0, "flexWrap": "nowrap"},
+            className="dm-entity-head",
         )
         body: list[Any] = [header]
         if mode == "relations":
@@ -601,33 +575,15 @@ def render_canvas(
                     html.Div(
                         [
                             html.Span(marker, className="dm-col-marker"),
-                            dmc.Text(
-                                col["name"],
-                                className="rh-code",
-                                size="xs",
-                                style={
-                                    "minWidth": 0,
-                                    "overflow": "hidden",
-                                    "textOverflow": "ellipsis",
-                                    "whiteSpace": "nowrap",
-                                    "flex": "1 1 auto",
-                                },
-                            ),
-                            dmc.Text(
-                                str(col.get("type", "")),
-                                size="xs",
-                                c="dimmed",
-                                style={"flexShrink": 0, "fontSize": "10px", "whiteSpace": "nowrap"},
-                            ),
+                            html.Span(col["name"], className="dm-col-name rh-code"),
+                            html.Span(str(col.get("type", "")), className="dm-col-type"),
                         ],
                         className="dm-col-row dm-match" if col["name"] in matched else "dm-col-row",
-                        style={"minWidth": 0},
                     )
                 )
         entity_nodes.append(
             html.Button(
-                dmc.Stack(body, gap=2),
-                id={"type": "dm-entity", "table": name},
+                body,
                 className=cls,
                 style={
                     "position": "absolute",
@@ -1302,6 +1258,9 @@ def layout(**kwargs: Any) -> Any:
                 data={"explorer_collapsed": False, "detail_collapsed": False},
             ),
             dcc.Store(id="data-model-dblclick-store", data=None),
+            dcc.Store(id="data-model-menu-action-store", data=None),
+            dcc.Store(id="data-model-center-store", data=None),
+            dcc.Store(id="data-model-workspace-spec-store", data=None),
             dcc.Store(id="data-model-zoom-store", data=1.0),
             dcc.Store(id="data-model-sync-trigger", data=0),
             dcc.Store(id="data-model-sync-result-store", data=None),
@@ -1312,6 +1271,7 @@ def layout(**kwargs: Any) -> Any:
             html.Div(id="data-model-copy-sink"),
             html.Div(id="data-model-selection-sink"),
             html.Div(id="data-model-zoom-sink"),
+            html.Div(id="data-model-workspace-render-sink"),
             dcc.Store(id="data-model-copy-store", data=None),
             page_header(
                 title="Mô hình dữ liệu",
@@ -1355,6 +1315,7 @@ def layout(**kwargs: Any) -> Any:
             dcc.Loading(
                 id="data-model-loading",
                 type="circle",
+                delay_show=250,
                 children=dmc.Group(
                     [
                         dmc.Paper(
@@ -1375,14 +1336,20 @@ def layout(**kwargs: Any) -> Any:
                                                     size="xs",
                                                     c="dimmed",
                                                 ),
-                                                _panel_toggle_button("explorer", collapsed=False),
-                                                # Nút mở lại cùng tồn tại trong DOM, ẩn sẵn;
-                                                # update_panel_layout chỉ đổi style (không tạo
-                                                # lại header — hồi quy treo trang v3).
-                                                _panel_toggle_button(
-                                                    "explorer",
-                                                    collapsed=True,
-                                                    style={"display": "none"},
+                                                dmc.Group(
+                                                    [
+                                                        _panel_toggle_button("explorer", collapsed=False),
+                                                        # Nút mở lại cùng tồn tại trong DOM, ẩn sẵn;
+                                                        # update_panel_layout chỉ đổi style (không tạo
+                                                        # lại header — hồi quy treo trang v3).
+                                                        _panel_toggle_button(
+                                                            "explorer",
+                                                            collapsed=True,
+                                                            style={"display": "none"},
+                                                        ),
+                                                    ],
+                                                    gap=0,
+                                                    align="center",
                                                 ),
                                             ],
                                             gap="xs",
@@ -1395,7 +1362,10 @@ def layout(**kwargs: Any) -> Any:
                                 ),
                                 html.Div(
                                     id="data-model-explorer-container",
-                                    children=render_panel_skeleton(),
+                                    children=[
+                                        html.Div(id="data-model-explorer-skeleton", children=render_panel_skeleton()),
+                                        html.Div(id="data-model-explorer-host"),
+                                    ],
                                     style={"flex": 1, "minHeight": 0, "overflow": "auto"},
                                 ),
                             ],
@@ -1408,14 +1378,43 @@ def layout(**kwargs: Any) -> Any:
                             [
                                 dmc.Group(
                                     [
-                                        dmc.Text("ER Diagram", fw=600, size="sm"),
                                         dmc.Group(
                                             [
+                                                dmc.Text("ER Diagram", fw=600, size="sm"),
+                                                button_subtle(
+                                                    "Auto Layout",
+                                                    id="data-model-auto-layout-btn",
+                                                    icon="lucide:sparkles",
+                                                    size="xs",
+                                                    **{"aria-label": "Tự động sắp xếp sơ đồ ER"},
+                                                ),
+                                                button_subtle(
+                                                    "Undo vị trí",
+                                                    id="data-model-undo-layout-btn",
+                                                    icon="lucide:undo-2",
+                                                    size="xs",
+                                                    **{"aria-label": "Hoàn tác vị trí bảng"},
+                                                ),
+                                            ],
+                                            gap="xs",
+                                            align="center",
+                                        ),
+                                        dmc.Group(
+                                            [
+                                                dmc.ActionIcon(
+                                                    DashIconify(icon="lucide:zoom-out", width=14),
+                                                    id="data-model-zoom-out-btn",
+                                                    variant="subtle",
+                                                    color="gray",
+                                                    size="sm",
+                                                    **{"aria-label": "Thu nhỏ ER Diagram"},
+                                                ),
                                                 dmc.Text(
                                                     "100%",
                                                     id="data-model-zoom-label",
                                                     size="xs",
                                                     c="dimmed",
+                                                    style={"minWidth": "36px", "textAlign": "center"},
                                                 ),
                                                 dmc.ActionIcon(
                                                     DashIconify(icon="lucide:zoom-in", width=14),
@@ -1425,33 +1424,28 @@ def layout(**kwargs: Any) -> Any:
                                                     size="sm",
                                                     **{"aria-label": "Phóng to ER Diagram"},
                                                 ),
-                                                dmc.ActionIcon(
-                                                    DashIconify(icon="lucide:zoom-out", width=14),
-                                                    id="data-model-zoom-out-btn",
-                                                    variant="subtle",
-                                                    color="gray",
-                                                    size="sm",
-                                                    **{"aria-label": "Thu nhỏ ER Diagram"},
-                                                ),
-                                                dmc.ActionIcon(
-                                                    DashIconify(icon="lucide:maximize", width=14),
+                                                button_subtle(
+                                                    "Fit",
                                                     id="data-model-fit-btn",
-                                                    variant="subtle",
-                                                    color="gray",
-                                                    size="sm",
+                                                    icon="lucide:maximize-2",
+                                                    size="xs",
                                                     **{"aria-label": "Vừa màn hình"},
                                                 ),
                                             ],
-                                            gap=0,
+                                            gap=4,
+                                            align="center",
                                         ),
                                     ],
                                     justify="space-between",
-                                    px="sm",
-                                    pt="xs",
+                                    align="center",
+                                    className="dm-canvas-toolbar",
                                 ),
                                 html.Div(
                                     id="data-model-canvas-container",
-                                    children=render_panel_skeleton(),
+                                    children=[
+                                        html.Div(id="data-model-canvas-skeleton", children=render_panel_skeleton()),
+                                        html.Div(id="data-model-canvas-host"),
+                                    ],
                                     style={"flex": 1, "minHeight": 0, "overflow": "auto"},
                                 ),
                             ],
@@ -1465,17 +1459,24 @@ def layout(**kwargs: Any) -> Any:
                                 dmc.Group(
                                     [
                                         dmc.Text("Chi tiết", id="data-model-detail-title", fw=600, size="sm"),
-                                        _panel_toggle_button("detail", collapsed=False),
-                                        # Nút mở lại cùng tồn tại trong DOM, ẩn sẵn (xem
-                                        # ghi chú ở header Explorer).
-                                        _panel_toggle_button(
-                                            "detail",
-                                            collapsed=True,
-                                            style={"display": "none"},
+                                        dmc.Group(
+                                            [
+                                                _panel_toggle_button("detail", collapsed=False),
+                                                # Nút mở lại cùng tồn tại trong DOM, ẩn sẵn (xem
+                                                # ghi chú ở header Explorer).
+                                                _panel_toggle_button(
+                                                    "detail",
+                                                    collapsed=True,
+                                                    style={"display": "none"},
+                                                ),
+                                            ],
+                                            gap=0,
+                                            align="center",
                                         ),
                                     ],
                                     id="data-model-detail-header",
                                     justify="space-between",
+                                    align="center",
                                     style=dict(_PANEL_HEADER_STYLE),
                                 ),
                                 html.Div(
@@ -1588,21 +1589,176 @@ def layout(**kwargs: Any) -> Any:
 # --- Callbacks ---
 
 
-@callback(
-    Output("data-model-explorer-container", "children"),
-    Output("data-model-canvas-container", "children"),
-    Output("data-model-detail-container", "children"),
-    Output("data-model-explorer-count", "children"),
-    Output("data-model-status-counts", "children"),
-    Output("data-model-zoom-label", "children"),
-    Input("data-model-manifest-store", "data"),
-    Input("data-model-search", "value"),
-    Input("data-model-domain-filter", "value"),
-    Input("data-model-mode-select", "value"),
-    Input("data-model-selection-store", "data"),
-    Input("data-model-ui-store", "data"),
-    Input("data-model-zoom-store", "data"),
-)
+def build_workspace_spec(
+    tables: list[dict[str, Any]],
+    selection: dict[str, Any] | None,
+    ui: dict[str, Any] | None,
+    zoom: float,
+    query: str,
+    *,
+    update_explorer: bool = True,
+) -> dict[str, Any]:
+    """Tạo JSON spec gọn cho clientside renderer (tránh đưa ~8.000 node vào state.layoutHashes của Dash)."""
+    if not tables:
+        return {
+            "error": None,
+            "empty_schema": False,
+            "empty_search": True,
+            "update_explorer": update_explorer,
+            "explorer": {"groups": []},
+            "canvas": None,
+        }
+    mode = str((ui or {}).get("mode") or "relations")
+    selected_table = (
+        str(selection.get("table"))
+        if selection and selection.get("kind") == "table" and selection.get("table")
+        else None
+    )
+    selected_rel = selection if selection and selection.get("kind") == "relationship" else None
+
+    groups_spec: list[dict[str, Any]] = []
+    if update_explorer:
+        for code, label, group_tables_list in group_tables(tables):
+            expanded = _group_expanded(ui, code, has_match=True, query=query)
+            tbl_specs: list[dict[str, Any]] = []
+            for table in group_tables_list:
+                name = str(table["name"])
+                matched = matching_columns(table, query)
+                tbl_specs.append(
+                    {
+                        "name": name,
+                        "desc": str(table.get("description") or name),
+                        "col_count": len(table.get("columns", [])),
+                        "selected": selected_table == name,
+                        "matched": matched[:3],
+                    }
+                )
+            groups_spec.append(
+                {
+                    "code": code,
+                    "label": label,
+                    "expanded": expanded,
+                    "tables": tbl_specs,
+                }
+            )
+
+    layout_map = layout_entities(tables, mode)
+    canvas_w, canvas_h = canvas_size(layout_map)
+    lines = relationship_lines(tables, layout_map)
+    related_tables: set[str] = set()
+    related_lines: set[int] = set()
+    if selected_table:
+        related_tables.add(selected_table)
+        for idx, line in enumerate(lines):
+            if line["source"] == selected_table or line["target"] == selected_table:
+                related_lines.add(idx)
+                related_tables.add(line["source"])
+                related_tables.add(line["target"])
+    if selected_rel:
+        for idx, line in enumerate(lines):
+            if (
+                line["source"] == selected_rel.get("source")
+                and line["target"] == selected_rel.get("target")
+                and line["column"] == selected_rel.get("column")
+            ):
+                related_lines.add(idx)
+                related_tables.add(line["source"])
+                related_tables.add(line["target"])
+
+    lines_spec: list[dict[str, Any]] = []
+    for idx, line in enumerate(lines):
+        if selected_table or selected_rel:
+            cls = "dm-rel-line related" if idx in related_lines else "dm-rel-line dimmed"
+        else:
+            cls = "dm-rel-line"
+        lines_spec.append(
+            {
+                "x1": line["x1"],
+                "y1": line["y1"],
+                "length": line["length"],
+                "angle_deg": line["angle_deg"],
+                "source": line["source"],
+                "target": line["target"],
+                "column": line["column"],
+                "references_column": line["references_column"],
+                "constraint_name": line.get("constraint_name") or "",
+                "on_delete": line.get("on_delete") or "",
+                "cls": cls,
+            }
+        )
+
+    entities_spec: list[dict[str, Any]] = []
+    table_by_name = {t["name"]: t for t in tables}
+    for name in sorted(layout_map):
+        box = layout_map[name]
+        table = table_by_name[name]
+        columns = table.get("columns", [])
+        if selected_table or selected_rel:
+            if name == selected_table:
+                cls = "dm-entity selected"
+            elif name in related_tables:
+                cls = "dm-entity related"
+            else:
+                cls = "dm-entity dimmed"
+        else:
+            cls = "dm-entity"
+        cols_spec: list[dict[str, Any]] = []
+        if mode == "relations":
+            matched_set = set(matching_columns(table, query))
+            for col in columns:
+                if col.get("primary_key") and col.get("foreign_key"):
+                    marker = "◆↗"
+                elif col.get("primary_key"):
+                    marker = "◆"
+                elif col.get("foreign_key"):
+                    marker = "↗"
+                elif col.get("unique"):
+                    marker = "U"
+                else:
+                    marker = ""
+                cols_spec.append(
+                    {
+                        "name": col["name"],
+                        "type": str(col.get("type", "")),
+                        "marker": marker,
+                        "is_pk": bool(col.get("primary_key")),
+                        "is_fk": bool(col.get("foreign_key")),
+                        "is_uq": bool(col.get("unique")),
+                        "matched": col["name"] in matched_set,
+                    }
+                )
+        entities_spec.append(
+            {
+                "name": name,
+                "domain": str(table.get("domain") or "other"),
+                "domain_label": str(table.get("domain_label") or ""),
+                "x": box["x"],
+                "y": box["y"],
+                "w": box["w"],
+                "h": box["h"],
+                "cls": cls,
+                "col_count": len(columns),
+                "columns": cols_spec,
+            }
+        )
+
+    return {
+        "error": None,
+        "empty_schema": False,
+        "empty_search": False,
+        "update_explorer": update_explorer,
+        "explorer": {"groups": groups_spec},
+        "canvas": {
+            "mode": mode,
+            "w": canvas_w,
+            "h": canvas_h,
+            "zoom": zoom,
+            "lines": lines_spec,
+            "entities": entities_spec,
+        },
+    }
+
+
 def update_workspace(
     manifest_data: dict[str, Any] | None,
     search: str | None,
@@ -1612,7 +1768,7 @@ def update_workspace(
     ui: dict[str, Any] | None,
     zoom: float | None,
 ) -> tuple[Any, Any, Any, Any, Any, Any]:
-    """Dựng lại Explorer + Canvas + Detail theo search/domain/mode/selection."""
+    """Dựng lại Explorer + Canvas + Detail (helper Python dùng cho unit tests)."""
     if not manifest_data or not manifest_data.get("manifest"):
         return (
             alert_box("Không thể đọc metadata database.", tone="crit"),
@@ -1649,19 +1805,6 @@ def update_workspace(
             "relationships": sum(len(t.get("foreign_keys", [])) for t in tables),
         },
     )
-    # Hồi quy treo trang 2026-11-10 (v2): đo thực tế cho thấy dựng lại canvas
-    # (~5.000 component) tốn ~70s block main thread trên VM — một lần render
-    # đã đủ treo tab. Nên:
-    # - Chỉ đổi selection: server chỉ dựng Detail (nhỏ); Explorer + Canvas
-    #   KHÔNG dựng lại, highlight đồng bộ bằng clientside
-    #   (data-model-selection-sink). Click table không tạo lại dòng
-    #   Explorer/entity/line -> không phát lại callback click nào.
-    # - Chỉ đổi zoom: toàn bộ no_update (zoom áp bằng clientside transform
-    #   + nhãn, data-model-zoom-sink).
-    # Các trigger khác (search/domain/mode/manifest/ui-store) vẫn dựng lại
-    # đầy đủ.
-    # Ngoài callback (gọi trực tiếp trong test) thì triggered không có sẵn:
-    # coi như render đầy đủ.
     try:
         triggered = dash.callback_context.triggered or []
     except dash.exceptions.MissingCallbackContextException:
@@ -1682,36 +1825,158 @@ def update_workspace(
     )
     status_text = f"{counts['tables']} tables · {counts['columns']} columns · {counts['relationships']} relationships"
     zoom_text = _zoom_label(zoom or 1.0)
+    effective_ui = dict(ui or {})
+    if mode:
+        effective_ui["mode"] = mode
     if selection_only:
         return dash.no_update, dash.no_update, detail_node, dash.no_update, status_text, zoom_text
+    mode_only = bool(triggered_ids) and triggered_ids == {"data-model-mode-select"}
     return (
-        render_explorer(filtered, selection, ui, search or ""),
-        render_canvas(filtered, selection, ui, zoom or 1.0, search or ""),
+        dash.no_update if mode_only else render_explorer(filtered, selection, effective_ui, search or ""),
+        render_canvas(filtered, selection, effective_ui, zoom or 1.0, search or ""),
         detail_node,
-        f"{len(filtered)} tables",
+        dash.no_update if mode_only else f"{len(filtered)} tables",
         status_text,
         zoom_text,
     )
 
 
 @callback(
-    Output("data-model-selection-store", "data"),
-    Input({"type": "dm-table-item", "table": ALL}, "n_clicks"),
-    State("data-model-selection-store", "data"),
-    prevent_initial_call=True,
+    Output("data-model-workspace-spec-store", "data"),
+    Output("data-model-detail-container", "children"),
+    Output("data-model-explorer-count", "children"),
+    Output("data-model-status-counts", "children"),
+    Output("data-model-zoom-label", "children"),
+    Input("data-model-manifest-store", "data"),
+    Input("data-model-search", "value"),
+    Input("data-model-domain-filter", "value"),
+    Input("data-model-mode-select", "value"),
+    Input("data-model-selection-store", "data"),
+    Input("data-model-ui-store", "data"),
+    Input("data-model-zoom-store", "data"),
 )
+def update_workspace_runtime(
+    manifest_data: dict[str, Any] | None,
+    search: str | None,
+    domain: str | None,
+    mode: str | None,
+    selection: dict[str, Any] | None,
+    ui: dict[str, Any] | None,
+    zoom: float | None,
+) -> tuple[Any, Any, Any, Any, Any]:
+    """Runtime callback: xuất JSON spec gọn cho clientside DOM renderer + dựng Detail Panel.
+
+    Không đẩy ~8.000 Dash nodes vào explorer/canvas children để tránh bug O(N^2)
+    của dashChildrenUpdate trong dash-renderer v4.5.0 khi Đồng bộ schema hoặc lọc.
+    """
+    if not manifest_data or not manifest_data.get("manifest"):
+        return (
+            {
+                "error": "Không thể đọc metadata database.",
+                "empty_schema": False,
+                "empty_search": False,
+                "update_explorer": True,
+                "explorer": {"groups": []},
+                "canvas": None,
+            },
+            render_detail(selection, None, None, search or "", drifts=[]),
+            "0 tables",
+            "0 tables · 0 columns · 0 relationships",
+            _zoom_label(zoom or 1.0),
+        )
+    manifest = manifest_data["manifest"]
+    tables = manifest.get("tables", []) or []
+    if not tables:
+        return (
+            {
+                "error": None,
+                "empty_schema": True,
+                "empty_search": False,
+                "update_explorer": True,
+                "explorer": {"groups": []},
+                "canvas": None,
+            },
+            render_detail(selection, manifest, manifest_data.get("history") or [], search or ""),
+            "0 tables",
+            "0 tables · 0 columns · 0 relationships",
+            _zoom_label(zoom or 1.0),
+        )
+    filtered = filter_tables(tables, search or "", domain or "all")
+    counts = manifest_data.get(
+        "counts",
+        {
+            "tables": len(tables),
+            "columns": sum(len(t.get("columns", [])) for t in tables),
+            "relationships": sum(len(t.get("foreign_keys", [])) for t in tables),
+        },
+    )
+    try:
+        triggered = dash.callback_context.triggered or []
+    except dash.exceptions.MissingCallbackContextException:
+        triggered = []
+    triggered_ids = {str(t.get("prop_id") or "").split(".")[0] for t in triggered}
+    if bool(triggered_ids) and triggered_ids <= {"data-model-zoom-store"}:
+        return (dash.no_update,) * 5
+    selection_only = bool(triggered_ids) and triggered_ids <= {
+        "data-model-selection-store",
+        "data-model-zoom-store",
+    }
+    detail_node = render_detail(
+        selection,
+        manifest,
+        manifest_data.get("history") or [],
+        search or "",
+        drifts=manifest_data.get("drift", {}).get("drifts") or [],
+    )
+    status_text = f"{counts['tables']} tables · {counts['columns']} columns · {counts['relationships']} relationships"
+    zoom_text = _zoom_label(zoom or 1.0)
+    if selection_only:
+        return dash.no_update, detail_node, dash.no_update, status_text, zoom_text
+    effective_ui = dict(ui or {})
+    if mode:
+        effective_ui["mode"] = mode
+    mode_only = bool(triggered_ids) and triggered_ids == {"data-model-mode-select"}
+    spec = build_workspace_spec(
+        filtered,
+        selection,
+        effective_ui,
+        zoom or 1.0,
+        search or "",
+        update_explorer=not mode_only,
+    )
+    return (
+        spec,
+        detail_node,
+        dash.no_update if mode_only else f"{len(filtered)} tables",
+        status_text,
+        zoom_text,
+    )
+
+
+clientside_callback(
+    """
+    function(spec) {
+        if (spec && window.reconHubDataModel && typeof window.reconHubDataModel.renderWorkspace === 'function') {
+            window.reconHubDataModel.renderWorkspace(spec);
+        }
+        return window.dash_clientside.no_update;
+    }
+    """,
+    Output("data-model-workspace-render-sink", "children"),
+    Input("data-model-workspace-spec-store", "data"),
+)
+
+
 def handle_table_click(
     _n_clicks: list[int | None],
     selection: dict[str, Any] | None,
 ) -> Any:
-    """Click dòng table: cập nhật selection-store (chỉ vậy).
+    """Helper chọn dòng table (runtime dùng event delegation trong data_model_canvas.js).
 
-    Hồi quy treo trang 2026-11-10: KHÔNG ghi app-location href nữa (ghi href
-    gây navigation -> layout() chạy lại -> render lại -> phát lại callback
-    -> ghi lại -> tab treo). URL đồng bộ bằng clientside replaceState
-    (data-model-selection-sink). Guard-fail trả no_update để không kích
-    hoạt render lại.
+    Giữ nguyên hàm Python để tương thích ngược unit tests; không đăng ký
+    @callback(Input(ALL)) nhằm tránh Dash-renderer diff 619 wildcard IDs.
     """
+    _ = selection
     ctx_dash = dash.callback_context
     if (_triggered_clicks(ctx_dash) or 0) <= 0:
         return dash.no_update
@@ -1722,17 +1987,11 @@ def handle_table_click(
     return {"kind": "table", "table": str(table)}
 
 
-@callback(
-    Output("data-model-ui-store", "data"),
-    Input({"type": "dm-group-toggle", "domain": ALL}, "n_clicks"),
-    State("data-model-ui-store", "data"),
-    prevent_initial_call=True,
-)
 def handle_group_toggle(
     _n_clicks: list[int | None],
     ui: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Bấm header group: đảo trạng thái collapse/expand của group đó."""
+    """Helper collapse/expand group (runtime toggle trực tiếp clientside trong data_model_canvas.js)."""
     ctx_dash = dash.callback_context
     ui_data = dict(ui or {})
     expanded = dict(ui_data.get("expanded") or {})
@@ -1866,38 +2125,22 @@ def update_panel_layout(
     )
 
 
-@callback(
-    Output("data-model-selection-store", "data", allow_duplicate=True),
-    Output("data-model-ui-store", "data", allow_duplicate=True),
-    Output("data-model-history-filter-store", "data"),
-    Output("data-model-history-drawer", "opened"),
-    Output("data-model-copy-store", "data"),
-    Output("data-model-history-search", "value", allow_duplicate=True),
-    Output("data-model-history-type-filter", "value", allow_duplicate=True),
-    Input({"type": "dm-table-menu", "table": ALL, "action": ALL}, "n_clicks"),
-    State("data-model-selection-store", "data"),
-    State("data-model-ui-store", "data"),
-    State("data-model-history-filter-store", "data"),
-    prevent_initial_call=True,
-)
 def handle_context_menu(
     _n_clicks: list[int | None],
     selection: dict[str, Any] | None,
     ui: dict[str, Any] | None,
     history_filter: dict[str, Any] | None,
 ) -> tuple[Any, Any, Any, Any, Any, Any, Any]:
-    """Context menu của dòng table: center/columns/relationships/history/copy.
+    """Helper context menu (runtime dùng handle_menu_action qua event delegation).
 
     TUYỆT ĐỐI KHÔNG có thao tác ghi schema (Drop/Alter/Delete/Run SQL).
     """
+    _ = selection
     ctx_dash = dash.callback_context
     ui_data = dict(ui or {})
     hist_data = dict(history_filter or {"query": "", "change_type": "all", "table": None})
     no_updates = (dash.no_update,) * 7
     if (_triggered_clicks(ctx_dash) or 0) <= 0:
-        # Hồi quy treo trang 2026-11-10: guard-fail trả toàn no_update, không
-        # ghi lại selection/ui-store/history (ghi lại giá trị hiện tại vẫn
-        # kích hoạt render lại -> phát lại -> ghi lại -> treo tab).
         return no_updates
     triggered = _parse_triggered_id(ctx_dash.triggered[0]["prop_id"])
     table = str(triggered.get("table") or "")
@@ -1918,10 +2161,8 @@ def handle_context_menu(
         hist_data["table"] = table
         hist_data["query"] = ""
         hist_data["change_type"] = "all"
-        # Reset ô tìm kiếm + filter loại trong drawer cho khớp store.
-        return new_selection, ui_data, hist_data, True, dash.no_update, "", "all"
+        return new_selection, dash.no_update, hist_data, True, dash.no_update, "", "all"
     if action == "copy":
-        # Copy chỉ ghi copy-store; không đổi selection/ui-store/history.
         return (
             dash.no_update,
             dash.no_update,
@@ -1930,6 +2171,114 @@ def handle_context_menu(
             {"text": table},
             dash.no_update,
             dash.no_update,
+        )
+    return no_updates
+
+
+@callback(
+    Output("data-model-selection-store", "data", allow_duplicate=True),
+    Output("data-model-ui-store", "data", allow_duplicate=True),
+    Output("data-model-mode-select", "value", allow_duplicate=True),
+    Output("data-model-center-store", "data", allow_duplicate=True),
+    Output("data-model-history-filter-store", "data"),
+    Output("data-model-history-drawer", "opened"),
+    Output("data-model-copy-store", "data"),
+    Output("data-model-history-search", "value", allow_duplicate=True),
+    Output("data-model-history-type-filter", "value", allow_duplicate=True),
+    Input("data-model-menu-action-store", "data"),
+    State("data-model-ui-store", "data"),
+    State("data-model-mode-select", "value"),
+    State("data-model-history-filter-store", "data"),
+    prevent_initial_call=True,
+)
+def handle_menu_action(
+    menu_action: dict[str, Any] | None,
+    ui: dict[str, Any] | None,
+    current_mode: str | None,
+    history_filter: dict[str, Any] | None,
+) -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any]:
+    """Xử lý hành động từ menu 3 chấm qua 1 store duy nhất (thay 375 ALL inputs).
+
+    Tránh ghi lại data-model-ui-store khi không đổi mode/expanded để không
+    kích hoạt update_workspace dựng lại Explorer & Canvas.
+    """
+    no_updates = (dash.no_update,) * 9
+    if not menu_action:
+        return no_updates
+    table = str(menu_action.get("table") or "").strip()
+    action = str(menu_action.get("action") or "").strip()
+    if not table or not action:
+        return no_updates
+    ts = menu_action.get("ts")
+    new_selection: dict[str, Any] = {"kind": "table", "table": table}
+    if action == "copy":
+        return (
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+            {"text": table},
+            dash.no_update,
+            dash.no_update,
+        )
+    if action == "center":
+        return (
+            new_selection,
+            dash.no_update,
+            dash.no_update,
+            {"table": table, "ts": ts},
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+        )
+    if action in ("columns", "relationships"):
+        ui_data = dict(ui or {})
+        effective_mode = str(current_mode or ui_data.get("mode") or "relations")
+        if effective_mode != "relations":
+            ui_data["mode"] = "relations"
+            return (
+                new_selection,
+                ui_data,
+                "relations",
+                {"table": table, "ts": ts},
+                dash.no_update,
+                dash.no_update,
+                dash.no_update,
+                dash.no_update,
+                dash.no_update,
+            )
+        # Đã ở chế độ relations: chỉ chọn bảng (Detail Panel tự dựng cột & relationships),
+        # không ghi ui-store -> không dựng lại Explorer/Canvas.
+        return (
+            new_selection,
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+        )
+    if action == "history":
+        hist_data = dict(history_filter or {"query": "", "change_type": "all", "table": None})
+        hist_data["table"] = table
+        hist_data["query"] = ""
+        hist_data["change_type"] = "all"
+        return (
+            new_selection,
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+            hist_data,
+            True,
+            dash.no_update,
+            "",
+            "all",
         )
     return no_updates
 
@@ -1950,18 +2299,22 @@ def handle_dblclick(
     ui: dict[str, Any] | None,
     zoom: float | None,
 ) -> tuple[Any, Any, Any]:
-    """Double-click entity (từ JS asset): chọn table, center, zoom đủ đọc cột."""
+    """Double-click entity (từ JS asset): chọn table, center, zoom đủ đọc cột.
+
+    Nếu đang ở chế độ relations thì không ghi lại ui-store (tránh dựng lại toàn bộ
+    canvas); clientside selection-sink sẽ tự cuộn tới bảng được chọn.
+    """
     if not dblclick_data or not dblclick_data.get("table"):
         raise dash.exceptions.PreventUpdate
     _ = (selection, zoom)
+    table = str(dblclick_data["table"])
+    new_sel = {"kind": "table", "table": table}
     ui_data = dict(ui or {})
-    ui_data["center_table"] = str(dblclick_data["table"])
+    if ui_data.get("mode") == "relations":
+        return new_sel, dash.no_update, 1.0
+    ui_data["center_table"] = table
     ui_data["mode"] = "relations"
-    return (
-        {"kind": "table", "table": str(dblclick_data["table"])},
-        ui_data,
-        1.0,
-    )
+    return new_sel, ui_data, 1.0
 
 
 @callback(
@@ -2029,42 +2382,8 @@ clientside_callback(
             }
         } catch (e2) {}
         try {
-            var selTable = (selection && selection.kind === 'table' && selection.table)
-                ? selection.table : null;
-            var selRel = (selection && selection.kind === 'relationship') ? selection : null;
-            var hasSel = !!(selTable || selRel);
-            var related = {};
-            var lines = document.querySelectorAll('.dm-rel-line');
-            for (var k = 0; k < lines.length; k++) {
-                var ln = lines[k];
-                var src = ln.getAttribute('data-source');
-                var tgt = ln.getAttribute('data-target');
-                var col = ln.getAttribute('data-column');
-                var isRel = false;
-                if (selTable) {
-                    isRel = (src === selTable || tgt === selTable);
-                } else if (selRel) {
-                    isRel = (src === selRel.source && tgt === selRel.target && col === selRel.column);
-                }
-                if (isRel) {
-                    related[src] = true;
-                    related[tgt] = true;
-                }
-                ln.className = 'dm-rel-line' + (hasSel ? (isRel ? ' related' : ' dimmed') : '');
-            }
-            var entities = document.querySelectorAll('.dm-entity');
-            for (var j = 0; j < entities.length; j++) {
-                var ent = entities[j];
-                var name = ent.getAttribute('data-table');
-                var cls = 'dm-entity';
-                if (selTable) {
-                    if (name === selTable) cls = 'dm-entity selected';
-                    else if (related[name]) cls = 'dm-entity related';
-                    else cls = 'dm-entity dimmed';
-                } else if (selRel) {
-                    cls = related[name] ? 'dm-entity related' : 'dm-entity dimmed';
-                }
-                ent.className = cls;
+            if (window.reconHubDataModel && typeof window.reconHubDataModel.syncSelection === 'function') {
+                window.reconHubDataModel.syncSelection(selection);
             }
         } catch (e3) {}
         try {
@@ -2158,21 +2477,12 @@ clientside_callback(
 )
 
 
-@callback(
-    Output("data-model-selection-store", "data", allow_duplicate=True),
-    Input({"type": "dm-entity", "table": ALL}, "n_clicks"),
-    State("data-model-selection-store", "data"),
-    prevent_initial_call=True,
-)
 def handle_entity_click(
     _n_clicks: list[int | None],
     selection: dict[str, Any] | None,
 ) -> Any:
-    """Click entity trên canvas: chọn table (chỉ ghi selection-store).
-
-    Hồi quy treo trang 2026-11-10: KHÔNG ghi app-location href nữa (xem
-    handle_table_click). Guard-fail trả no_update.
-    """
+    """Helper click entity (runtime dùng event delegation trong data_model_canvas.js)."""
+    _ = selection
     ctx_dash = dash.callback_context
     if (_triggered_clicks(ctx_dash) or 0) <= 0:
         return dash.no_update
@@ -2183,23 +2493,15 @@ def handle_entity_click(
     return {"kind": "table", "table": str(table)}
 
 
-@callback(
-    Output("data-model-selection-store", "data", allow_duplicate=True),
-    Input({"type": "dm-rel-line", "index": ALL}, "n_clicks"),
-    State("data-model-manifest-store", "data"),
-    State("data-model-selection-store", "data"),
-    prevent_initial_call=True,
-)
 def handle_rel_click(
     _n_clicks: list[int | None],
     manifest_data: dict[str, Any] | None,
     selection: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Click relationship line: chọn relationship (source/target/column)."""
+    """Helper click relationship line (runtime dùng event delegation trong data_model_canvas.js)."""
+    _ = selection
     ctx_dash = dash.callback_context
     if (_triggered_clicks(ctx_dash) or 0) <= 0:
-        # Hồi quy treo trang 2026-11-10: guard-fail phải PreventUpdate, không
-        # ghi lại selection (ghi lại giá trị hiện tại vẫn kích hoạt render).
         raise dash.exceptions.PreventUpdate
     triggered = _parse_triggered_id(ctx_dash.triggered[0]["prop_id"])
     index = triggered.get("index")
@@ -2222,22 +2524,17 @@ def handle_rel_click(
     }
 
 
-# Fit-to-screen: clientside đọc kích thước viewport + canvas, tính scale rồi
-# trả về zoom store (server render lại với transform mới). Không clear
-# search/domain/selection.
+# Fit-to-screen: clientside tính tỷ lệ vừa khung nhìn theo bounding box thực tế
+# (giống Report Model Studio), áp zoom + cuộn về đầu mà không xóa filter/selection.
 clientside_callback(
     """
     function(nClicks) {
-        var container = document.getElementById('data-model-canvas-container');
-        var inner = document.getElementById('data-model-canvas-inner');
-        if (!container || !inner) return window.dash_clientside.no_update;
-        var w = parseFloat(inner.dataset.w || '0');
-        var h = parseFloat(inner.dataset.h || '0');
-        if (!w || !h) return window.dash_clientside.no_update;
-        var scale = Math.min(container.clientWidth / w, container.clientHeight / h);
-        scale = Math.round(scale * 10) / 10;
-        scale = Math.max(0.55, Math.min(1.35, scale));
-        return scale;
+        if (!nClicks) return window.dash_clientside.no_update;
+        if (window.reconHubDataModel && typeof window.reconHubDataModel.computeFitScale === 'function') {
+            var fit = window.reconHubDataModel.computeFitScale();
+            if (typeof fit === 'number' && isFinite(fit)) return fit;
+        }
+        return window.dash_clientside.no_update;
     }
     """,
     Output("data-model-zoom-store", "data", allow_duplicate=True),
@@ -2246,26 +2543,34 @@ clientside_callback(
 )
 
 
-# Center: clientside cuộn container tới entity khi ui-store đổi center_table.
-# Chỉ cuộn khi center_table đổi (tránh cuộn lại mỗi lần ui-store đổi khác).
+# Center: clientside cuộn container tới entity khi center-store hoặc ui-store đổi center_table.
 clientside_callback(
     """
-    function(ui) {
-        if (!ui || !ui.center_table) return window.dash_clientside.no_update;
-        if (window.__dmLastCenter === ui.center_table) return window.dash_clientside.no_update;
-        window.__dmLastCenter = ui.center_table;
+    function(centerReq, ui) {
+        var table = null;
+        var key = null;
+        if (centerReq && centerReq.table) {
+            table = centerReq.table;
+            key = 'c:' + table + ':' + (centerReq.ts || '');
+        } else if (ui && ui.center_table) {
+            table = ui.center_table;
+            key = 'u:' + table;
+        }
+        if (!table || window.__dmLastCenter === key) return window.dash_clientside.no_update;
+        window.__dmLastCenter = key;
         var container = document.getElementById('data-model-canvas-container');
         var inner = document.getElementById('data-model-canvas-inner');
-        var el = document.querySelector('.dm-entity[data-table="' + ui.center_table + '"]');
+        var el = document.querySelector('.dm-entity[data-table="' + table + '"]');
         if (!container || !inner || !el) return window.dash_clientside.no_update;
         var zoom = parseFloat(inner.dataset.zoom || '1');
         var left = el.offsetLeft * zoom + el.offsetWidth * zoom / 2 - container.clientWidth / 2;
         var top = el.offsetTop * zoom + el.offsetHeight * zoom / 2 - container.clientHeight / 2;
-        container.scrollTo({left: Math.max(0, left), top: Math.max(0, top)});
+        container.scrollTo({left: Math.max(0, left), top: Math.max(0, top), behavior: 'smooth'});
         return window.dash_clientside.no_update;
     }
     """,
     Output("data-model-center-sink", "children"),
+    Input("data-model-center-store", "data"),
     Input("data-model-ui-store", "data"),
     prevent_initial_call=True,
 )
@@ -2300,14 +2605,19 @@ def handle_history_open(
     Input("data-model-history-filter-store", "data"),
     Input("data-model-history-search", "value"),
     Input("data-model-history-type-filter", "value"),
+    Input("data-model-history-drawer", "opened"),
+    prevent_initial_call=True,
 )
 def handle_history_timeline(
     manifest_data: dict[str, Any] | None,
     history_filter: dict[str, Any] | None,
     search: str | None,
     change_type: str | None,
+    opened: bool | None = True,
 ) -> Any:
-    """Timeline history theo store (table) + ô tìm kiếm + filter loại trong drawer."""
+    """Timeline history theo store (table) + ô tìm kiếm + filter loại trong drawer (lazy khi đóng)."""
+    if not opened:
+        return dash.no_update
     if not manifest_data or not manifest_data.get("history"):
         return render_history_timeline([])
     hist_filter = history_filter or {}
@@ -2337,12 +2647,17 @@ def handle_drift_open(n_clicks: int | None) -> bool:
     Output("data-model-drift-list", "children"),
     Input("data-model-manifest-store", "data"),
     Input("data-model-drift-filter", "value"),
+    Input("data-model-drift-drawer", "opened"),
+    prevent_initial_call=True,
 )
 def handle_drift_list(
     manifest_data: dict[str, Any] | None,
     drift_filter: str | None,
+    opened: bool | None = True,
 ) -> Any:
-    """Drift list theo filter nhóm trong drawer."""
+    """Drift list theo filter nhóm trong drawer (lazy khi đóng)."""
+    if not opened:
+        return dash.no_update
     if not manifest_data:
         return render_drift_list([])
     drifts = manifest_data.get("drift", {}).get("drifts") or []
@@ -2353,12 +2668,17 @@ def handle_drift_list(
     Output("data-model-drift-copy", "content"),
     Input("data-model-manifest-store", "data"),
     Input("data-model-drift-filter", "value"),
+    Input("data-model-drift-drawer", "opened"),
+    prevent_initial_call=True,
 )
 def handle_drift_copy(
     manifest_data: dict[str, Any] | None,
     drift_filter: str | None,
-) -> str:
-    """Nội dung Copy report theo đúng filter đang chọn (không sửa schema)."""
+    opened: bool | None = True,
+) -> Any:
+    """Nội dung Copy report theo đúng filter đang chọn (không sửa schema, lazy khi đóng)."""
+    if not opened:
+        return dash.no_update
     if not manifest_data:
         return drift_report_text([])
     drifts = manifest_data.get("drift", {}).get("drifts") or []

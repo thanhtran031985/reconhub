@@ -245,3 +245,53 @@ def test_check_live_drift_ignores_alembic_version(tmp_path):
         assert result["status"] == "SYNCED"
     finally:
         engine.dispose()
+
+
+def test_check_live_drift_does_not_dispose_singleton_engine(tmp_path, monkeypatch):
+    """check_live_drift() dùng singleton get_recon_engine KHÔNG được gọi dispose()."""
+    from sqlalchemy.pool import NullPool
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'singleton.db'}", poolclass=NullPool)
+    dispose_calls = 0
+    real_dispose = engine.dispose
+
+    def _spy_dispose(*args, **kwargs):
+        nonlocal dispose_calls
+        dispose_calls += 1
+        return real_dispose(*args, **kwargs)
+
+    try:
+        metadata.create_all(engine)
+        monkeypatch.setattr(engine, "dispose", _spy_dispose)
+        monkeypatch.setattr(sd, "get_recon_engine", lambda: engine)
+        result = sd.check_live_drift()
+        assert result["status"] == "SYNCED"
+        assert dispose_calls == 0
+    finally:
+        real_dispose()
+
+
+def test_check_live_drift_skips_dynamic_tables_single_connection(tmp_path):
+    """check_live_drift bỏ qua RECON_DS_* và chỉ mở 1 connection trên NullPool."""
+    from sqlalchemy import event
+    from sqlalchemy.pool import NullPool
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'drift_fast.db'}", poolclass=NullPool)
+    try:
+        metadata.create_all(engine)
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE RECON_DS_TEMP_01 (ID INTEGER PRIMARY KEY, V TEXT)"))
+            conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
+        connects = 0
+
+        @event.listens_for(engine, "connect")
+        def _on_connect(_dbapi_conn, _conn_record):
+            nonlocal connects
+            connects += 1
+
+        result = sd.check_live_drift(engine)
+        assert result["status"] == "SYNCED"
+        assert result["drifts"] == []
+        assert connects == 1
+    finally:
+        engine.dispose()

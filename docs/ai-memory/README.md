@@ -32,6 +32,7 @@ Kho tri thức kỹ thuật có kiểm soát của dự án ReconHub (Git-native
 | [UI-009](lessons/UI-009-prefer-tabulator-for-tabular-data.md) | Python | `app/ui/pages/**`, `app/ui/assets/*tabulator*.js` | Ưu tiên dùng lưới tương tác Tabulator như /report-models cho mọi vùng hiển thị dữ liệu dạng bảng | Medium | 2026-12-06 |
 | [UI-010](lessons/UI-010-inner-card-scroll-grid-minmax-and-e2e-scroll-verify.md) | Css | `app/ui/pages/**`, `app/ui/assets/*.css` | Khóa chiều cao hàng CSS Grid bằng minmax(0, 1fr) và kiểm thử thực tế scrollTop của từng card nội bộ khi có nhiều phần tử | High | 2026-12-08 |
 | [UI-011](lessons/UI-011-modal-substructure-crud-db-persistence-and-sync-store.md) | Python | `app/ui/pages/**`, `app/ui/components/**` | Đảm bảo vòng đời INSERT/UPDATE/DELETE xuống DB và đồng bộ State 0ms cho Modal thiết kế cấu trúc con | High | 2026-12-09 |
+| [UI-012](lessons/UI-012-avoid-large-dash-component-trees-layout-hashes.md) | Python | `app/ui/pages/**`, `app/ui/components/**` | Tránh đưa hàng nghìn Dash component hoặc hàng trăm dmc.Menu vào layoutHashes gây treo Page Unresponsive | High | 2026-12-09 |
 <!-- LESSON_INDEX_END -->
 
 ## 5. Candidate & draft lessons (chờ thêm bằng chứng hoặc duyệt kích hoạt)

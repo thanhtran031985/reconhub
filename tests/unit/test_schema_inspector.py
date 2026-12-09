@@ -340,3 +340,98 @@ def test_generate_all_writes_and_rerun_no_fake_diff(tmp_path):
     assert manifest_path.read_text(encoding="utf-8") == first_manifest_text
     assert history_path.read_text(encoding="utf-8") == first_history_text
     assert len(json.loads(first_history_text)) == len(json.loads(history_path.read_text(encoding="utf-8")))
+
+
+# --- Task 127: Gói 1 — Reflection 1-connection & tối ưu ------------------
+
+
+def test_inspect_live_db_uses_single_connection(tmp_path):
+    """Trên SQLite NullPool (giống app thật), inspect_live_db chỉ mở đúng 1 connection."""
+    from sqlalchemy import event
+    from sqlalchemy.pool import NullPool
+
+    db_path = tmp_path / "single_conn.db"
+    engine = create_engine(f"sqlite:///{db_path}", poolclass=NullPool)
+    try:
+        metadata.create_all(engine)
+        connect_count = 0
+
+        @event.listens_for(engine, "connect")
+        def _on_connect(_dbapi_conn, _conn_record):
+            nonlocal connect_count
+            connect_count += 1
+
+        live = si.inspect_live_db(engine)
+        assert len(live) == 75
+        assert connect_count == 1
+    finally:
+        engine.dispose()
+
+
+def test_inspect_live_db_calls_unique_constraints_once_per_table(tmp_path, monkeypatch):
+    """Mỗi bảng chỉ gọi get_unique_constraints đúng 1 lần thay vì 2 lần."""
+    db_path = tmp_path / "uq_once.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        metadata.create_all(engine)
+        uq_calls: list[str] = []
+        real_inspect = si.inspect
+
+        def _wrapped_inspect(subject):
+            insp = real_inspect(subject)
+            orig_get_uq = insp.get_unique_constraints
+
+            def _counting_uq(table_name, *args, **kwargs):
+                uq_calls.append(table_name)
+                return orig_get_uq(table_name, *args, **kwargs)
+
+            monkeypatch.setattr(insp, "get_unique_constraints", _counting_uq)
+            return insp
+
+        monkeypatch.setattr(si, "inspect", _wrapped_inspect)
+        live = si.inspect_live_db(engine)
+        assert len(live) == 75
+        assert len(uq_calls) == 75
+    finally:
+        engine.dispose()
+
+
+def test_inspect_live_db_skip_tables_avoids_reflecting_ignored(tmp_path, monkeypatch):
+    """skip_tables bỏ qua bảng động/hệ thống trước khi gọi get_columns."""
+    from sqlalchemy import text
+
+    db_path = tmp_path / "skip_tables.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        metadata.create_all(engine)
+        with engine.begin() as conn:
+            conn.execute(text("CREATE TABLE RECON_DS_DEMO (ID INTEGER PRIMARY KEY, VAL TEXT)"))
+            conn.execute(text("CREATE TABLE alembic_version (version_num VARCHAR(32) NOT NULL)"))
+
+        reflected_cols: list[str] = []
+        real_inspect = si.inspect
+
+        def _wrapped_inspect(subject):
+            insp = real_inspect(subject)
+            orig_get_cols = insp.get_columns
+
+            def _counting_cols(table_name, *args, **kwargs):
+                reflected_cols.append(table_name)
+                return orig_get_cols(table_name, *args, **kwargs)
+
+            monkeypatch.setattr(insp, "get_columns", _counting_cols)
+            return insp
+
+        monkeypatch.setattr(si, "inspect", _wrapped_inspect)
+        live = si.inspect_live_db(
+            engine,
+            skip_tables=lambda name: name == "alembic_version" or name.upper().startswith("RECON_DS_"),
+        )
+        names = {t["name"] for t in live}
+        assert "RECON_DS_DEMO" not in names
+        assert "alembic_version" not in names
+        assert "RECON_DS_DEMO" not in reflected_cols
+        assert "alembic_version" not in reflected_cols
+        assert len(live) == 75
+    finally:
+        engine.dispose()

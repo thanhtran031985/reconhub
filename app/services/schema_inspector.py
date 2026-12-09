@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -231,71 +232,77 @@ def extract_model_schema() -> list[dict[str, Any]]:
     return [_model_table(app_metadata.tables[name]) for name in sorted(app_metadata.tables)]
 
 
-def inspect_live_db(engine: Engine) -> list[dict[str, Any]]:
-    """Trích schema từ database SQLite thật qua SQLAlchemy inspector.
+def inspect_live_db(
+    engine: Engine,
+    *,
+    skip_tables: Callable[[str], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Trích schema từ database thật qua SQLAlchemy inspector trên 1 connection duy nhất.
 
+    Mở một connection duy nhất (``with engine.connect() as conn``) để tránh
+    mở hàng trăm kết nối + chạy lại PRAGMA trên SQLite ``NullPool``.
     Shape chuẩn hoá giống :func:`extract_model_schema` để so sánh được;
     tên constraint FK không so được vì SQLite trả None (xem schema_drift).
     """
-    insp = inspect(engine)
     tables: list[dict[str, Any]] = []
-    for name in sorted(insp.get_table_names()):
-        pk_columns = list(insp.get_pk_constraint(name).get("constrained_columns") or [])
-        fk_by_column: dict[str, tuple[str, str]] = {}
-        foreign_keys: list[dict[str, Any]] = []
-        for fk in insp.get_foreign_keys(name):
-            options = fk.get("options") or {}
-            for constrained, referred in zip(fk["constrained_columns"], fk["referred_columns"], strict=True):
-                fk_by_column[constrained] = (fk["referred_table"], referred)
-                foreign_keys.append(
+    with engine.connect() as conn:
+        insp = inspect(conn)
+        for name in sorted(insp.get_table_names()):
+            if skip_tables is not None and skip_tables(name):
+                continue
+            pk_columns = list(insp.get_pk_constraint(name).get("constrained_columns") or [])
+            pk_set = set(pk_columns)
+            fk_by_column: dict[str, tuple[str, str]] = {}
+            foreign_keys: list[dict[str, Any]] = []
+            for fk in insp.get_foreign_keys(name):
+                options = fk.get("options") or {}
+                for constrained, referred in zip(fk["constrained_columns"], fk["referred_columns"], strict=True):
+                    fk_by_column[constrained] = (fk["referred_table"], referred)
+                    foreign_keys.append(
+                        {
+                            "column": constrained,
+                            "references_table": fk["referred_table"],
+                            "references_column": referred,
+                            "constraint_name": fk.get("name"),
+                            "on_delete": options.get("ondelete"),
+                        }
+                    )
+            raw_uniques = insp.get_unique_constraints(name)
+            single_unique = {uq["column_names"][0] for uq in raw_uniques if len(uq["column_names"]) == 1}
+            columns: list[dict[str, Any]] = []
+            for col in insp.get_columns(name):
+                ref = fk_by_column.get(col["name"])
+                default = col.get("default")
+                columns.append(
                     {
-                        "column": constrained,
-                        "references_table": fk["referred_table"],
-                        "references_column": referred,
-                        "constraint_name": fk.get("name"),
-                        "on_delete": options.get("ondelete"),
+                        "name": col["name"],
+                        "type": str(col["type"]),
+                        "nullable": bool(col["nullable"]),
+                        "primary_key": col["name"] in pk_set,
+                        "foreign_key": f"{ref[0]}.{ref[1]}" if ref is not None else None,
+                        "unique": col["name"] in single_unique,
+                        "default": str(default) if default is not None else None,
                     }
                 )
-        single_unique = {
-            uq["column_names"][0] for uq in insp.get_unique_constraints(name) if len(uq["column_names"]) == 1
-        }
-        columns: list[dict[str, Any]] = []
-        for col in insp.get_columns(name):
-            ref = fk_by_column.get(col["name"])
-            default = col.get("default")
-            columns.append(
+            tables.append(
                 {
-                    "name": col["name"],
-                    "type": str(col["type"]),
-                    "nullable": bool(col["nullable"]),
-                    "primary_key": col["name"] in pk_columns,
-                    "foreign_key": f"{ref[0]}.{ref[1]}" if ref is not None else None,
-                    "unique": col["name"] in single_unique,
-                    "default": str(default) if default is not None else None,
+                    "name": name,
+                    "columns": columns,
+                    "primary_key": pk_columns,
+                    "foreign_keys": sorted(foreign_keys, key=lambda fk: fk["column"]),
+                    "unique_constraints": sorted(
+                        [{"name": uq.get("name"), "columns": list(uq["column_names"])} for uq in raw_uniques],
+                        key=lambda uc: str(uc["name"]),
+                    ),
+                    "indexes": sorted(
+                        [
+                            {"name": ix["name"], "columns": list(ix["column_names"]), "unique": bool(ix["unique"])}
+                            for ix in insp.get_indexes(name)
+                        ],
+                        key=lambda ix: str(ix["name"]),
+                    ),
                 }
             )
-        tables.append(
-            {
-                "name": name,
-                "columns": columns,
-                "primary_key": pk_columns,
-                "foreign_keys": sorted(foreign_keys, key=lambda fk: fk["column"]),
-                "unique_constraints": sorted(
-                    [
-                        {"name": uq.get("name"), "columns": list(uq["column_names"])}
-                        for uq in insp.get_unique_constraints(name)
-                    ],
-                    key=lambda uc: str(uc["name"]),
-                ),
-                "indexes": sorted(
-                    [
-                        {"name": ix["name"], "columns": list(ix["column_names"]), "unique": bool(ix["unique"])}
-                        for ix in insp.get_indexes(name)
-                    ],
-                    key=lambda ix: str(ix["name"]),
-                ),
-            }
-        )
     return tables
 
 

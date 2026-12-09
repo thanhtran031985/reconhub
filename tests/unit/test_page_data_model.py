@@ -284,6 +284,17 @@ def test_matching_columns(dm_manifest):
     assert page.matching_columns(tables["RECON_RUN"], "") == []
 
 
+def _has_class(node, cls_name: str) -> bool:
+    cls = str(getattr(node, "className", "") or "")
+    return cls_name in cls.split()
+
+
+def _data_prop(node, key: str):
+    if not hasattr(node, "to_plotly_json"):
+        return None
+    return node.to_plotly_json().get("props", {}).get(key)
+
+
 def test_render_explorer_groups_and_selection(dm_manifest):
     import app.ui.pages.data_model as page
 
@@ -296,12 +307,12 @@ def test_render_explorer_groups_and_selection(dm_manifest):
     assert "Quản trị (10)" in text
     assert "RECON_RUN" in text
     nodes = list(_walk(node))
-    rows = [n for n in nodes if isinstance(getattr(n, "id", None), dict) and n.id.get("type") == "dm-table-item"]
+    rows = [n for n in nodes if _has_class(n, "dm-table-item")]
     assert len(rows) == 75
-    selected = [n for n in rows if n.id.get("table") == "RECON_RUN"]
+    selected = [n for n in rows if _data_prop(n, "data-table") == "RECON_RUN"]
     assert len(selected) == 1
     assert "active" in (selected[0].className or "")
-    assert selected[0].to_plotly_json()["props"].get("aria-selected") in (True, "true")
+    assert _data_prop(selected[0], "aria-selected") in (True, "true")
     # Tooltip mô tả, không gọi backend: mô tả nằm trong cây.
     assert "Lần chạy đối soát" in text
 
@@ -603,9 +614,9 @@ def test_render_canvas_entities_and_markers(dm_manifest):
     assert "data-model-canvas-inner" in text
     assert "data-model-canvas-inner" in text
     nodes = list(_walk(node))
-    entities = [n for n in nodes if isinstance(getattr(n, "id", None), dict) and n.id.get("type") == "dm-entity"]
+    entities = [n for n in nodes if _has_class(n, "dm-entity")]
     assert len(entities) == 75
-    lines = [n for n in nodes if isinstance(getattr(n, "id", None), dict) and n.id.get("type") == "dm-rel-line"]
+    lines = [n for n in nodes if _has_class(n, "dm-rel-line")]
     assert len(lines) == 94
     # Marker PK/FK bằng ký tự, không chỉ bằng màu.
     assert "◆" in text
@@ -634,9 +645,7 @@ def test_render_canvas_selection_highlight(dm_manifest):
     tables = _manifest_tables(dm_manifest)
     node = page.render_canvas(tables, {"kind": "table", "table": "RECON_RUN"}, {"mode": "relations"}, 1.0, "")
     nodes = list(_walk(node))
-    entities = {
-        n.id["table"]: n for n in nodes if isinstance(getattr(n, "id", None), dict) and n.id.get("type") == "dm-entity"
-    }
+    entities = {_data_prop(n, "data-table"): n for n in nodes if _has_class(n, "dm-entity")}
     assert "selected" in (entities["RECON_RUN"].className or "")
     # Bảng liên quan (RECON_RESULT_ROW trỏ RECON_RUN) được accent, bảng không
     # liên quan (RECON_USER) mờ đi.
@@ -1369,9 +1378,7 @@ def test_update_workspace_selection_none_shows_empty_detail(dm_manifest):
     assert "RECON_RUN" in str(explorer)
     assert "75 tables" in count_text
     nodes = list(_walk(canvas))
-    entities = {
-        n.id["table"]: n for n in nodes if isinstance(getattr(n, "id", None), dict) and n.id.get("type") == "dm-entity"
-    }
+    entities = {_data_prop(n, "data-table"): n for n in nodes if _has_class(n, "dm-entity")}
     assert entities
     assert all("selected" not in (n.className or "") for n in entities.values())
     assert all("dimmed" not in (n.className or "") for n in entities.values())
@@ -1616,10 +1623,230 @@ def test_render_canvas_rel_lines_carry_data_attributes(dm_manifest):
 
     tables = _manifest_tables(dm_manifest)
     node = page.render_canvas(tables, {"kind": None, "table": None}, {"mode": "relations"}, 1.0, "")
-    lines = [n for n in _walk(node) if isinstance(getattr(n, "id", None), dict) and n.id.get("type") == "dm-rel-line"]
+    lines = [n for n in _walk(node) if _has_class(n, "dm-rel-line")]
     assert len(lines) == 94
-    for line in lines:
+    for idx, line in enumerate(lines):
         props = line.to_plotly_json()["props"]
-        assert props.get("data-source"), f"line {line.id} thieu data-source"
-        assert props.get("data-target"), f"line {line.id} thieu data-target"
-        assert props.get("data-column"), f"line {line.id} thieu data-column"
+        assert props.get("data-source"), f"line {idx} thieu data-source"
+        assert props.get("data-target"), f"line {idx} thieu data-target"
+        assert props.get("data-column"), f"line {idx} thieu data-column"
+
+
+# --- Task 127: Gói 1 — Cache metadata/drift & không dispose singleton ----
+
+
+def test_data_model_cache_hit_and_sync_invalidation(dm_env, tmp_path, monkeypatch):
+    """get_data_model cache drift trong TTL; sync_schema force refresh và cập nhật cache."""
+    import app.services.data_model as dm_svc
+
+    dm_svc.invalidate_data_model_cache()
+    drift_calls = 0
+
+    def _fake_check_live_drift(engine=None):
+        nonlocal drift_calls
+        drift_calls += 1
+        return {"status": "SYNCED", "drifts": []}
+
+    monkeypatch.setattr(dm_svc, "check_live_drift", _fake_check_live_drift)
+
+    # Lần 1: cold -> gọi check_live_drift 1 lần.
+    res1 = dm_svc.get_data_model(dm_env["admin_ctx"])
+    assert res1.ok and res1.data is not None
+    assert drift_calls == 1
+
+    # Lần 2 trong TTL: hit cache -> không gọi lại check_live_drift.
+    res2 = dm_svc.get_data_model(dm_env["admin_ctx"])
+    assert res2.ok and res2.data is not None
+    assert drift_calls == 1
+
+    # sync_schema: luôn force refresh check_live_drift (tăng lên 2) và làm mới cache.
+    out_dir = tmp_path / "dm_sync_out"
+    res_sync = dm_svc.sync_schema(dm_env["admin_ctx"], out_dir=out_dir)
+    assert res_sync.ok and res_sync.data is not None
+    assert drift_calls == 2
+
+    # Gọi get_data_model ngay sau sync_schema (như handle_sync_run): hit cache mới -> vẫn 2.
+    res3 = dm_svc.get_data_model(dm_env["admin_ctx"], data_dir=out_dir)
+    assert res3.ok and res3.data is not None
+    assert drift_calls == 2
+    dm_svc.invalidate_data_model_cache()
+
+
+def test_data_model_live_drift_does_not_dispose_singleton(dm_env, monkeypatch):
+    """_live_drift không gọi dispose() lên singleton engine của get_recon_engine()."""
+    import app.services.data_model as dm_svc
+
+    dm_svc.invalidate_data_model_cache()
+    engine = dm_env["engine"]
+    dispose_calls = 0
+    real_dispose = engine.dispose
+
+    def _spy_dispose(*args, **kwargs):
+        nonlocal dispose_calls
+        dispose_calls += 1
+        return real_dispose(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "dispose", _spy_dispose)
+    monkeypatch.setattr(dm_svc, "get_recon_engine", lambda: engine)
+    res = dm_svc._live_drift(force_refresh=True)
+    assert res["status"] == "SYNCED"
+    assert dispose_calls == 0
+    dm_svc.invalidate_data_model_cache()
+
+
+# --- Task 127: Gói 2 — Slim DOM/React & Lazy Drawers ---------------------
+
+
+def test_render_canvas_uses_lightweight_html_nodes(dm_manifest):
+    """Canvas entity/column dùng HTML thuần (không dmc.Text/Stack/Group) để giảm mạnh DOM & JSON."""
+    import json
+
+    import dash_mantine_components as dmc
+    from plotly.utils import PlotlyJSONEncoder
+
+    import app.ui.pages.data_model as page
+
+    tables = _manifest_tables(dm_manifest)
+    node = page.render_canvas(tables, {"kind": None, "table": None}, {"mode": "relations"}, 1.0, "")
+    nodes = list(_walk(node))
+    heavy_dmc = [n for n in nodes if isinstance(n, (dmc.Text, dmc.Stack, dmc.Group))]
+    assert heavy_dmc == [], f"Canvas vẫn còn {len(heavy_dmc)} Mantine wrapper nặng"
+
+    entities = [n for n in nodes if _has_class(n, "dm-entity")]
+    lines = [n for n in nodes if _has_class(n, "dm-rel-line")]
+    assert len(entities) == 75
+    assert len(lines) == 94
+    dict_ids = [n for n in nodes if isinstance(getattr(n, "id", None), dict)]
+    assert dict_ids == [], f"Canvas không được chứa dict ID: {len(dict_ids)}"
+
+    payload_kb = len(json.dumps(node.to_plotly_json(), cls=PlotlyJSONEncoder, separators=(",", ":")).encode("utf-8")) / 1024
+    assert payload_kb < 580, f"Canvas JSON vẫn quá lớn: {payload_kb:.1f} KB"
+
+
+def test_render_explorer_slims_tooltips_and_icons(dm_manifest):
+    """Explorer dùng native title, singleton menu HTML thuần (0 dmc.Menu, 0 dmc.Tooltip, <=10 DashIconify)."""
+    import dash_mantine_components as dmc
+    from dash_iconify import DashIconify
+
+    import app.ui.pages.data_model as page
+
+    tables = _manifest_tables(dm_manifest)
+    node = page.render_explorer(tables, {"kind": "table", "table": "RECON_RUN"}, {"expanded": {}}, "")
+    nodes = list(_walk(node))
+
+    tooltips = [n for n in nodes if isinstance(n, dmc.Tooltip)]
+    assert tooltips == [], f"Explorer vẫn còn {len(tooltips)} dmc.Tooltip"
+
+    menus = [n for n in nodes if isinstance(n, dmc.Menu)]
+    assert menus == [], f"Explorer vẫn còn {len(menus)} dmc.Menu (gây O(N^2) dashChildrenUpdate)"
+
+    icons = [n for n in nodes if isinstance(n, DashIconify)]
+    assert len(icons) <= 10, f"Explorer vẫn còn quá nhiều DashIconify: {len(icons)}"
+
+    rows = [n for n in nodes if _has_class(n, "dm-table-item")]
+    assert len(rows) == 75
+    run_row = next(n for n in rows if _data_prop(n, "data-table") == "RECON_RUN")
+    assert _data_prop(run_row, "title") == "Lần chạy đối soát"
+
+    # 1 singleton context menu gồm 5 hành động (không lặp 75 lần).
+    menu_items = [n for n in nodes if _has_class(n, "dm-table-menu-item")]
+    assert len(menu_items) == 5
+
+
+def test_build_workspace_spec_compact_and_relations(dm_manifest):
+    """build_workspace_spec tạo JSON gọn nhẹ cho clientside DocumentFragment renderer."""
+    import json
+
+    import app.ui.pages.data_model as page
+
+    tables = _manifest_tables(dm_manifest)
+    spec_rel = page.build_workspace_spec(tables, {"kind": "table", "table": "RECON_RUN"}, {"mode": "relations"}, 1.0, "")
+    assert len(spec_rel["explorer"]["groups"]) == 4
+    assert len(spec_rel["canvas"]["entities"]) == 75
+    assert len(spec_rel["canvas"]["lines"]) == 94
+    assert sum(len(e["columns"]) for e in spec_rel["canvas"]["entities"]) == 1007
+    spec_kb = len(json.dumps(spec_rel, separators=(",", ":")).encode("utf-8")) / 1024
+    assert spec_kb < 180, f"Workspace spec JSON quá lớn: {spec_kb:.1f} KB"
+
+    spec_cmp = page.build_workspace_spec(
+        tables, {"kind": None, "table": None}, {"mode": "compact"}, 1.0, "", update_explorer=False
+    )
+    assert spec_cmp["update_explorer"] is False
+    assert spec_cmp["explorer"]["groups"] == []
+    assert all(e["columns"] == [] for e in spec_cmp["canvas"]["entities"])
+
+
+def test_lazy_drawers_skip_when_closed_and_render_when_opened(dm_manifest):
+    """History/Drift drawer callbacks bỏ qua khi opened=False và dựng đủ khi opened=True."""
+    import dash
+
+    import app.ui.pages.data_model as page
+
+    assert page.handle_history_timeline(dm_manifest, None, "", "all", opened=False) is dash.no_update
+    opened_hist = page.handle_history_timeline(dm_manifest, None, "0006", "all", opened=True)
+    assert "RECON_RUN.BATCH_RUN_ID" in str(opened_hist)
+
+    assert page.handle_drift_list(dm_manifest, "all", opened=False) is dash.no_update
+    opened_drift = page.handle_drift_list(dm_manifest, "all", opened=True)
+    assert "Schema đồng bộ, không có drift." in str(opened_drift)
+
+    assert page.handle_drift_copy(dm_manifest, "all", opened=False) is dash.no_update
+    assert page.handle_drift_copy(dm_manifest, "all", opened=True) == "Schema đồng bộ, không có drift."
+
+
+def test_handle_menu_action_avoids_workspace_rerender_in_relations_mode():
+    """Các action trong menu 3 chấm ở mode relations KHÔNG ghi ui-store (tránh treo render lại 75 bảng)."""
+    import dash
+
+    import app.ui.pages.data_model as page
+
+    ui_rel = {"expanded": {}, "mode": "relations"}
+    hist = {"query": "", "change_type": "all", "table": None}
+
+    # Xem columns / relationships khi đang ở relations: chỉ đổi selection, không ghi ui-store.
+    for action in ("columns", "relationships"):
+        sel, ui_out, mode_out, center_out, hf, opened, copy_out, hs, ht = page.handle_menu_action(
+            {"table": "RECON_APP_SETTING", "action": action, "ts": 1}, ui_rel, "relations", hist
+        )
+        assert sel == {"kind": "table", "table": "RECON_APP_SETTING"}
+        assert ui_out is dash.no_update
+        assert mode_out is dash.no_update
+        assert center_out is dash.no_update
+        assert hf is dash.no_update and opened is dash.no_update and copy_out is dash.no_update
+        assert hs is dash.no_update and ht is dash.no_update
+
+    # Xem columns khi đang ở compact: chuyển mode sang relations + cập nhật ui-store.
+    sel_c, ui_c, mode_c, center_c, *_ = page.handle_menu_action(
+        {"table": "RECON_APP_SETTING", "action": "columns", "ts": 2},
+        {"expanded": {}, "mode": "compact"},
+        "compact",
+        hist,
+    )
+    assert sel_c == {"kind": "table", "table": "RECON_APP_SETTING"}
+    assert ui_c["mode"] == "relations"
+    assert mode_c == "relations"
+    assert center_c == {"table": "RECON_APP_SETTING", "ts": 2}
+
+    # Center: chỉ ghi selection + center-store (clientside scroll), không ghi ui-store.
+    sel_ctr, ui_ctr, mode_ctr, center_ctr, *_ = page.handle_menu_action(
+        {"table": "RECON_RUN", "action": "center", "ts": 3}, ui_rel, "relations", hist
+    )
+    assert sel_ctr == {"kind": "table", "table": "RECON_RUN"}
+    assert ui_ctr is dash.no_update and mode_ctr is dash.no_update
+    assert center_ctr == {"table": "RECON_RUN", "ts": 3}
+
+    # History: mở drawer lọc bảng, không ghi ui-store.
+    sel_h, ui_h, mode_h, center_h, hf_h, opened_h, copy_h, hs_h, ht_h = page.handle_menu_action(
+        {"table": "RECON_RUN", "action": "history", "ts": 4}, ui_rel, "relations", hist
+    )
+    assert sel_h == {"kind": "table", "table": "RECON_RUN"}
+    assert ui_h is dash.no_update and mode_h is dash.no_update and center_h is dash.no_update
+    assert hf_h["table"] == "RECON_RUN" and opened_h is True and hs_h == "" and ht_h == "all"
+    assert copy_h is dash.no_update
+
+    # Copy: chỉ ghi copy-store.
+    sel_cp, ui_cp, mode_cp, center_cp, hf_cp, opened_cp, copy_cp, hs_cp, ht_cp = page.handle_menu_action(
+        {"table": "RECON_RUN", "action": "copy", "ts": 5}, ui_rel, "relations", hist
+    )
+    assert copy_cp == {"text": "RECON_RUN"}
+    assert all(x is dash.no_update for x in (sel_cp, ui_cp, mode_cp, center_cp, hf_cp, opened_cp, hs_cp, ht_cp))
