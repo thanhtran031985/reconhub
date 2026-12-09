@@ -17,6 +17,7 @@ from app.routes.auth_routes import auth_bp
 from app.routes.file_routes import file_bp
 from app.routes.health import health_bp
 from app.routes.webhook_routes import webhook_bp
+from app.services import webhook_outbound as _webhook_outbound_bus  # noqa: F401
 from app.services.data_source import sync_current_metadata_source
 from app.services.menu_sync import sync_menus_safely
 from app.ui.http_cache import register_http_optimizations

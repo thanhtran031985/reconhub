@@ -18,8 +18,9 @@ import xlsxwriter
 from sqlalchemy import Connection, delete, select
 
 from app.core.audit import write_audit_log
-from app.core.config import get_settings
+from app.core.config import build_public_url, get_settings
 from app.core.context import Ctx
+from app.core.logging import get_logger
 from app.db.engine import get_recon_engine
 from app.db.metadata import recon_report, recon_report_run, recon_rpt_export
 from app.schemas.errors import ErrorCode, ServiceError
@@ -43,6 +44,9 @@ from app.services.report_studio import (
 )
 from app.services.semantic_model import load_version_bundle
 from app.services.semantic_query import open_semantic_export_stream
+from app.services.webhook_outbound import emit_outbound_event
+
+logger = get_logger("report_export")
 
 MAX_RUNNING_PER_USER = 10  # Task 57: mặc định song song (setting
 # EXPORT_MAX_CONCURRENT, trang Cài đặt hệ thống) cũng là 10 — 1 con số
@@ -634,9 +638,31 @@ def _fail_export(engine: Any, export_id: int, error: ServiceError) -> None:
     """Ghi FAILED — chỉ khi export còn QUEUED/RUNNING (task 58: lỗi xảy
     ra sau khi user hủy thì không ghi đè CANCELLED thành FAILED)."""
     with engine.begin() as conn:
-        actor = conn.execute(
-            select(recon_rpt_export.c.CREATED_BY).where(recon_rpt_export.c.ID == export_id)
-        ).scalar_one_or_none()
+        meta_row = (
+            conn.execute(
+                select(
+                    recon_rpt_export.c.RUN_ID,
+                    recon_rpt_export.c.FORMAT,
+                    recon_rpt_export.c.CREATED_BY,
+                    recon_report_run.c.REPORT_ID,
+                    recon_report.c.CODE.label("REPORT_CODE"),
+                    recon_report.c.NAME.label("REPORT_NAME"),
+                )
+                .select_from(
+                    recon_rpt_export.outerjoin(
+                        recon_report_run,
+                        recon_report_run.c.ID == recon_rpt_export.c.RUN_ID,
+                    ).outerjoin(
+                        recon_report,
+                        recon_report.c.ID == recon_report_run.c.REPORT_ID,
+                    )
+                )
+                .where(recon_rpt_export.c.ID == export_id)
+            )
+            .mappings()
+            .first()
+        )
+        actor_str = str(meta_row["CREATED_BY"] or "worker") if meta_row is not None else "worker"
         failed_result = conn.execute(
             recon_rpt_export.update()
             .where(recon_rpt_export.c.ID == export_id)
@@ -655,13 +681,42 @@ def _fail_export(engine: Any, export_id: int, error: ServiceError) -> None:
             "RECON_RPT_EXPORT",
             export_id,
             "EXECUTE_EXPORT",
-            str(actor or "worker"),
+            actor_str,
             new_data={
                 "status": "FAILED",
                 "error_code": str(error.code),
                 "error_message": error.message[:500],
             },
         )
+        run_id_val = int(meta_row["RUN_ID"]) if (meta_row is not None and meta_row["RUN_ID"] is not None) else None
+        report_id_val = (
+            int(meta_row["REPORT_ID"]) if (meta_row is not None and meta_row["REPORT_ID"] is not None) else None
+        )
+        report_code_val = (
+            str(meta_row["REPORT_CODE"])
+            if (meta_row is not None and meta_row["REPORT_CODE"])
+            else (str(report_id_val) if report_id_val is not None else "")
+        )
+        report_name_val = str(meta_row["REPORT_NAME"]) if (meta_row is not None and meta_row["REPORT_NAME"]) else ""
+        fmt_val = str(meta_row["FORMAT"] or "") if meta_row is not None else ""
+        try:
+            emit_outbound_event(
+                "REPORT_EXPORT_FAILED",
+                f"report-export-{export_id}",
+                {
+                    "export_id": int(export_id),
+                    "run_id": run_id_val,
+                    "report_id": report_id_val,
+                    "report_code": report_code_val,
+                    "report_name": report_name_val,
+                    "format": fmt_val,
+                    "error_message": error.message[:500],
+                    "created_by": actor_str,
+                },
+                conn=conn,
+            )
+        except Exception as wh_exc:  # noqa: BLE001
+            logger.warning("report_export_webhook_emit_failed", export_id=export_id, error=str(wh_exc))
     # Task 78: báo chủ export khi lỗi (chỉ khi chuyển sang FAILED thật;
     # rowcount == 0 đã return sớm ở trên — export bị hủy không báo lỗi).
     notify_for_export(engine, export_id, "EXPORT_FAILED", f"Xuất Excel #{export_id} lỗi", error.message[:500])
@@ -731,9 +786,17 @@ def execute_export(
             raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy run.")
         detail = load_version_detail(conn, int(run["VERSION_ID"]))
         resolved = dict(run["PARAMS_JSON"] or {})
-        report_code = conn.execute(
-            select(recon_report.c.CODE).where(recon_report.c.ID == int(run["REPORT_ID"]))
-        ).scalar_one_or_none() or str(run["REPORT_ID"])
+        report_row = (
+            conn.execute(
+                select(recon_report.c.CODE, recon_report.c.NAME).where(recon_report.c.ID == int(run["REPORT_ID"]))
+            )
+            .mappings()
+            .first()
+        )
+        report_code = (
+            str(report_row["CODE"]) if (report_row is not None and report_row["CODE"]) else str(run["REPORT_ID"])
+        )
+        report_name = str(report_row["NAME"]) if (report_row is not None and report_row["NAME"]) else ""
     fmt = str(export["FORMAT"])
     out_dir = _export_dir(export_id)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -926,6 +989,27 @@ def execute_export(
                     "part_count": part,
                 },
             )
+            try:
+                emit_outbound_event(
+                    "REPORT_EXPORT_READY",
+                    f"report-export-{export_id}",
+                    {
+                        "export_id": int(export_id),
+                        "run_id": int(run["ID"]),
+                        "report_id": int(run["REPORT_ID"]),
+                        "report_code": report_code,
+                        "report_name": report_name,
+                        "format": final_format,
+                        "row_count": written,
+                        "part_count": part,
+                        "file_size": file_size,
+                        "created_by": str(export["CREATED_BY"]),
+                        "download_path": build_public_url(f"/download/report-export/{int(export_id)}"),
+                    },
+                    conn=conn,
+                )
+            except Exception as wh_exc:  # noqa: BLE001
+                logger.warning("report_export_webhook_emit_failed", export_id=export_id, error=str(wh_exc))
         # Task 78: báo chủ export khi xong (DONE chỉ khi chủ bật EXPORT_DONE).
         notify_for_export(
             eng,

@@ -282,6 +282,7 @@ def test_integrations_page_permission_gate_and_admin_only_controls(
     assert getattr(_find_by_id(owner_ui, "ig-out-ping-btn"), "disabled", False) is True
     assert getattr(_find_by_id(owner_ui, "ig-out-rotate-btn"), "disabled", False) is True
     assert getattr(_find_by_id(owner_ui, "ig-out-delete-btn"), "disabled", False) is True
+    assert getattr(_find_by_id(owner_ui, "ig-out-open-mapper-btn"), "disabled", False) is True
 
     # 5. ADMIN -> bật đầy đủ ALLOW_PRIVATE_NET & Outbound Webhook controls
     monkeypatch.setattr(ig_page, "get_current_ctx", lambda: integrations_ui_env["admin"])
@@ -289,6 +290,9 @@ def test_integrations_page_permission_gate_and_admin_only_controls(
     assert getattr(_find_by_id(admin_ui, "ig-conn-allow-private"), "disabled", True) is False
     assert getattr(_find_by_id(admin_ui, "ig-out-new-btn"), "disabled", True) is False
     assert getattr(_find_by_id(admin_ui, "ig-out-save-btn"), "disabled", True) is False
+    assert getattr(_find_by_id(admin_ui, "ig-out-open-mapper-btn"), "disabled", True) is False
+    assert _find_by_id(admin_ui, "wpm-modal") is not None
+    assert _find_by_id(admin_ui, "wpm-modal-root") is not None
 
     # 6. Không còn banner alert nội tuyến trên trang; dùng NotificationContainer + Modal JSON + cURL cố định dòng
     for removed_id in (
@@ -830,3 +834,389 @@ def test_integrations_all_four_tabs_actions_end_to_end(
     )
     assert bad_sess_id is None and bad_sess_err is not None
     assert "SESSION_TOKEN" in bad_sess_err or "login_url" in bad_sess_err
+
+
+def test_outbound_universal_event_catalog_filters_preview_and_ui_guards(
+    integrations_ui_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kiểm chứng Bước 4 Task 125 trên /integrations:
+    - Guard UI-007 (nhãn sạch 1 dòng, không VD:/{{ /hằng số kỹ thuật/!) & UI-008 (.rh-inline-switch-cell).
+    - Nạp danh mục sự kiện gom nhóm từ list_available_webhook_events (kèm tự phát hiện Audit mới + extra_events không trùng).
+    - Lưu & nạp lại bộ lọc report_id và field_equals; bắt lỗi cú pháp field_equals thân thiện.
+    - Mở Modal Xem trước JSON & đổi sự kiện mẫu REPORT_EXPORT_READY <-> AUDIT.USER.CREATE_USER cập nhật JSON + variable_hints.
+    """
+    from types import SimpleNamespace
+
+    import app.ui.pages.integrations as ig_page
+    from app.core.audit import write_audit_log
+    from app.db.metadata import recon_report
+    from app.schemas.errors import ServiceResult
+
+    admin: Ctx = integrations_ui_env["admin"]
+    engine = integrations_ui_env["engine"]
+    mock_base: str = integrations_ui_env["mock_base_url"]
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    # Seed 1 báo cáo và 1 sự kiện Audit mới trong RECON_AUDIT_LOG
+    with engine.begin() as conn:
+        rpt_id = pk_from_insert(
+            conn.execute(
+                recon_report.insert().values(
+                    CODE="RPT_FIN_DAILY",
+                    NAME="Báo cáo doanh thu ngày",
+                    OWNER="admin_ig",
+                    DEFAULT_FAVORITE="N",
+                    IS_VISIBLE="Y",
+                    IS_ACTIVE="Y",
+                    CREATED_BY="admin_ig",
+                    CREATED_AT=now,
+                    UPDATED_BY="admin_ig",
+                    UPDATED_AT=now,
+                    ROW_VERSION=1,
+                )
+            )
+        )
+        write_audit_log(
+            conn,
+            "RECON_CUSTOM_BILLING",
+            99,
+            "APPROVE_INVOICE",
+            "admin_ig",
+            new_data={"status": "APPROVED"},
+            now=now,
+        )
+
+    monkeypatch.setattr(ig_page, "get_current_ctx", lambda: admin)
+    admin_ui = ig_page.layout()
+
+    # 1. Kiểm tra ig-out-events gom nhóm + searchable/clearable + tự phát hiện sự kiện Audit mới
+    ev_sel = _find_by_id(admin_ui, "ig-out-events")
+    assert ev_sel is not None
+    assert getattr(ev_sel, "searchable", False) is True
+    assert getattr(ev_sel, "clearable", False) is True
+    ev_data = getattr(ev_sel, "data", None)
+    assert isinstance(ev_data, list) and len(ev_data) >= 2
+    assert all(isinstance(g, dict) and "group" in g and "items" in g for g in ev_data)
+    all_ev_values = [item["value"] for g in ev_data for item in g["items"]]
+    assert len(all_ev_values) == len(set(all_ev_values))  # không trùng value
+    assert "REPORT_EXPORT_READY" in all_ev_values
+    assert "BATCH_RUN_COMPLETED" in all_ev_values
+    assert "AUDIT.*" in all_ev_values
+    assert "AUDIT.RECON_CUSTOM_BILLING.APPROVE_INVOICE" in all_ev_values
+
+    # Fallback khi service lỗi + bổ sung extra_events tùy chỉnh không trùng lặp
+    monkeypatch.setattr(
+        ig_page,
+        "list_available_webhook_events",
+        lambda _ctx: ServiceResult.fail("DB_ERR", "Lỗi thử nghiệm"),
+    )
+    fallback_catalog = ig_page._load_outbound_event_catalog(
+        admin,
+        extra_events=["AUDIT.LEGACY_MOD.SYNC_DATA", "RECON_RUN_COMPLETED"],
+    )
+    fb_vals = [item["value"] for g in fallback_catalog for item in g["items"]]
+    assert len(fb_vals) == len(set(fb_vals))
+    assert "AUDIT.LEGACY_MOD.SYNC_DATA" in fb_vals
+    assert "REPORT_EXPORT_READY" in fb_vals
+    monkeypatch.undo()
+    monkeypatch.setattr(ig_page, "get_current_ctx", lambda: admin)
+
+    # 2. Kiểm tra Lọc theo báo cáo nạp từ list_reports và Guard UI-007 & UI-008 trên Tab Outbound
+    rpt_sel = _find_by_id(admin_ui, "ig-out-filter-report")
+    assert rpt_sel is not None
+    assert getattr(rpt_sel, "searchable", False) is True
+    assert getattr(rpt_sel, "clearable", False) is True
+    rpt_vals = [opt["value"] for opt in (getattr(rpt_sel, "data", None) or [])]
+    assert str(rpt_id) in rpt_vals
+
+    fe_inp = _find_by_id(admin_ui, "ig-out-filter-field-equals")
+    assert fe_inp is not None
+    assert getattr(fe_inp, "label", None) == "Điều kiện lọc dữ liệu"
+    assert "new_data.status=DONE" in str(getattr(fe_inp, "placeholder", ""))
+
+    # Guard UI-007 trên toàn bộ Tab Outbound
+    out_tab = next(
+        n for n in _walk_nodes(admin_ui) if type(n).__name__ == "TabsPanel" and getattr(n, "value", None) == "outbound"
+    )
+    for node in _walk_nodes(out_tab):
+        lbl = getattr(node, "label", None)
+        if isinstance(lbl, str):
+            assert "VD:" not in lbl
+            assert "{{" not in lbl
+            assert "field_equals" not in lbl
+            assert "new_data" not in lbl
+            assert "(CODE)" not in lbl
+            assert "!" not in lbl
+
+    # Guard UI-008: cả 2 Switch trong Tab Outbound đều bọc trực tiếp trong .rh-inline-switch-cell
+    out_switch_cells = [
+        n for n in _walk_nodes(out_tab) if "rh-inline-switch-cell" in str(getattr(n, "className", ""))
+    ]
+    wrapped_switch_ids = {
+        getattr(child, "id", None)
+        for cell in out_switch_cells
+        for child in _walk_nodes(cell)
+        if type(child).__name__ == "Switch"
+    }
+    assert {"ig-out-allow-private", "ig-out-is-active"}.issubset(wrapped_switch_ids)
+
+    # Nút Xem thử JSON và nút Thiết kế kéo thả JSON (bên trong ig-out-row-payload-tpl) đều có whiteSpace: nowrap
+    preview_btn = _find_by_id(out_tab, "ig-out-preview-payload-btn")
+    assert preview_btn is not None
+    assert (getattr(preview_btn, "style", None) or {}).get("whiteSpace") == "nowrap"
+
+    tpl_row = _find_by_id(out_tab, "ig-out-row-payload-tpl")
+    assert tpl_row is not None
+    mapper_btn = _find_by_id(tpl_row, "ig-out-open-mapper-btn")
+    assert mapper_btn is not None
+    assert (getattr(mapper_btn, "style", None) or {}).get("whiteSpace") == "nowrap"
+    assert _find_by_id(tpl_row, "ig-out-payload-template") is not None
+
+    # 3. Lưu & nạp lại report_id và field_equals; bắt lỗi cú pháp field_equals thân thiện
+    bad_id, bad_err, _, _ = ig_page.submit_outbound_sub_form(
+        admin,
+        sub_id=None,
+        code="SUB_BAD_FE",
+        name="Lỗi lọc dữ liệu",
+        target_url=f"{mock_base}/hook/out",
+        events=["AUDIT.*"],
+        timeout_sec=10,
+        max_retries=3,
+        filter_template_id=None,
+        filter_dataset_id=None,
+        filter_report_id=str(rpt_id),
+        filter_field_equals_text="khong_co_dau_bang",
+        custom_secret=None,
+        allow_private_net=True,
+        is_active=True,
+    )
+    assert bad_id is None and bad_err is not None and "=" in bad_err
+
+    saved_id, saved_err, saved_data, _ = ig_page.submit_outbound_sub_form(
+        admin,
+        sub_id=None,
+        code="SUB_RPT_FILTER",
+        name="Theo dõi xuất báo cáo hoàn tất",
+        target_url=f"{mock_base}/hook/out",
+        events=["REPORT_EXPORT_READY", "AUDIT.RECON_RPT_EXPORT.EXECUTE_EXPORT", "AUDIT.LEGACY_MOD.CUSTOM_ACT"],
+        timeout_sec=10,
+        max_retries=5,
+        filter_template_id=None,
+        filter_dataset_id=None,
+        filter_report_id=str(rpt_id),
+        filter_field_equals_text="new_data.status=DONE, action=EXECUTE_EXPORT",
+        custom_secret=None,
+        allow_private_net=True,
+        is_active=True,
+    )
+    assert saved_err is None and saved_id is not None and saved_data is not None
+    assert saved_data["event_filter"] == {
+        "report_id": rpt_id,
+        "field_equals": {"new_data.status": "DONE", "action": "EXECUTE_EXPORT"},
+    }
+
+    # Nạp lại qua callback handle_outbound_select_or_new
+    monkeypatch.setattr(
+        ig_page.dash,
+        "callback_context",
+        SimpleNamespace(
+            triggered=[{"prop_id": "btn.n_clicks", "value": 1}],
+            triggered_id={"type": "ig-out-item-btn", "id": saved_id},
+        ),
+    )
+    sel_out = ig_page.handle_outbound_select_or_new(None, [1], 1)
+    assert len(sel_out) == 30
+    reloaded_ev_catalog = sel_out[7]
+    reloaded_ev_vals = [item["value"] for g in reloaded_ev_catalog for item in g["items"]]
+    assert "AUDIT.LEGACY_MOD.CUSTOM_ACT" in reloaded_ev_vals
+    assert len(reloaded_ev_vals) == len(set(reloaded_ev_vals))
+    assert sel_out[8] == ["REPORT_EXPORT_READY", "AUDIT.RECON_RPT_EXPORT.EXECUTE_EXPORT", "AUDIT.LEGACY_MOD.CUSTOM_ACT"]
+    assert sel_out[11] == str(rpt_id)
+    assert sel_out[12] == "new_data.status=DONE, action=EXECUTE_EXPORT"
+
+    # Xóa sạch toàn bộ bộ lọc -> event_filter trở về None
+    upd_id, upd_err, upd_data, _ = ig_page.submit_outbound_sub_form(
+        admin,
+        sub_id=saved_id,
+        code="SUB_RPT_FILTER",
+        name="Theo dõi xuất báo cáo hoàn tất",
+        target_url=f"{mock_base}/hook/out",
+        events=["REPORT_EXPORT_READY"],
+        timeout_sec=10,
+        max_retries=5,
+        filter_template_id="",
+        filter_dataset_id="",
+        filter_report_id=None,
+        filter_field_equals_text="",
+        custom_secret=None,
+        allow_private_net=True,
+        is_active=True,
+        row_version=int(saved_data["row_version"]),
+    )
+    assert upd_err is None and upd_id == saved_id and upd_data is not None
+    assert upd_data["event_filter"] is None
+
+    # 4. Mở Modal Xem trước JSON cho REPORT_EXPORT_READY & đổi sang AUDIT.USER.CREATE_USER
+    opened, modal_title, modal_ui, toast_out = ig_page.handle_outbound_payload_preview(
+        1,
+        "STANDARD",
+        None,
+        ["REPORT_EXPORT_READY"],
+    )
+    assert opened is True
+    assert modal_title == "Xem trước nội dung JSON Outbound Webhook"
+    assert toast_out is ig_page.dash.no_update
+
+    ev_picker = _find_by_id(modal_ui, "ig-out-preview-event-select")
+    assert ev_picker is not None
+    assert getattr(ev_picker, "value", None) == "REPORT_EXPORT_READY"
+    picker_vals = {opt["value"] for opt in (getattr(ev_picker, "data", None) or [])}
+    assert {"REPORT_EXPORT_READY", "AUDIT.USER.CREATE_USER", "AUDIT.*"}.issubset(picker_vals)
+
+    pre_rpt = _find_by_id(modal_ui, "ig-json-modal-pre")
+    hints_rpt = _find_by_id(modal_ui, "ig-out-preview-hints")
+    assert pre_rpt is not None and "REPORT_EXPORT_READY" in str(pre_rpt.children)
+    assert "download_path" in str(pre_rpt.children)
+    assert hints_rpt is not None and "{{data.export_id}}" in str(hints_rpt.children)
+    assert "{{data.download_path}}" in str(hints_rpt.children)
+
+    # Đổi sự kiện mẫu ngay trong Modal -> AUDIT.USER.CREATE_USER
+    audit_body, audit_toast = ig_page.handle_outbound_preview_event_change(
+        "AUDIT.USER.CREATE_USER",
+        "STANDARD",
+        None,
+    )
+    assert audit_toast is ig_page.dash.no_update
+    pre_audit = _find_by_id(audit_body, "ig-json-modal-pre")
+    hints_audit = _find_by_id(audit_body, "ig-out-preview-hints")
+    assert pre_audit is not None and "AUDIT.USER.CREATE_USER" in str(pre_audit.children)
+    assert "old_data" in str(pre_audit.children) and "new_data" in str(pre_audit.children)
+    assert hints_audit is not None and "{{data.entity}}" in str(hints_audit.children)
+    assert "{{data.new_data}}" in str(hints_audit.children)
+    assert "{{data.export_id}}" not in str(hints_audit.children)
+
+    # Kiểm tra chế độ TEAMS_CARD với AUDIT.USER.CREATE_USER
+    teams_body, teams_toast = ig_page.handle_outbound_preview_event_change(
+        "AUDIT.USER.CREATE_USER",
+        "TEAMS_CARD",
+        None,
+    )
+    assert teams_toast is ig_page.dash.no_update
+    pre_teams = _find_by_id(teams_body, "ig-json-modal-pre")
+    assert pre_teams is not None and "MessageCard" in str(pre_teams.children)
+    assert "CREATE_USER" in str(pre_teams.children)
+
+
+def test_refresh_all_integration_lists_skips_event_catalog_on_non_global_triggers(
+    integrations_ui_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #6 & #7:
+    - Không còn hằng chết OUTBOUND_EVENT_OPTIONS.
+    - Trigger tìm kiếm Flow (ig-flow-search) hoặc ig-refresh-seq KHÔNG quét lại danh mục sự kiện/báo cáo
+      và trả dash.no_update cho ig-out-filter-report.data (index 15) & ig-out-events.data (index 16).
+    - Trigger ig-global-refresh-btn (hoặc ig-retry-btn / gọi trực tiếp không có callback_context) nạp lại bình thường.
+    """
+    from types import SimpleNamespace
+
+    import app.ui.pages.integrations as ig_page
+
+    assert not hasattr(ig_page, "OUTBOUND_EVENT_OPTIONS")
+
+    admin: Ctx = integrations_ui_env["admin"]
+    monkeypatch.setattr(ig_page, "get_current_ctx", lambda: admin)
+
+    orig_list_events = ig_page.list_available_webhook_events
+    orig_list_reports = ig_page.list_reports
+    event_calls = 0
+    report_calls = 0
+
+    def _spy_list_events(ctx: Ctx) -> Any:
+        nonlocal event_calls
+        event_calls += 1
+        return orig_list_events(ctx)
+
+    def _spy_list_reports(ctx: Ctx) -> Any:
+        nonlocal report_calls
+        report_calls += 1
+        return orig_list_reports(ctx)
+
+    monkeypatch.setattr(ig_page, "list_available_webhook_events", _spy_list_events)
+    monkeypatch.setattr(ig_page, "list_reports", _spy_list_reports)
+
+    # 1. Trigger ig-flow-search & ig-refresh-seq -> bỏ qua quét catalog/report, trả dash.no_update
+    for trig_id in ("ig-flow-search", "ig-refresh-seq"):
+        event_calls = 0
+        report_calls = 0
+        monkeypatch.setattr(
+            ig_page.dash,
+            "callback_context",
+            SimpleNamespace(triggered=[{"prop_id": f"{trig_id}.value", "value": "abc"}], triggered_id=trig_id),
+        )
+        out = ig_page.refresh_all_integration_lists(
+            1,
+            None,
+            None,
+            "abc",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ["REPORT_EXPORT_READY"],
+        )
+        assert len(out) == 17
+        assert event_calls == 0
+        assert report_calls == 0
+        assert out[15] is ig_page.dash.no_update
+        assert out[16] is ig_page.dash.no_update
+
+    # 2. Trigger ig-global-refresh-btn & ig-retry-btn -> nạp lại bình thường
+    for trig_id in ("ig-global-refresh-btn", "ig-retry-btn"):
+        event_calls = 0
+        report_calls = 0
+        monkeypatch.setattr(
+            ig_page.dash,
+            "callback_context",
+            SimpleNamespace(triggered=[{"prop_id": f"{trig_id}.n_clicks", "value": 1}], triggered_id=trig_id),
+        )
+        out_glob = ig_page.refresh_all_integration_lists(
+            1,
+            1,
+            1,
+            "",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            ["REPORT_EXPORT_READY"],
+        )
+        assert len(out_glob) == 17
+        assert event_calls == 1
+        assert report_calls == 1
+        assert isinstance(out_glob[15], list)
+        assert isinstance(out_glob[16], list) and len(out_glob[16]) >= 2
+
+    # 3. Gọi trực tiếp không có Dash callback_context (triggered_id ném lỗi) -> fallback trig=None và nạp bình thường
+    class _RaisingCtx:
+        @property
+        def triggered_id(self) -> Any:
+            raise RuntimeError("Missing callback context")
+
+    event_calls = 0
+    report_calls = 0
+    monkeypatch.setattr(ig_page.dash, "callback_context", _RaisingCtx())
+    out_direct = ig_page.refresh_all_integration_lists(
+        1, None, None, "", None, None, None, None, None, None, None, ["REPORT_EXPORT_READY"]
+    )
+    assert len(out_direct) == 17
+    assert event_calls == 1
+    assert report_calls == 1
+    assert isinstance(out_direct[15], list)
+    assert isinstance(out_direct[16], list) and len(out_direct[16]) >= 2

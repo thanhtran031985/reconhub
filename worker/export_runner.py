@@ -18,7 +18,7 @@ from app.core.config import get_settings
 from app.core.time import utc_now_naive
 from app.db.dialect import get_dialect
 from app.db.engine import get_db_engine
-from app.db.metadata import recon_report_run, recon_rpt_export
+from app.db.metadata import recon_rpt_export
 from app.services.export_retention import (
     SWEEP_INTERVAL_SECONDS,
     get_export_max_concurrent,
@@ -26,7 +26,6 @@ from app.services.export_retention import (
 )
 from app.services.notification import notify_for_export
 from app.services.report_export import MAX_RUNNING_PER_USER, execute_export
-from app.services.webhook_outbound import emit_outbound_event
 from app.services.worker_health import write_worker_heartbeat
 from worker.heartbeat import start_heartbeat_thread
 
@@ -147,56 +146,12 @@ class ReportExportWorker:
     def _prune_threads(self) -> None:
         self._threads = [t for t in self._threads if t.is_alive()]
 
-    def _emit_export_ready_if_done(self, export_id: int) -> None:
-        """Phát sự kiện Outbound Webhook REPORT_EXPORT_READY không ném lỗi khi export hoàn tất DONE."""
-        try:
-            with self.engine.connect() as conn:
-                row = (
-                    conn.execute(
-                        select(
-                            recon_rpt_export.c.ID,
-                            recon_rpt_export.c.RUN_ID,
-                            recon_rpt_export.c.FORMAT,
-                            recon_rpt_export.c.STATUS,
-                            recon_rpt_export.c.ROW_COUNT,
-                            recon_rpt_export.c.PART_COUNT,
-                            recon_report_run.c.REPORT_ID,
-                        )
-                        .select_from(
-                            recon_rpt_export.outerjoin(
-                                recon_report_run,
-                                recon_report_run.c.ID == recon_rpt_export.c.RUN_ID,
-                            )
-                        )
-                        .where(recon_rpt_export.c.ID == int(export_id))
-                    )
-                    .mappings()
-                    .first()
-                )
-            if row is not None and str(row["STATUS"]).upper() == "DONE":
-                emit_outbound_event(
-                    "REPORT_EXPORT_READY",
-                    f"report-export-{export_id}",
-                    {
-                        "export_id": int(export_id),
-                        "run_id": int(row["RUN_ID"]),
-                        "report_id": int(row["REPORT_ID"]) if row["REPORT_ID"] is not None else None,
-                        "format": str(row["FORMAT"]),
-                        "row_count": int(row["ROW_COUNT"] or 0),
-                        "part_count": int(row["PART_COUNT"] or 1),
-                    },
-                    engine=self.engine,
-                )
-        except Exception as exc:  # noqa: BLE001
-            logger.warn("Không thể phát sự kiện REPORT_EXPORT_READY", export_id=export_id, error=str(exc))
-
     def _run_export(self, export_id: int) -> None:
         """Chạy 1 export trong thread riêng (heartbeat + execute)."""
         stop_hb = threading.Event()
         hb_thread = self._start_heartbeat(export_id, stop_hb)
         try:
             execute_export(export_id, engine=self.engine)
-            self._emit_export_ready_if_done(export_id)
         finally:
             stop_hb.set()
             hb_thread.join(timeout=1.0)

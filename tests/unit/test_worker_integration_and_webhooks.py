@@ -14,6 +14,7 @@ import pytest
 from flask import Flask
 from sqlalchemy import Engine, create_engine, select, text
 
+from app.core.config import build_public_url
 from app.core.context import Ctx, Role
 from app.db.helpers import pk_from_insert
 from app.db.metadata import (
@@ -22,6 +23,7 @@ from app.db.metadata import (
     recon_report,
     recon_report_run,
     recon_report_template,
+    recon_rpt_column,
     recon_rpt_export,
     recon_rpt_tpl_ver,
     recon_run,
@@ -252,11 +254,25 @@ def test_ingest_failed_and_report_export_ready_hooks(
                     TEMPLATE_ID=tpl_id,
                     VERSION_NO=1,
                     STATUS="ACTIVE",
+                    SOURCE_TYPE="CUSTOM_SQL",
                     CREATED_BY="admin",
                     CREATED_AT=now,
                     UPDATED_BY="admin",
                     UPDATED_AT=now,
                 )
+            )
+        )
+        conn.execute(
+            recon_rpt_column.insert().values(
+                VERSION_ID=ver_id,
+                FIELD_NAME="COL_A",
+                LABEL="Cột A",
+                DATA_TYPE="STRING",
+                DISPLAY_ORDER=1,
+                WEB_VISIBLE="Y",
+                EXCEL_VISIBLE="Y",
+                ALIGNMENT="LEFT",
+                IS_TOTAL="N",
             )
         )
         rrun_id = pk_from_insert(
@@ -288,17 +304,21 @@ def test_ingest_failed_and_report_export_ready_hooks(
             )
         )
 
-    def _fake_execute_export(eid: int, engine: Any = None) -> None:
-        with engine.begin() as c:
-            c.execute(
-                recon_rpt_export.update()
-                .where(recon_rpt_export.c.ID == eid)
-                .values(STATUS="DONE", ROW_COUNT=42, FINISHED_AT=now)
-            )
+    def _fake_iter_batches(detail: dict[str, Any], resolved: dict[str, Any], batch_size: int = 5000) -> Any:
+        yield ["COL_A"], [{"COL_A": f"ROW_{idx}"} for idx in range(42)]
 
-    monkeypatch.setattr("worker.export_runner.execute_export", _fake_execute_export)
+    monkeypatch.setattr("app.services.report_export._iter_batches", _fake_iter_batches)
     exp_worker = ReportExportWorker(engine=engine)
     exp_worker._run_export(exp_id)
+
+    # Kiểm chứng chỉ có ĐÚNG 1 bản tin REPORT_EXPORT_READY trong outbox (không bắn trùng)
+    with engine.connect() as conn:
+        export_ready_rows = (
+            conn.execute(select(recon_webhook_outbox).where(recon_webhook_outbox.c.EVENT_TYPE == "REPORT_EXPORT_READY"))
+            .mappings()
+            .all()
+        )
+        assert len(export_ready_rows) == 1
 
     # Deliver both queued events via ReconWorker.run_integration_cycle
     r_worker = ReconWorker(engine=engine)
@@ -306,10 +326,20 @@ def test_ingest_failed_and_report_export_ready_hooks(
     assert cycle["outbox_delivered"] == 2
     assert [ev["json"]["event_type"] for ev in received] == ["INGEST_FAILED", "REPORT_EXPORT_READY"]
     assert received[0]["json"]["data"]["dataset_id"] == ds_id
-    assert received[1]["json"]["data"]["export_id"] == exp_id
-    assert received[1]["json"]["data"]["report_id"] == rep_id
-    assert received[1]["json"]["data"]["format"] == "XLSX"
-    assert received[1]["json"]["data"]["row_count"] == 42
+    exp_data = received[1]["json"]["data"]
+    assert exp_data["export_id"] == exp_id
+    assert exp_data["run_id"] == rrun_id
+    assert exp_data["report_id"] == rep_id
+    assert exp_data["report_code"] == "RPT_EXP_HOOK"
+    assert exp_data["report_name"] == "Báo cáo Export Hook"
+    assert exp_data["format"] == "XLSX"
+    assert exp_data["row_count"] == 42
+    assert exp_data["part_count"] == 1
+    assert isinstance(exp_data["file_size"], int) and exp_data["file_size"] > 0
+    assert exp_data["created_by"] == "admin"
+    expected_dl_url = build_public_url(f"/download/report-export/{exp_id}")
+    assert exp_data["download_path"] == expected_dl_url
+    assert exp_data["download_path"].startswith(("http://", "https://"))
 
 
 def test_full_e2e_inbound_webhook_to_dataset_to_recon_run_to_outbound_hmac_delivery(

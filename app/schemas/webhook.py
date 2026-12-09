@@ -9,6 +9,12 @@ from urllib.parse import urlsplit
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.engine.webhook_events import (
+    DOMAIN_EVENT_TYPES,
+    MAX_EVENT_PATTERNS_PER_SUBSCRIPTION,
+    validate_field_equals_map,
+    validate_webhook_event_pattern,
+)
 from app.engine.webhook_payload import MAX_PAYLOAD_TEMPLATE_CHARS, validate_payload_template
 
 WebhookAuthMode = Literal["HMAC_SHA256", "BEARER_TOKEN"]
@@ -32,20 +38,8 @@ OUTBOUND_PAYLOAD_MODES: tuple[OutboundPayloadMode, ...] = (
     "CUSTOM_JSON",
 )
 
-WebhookEventType = Literal[
-    "RECON_RUN_COMPLETED",
-    "RECON_MISMATCH_DETECTED",
-    "INGEST_COMPLETED",
-    "INGEST_FAILED",
-    "REPORT_EXPORT_READY",
-]
-WEBHOOK_EVENT_TYPES: tuple[WebhookEventType, ...] = (
-    "RECON_RUN_COMPLETED",
-    "RECON_MISMATCH_DETECTED",
-    "INGEST_COMPLETED",
-    "INGEST_FAILED",
-    "REPORT_EXPORT_READY",
-)
+WebhookEventType = str
+WEBHOOK_EVENT_TYPES: tuple[str, ...] = DOMAIN_EVENT_TYPES
 
 WebhookInboxStatus = Literal["PENDING", "PROCESSING", "PROCESSED", "FAILED", "DUPLICATE"]
 WebhookOutboxStatus = Literal["PENDING", "SENDING", "DELIVERED", "DEAD_LETTER"]
@@ -137,10 +131,14 @@ def _validate_http_target_url(value: str) -> str:
     return cleaned
 
 
-def _dedup_non_empty_events(events: list[WebhookEventType]) -> list[WebhookEventType]:
+def _dedup_non_empty_events(events: list[str]) -> list[str]:
     if not events:
         raise ValueError("Phải chọn ít nhất 1 loại sự kiện webhook")
-    return list(dict.fromkeys(events))
+    validated = [validate_webhook_event_pattern(ev) for ev in events]
+    deduped = list(dict.fromkeys(validated))
+    if len(deduped) > MAX_EVENT_PATTERNS_PER_SUBSCRIPTION:
+        raise ValueError(f"Mỗi đăng ký webhook chỉ hỗ trợ tối đa {MAX_EVENT_PATTERNS_PER_SUBSCRIPTION} mẫu sự kiện.")
+    return deduped
 
 
 class WebhookEndpointCreateDTO(BaseModel):
@@ -227,7 +225,7 @@ class WebhookEndpointResponse(BaseModel):
 
 
 class WebhookEventFilter(BaseModel):
-    """Bộ lọc tùy chọn theo template_id / dataset_id cho Outbound Subscription."""
+    """Bộ lọc tùy chọn theo template_id / dataset_id / report_id / actor / field_equals cho Outbound Subscription."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -235,6 +233,39 @@ class WebhookEventFilter(BaseModel):
     dataset_id: int | None = Field(default=None, gt=0)
     template_ids: list[int] | None = None
     dataset_ids: list[int] | None = None
+    report_id: int | None = Field(default=None, gt=0)
+    report_ids: list[int] | None = None
+    actor: str | None = Field(default=None, max_length=120)
+    field_equals: dict[str, str] | None = None
+
+    @field_validator("actor")
+    @classmethod
+    def _check_actor(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip()
+        if not cleaned:
+            return None
+        if _has_crlf_or_ctrl(cleaned):
+            raise ValueError("Tên người thực hiện lọc không được chứa ký tự điều khiển.")
+        return cleaned
+
+    @field_validator("template_ids", "dataset_ids", "report_ids")
+    @classmethod
+    def _check_positive_ids(cls, v: list[int] | None) -> list[int] | None:
+        if v is None:
+            return None
+        cleaned = list(dict.fromkeys(v))
+        if any(item <= 0 for item in cleaned):
+            raise ValueError("Danh sách mã ID lọc phải gồm các số nguyên dương.")
+        return cleaned if cleaned else None
+
+    @field_validator("field_equals", mode="before")
+    @classmethod
+    def _check_field_equals(cls, v: Any) -> dict[str, str] | None:
+        if v is None:
+            return None
+        return validate_field_equals_map(v)
 
 
 class OutboundDestAuthConfig(BaseModel):

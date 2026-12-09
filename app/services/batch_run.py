@@ -25,6 +25,7 @@ from sqlalchemy.engine import Connection, Engine
 from app.core.audit import write_audit_log
 from app.core.config import get_settings
 from app.core.context import Ctx, Role, require_role
+from app.core.logging import get_logger
 from app.core.time import to_iso, utc_now_naive
 from app.db.engine import get_recon_engine
 from app.db.helpers import chunked_ints
@@ -62,6 +63,9 @@ from app.services.perm import (
 )
 from app.services.run_service import export_run
 from app.services.source_conn import open_source_connection
+from app.services.webhook_outbound import emit_outbound_event
+
+logger = get_logger("batch_run")
 
 MAX_FILES_PER_RUN = 200
 MAX_FILES_PER_ITEM = 50
@@ -1306,7 +1310,40 @@ def sync_batch_status(engine: Engine, batch_run_id: int) -> dict[str, Any]:
             values["STATUS"] = new_status
             values["FINISHED_AT"] = _now()
             transitioned = True
-        conn.execute(update(recon_batch_run).where(recon_batch_run.c.ID == batch_run_id).values(**values))
+        if transitioned:
+            upd_res = conn.execute(
+                update(recon_batch_run)
+                .where(recon_batch_run.c.ID == batch_run_id)
+                .where(recon_batch_run.c.STATUS == "RUNNING")
+                .values(**values)
+            )
+            transitioned = (upd_res.rowcount or 0) > 0
+        else:
+            conn.execute(update(recon_batch_run).where(recon_batch_run.c.ID == batch_run_id).values(**values))
+        if transitioned:
+            try:
+                emit_outbound_event(
+                    "BATCH_RUN_COMPLETED",
+                    f"batch-run-{batch_run_id}",
+                    {
+                        "batch_id": int(batch_run_id),
+                        "batch_def_id": int(run["BATCH_DEF_ID"]),
+                        "name": str(run["NAME"]),
+                        "period": str(run["PERIOD"]),
+                        "status": new_status,
+                        "period_from": _iso(run["PERIOD_FROM"]),
+                        "period_to": _iso(run["PERIOD_TO"]),
+                        "total_items": len(items),
+                        "done_items": counts["DONE"],
+                        "failed_items": counts["FAILED"],
+                        "skipped_items": counts["SKIPPED"],
+                        "not_run_items": counts["NOT_RUN"],
+                        "created_by": str(run["CREATED_BY"]),
+                    },
+                    conn=conn,
+                )
+            except Exception as wh_exc:  # noqa: BLE001
+                logger.warning("batch_run_webhook_emit_failed", batch_run_id=batch_run_id, error=str(wh_exc))
         result = {
             "id": batch_run_id,
             "status": new_status,

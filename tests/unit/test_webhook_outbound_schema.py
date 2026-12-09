@@ -190,3 +190,98 @@ def test_alembic_0033_payload_template_upgrade_and_downgrade(
         assert not any("ck_recon_wh_sub_payload_mode" in (ck or "") for ck in down_cks)
     finally:
         engine.dispose()
+
+
+def test_subscription_dto_universal_events_and_filter_extensions() -> None:
+    from pydantic import ValidationError
+
+    from app.engine.webhook_events import DOMAIN_EVENT_TYPES, MAX_EVENT_PATTERNS_PER_SUBSCRIPTION
+    from app.schemas.webhook import (
+        WEBHOOK_EVENT_TYPES,
+        WebhookEventFilter,
+        WebhookSubscriptionCreateDTO,
+        WebhookSubscriptionUpdateDTO,
+    )
+
+    assert WEBHOOK_EVENT_TYPES == DOMAIN_EVENT_TYPES
+
+    # Chấp nhận kết hợp Domain Events mới + Audit patterns + khử trùng giữ thứ tự
+    dto = WebhookSubscriptionCreateDTO(
+        code="UNI_BUS_01",
+        name="Đăng ký sự kiện phổ quát",
+        target_url="https://hooks.partner.vn/universal",
+        events=[
+            "report_export_ready",
+            "REPORT_EXPORT_FAILED",
+            "BATCH_RUN_COMPLETED",
+            "audit.*",
+            "AUDIT.USER.*",
+            "audit.recon_rpt_export.execute_export",
+            "REPORT_EXPORT_READY",
+        ],
+        event_filter=WebhookEventFilter(
+            template_id=2,
+            dataset_id=4,
+            report_id=12,
+            report_ids=[12, 15, 12],
+            actor="  admin  ",
+            field_equals={"new_data.status": "DONE", "new_data.format": "XLSX"},
+        ),
+    )
+    assert dto.events == [
+        "REPORT_EXPORT_READY",
+        "REPORT_EXPORT_FAILED",
+        "BATCH_RUN_COMPLETED",
+        "AUDIT.*",
+        "AUDIT.USER.*",
+        "AUDIT.RECON_RPT_EXPORT.EXECUTE_EXPORT",
+    ]
+    assert dto.event_filter is not None
+    assert dto.event_filter.report_id == 12
+    assert dto.event_filter.report_ids == [12, 15]
+    assert dto.event_filter.actor == "admin"
+    assert dto.event_filter.field_equals == {"new_data.status": "DONE", "new_data.format": "XLSX"}
+
+    # actor chỉ khoảng trắng -> None; tương thích ngược chỉ truyền template_id/dataset_id
+    legacy_filter = WebhookEventFilter(template_id=1, actor="   ")
+    assert legacy_filter.template_id == 1
+    assert legacy_filter.actor is None
+    assert legacy_filter.report_id is None
+    assert legacy_filter.field_equals is None
+
+    # UpdateDTO cũng validate pattern & mở rộng event_filter
+    upd = WebhookSubscriptionUpdateDTO(
+        events=["audit.issue.*", "AUDIT.ISSUE.*"],
+        event_filter=WebhookEventFilter(report_id=9, field_equals={"new_data.status": "RESOLVED"}),
+    )
+    assert upd.events == ["AUDIT.ISSUE.*"]
+    assert upd.event_filter is not None
+    assert upd.event_filter.report_id == 9
+
+    # Chặn pattern sai cú pháp / injection
+    for bad_ev in ("UNKNOWN_EVT", "AUDIT.USER.CREATE;DROP", "AUDIT.*.*"):
+        with pytest.raises(ValidationError):
+            WebhookSubscriptionCreateDTO(
+                code="UNI_BAD_01",
+                name="Bad",
+                target_url="https://hooks.partner.vn/bad",
+                events=[bad_ev],
+            )
+
+    # Chặn vượt quá giới hạn MAX_EVENT_PATTERNS_PER_SUBSCRIPTION (50)
+    too_many_events = [f"AUDIT.ENTITY_{i:02d}.ACTION" for i in range(MAX_EVENT_PATTERNS_PER_SUBSCRIPTION + 1)]
+    with pytest.raises(ValidationError):
+        WebhookSubscriptionCreateDTO(
+            code="UNI_LIMIT_01",
+            name="Too Many",
+            target_url="https://hooks.partner.vn/limit",
+            events=too_many_events,
+        )
+
+    # Chặn field_equals không an toàn hoặc report_id <= 0
+    with pytest.raises(ValidationError):
+        WebhookEventFilter(report_id=0)
+    with pytest.raises(ValidationError):
+        WebhookEventFilter(field_equals={"_secret": "1"})
+    with pytest.raises(ValidationError):
+        WebhookEventFilter(field_equals={f"k{i}": f"v{i}" for i in range(11)})

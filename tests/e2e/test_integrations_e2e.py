@@ -175,6 +175,46 @@ def _dismiss_toasts(page: Page) -> None:
     page.wait_for_timeout(150)
 
 
+def _assert_preview_btn_not_clipped(page: Page, ctx_label: str) -> None:
+    """Kiểm chứng nút 'Xem thử JSON' hiển thị trọn vẹn, không bị cắt chữ (TC-UI-02)."""
+    btn = page.locator("#ig-out-preview-payload-btn")
+    btn.scroll_into_view_if_needed()
+    metrics = page.evaluate(
+        """() => {
+            const btn = document.getElementById('ig-out-preview-payload-btn');
+            if (!btn) return null;
+            const lbl = btn.querySelector('.mantine-Button-label') || btn;
+            const btnRect = btn.getBoundingClientRect();
+            const lblRect = lbl.getBoundingClientRect();
+            return {
+                text: (lbl.textContent || '').trim(),
+                btnSw: Math.round(btn.scrollWidth),
+                btnCw: Math.round(btn.clientWidth),
+                lblSw: Math.round(lbl.scrollWidth),
+                lblCw: Math.round(lbl.clientWidth),
+                lblFitsBtn: lblRect.right <= btnRect.right + 1 && lblRect.left >= btnRect.left - 1,
+                btnWidth: Math.round(btnRect.width),
+            };
+        }"""
+    )
+    assert metrics is not None, f"Missing preview button ({ctx_label})"
+    assert metrics["text"] == "Xem thử JSON", f"Unexpected preview button text ({ctx_label}): {metrics}"
+    assert metrics["btnSw"] <= metrics["btnCw"] + 1, f"Preview button clipped ({ctx_label}): {metrics}"
+    assert metrics["lblSw"] <= metrics["lblCw"] + 1, f"Preview label clipped ({ctx_label}): {metrics}"
+    assert metrics["lblFitsBtn"], f"Preview label overflows button box ({ctx_label}): {metrics}"
+
+
+def _select_dmc_multiselect_option(page: Page, input_selector: str, search_text: str, option_text: str) -> None:
+    inp = page.locator(input_selector)
+    inp.scroll_into_view_if_needed()
+    inp.click()
+    inp.fill(search_text)
+    opt = page.locator(".mantine-MultiSelect-option:visible").filter(has_text=option_text).first
+    opt.wait_for(state="visible", timeout=5000)
+    opt.click()
+    inp.press("Escape")
+
+
 @pytest.fixture
 def live_integrations_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, Any]]:
     invalidate_user_session_cache()
@@ -621,9 +661,29 @@ def test_integrations_four_tabs_live_playwright_e2e(live_integrations_server: di
         _dismiss_toasts(page)
         page.screenshot(path=str(shot_dir / "integrations_inbound_1440_light.png"))
 
-        # 5. Tab Outbound Webhooks: tạo Subscription xác thực 2 lớp (API_KEY đích + ký HMAC) -> Ping thử -> xác minh tại mock receiver
+        # 5. Tab Outbound Webhooks: kiểm tra nút Xem thử JSON, Modal Xem trước JSON phổ quát,
+        #    Subscription xác thực 2 lớp (API_KEY + HMAC), và Universal Audit Event Bus (AUDIT.*)
         page.get_by_role("tab", name="Outbound Webhooks").click()
         page.wait_for_selector("#ig-out-code:visible", timeout=10000)
+        _assert_preview_btn_not_clipped(page, "1440x900 light")
+
+        # Mở Modal Xem trước JSON -> chuyển qua lại REPORT_EXPORT_READY & AUDIT.USER.CREATE_USER
+        page.locator("#ig-out-preview-payload-btn").click()
+        page.wait_for_selector("#ig-out-preview-event-select:visible", timeout=10000)
+        page.wait_for_selector("#ig-json-modal-pre:visible", timeout=10000)
+        _select_dmc_option(page, "#ig-out-preview-event-select", "REPORT_EXPORT_READY")
+        page.wait_for_selector("#ig-json-modal-pre:has-text('REPORT_EXPORT_READY')", timeout=10000)
+        assert "download_path" in page.locator("#ig-json-modal-pre").inner_text()
+        assert "{{data.export_id}}" in page.locator("#ig-out-preview-hints").inner_text()
+
+        _select_dmc_option(page, "#ig-out-preview-event-select", "AUDIT.USER.CREATE_USER")
+        page.wait_for_selector("#ig-json-modal-pre:has-text('AUDIT.USER.CREATE_USER')", timeout=10000)
+        audit_modal_pre = page.locator("#ig-json-modal-pre").inner_text()
+        assert "old_data" in audit_modal_pre and "new_data" in audit_modal_pre
+        assert "{{data.entity}}" in page.locator("#ig-out-preview-hints").inner_text()
+        page.keyboard.press("Escape")
+        page.wait_for_selector("#ig-json-modal-pre", state="hidden", timeout=5000)
+
         page.locator("#ig-out-code").fill("SUB_E2E_NOTIFY")
         page.locator("#ig-out-name").fill("Thông báo kết quả đối soát sang ERP")
         page.locator("#ig-out-target-url").fill(f"{partner_url}/webhook/receiver")
@@ -665,13 +725,70 @@ def test_integrations_four_tabs_live_playwright_e2e(live_integrations_server: di
         )
         assert ok_sig is True, f"Outbound HMAC verification failed: {sig_err}"
 
-        # Kiểm tra Dark mode tại 1440×900 và viewport 1366×768 không tràn ngang/dọc
+        # Tạo Subscription thứ 2 đăng ký AUDIT.* + lọc action=UPDATE -> kích hoạt hành động Audit thật trên UI
+        # -> bấm Gửi Outbox ngay -> xác minh mock HTTP receiver nhận bản tin AUDIT.RECON_API_CONNECTOR.UPDATE
+        _dismiss_toasts(page)
+        page.locator("#ig-out-new-btn").click()
+        page.wait_for_function("() => document.getElementById('ig-out-code').value === ''", timeout=5000)
+        page.locator("#ig-out-code").fill("SUB_E2E_AUDIT")
+        page.locator("#ig-out-name").fill("Theo dõi Audit tự động E2E")
+        page.locator("#ig-out-target-url").fill(f"{partner_url}/webhook/receiver")
+        _select_dmc_multiselect_option(
+            page,
+            "#ig-out-events",
+            "AUDIT.*",
+            "AUDIT.* — Tất cả sự kiện Audit toàn hệ thống",
+        )
+        page.locator("#ig-out-filter-field-equals").fill("action=UPDATE")
+        _set_dmc_switch(page, "ig-out-allow-private", True)
+        page.locator("#ig-out-save-btn").click()
+        page.wait_for_selector("#ig-out-plain-secret-code:visible", timeout=15000)
+        _dismiss_toasts(page)
+
+        # Thực hiện 1 thao tác sửa Connector thật trên live server để sinh bản ghi Audit -> tự động vào Outbox
+        page.get_by_role("tab", name="Kết nối REST API").click()
+        page.wait_for_selector("#ig-conn-list button:has-text('ERP_E2E_API')", timeout=10000)
+        page.locator("#ig-conn-list button:has-text('ERP_E2E_API')").first.click()
+        page.wait_for_function(
+            "() => document.getElementById('ig-conn-code').value === 'ERP_E2E_API'",
+            timeout=5000,
+        )
+        page.locator("#ig-conn-name").fill("Máy chủ ERP nội bộ E2E (đã cập nhật)")
+        page.locator("#ig-conn-save-btn").click()
+        page.wait_for_selector(".mantine-Notification-root:has-text('ERP_E2E_API')", timeout=15000)
+        _dismiss_toasts(page)
+
+        # Quay lại Tab Outbound Webhooks -> bấm Gửi Outbox ngay -> xác nhận mock server nhận sự kiện AUDIT.*
+        page.get_by_role("tab", name="Outbound Webhooks").click()
+        page.wait_for_selector("#ig-out-deliver-now-btn:visible", timeout=10000)
+        events_before_audit = len(outbound_events)
+        page.locator("#ig-out-deliver-now-btn").click()
+        page.wait_for_selector(".mantine-Notification-root:has-text('Gửi Outbox hoàn tất')", timeout=15000)
+        _dismiss_toasts(page)
+        audit_deliveries = [
+            ev
+            for ev in outbound_events[events_before_audit:]
+            if str(ev.get("event") or "").startswith("AUDIT.")
+        ]
+        assert audit_deliveries, f"Expected AUDIT.* delivery, got: {outbound_events[events_before_audit:]}"
+        audit_env = json.loads(audit_deliveries[-1]["raw_body"].decode("utf-8"))
+        assert audit_env["event_type"] == "AUDIT.RECON_API_CONNECTOR.UPDATE"
+        assert audit_env["data"]["entity"] == "RECON_API_CONNECTOR"
+        assert audit_env["data"]["action"] == "UPDATE"
+        assert audit_env["data"]["actor"] == "ig_e2e_admin"
+
+        # Chọn lại SUB_E2E_NOTIFY (đang dùng CUSTOM_JSON + API_KEY) để kiểm tra cuộn nội bộ UI-010 & nút Xem thử JSON ở 1440×900 & 1366×768 (Sáng & Tối)
+        page.locator("#ig-out-list button:has-text('SUB_E2E_NOTIFY')").first.click()
+        page.wait_for_selector("#ig-out-payload-template:visible", timeout=5000)
+
+        # Kiểm tra Dark mode tại 1440×900 không tràn ngang/dọc & nút Xem thử JSON trọn vẹn
         _dismiss_toasts(page)
         page.locator("#app-color-scheme-toggle").click()
         page.wait_for_function(
             "() => document.documentElement.getAttribute('data-mantine-color-scheme') === 'dark'",
             timeout=5000,
         )
+        _assert_preview_btn_not_clipped(page, "1440x900 dark")
         overflow_1440_dark = page.evaluate(
             "() => ({sw: document.documentElement.scrollWidth, iw: window.innerWidth, "
             "sh: document.documentElement.scrollHeight, ih: window.innerHeight})"
@@ -680,19 +797,54 @@ def test_integrations_four_tabs_live_playwright_e2e(live_integrations_server: di
         assert overflow_1440_dark["sh"] <= overflow_1440_dark["ih"]
         page.screenshot(path=str(shot_dir / "integrations_outbound_1440_dark.png"))
 
+        # Kiểm tra 1366×768 Dark mode & Light mode: nút Xem thử JSON trọn vẹn + UI-010 cuộn dọc nội bộ
+        page.set_viewport_size({"width": 1366, "height": 768})
+        page.wait_for_timeout(250)
+        _assert_preview_btn_not_clipped(page, "1366x768 dark")
+        overflow_1366_dark = page.evaluate(
+            "() => ({sw: document.documentElement.scrollWidth, iw: window.innerWidth, "
+            "sh: document.documentElement.scrollHeight, ih: window.innerHeight})"
+        )
+        assert overflow_1366_dark["sw"] <= overflow_1366_dark["iw"], f"Overflow X 1366 dark: {overflow_1366_dark}"
+        assert overflow_1366_dark["sh"] <= overflow_1366_dark["ih"], f"Overflow Y 1366 dark: {overflow_1366_dark}"
+
         page.locator("#app-color-scheme-toggle").click()
         page.wait_for_function(
             "() => document.documentElement.getAttribute('data-mantine-color-scheme') === 'light'",
             timeout=5000,
         )
-        page.set_viewport_size({"width": 1366, "height": 768})
         page.wait_for_timeout(250)
+        _assert_preview_btn_not_clipped(page, "1366x768 light")
         overflow_1366 = page.evaluate(
             "() => ({sw: document.documentElement.scrollWidth, iw: window.innerWidth, "
             "sh: document.documentElement.scrollHeight, ih: window.innerHeight})"
         )
         assert overflow_1366["sw"] <= overflow_1366["iw"], f"Overflow X 1366: {overflow_1366}"
         assert overflow_1366["sh"] <= overflow_1366["ih"], f"Overflow Y 1366: {overflow_1366}"
+
+        # UI-010: Kiểm chứng 4 điều kiện cuộn dọc thực tế trên khung chi tiết Outbound tại 1366×768
+        out_scroll_info = page.evaluate(
+            """() => {
+                const el = document.getElementById('ig-out-detail-scroll');
+                if (!el) return null;
+                const rect = el.getBoundingClientRect();
+                const cs = window.getComputedStyle(el);
+                el.scrollTop = 90;
+                return {
+                    bottomOk: rect.bottom <= window.innerHeight + 2,
+                    overflowY: cs.overflowY,
+                    sh: Math.round(el.scrollHeight),
+                    ch: Math.round(el.clientHeight),
+                    scrolledTop: Math.round(el.scrollTop),
+                };
+            }"""
+        )
+        assert out_scroll_info is not None, "Missing #ig-out-detail-scroll"
+        assert out_scroll_info["bottomOk"], f"Outbound detail overflows viewport at 1366x768: {out_scroll_info}"
+        assert out_scroll_info["overflowY"] in ("auto", "scroll"), f"Bad overflowY: {out_scroll_info}"
+        assert out_scroll_info["sh"] > out_scroll_info["ch"], f"Expected inner overflow at 1366x768: {out_scroll_info}"
+        assert out_scroll_info["scrolledTop"] > 0, f"Inner scrollTop did not advance: {out_scroll_info}"
+        page.screenshot(path=str(shot_dir / "integrations_outbound_1366_light.png"))
         page.set_viewport_size({"width": 1440, "height": 900})
 
         # 6. Quay lại /datasets xác nhận bảng RECON_DS_SALES_IG_E2E đã chứa cả 3 bản ghi từ Flow A (API) & Flow B (Webhook)

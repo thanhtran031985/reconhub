@@ -21,6 +21,9 @@ import re
 from collections.abc import Mapping
 from typing import Any, Final
 
+from app.core.config import build_public_url
+from app.engine.webhook_events import build_audit_sample_envelope
+
 OUTBOUND_PAYLOAD_MODES: Final[tuple[str, ...]] = (
     "STANDARD",
     "DATA_ONLY",
@@ -75,6 +78,10 @@ def _parse_placeholder_expr(raw_expr: str) -> tuple[str, bool, Any]:
     return var_path, has_fallback, fb_val
 
 
+def _reject_non_finite_constant(token: str) -> Any:
+    raise ValueError(f"Giá trị JSON không chuẩn '{token}' không được hỗ trợ.")
+
+
 def _parse_fallback_literal(raw_fb: str) -> Any:
     """Chuyển giá trị mặc định sau dấu ``|`` sang kiểu gốc an toàn."""
     if raw_fb == "":
@@ -82,7 +89,7 @@ def _parse_fallback_literal(raw_fb: str) -> Any:
     if len(raw_fb) >= 2 and raw_fb[0] == "'" and raw_fb[-1] == "'":
         return raw_fb[1:-1]
     try:
-        return json.loads(raw_fb)
+        return json.loads(raw_fb, parse_constant=_reject_non_finite_constant)
     except Exception:
         return raw_fb
 
@@ -140,7 +147,7 @@ def _preprocess_template_to_json_ast(
 
     preprocessed = "".join(out_chars)
     try:
-        ast_root = json.loads(preprocessed)
+        ast_root = json.loads(preprocessed, parse_constant=_reject_non_finite_constant)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Cú pháp mẫu JSON Payload không hợp lệ (dòng {exc.lineno}, cột {exc.colno}): {exc.msg}.") from exc
 
@@ -322,8 +329,63 @@ def _format_human_summary_line(envelope: Mapping[str, Any]) -> tuple[str, str, s
 
     if ev_type == "REPORT_EXPORT_READY":
         exp_id = data.get("export_id") or ev_key
-        title = f"[ReconHub] Xuất báo cáo hoàn tất — #{exp_id}"
-        body = f"Sự kiện: {ev_type} ({ev_key}) lúc {emitted}."
+        rpt_code = data.get("report_code") or data.get("report_id") or "-"
+        rpt_name = data.get("report_name")
+        fmt = data.get("format") or "-"
+        row_count = data.get("row_count", 0)
+        created_by = data.get("created_by") or "-"
+        dl_path = data.get("download_path") or "-"
+        rpt_label = f"{rpt_code} ({rpt_name})" if rpt_name else str(rpt_code)
+        title = f"[ReconHub] Xuất báo cáo hoàn tất — {rpt_code} (#{exp_id})"
+        body = (
+            f"Sự kiện: {ev_type} lúc {emitted} | Báo cáo: {rpt_label} | "
+            f"Định dạng: {fmt} | Số dòng: {row_count} | Mã xuất: #{exp_id} | "
+            f"Người tạo: {created_by} | Tải xuống: {dl_path}"
+        )
+        return title, body, "107C41"
+
+    if ev_type == "REPORT_EXPORT_FAILED":
+        exp_id = data.get("export_id") or ev_key
+        rpt_code = data.get("report_code") or data.get("report_id") or "-"
+        err = data.get("error_message") or data.get("error_code") or "Lỗi xuất file báo cáo"
+        title = f"[ReconHub] Xuất báo cáo thất bại — {rpt_code} (#{exp_id})"
+        body = f"Sự kiện: {ev_type} lúc {emitted} | Báo cáo: {rpt_code} | Mã xuất: #{exp_id} | Chi tiết: {err}"
+        return title, body, "D13438"
+
+    if ev_type == "BATCH_RUN_COMPLETED":
+        batch_id = data.get("batch_id") or data.get("batch_run_id") or data.get("run_id") or ev_key
+        batch_name = data.get("name") or data.get("batch_name") or f"#{batch_id}"
+        period = data.get("period") or "-"
+        status = str(data.get("status") or "DONE").strip().upper()
+        cnt_done = data.get("done_items") if data.get("done_items") is not None else data.get("cnt_done", 0)
+        cnt_failed = data.get("failed_items") if data.get("failed_items") is not None else data.get("cnt_failed", 0)
+        cnt_items = data.get("total_items") if data.get("total_items") is not None else data.get("cnt_items")
+        color_by_status = {
+            "DONE": "107C41",
+            "PARTIAL": "D83B01",
+            "FAILED": "D13438",
+        }
+        color = color_by_status.get(status, "0078D4")
+        title = f"[ReconHub] Chạy bộ đối soát hoàn tất ({status}) — {batch_name}"
+        total_part = f" | Tổng mục: {cnt_items}" if cnt_items is not None else ""
+        body = (
+            f"Sự kiện: {ev_type} lúc {emitted} | Bộ đối soát: {batch_name} | "
+            f"Kỳ: {period} | Trạng thái: {status}{total_part} | "
+            f"Thành công: {cnt_done}, Lỗi: {cnt_failed}"
+        )
+        return title, body, color
+
+    if ev_type.startswith("AUDIT."):
+        parts = ev_type.split(".")
+        entity = data.get("entity") or (parts[1] if len(parts) > 1 else "-")
+        action = data.get("action") or (parts[2] if len(parts) > 2 else "-")
+        actor = data.get("actor") or "-"
+        entity_id = data.get("entity_id") or ev_key
+        title = f"[ReconHub] Sự kiện Audit — {entity}.{action}"
+        body = (
+            f"Sự kiện: {ev_type} lúc {emitted} | Thực thể: {entity} (#{entity_id}) | "
+            f"Hành động: {action} | Người thực hiện: {actor}"
+        )
         return title, body, "0078D4"
 
     msg = data.get("message") or f"Sự kiện hệ thống {ev_type}"
@@ -377,6 +439,84 @@ def transform_outbound_payload(
 def build_sample_preview_envelope(event_type: str = "INGEST_COMPLETED") -> dict[str, Any]:
     """Tạo gói sự kiện mẫu phục vụ nút Xem thử JSON trên giao diện quản trị."""
     ev = str(event_type or "INGEST_COMPLETED").strip().upper()
+    if ev.startswith("AUDIT."):
+        return build_audit_sample_envelope(ev)
+
+    if ev == "REPORT_EXPORT_READY":
+        return {
+            "event_type": "REPORT_EXPORT_READY",
+            "event_key": "report-export-88",
+            "emitted_at": "2026-12-08T10:25:00",
+            "data": {
+                "export_id": 88,
+                "run_id": 412,
+                "report_id": 12,
+                "report_code": "RPT_DOANH_THU_THANG",
+                "report_name": "Báo cáo doanh thu tổng hợp theo tháng",
+                "format": "XLSX",
+                "row_count": 4820,
+                "part_count": 1,
+                "file_size": 245760,
+                "created_by": "admin",
+                "download_path": build_public_url("/download/report-export/88"),
+            },
+        }
+
+    if ev == "REPORT_EXPORT_FAILED":
+        return {
+            "event_type": "REPORT_EXPORT_FAILED",
+            "event_key": "report-export-89",
+            "emitted_at": "2026-12-08T10:26:00",
+            "data": {
+                "export_id": 89,
+                "run_id": 413,
+                "report_id": 12,
+                "report_code": "RPT_DOANH_THU_THANG",
+                "report_name": "Báo cáo doanh thu tổng hợp theo tháng",
+                "format": "XLSX",
+                "error_message": "Quá thời gian truy vấn nguồn Oracle khi xuất file báo cáo",
+                "created_by": "admin",
+            },
+        }
+
+    if ev == "BATCH_RUN_COMPLETED":
+        return {
+            "event_type": "BATCH_RUN_COMPLETED",
+            "event_key": "batch-run-21",
+            "emitted_at": "2026-12-08T10:20:00",
+            "data": {
+                "batch_id": 21,
+                "batch_def_id": 3,
+                "name": "Bộ đối soát doanh thu cuối tháng",
+                "period": "2026-12",
+                "status": "DONE",
+                "period_from": "2026-12-01T00:00:00",
+                "period_to": "2026-12-31T23:59:59",
+                "total_items": 12,
+                "done_items": 12,
+                "failed_items": 0,
+                "skipped_items": 0,
+                "not_run_items": 0,
+                "created_by": "admin",
+            },
+        }
+
+    if ev == "INGEST_FAILED":
+        return {
+            "event_type": "INGEST_FAILED",
+            "event_key": "ingest-batch-14",
+            "emitted_at": "2026-12-08T10:18:00",
+            "data": {
+                "batch_id": 14,
+                "dataset_id": 1,
+                "dataset_code": "DS_ACT_ASSET_DEPR",
+                "flow_id": 1,
+                "source_type": "REST_API",
+                "error_code": "INGEST_TRANSFORM_ERROR",
+                "error_message": "Thiếu cột bắt buộc DOC_NO trong dữ liệu nguồn",
+            },
+        }
+
     if ev in ("RECON_RUN_COMPLETED", "RECON_MISMATCH_DETECTED"):
         return {
             "event_type": ev,
@@ -393,6 +533,7 @@ def build_sample_preview_envelope(event_type: str = "INGEST_COMPLETED") -> dict[
                 "discrepancy_count": 5,
             },
         }
+
     return {
         "event_type": "INGEST_COMPLETED",
         "event_key": "ingest-batch-13",

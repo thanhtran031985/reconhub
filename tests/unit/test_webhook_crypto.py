@@ -371,9 +371,11 @@ class TestWebhookSchemas:
         assert set(WEBHOOK_EVENT_TYPES) == {
             "RECON_RUN_COMPLETED",
             "RECON_MISMATCH_DETECTED",
+            "BATCH_RUN_COMPLETED",
             "INGEST_COMPLETED",
             "INGEST_FAILED",
             "REPORT_EXPORT_READY",
+            "REPORT_EXPORT_FAILED",
         }
         dto = WebhookSubscriptionCreateDTO(
             code="CORE_ALERTS_01",

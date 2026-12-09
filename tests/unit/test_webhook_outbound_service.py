@@ -839,3 +839,955 @@ def test_outbound_payload_transformer_modes_injection_safety_and_retry_rerender(
     )
     assert ok_sig is True
 
+
+# ---------------------------------------------------------------------------
+# 4. Universal Webhook Bus — Audit Listener, Cache O(1), Content Filter & Catalog (Task 125)
+# ---------------------------------------------------------------------------
+
+
+def test_audit_listener_wildcards_prefix_alias_and_future_entity(
+    wh_out_env: tuple[Engine, dict[str, Ctx]],
+    local_webhook_server: tuple[str, dict[str, Any]],
+) -> None:
+    """TC-FN-01 & TC-FN-02: Đăng ký AUDIT.*, AUDIT.<ENTITY>.*, bí danh tiền tố RECON_ và thực thể mới tự phát Outbox."""
+    from app.core.audit import write_audit_log
+
+    engine, ctxs = wh_out_env
+    admin = ctxs["admin"]
+    target_url, _ = local_webhook_server
+
+    subs_spec = [
+        ("SUB_AUDIT_ALL", ["AUDIT.*"]),
+        ("SUB_AUDIT_USER_ALL", ["AUDIT.USER.*"]),
+        ("SUB_AUDIT_USER_CREATE", ["AUDIT.USER.CREATE_USER"]),
+        ("SUB_AUDIT_DS_ALIAS", ["AUDIT.DATA_SOURCE.*"]),
+        ("SUB_AUDIT_CUSTOM", ["AUDIT.RECON_CUSTOM_ENTITY.APPROVE"]),
+    ]
+    sub_ids: dict[str, int] = {}
+    for code, events in subs_spec:
+        res = create_webhook_subscription(
+            admin,
+            {
+                "code": code,
+                "name": code,
+                "target_url": target_url,
+                "events": events,
+                "allow_private_net": True,
+            },
+            allow_loopback_for_test=True,
+        )
+        assert res.ok and res.data is not None
+        sub_ids[code] = int(res.data["id"])
+
+    with engine.begin() as conn:
+        write_audit_log(
+            conn,
+            "USER",
+            101,
+            "CREATE_USER",
+            "admin",
+            new_data={"username": "ketoan01", "role": "OPERATOR"},
+        )
+        write_audit_log(
+            conn,
+            "RECON_DATA_SOURCE",
+            5,
+            "UPDATE_DATA_SOURCE",
+            "admin",
+            old_data={"host": "old-db"},
+            new_data={"host": "new-db"},
+        )
+        write_audit_log(
+            conn,
+            "RECON_CUSTOM_ENTITY",
+            777,
+            "APPROVE",
+            "admin",
+            new_data={"status": "APPROVED"},
+        )
+
+    with engine.connect() as conn:
+        outbox_rows = conn.execute(select(recon_webhook_outbox)).mappings().all()
+
+    by_event: dict[str, set[int]] = {}
+    for row in outbox_rows:
+        by_event.setdefault(str(row["EVENT_TYPE"]), set()).add(int(row["SUBSCRIPTION_ID"]))
+
+    assert by_event["AUDIT.USER.CREATE_USER"] == {
+        sub_ids["SUB_AUDIT_ALL"],
+        sub_ids["SUB_AUDIT_USER_ALL"],
+        sub_ids["SUB_AUDIT_USER_CREATE"],
+    }
+    assert by_event["AUDIT.RECON_DATA_SOURCE.UPDATE_DATA_SOURCE"] == {
+        sub_ids["SUB_AUDIT_ALL"],
+        sub_ids["SUB_AUDIT_DS_ALIAS"],
+    }
+    assert by_event["AUDIT.RECON_CUSTOM_ENTITY.APPROVE"] == {
+        sub_ids["SUB_AUDIT_ALL"],
+        sub_ids["SUB_AUDIT_CUSTOM"],
+    }
+
+    # Kiểm tra emit_outbound_event chấp nhận các Domain Event mới và từ chối wildcard
+    r_dom = create_webhook_subscription(
+        admin,
+        {
+            "code": "SUB_NEW_DOMAIN",
+            "name": "New domain events",
+            "target_url": target_url,
+            "events": ["REPORT_EXPORT_READY", "REPORT_EXPORT_FAILED", "BATCH_RUN_COMPLETED"],
+            "allow_private_net": True,
+        },
+        allow_loopback_for_test=True,
+    )
+    assert r_dom.ok
+    assert emit_outbound_event("REPORT_EXPORT_READY", "exp-1", {"export_id": 1, "report_id": 12}, engine=engine) == 1
+    assert emit_outbound_event("REPORT_EXPORT_FAILED", "exp-2", {"export_id": 2, "report_id": 12}, engine=engine) == 1
+    assert emit_outbound_event("BATCH_RUN_COMPLETED", "batch-1", {"batch_id": 1, "status": "DONE"}, engine=engine) == 1
+    assert emit_outbound_event("AUDIT.*", "bad-wild", {"x": 1}, engine=engine) == 0
+
+
+def test_audit_listener_rollback_and_partial_db_safety(
+    wh_out_env: tuple[Engine, dict[str, Ctx]],
+    local_webhook_server: tuple[str, dict[str, Any]],
+    tmp_path: Path,
+) -> None:
+    """TC-FN-03 & TC-FN-04: Rollback transaction kéo theo rollback Outbox; DB thiếu bảng webhook vẫn ghi audit an toàn."""
+    from app.core.audit import write_audit_log
+    from app.services.webhook_outbound import invalidate_webhook_subscription_cache
+
+    engine, ctxs = wh_out_env
+    admin = ctxs["admin"]
+    target_url, _ = local_webhook_server
+
+    r_sub = create_webhook_subscription(
+        admin,
+        {
+            "code": "SUB_RB_AUDIT",
+            "name": "Rollback audit sub",
+            "target_url": target_url,
+            "events": ["AUDIT.*"],
+            "allow_private_net": True,
+        },
+        allow_loopback_for_test=True,
+    )
+    assert r_sub.ok
+
+    # TC-FN-03: Giao dịch chính rollback -> bản tin Outbox cũng tự rollback (0 dòng)
+    with pytest.raises(RuntimeError, match="simulated_rollback"):
+        with engine.begin() as conn:
+            write_audit_log(
+                conn,
+                "USER",
+                909,
+                "CREATE_USER",
+                "admin",
+                new_data={"username": "ghost_user"},
+            )
+            raise RuntimeError("simulated_rollback")
+
+    with engine.connect() as conn:
+        aud_909 = conn.execute(select(recon_audit_log).where(recon_audit_log.c.ENTITY_ID == "909")).all()
+        ob_all = conn.execute(select(recon_webhook_outbox)).all()
+        assert len(aud_909) == 0
+        assert len(ob_all) == 0
+
+    # TC-FN-04: DB cục bộ chỉ tạo bảng RECON_AUDIT_LOG (không có bảng RECON_WEBHOOK_SUBSCRIPTION / OUTBOX)
+    partial_url = f"sqlite:///{(tmp_path / 'partial_audit_only.db').as_posix()}"
+    partial_engine = create_engine(partial_url)
+    recon_audit_log.create(partial_engine)
+    invalidate_webhook_subscription_cache(partial_url)
+
+    with partial_engine.begin() as pconn:
+        write_audit_log(
+            pconn,
+            "USER",
+            1,
+            "CREATE_USER",
+            "admin",
+            new_data={"username": "partial_ok"},
+        )
+
+    with partial_engine.connect() as pconn:
+        p_rows = pconn.execute(select(recon_audit_log)).mappings().all()
+        assert len(p_rows) == 1
+        assert p_rows[0]["ENTITY"] == "USER"
+        assert p_rows[0]["NEW_JSON"]["username"] == "partial_ok"
+
+
+def test_audit_listener_prevents_webhook_self_recursion(
+    wh_out_env: tuple[Engine, dict[str, Ctx]],
+    local_webhook_server: tuple[str, dict[str, Any]],
+) -> None:
+    """TC-FN-05: Đăng ký AUDIT.* không bao giờ sinh bản tin Outbox vòng lặp cho các bảng RECON_WEBHOOK_*."""
+    engine, ctxs = wh_out_env
+    admin = ctxs["admin"]
+    target_url, srv_state = local_webhook_server
+
+    r_watch = create_webhook_subscription(
+        admin,
+        {
+            "code": "SUB_AUDIT_WATCHER",
+            "name": "Watch all audit",
+            "target_url": target_url,
+            "events": ["AUDIT.*", "INGEST_COMPLETED"],
+            "allow_private_net": True,
+        },
+        allow_loopback_for_test=True,
+    )
+    assert r_watch.ok and r_watch.data is not None
+    watch_id = int(r_watch.data["id"])
+
+    # Thực hiện đầy đủ các thao tác CRUD / PING / ROTATE / RETRY / DELETE trên webhook
+    r_other = create_webhook_subscription(
+        admin,
+        {
+            "code": "SUB_OTHER_WH",
+            "name": "Other webhook",
+            "target_url": target_url,
+            "events": ["INGEST_COMPLETED"],
+            "allow_private_net": True,
+        },
+        allow_loopback_for_test=True,
+    )
+    assert r_other.ok and r_other.data is not None
+    other_id = int(r_other.data["id"])
+
+    assert update_webhook_subscription(admin, other_id, {"name": "Other v2"}, allow_loopback_for_test=True).ok
+    assert rotate_subscription_secret(admin, other_id).ok
+    srv_state["responses"].append((200, '{"pong":true}', {}))
+    assert ping_webhook_subscription(admin, other_id, allow_loopback_for_test=True).ok
+
+    # Phát 1 sự kiện thường để có bản ghi outbox rồi gọi retry_outbox_item
+    assert emit_outbound_event("INGEST_COMPLETED", "ing-loop-1", {"dataset_id": 1}, engine=engine) == 2
+    ob_rows = list_webhook_outbox(admin, subscription_id=watch_id).data or []
+    assert len(ob_rows) == 1
+    assert retry_outbox_item(admin, int(ob_rows[0]["id"])).ok
+
+    assert delete_webhook_subscription(admin, other_id).ok
+
+    # Không có bất kỳ bản tin Outbox nào mang sự kiện AUDIT.RECON_WEBHOOK_* hay AUDIT.WEBHOOK_*
+    with engine.connect() as conn:
+        all_ob = conn.execute(select(recon_webhook_outbox)).mappings().all()
+        audit_wh_rows = [
+            r
+            for r in all_ob
+            if str(r["EVENT_TYPE"]).startswith("AUDIT.RECON_WEBHOOK_")
+            or str(r["EVENT_TYPE"]).startswith("AUDIT.WEBHOOK_")
+        ]
+        assert audit_wh_rows == []
+
+
+def test_subscription_content_filter_field_equals_report_actor_and_secret_redaction(
+    wh_out_env: tuple[Engine, dict[str, Ctx]],
+    local_webhook_server: tuple[str, dict[str, Any]],
+) -> None:
+    """TC-FN-06 & TC-SEC-03: Lọc field_equals, report_id, actor; không cho dò secret qua field_equals; che 2 lớp."""
+    from app.core.audit import write_audit_log
+
+    engine, ctxs = wh_out_env
+    admin = ctxs["admin"]
+    target_url, _ = local_webhook_server
+
+    r_fe = create_webhook_subscription(
+        admin,
+        {
+            "code": "SUB_FILTER_FE",
+            "name": "Filter field_equals",
+            "target_url": target_url,
+            "events": ["AUDIT.RECON_RPT_EXPORT.*"],
+            "event_filter": {"field_equals": {"new_data.status": "DONE"}},
+            "allow_private_net": True,
+        },
+        allow_loopback_for_test=True,
+    )
+    assert r_fe.ok and r_fe.data is not None
+    sub_fe_id = int(r_fe.data["id"])
+
+    r_rpt = create_webhook_subscription(
+        admin,
+        {
+            "code": "SUB_FILTER_RPT",
+            "name": "Filter report_id",
+            "target_url": target_url,
+            "events": ["REPORT_EXPORT_READY", "AUDIT.RECON_REPORT.*"],
+            "event_filter": {"report_id": 15},
+            "allow_private_net": True,
+        },
+        allow_loopback_for_test=True,
+    )
+    assert r_rpt.ok and r_rpt.data is not None
+    sub_rpt_id = int(r_rpt.data["id"])
+
+    r_act = create_webhook_subscription(
+        admin,
+        {
+            "code": "SUB_FILTER_ACTOR",
+            "name": "Filter actor",
+            "target_url": target_url,
+            "events": ["AUDIT.USER.*"],
+            "event_filter": {"actor": "Admin"},
+            "allow_private_net": True,
+        },
+        allow_loopback_for_test=True,
+    )
+    assert r_act.ok and r_act.data is not None
+    sub_act_id = int(r_act.data["id"])
+
+    # Subscription cố tình dò trường nhạy cảm qua field_equals -> không bao giờ khớp!
+    r_probe = create_webhook_subscription(
+        admin,
+        {
+            "code": "SUB_PROBE_SECRET",
+            "name": "Probe secret via field_equals",
+            "target_url": target_url,
+            "events": ["AUDIT.USER.*", "INGEST_COMPLETED"],
+            "event_filter": {"field_equals": {"new_data.password": "***"}},
+            "allow_private_net": True,
+        },
+        allow_loopback_for_test=True,
+    )
+    assert r_probe.ok and r_probe.data is not None
+    sub_probe_id = int(r_probe.data["id"])
+
+    r_probe_raw = create_webhook_subscription(
+        admin,
+        {
+            "code": "SUB_PROBE_RAW",
+            "name": "Probe raw secret",
+            "target_url": target_url,
+            "events": ["INGEST_COMPLETED"],
+            "event_filter": {"field_equals": {"api_key": "raw-secret-123"}},
+            "allow_private_net": True,
+        },
+        allow_loopback_for_test=True,
+    )
+    assert r_probe_raw.ok and r_probe_raw.data is not None
+    sub_probe_raw_id = int(r_probe_raw.data["id"])
+
+    with engine.begin() as conn:
+        # 1. field_equals: RUNNING không khớp, DONE khớp
+        write_audit_log(
+            conn,
+            "RECON_RPT_EXPORT",
+            81,
+            "EXECUTE",
+            "admin",
+            new_data={"status": "RUNNING", "report_id": 15},
+        )
+        write_audit_log(
+            conn,
+            "RECON_RPT_EXPORT",
+            82,
+            "EXECUTE",
+            "admin",
+            new_data={"status": "DONE", "report_id": 15},
+        )
+        # 2. report_id suy luận từ entity_id của RECON_REPORT
+        write_audit_log(conn, "RECON_REPORT", 15, "UPDATE", "admin", new_data={"name": "RPT-15"})
+        write_audit_log(conn, "RECON_REPORT", 99, "UPDATE", "admin", new_data={"name": "RPT-99"})
+        # 3. actor + TC-SEC-03 che bí mật 2 lớp
+        write_audit_log(
+            conn,
+            "USER",
+            55,
+            "UPDATE_USER",
+            "admin",
+            old_data={
+                "username": "u55",
+                "password": "OLD_PASSWORD_VAL",
+                "db_secret": "OLD_SECRET_VAL",
+                "access_token": "OLD_TOKEN_VAL",
+            },
+            new_data={
+                "username": "u55",
+                "status": "ACTIVE",
+                "password": "NEW_PASSWORD_VAL",
+                "client_secret": "NEW_SECRET_VAL",
+                "refresh_token": "NEW_TOKEN_VAL",
+                "cred_enc": "ENC_BLOB_VAL",
+                "api_key": "API_KEY_VAL",
+                "private_key": "PRIV_KEY_VAL",
+                "authorization": "Bearer AUTH_VAL",
+                "session_cookie": "COOKIE_VAL",
+            },
+        )
+        # actor khác -> không khớp SUB_FILTER_ACTOR
+        write_audit_log(
+            conn,
+            "USER",
+            56,
+            "UPDATE_USER",
+            "operator",
+            new_data={"username": "u56"},
+        )
+
+    # report_id filter trên Domain Event
+    assert (
+        emit_outbound_event(
+            "REPORT_EXPORT_READY", "exp-15", {"export_id": 15, "report_id": 15}, report_id=15, engine=engine
+        )
+        == 1
+    )
+    assert (
+        emit_outbound_event(
+            "REPORT_EXPORT_READY", "exp-99", {"export_id": 99, "report_id": 99}, report_id=99, engine=engine
+        )
+        == 0
+    )
+    # Probe secret trên Domain Event
+    assert (
+        emit_outbound_event("INGEST_COMPLETED", "ing-sec", {"api_key": "raw-secret-123", "rows": 5}, engine=engine) == 0
+    )
+
+    with engine.connect() as conn:
+        all_ob = conn.execute(select(recon_webhook_outbox)).mappings().all()
+
+    fe_rows = [r for r in all_ob if int(r["SUBSCRIPTION_ID"]) == sub_fe_id]
+    assert len(fe_rows) == 1
+    assert fe_rows[0]["PAYLOAD_JSON"]["data"]["entity_id"] == "82"
+
+    rpt_rows = [r for r in all_ob if int(r["SUBSCRIPTION_ID"]) == sub_rpt_id]
+    assert len(rpt_rows) == 2
+    assert {str(r["EVENT_TYPE"]) for r in rpt_rows} == {"AUDIT.RECON_REPORT.UPDATE", "REPORT_EXPORT_READY"}
+
+    act_rows = [r for r in all_ob if int(r["SUBSCRIPTION_ID"]) == sub_act_id]
+    assert len(act_rows) == 1
+    assert act_rows[0]["PAYLOAD_JSON"]["data"]["entity_id"] == "55"
+
+    # Không subscription dò bí mật nào được nhận bản tin
+    assert [r for r in all_ob if int(r["SUBSCRIPTION_ID"]) in (sub_probe_id, sub_probe_raw_id)] == []
+
+    # TC-SEC-03: Kiểm tra toàn bộ giá trị bí mật & khóa nhạy cảm không lọt vào PAYLOAD_JSON
+    user_payload = act_rows[0]["PAYLOAD_JSON"]["data"]
+    raw_dump = json.dumps(user_payload, ensure_ascii=False)
+    for forbidden_val in (
+        "OLD_PASSWORD_VAL",
+        "OLD_SECRET_VAL",
+        "OLD_TOKEN_VAL",
+        "NEW_PASSWORD_VAL",
+        "NEW_SECRET_VAL",
+        "NEW_TOKEN_VAL",
+        "ENC_BLOB_VAL",
+        "API_KEY_VAL",
+        "PRIV_KEY_VAL",
+        "AUTH_VAL",
+        "COOKIE_VAL",
+    ):
+        assert forbidden_val not in raw_dump
+    for sensitive_key in (
+        "password",
+        "client_secret",
+        "refresh_token",
+        "cred_enc",
+        "api_key",
+        "private_key",
+        "authorization",
+        "session_cookie",
+    ):
+        assert sensitive_key not in user_payload["new_data"]
+    assert user_payload["new_data"]["username"] == "u55"
+    assert user_payload["new_data"]["status"] == "ACTIVE"
+
+
+def test_list_available_webhook_events_dynamic_discovery_rbac_and_preview_hints(
+    wh_out_env: tuple[Engine, dict[str, Ctx]],
+) -> None:
+    """TC-FN-09: Catalog sự kiện động tự phát hiện (ENTITY, ACTION) mới từ Audit, kiểm RBAC & gợi ý biến preview."""
+    from app.core.audit import write_audit_log
+    from app.services.webhook_outbound import list_available_webhook_events, preview_outbound_payload
+
+    engine, ctxs = wh_out_env
+    admin = ctxs["admin"]
+    owner = ctxs["owner"]
+    operator = ctxs["operator"]
+    viewer = ctxs["viewer"]
+
+    # RBAC: chỉ người có menu integrations (admin, owner) được truy cập
+    for denied in (operator, viewer):
+        r_den = list_available_webhook_events(denied)
+        assert not r_den.ok and r_den.code == ErrorCode.FORBIDDEN
+    assert list_available_webhook_events(owner).ok
+
+    with engine.begin() as conn:
+        write_audit_log(conn, "USER", 1, "UNLOCK_ACCOUNT", "admin", new_data={"is_active": "Y"})
+        write_audit_log(conn, "RECON_CUSTOM_APPROVAL", 9, "SIGN_OFF", "admin", new_data={"approved": True})
+        write_audit_log(conn, "RECON_WEBHOOK_OUTBOX", 1, "RETRY", "admin", new_data={"status": "PENDING"})
+
+    r_cat = list_available_webhook_events(admin)
+    assert r_cat.ok and isinstance(r_cat.data, list)
+
+    all_values = [item["value"] for grp in r_cat.data for item in grp["items"]]
+    assert len(all_values) == len(set(all_values)), "Danh mục sự kiện không được trùng value"
+    assert "REPORT_EXPORT_READY" in all_values
+    assert "BATCH_RUN_COMPLETED" in all_values
+    assert "AUDIT.*" in all_values
+    assert "AUDIT.USER.UNLOCK_ACCOUNT" in all_values
+    assert "AUDIT.RECON_CUSTOM_APPROVAL.SIGN_OFF" in all_values
+    assert not any(v.startswith("AUDIT.RECON_WEBHOOK_") for v in all_values)
+
+    # Kiểm tra preview_outbound_payload cho sự kiện mới & AUDIT.* có trả variable_hints
+    for sample_ev, expected_hint in (
+        ("REPORT_EXPORT_READY", "{{data.download_path}}"),
+        ("BATCH_RUN_COMPLETED", "{{data.batch_id}}"),
+        ("AUDIT.*", "{{data.new_data}}"),
+        ("AUDIT.USER.CREATE_USER", "{{data.actor}}"),
+    ):
+        r_prev = preview_outbound_payload(admin, payload_mode="TEAMS_CARD", sample_event_type=sample_ev)
+        assert r_prev.ok and r_prev.data is not None
+        assert expected_hint in r_prev.data["variable_hints"]
+
+
+def test_active_subscription_cache_o1_and_crud_invalidation(
+    wh_out_env: tuple[Engine, dict[str, Ctx]],
+    local_webhook_server: tuple[str, dict[str, Any]],
+) -> None:
+    """Cache O(1): 0 query phụ lên RECON_WEBHOOK_SUBSCRIPTION khi cache nóng; CRUD xóa cache tức thì."""
+    from sqlalchemy import event as sa_event
+
+    from app.core.audit import write_audit_log
+    from app.services.webhook_outbound import invalidate_webhook_subscription_cache
+
+    engine, ctxs = wh_out_env
+    admin = ctxs["admin"]
+    target_url, _ = local_webhook_server
+
+    invalidate_webhook_subscription_cache(str(engine.url))
+
+    sub_select_count = 0
+    executed_statements: list[str] = []
+
+    def _count_sub_selects(_conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+        nonlocal sub_select_count
+        sql_up = statement.strip().upper()
+        executed_statements.append(sql_up)
+        if "SELECT" in sql_up and "RECON_WEBHOOK_SUBSCRIPTION" in sql_up:
+            sub_select_count += 1
+
+    sa_event.listen(engine, "before_cursor_execute", _count_sub_selects)
+    try:
+        # 1. Lần đầu (cache miss) -> 1 SELECT nạp cache rỗng
+        with engine.begin() as conn:
+            write_audit_log(conn, "USER", 1, "LOGIN", "admin")
+        assert sub_select_count == 1
+
+        # 2. 5 lần tiếp theo trong TTL 2.0s (cache hit không khớp) -> ĐÚNG 1 câu SQL/lần (chỉ INSERT RECON_AUDIT_LOG, 0 SAVEPOINT, 0 SELECT)!
+        for idx in range(2, 7):
+            executed_statements.clear()
+            with engine.begin() as conn:
+                write_audit_log(conn, "USER", idx, "LOGIN", "admin")
+            assert len(executed_statements) == 1, f"Kỳ vọng đúng 1 SQL (chỉ INSERT audit), thực tế: {executed_statements}"
+            assert "INSERT" in executed_statements[0] and "RECON_AUDIT_LOG" in executed_statements[0]
+            assert not any("SAVEPOINT" in s for s in executed_statements)
+        assert sub_select_count == 1
+
+        # 3. Tạo Subscription AUDIT.USER.* qua CRUD -> xóa cache tức thì!
+        r_sub = create_webhook_subscription(
+            admin,
+            {
+                "code": "SUB_CACHE_TEST",
+                "name": "Cache test sub",
+                "target_url": target_url,
+                "events": ["AUDIT.USER.*"],
+                "allow_private_net": True,
+            },
+            allow_loopback_for_test=True,
+        )
+        assert r_sub.ok and r_sub.data is not None
+        sub_id = int(r_sub.data["id"])
+
+        before_after_create = sub_select_count
+        with engine.begin() as conn:
+            write_audit_log(conn, "USER", 10, "UPDATE", "admin", new_data={"status": "Y"})
+        # 1 SELECT duy nhất để nạp lại cache sau invalidation
+        assert sub_select_count == before_after_create + 1
+
+        # Khi cache ấm và có subscription AUDIT.USER.*, ghi audit thực thể khác (SETTING) -> 0 SAVEPOINT, 0 SELECT, đúng 1 SQL!
+        executed_statements.clear()
+        with engine.begin() as conn:
+            write_audit_log(conn, "SETTING", 99, "UPDATE", "admin", new_data={"k": "v"})
+        assert len(executed_statements) == 1, f"Kỳ vọng đúng 1 SQL (chỉ INSERT audit), thực tế: {executed_statements}"
+        assert "INSERT" in executed_statements[0] and "RECON_AUDIT_LOG" in executed_statements[0]
+        assert sub_select_count == before_after_create + 1
+
+        # Gọi tiếp lần nữa cho USER -> cache hit (0 SELECT phụ) nhưng vẫn sinh Outbox
+        with engine.begin() as conn:
+            write_audit_log(conn, "USER", 11, "UPDATE", "admin", new_data={"status": "Y"})
+        assert sub_select_count == before_after_create + 1
+
+        with engine.connect() as conn:
+            assert len(conn.execute(select(recon_webhook_outbox)).all()) == 2
+
+        # 4. Vô hiệu hóa qua update -> cache xóa tức thì -> write_audit_log không sinh thêm Outbox
+        assert update_webhook_subscription(admin, sub_id, {"is_active": False}, allow_loopback_for_test=True).ok
+        with engine.begin() as conn:
+            write_audit_log(conn, "USER", 12, "UPDATE", "admin", new_data={"status": "N"})
+        with engine.connect() as conn:
+            assert len(conn.execute(select(recon_webhook_outbox)).all()) == 2
+
+        # 5. Bật lại rồi xóa qua delete -> cache xóa tức thì -> write_audit_log không sinh thêm Outbox
+        assert update_webhook_subscription(admin, sub_id, {"is_active": True}, allow_loopback_for_test=True).ok
+        assert delete_webhook_subscription(admin, sub_id).ok
+        with engine.begin() as conn:
+            write_audit_log(conn, "USER", 13, "UPDATE", "admin", new_data={"status": "Y"})
+        with engine.connect() as conn:
+            assert len(conn.execute(select(recon_webhook_outbox)).all()) == 0
+    finally:
+        sa_event.remove(engine, "before_cursor_execute", _count_sub_selects)
+
+
+def test_long_audit_event_type_truncates_db_column_but_preserves_full_payload_and_header(
+    wh_out_env: tuple[Engine, dict[str, Ctx]],
+    local_webhook_server: tuple[str, dict[str, Any]],
+) -> None:
+    """Finding #3: Tên sự kiện > 60 ký tự được cắt <= 60 ở cột EVENT_TYPE (Oracle VARCHAR2(60)), giữ nguyên trong PAYLOAD_JSON & header."""
+    from app.core.audit import write_audit_log
+
+    engine, ctxs = wh_out_env
+    admin = ctxs["admin"]
+    target_url, srv_state = local_webhook_server
+
+    long_entity = "RECON_VERY_LONG_ENTERPRISE_BUSINESS_ENTITY"
+    long_action = "APPROVE_QUARTERLY_BATCH"
+    full_event_type = f"AUDIT.{long_entity}.{long_action}"
+    assert len(full_event_type) == 72  # > 60 ký tự
+
+    r_sub = create_webhook_subscription(
+        admin,
+        {
+            "code": "SUB_LONG_EVENT",
+            "name": "Long event sub",
+            "target_url": target_url,
+            "events": ["AUDIT.*"],
+            "allow_private_net": True,
+        },
+        allow_loopback_for_test=True,
+    )
+    assert r_sub.ok and r_sub.data is not None
+
+    with engine.begin() as conn:
+        write_audit_log(
+            conn,
+            long_entity,
+            501,
+            long_action,
+            "admin",
+            new_data={"approved": True},
+        )
+
+    with engine.connect() as conn:
+        ob = conn.execute(select(recon_webhook_outbox)).mappings().one()
+        assert len(str(ob["EVENT_TYPE"])) <= 60
+        assert str(ob["EVENT_TYPE"]) == full_event_type[:60]
+        assert ob["PAYLOAD_JSON"]["event_type"] == full_event_type
+
+    srv_state["responses"].append((200, '{"ok":true}', {}))
+    stats = deliver_pending_outbox(allow_loopback_for_test=True, engine=engine)
+    assert stats == {"claimed": 1, "delivered": 1, "retried": 0, "dead_letter": 0}
+
+    sent_req = srv_state["requests"][-1]
+    assert sent_req["headers_ci"].get("x-reconhub-event") == full_event_type
+    sent_body = json.loads(sent_req["raw_body"].decode("utf-8"))
+    assert sent_body["event_type"] == full_event_type
+
+
+def test_stale_cache_fk_integrity_error_retries_remaining_valid_subscriptions(
+    wh_out_env: tuple[Engine, dict[str, Ctx]],
+    local_webhook_server: tuple[str, dict[str, Any]],
+) -> None:
+    """Finding #4: Khi 1 Subscription trong cache TTL 2s bị tiến trình khác xóa (FK IntegrityError), reload cache 1 lần và vẫn ghi Outbox cho Subscription còn lại."""
+    from sqlalchemy import delete, text
+
+    from app.core.audit import write_audit_log
+    from app.db.metadata import recon_webhook_subscription
+
+    engine, ctxs = wh_out_env
+    admin = ctxs["admin"]
+    target_url, _ = local_webhook_server
+
+    r_a = create_webhook_subscription(
+        admin,
+        {
+            "code": "SUB_FK_A",
+            "name": "Sub A",
+            "target_url": target_url,
+            "events": ["AUDIT.USER.*"],
+            "allow_private_net": True,
+        },
+        allow_loopback_for_test=True,
+    )
+    r_b = create_webhook_subscription(
+        admin,
+        {
+            "code": "SUB_FK_B",
+            "name": "Sub B",
+            "target_url": target_url,
+            "events": ["AUDIT.USER.*"],
+            "allow_private_net": True,
+        },
+        allow_loopback_for_test=True,
+    )
+    assert r_a.ok and r_a.data is not None
+    assert r_b.ok and r_b.data is not None
+    sub_a_id = int(r_a.data["id"])
+    sub_b_id = int(r_b.data["id"])
+
+    # Làm ấm cache với cả Sub A và Sub B (dùng thực thể không khớp để Outbox vẫn rỗng)
+    with engine.begin() as conn:
+        write_audit_log(conn, "SETTING", 1, "WARMUP", "admin")
+
+    # Giả lập Web process xóa trực tiếp Sub A bằng SQL trong khi Worker vẫn giữ cache cũ trong TTL 2s
+    with engine.begin() as conn:
+        conn.execute(delete(recon_webhook_subscription).where(recon_webhook_subscription.c.ID == sub_a_id))
+
+    # Bật PRAGMA foreign_keys=ON rồi ghi audit USER -> lần INSERT đầu dính FK IntegrityError cho Sub A,
+    # tự invalidate cache + reload 1 lần và INSERT thành công cho Sub B!
+    with engine.begin() as conn:
+        conn.execute(text("PRAGMA foreign_keys = ON"))
+        write_audit_log(
+            conn,
+            "USER",
+            707,
+            "CREATE_USER",
+            "admin",
+            new_data={"username": "survivor_user"},
+        )
+
+    with engine.connect() as conn:
+        outbox_rows = conn.execute(select(recon_webhook_outbox)).mappings().all()
+        assert len(outbox_rows) == 1
+        assert int(outbox_rows[0]["SUBSCRIPTION_ID"]) == sub_b_id
+        assert outbox_rows[0]["EVENT_TYPE"] == "AUDIT.USER.CREATE_USER"
+        assert outbox_rows[0]["PAYLOAD_JSON"]["data"]["entity_id"] == "707"
+
+
+# ---------------------------------------------------------------------------
+# 6. Visual Webhook Payload Mapper Context & Partner Sample Import (Task 126)
+# ---------------------------------------------------------------------------
+
+
+def _collect_source_tree_keys(nodes: list[dict[str, Any]]) -> list[str]:
+    keys: list[str] = []
+    for node in nodes:
+        keys.append(str(node["key"]))
+        children = node.get("children") or []
+        if isinstance(children, list) and children:
+            keys.extend(_collect_source_tree_keys(children))
+    return keys
+
+
+def test_webhook_mapper_context_and_import_sample_rbac(
+    wh_out_env: tuple[Engine, dict[str, Ctx]],
+) -> None:
+    """RBAC: chỉ người dùng có quyền menu 'integrations' (ADMIN, TEMPLATE_OWNER) mới gọi được API mapper."""
+    from app.services.webhook_outbound import (
+        get_webhook_mapper_context,
+        import_webhook_mapper_sample,
+    )
+
+    _engine, ctxs = wh_out_env
+    admin = ctxs["admin"]
+    owner = ctxs["owner"]
+    operator = ctxs["operator"]
+    viewer = ctxs["viewer"]
+
+    for denied_ctx in (operator, viewer):
+        r_ctx = get_webhook_mapper_context(denied_ctx)
+        assert not r_ctx.ok and r_ctx.code == ErrorCode.FORBIDDEN
+
+        r_imp = import_webhook_mapper_sample(denied_ctx, sample_json_text='{"ok": true}')
+        assert not r_imp.ok and r_imp.code == ErrorCode.FORBIDDEN
+
+    for allowed_ctx in (admin, owner):
+        r_ctx_ok = get_webhook_mapper_context(allowed_ctx)
+        assert r_ctx_ok.ok and r_ctx_ok.data is not None
+
+        r_imp_ok = import_webhook_mapper_sample(allowed_ctx, sample_json_text='{"ok": true}')
+        assert r_imp_ok.ok and r_imp_ok.data is not None
+
+
+def test_get_webhook_mapper_context_events_presets_and_syntax_error_preservation(
+    wh_out_env: tuple[Engine, dict[str, Ctx]],
+) -> None:
+    """Kiểm chứng get_webhook_mapper_context cho các loại sự kiện, preset, lọc khóa nhạy cảm và giữ nguyên mẫu lỗi."""
+    from app.core.audit import SENSITIVE_AUDIT_TOKENS
+    from app.engine.webhook_payload import DEFAULT_CUSTOM_PAYLOAD_TEMPLATE
+    from app.services.webhook_outbound import get_webhook_mapper_context
+
+    _engine, ctxs = wh_out_env
+    admin = ctxs["admin"]
+
+    for ev_type, expected_path_hint in (
+        ("REPORT_EXPORT_READY", "{{data.report_code}}"),
+        ("RECON_RUN_COMPLETED", "{{data.run_id}}"),
+        ("AUDIT.USER.CREATE_USER", "{{data.actor}}"),
+    ):
+        res = get_webhook_mapper_context(admin, sample_event_type=ev_type)
+        assert res.ok and res.data is not None
+        data = res.data
+
+        assert data["sample_event_type"] == ev_type
+        assert data["initial_template"] == DEFAULT_CUSTOM_PAYLOAD_TEMPLATE
+        assert data["parse_error"] is None
+        assert data["preview_error"] is None
+        assert isinstance(data["initial_tree"], dict) and data["initial_tree"]["type"] == "object"
+
+        # source_tree không rỗng và tuyệt đối không chứa khóa nhạy cảm hay tiền tố '_'
+        src_tree = data["source_tree"]
+        assert isinstance(src_tree, list) and len(src_tree) > 0
+        all_keys = _collect_source_tree_keys(src_tree)
+        for k in all_keys:
+            assert not k.startswith("_")
+            low = k.lower()
+            assert not any(tok in low for tok in SENSITIVE_AUDIT_TOKENS)
+
+        # Đúng 3 preset chuẩn sản xuất
+        presets = data["presets"]
+        assert isinstance(presets, list) and len(presets) == 3
+        assert {p["key"] for p in presets} == {"TEAMS_ADAPTIVE_CARD", "SLACK_BLOCK_KIT", "ERP_FLAT_JSON"}
+
+        # preview_json là JSON hợp lệ và phản ánh đúng event_type
+        assert isinstance(data["preview_json"], str)
+        parsed_preview = json.loads(data["preview_json"])
+        assert parsed_preview["event"] == ev_type
+
+        # variable_hints chứa biến ngữ cảnh
+        assert expected_path_hint in data["variable_hints"]
+
+    # Mẫu đang gõ dở lỗi cú pháp JSON -> ok=True, giữ NGUYÊN bản gốc (API-001, kể cả khoảng trắng đầu/cuối)
+    raw_broken_template = '  {\n  "title": "{{event_type}}",\n  "broken":   \n'
+    res_broken = get_webhook_mapper_context(
+        admin,
+        sample_event_type="REPORT_EXPORT_READY",
+        payload_template=raw_broken_template,
+    )
+    assert res_broken.ok and res_broken.data is not None
+    bdata = res_broken.data
+    assert bdata["initial_template"] == raw_broken_template
+    assert bdata["initial_tree"] is None
+    assert isinstance(bdata["parse_error"], str) and len(bdata["parse_error"]) > 0
+    assert bdata["preview_json"] is None
+    assert isinstance(bdata["preview_error"], str) and len(bdata["preview_error"]) > 0
+    # Các phần tĩnh (source_tree, presets, variable_hints) vẫn hoạt động bình thường
+    assert len(bdata["source_tree"]) > 0
+    assert len(bdata["presets"]) == 3
+
+
+def test_import_webhook_mapper_sample_nested_and_validation_errors(
+    wh_out_env: tuple[Engine, dict[str, Ctx]],
+) -> None:
+    """Kiểm chứng import_webhook_mapper_sample thành công cho JSON lồng sâu + mảng và báo VALIDATION_ERROR khi không hợp lệ."""
+    from app.services.webhook_outbound import import_webhook_mapper_sample
+
+    _engine, ctxs = wh_out_env
+    admin = ctxs["admin"]
+
+    partner_sample = json.dumps(
+        {
+            "header": {
+                "system": "SAP_ERP",
+                "retry": False,
+                "attempt": 1,
+                "note": None,
+            },
+            "lines": [
+                {"code": "DOC_01", "amount": 12500.5, "tags": ["FIN", "AUTO"]},
+                {"code": "DOC_02", "amount": 0, "tags": []},
+            ],
+        },
+        ensure_ascii=False,
+    )
+    res_ok = import_webhook_mapper_sample(
+        admin,
+        sample_json_text=partner_sample,
+        sample_event_type="REPORT_EXPORT_READY",
+    )
+    assert res_ok.ok and res_ok.data is not None
+    assert res_ok.data["tree"]["type"] == "object"
+    assert isinstance(res_ok.data["template"], str)
+    preview_obj = json.loads(res_ok.data["preview_json"])
+    assert preview_obj["header"]["system"] == "SAP_ERP"
+    assert preview_obj["header"]["retry"] is False
+    assert preview_obj["lines"][0]["amount"] == 12500.5
+    assert preview_obj["lines"][0]["tags"] == ["FIN", "AUTO"]
+
+    # 1. JSON sai cú pháp
+    res_syntax = import_webhook_mapper_sample(admin, sample_json_text='{"broken": [1, 2,}')
+    assert not res_syntax.ok and res_syntax.code == ErrorCode.VALIDATION_ERROR
+
+    # 2. JSON quá sâu (> MAX_MAPPER_TREE_DEPTH = 12)
+    deep_obj: dict[str, Any] = {"leaf": 1}
+    for _ in range(15):
+        deep_obj = {"child": deep_obj}
+    res_deep = import_webhook_mapper_sample(admin, sample_json_text=json.dumps(deep_obj))
+    assert not res_deep.ok and res_deep.code == ErrorCode.VALIDATION_ERROR
+
+    # 3. Scalar root (không phải object/array)
+    for scalar_json in ('"just a string"', "12345", "true", "null", "   "):
+        res_scalar = import_webhook_mapper_sample(admin, sample_json_text=scalar_json)
+        assert not res_scalar.ok and res_scalar.code == ErrorCode.VALIDATION_ERROR
+
+
+def test_get_webhook_mapper_context_fallback_to_default_and_nan_safety(
+    wh_out_env: tuple[Engine, dict[str, Ctx]],
+) -> None:
+    """Finding #3 & #10: giữ mẫu rỗng khi fallback_to_default=False và luôn sinh preview_json chuẩn JSON không NaN."""
+    from app.engine.webhook_payload import DEFAULT_CUSTOM_PAYLOAD_TEMPLATE
+    from app.services.webhook_outbound import get_webhook_mapper_context
+
+    _engine, ctxs = wh_out_env
+    admin = ctxs["admin"]
+
+    def _reject_constant(token: str) -> Any:
+        raise AssertionError(f"Non-standard JSON constant leaked into preview_json: {token}")
+
+    # 1. fallback_to_default=False với mẫu rỗng -> KHÔNG lặng lẽ thay bằng DEFAULT_CUSTOM_PAYLOAD_TEMPLATE
+    res_empty_strict = get_webhook_mapper_context(
+        admin,
+        sample_event_type="INGEST_COMPLETED",
+        payload_template="",
+        fallback_to_default=False,
+    )
+    assert res_empty_strict.ok and res_empty_strict.data is not None
+    edata = res_empty_strict.data
+    assert edata["initial_template"] == ""
+    assert edata["initial_tree"] is None
+    assert isinstance(edata["parse_error"], str) and len(edata["parse_error"]) > 0
+    assert edata["preview_json"] is None
+    assert isinstance(edata["preview_error"], str) and len(edata["preview_error"]) > 0
+
+    # Ngược lại, mặc định fallback_to_default=True vẫn điền DEFAULT_CUSTOM_PAYLOAD_TEMPLATE khi mẫu rỗng
+    res_empty_default = get_webhook_mapper_context(
+        admin,
+        sample_event_type="INGEST_COMPLETED",
+        payload_template="",
+    )
+    assert res_empty_default.ok and res_empty_default.data is not None
+    assert res_empty_default.data["initial_template"] == DEFAULT_CUSTOM_PAYLOAD_TEMPLATE
+    assert res_empty_default.data["parse_error"] is None
+    assert res_empty_default.data["preview_error"] is None
+
+    # 2. Fallback NaN -> xử lý thành chuỗi "NaN" chuẩn JSON, preview_json parse được với parse_constant chặn NaN
+    res_nan_fb = get_webhook_mapper_context(
+        admin,
+        sample_event_type="INGEST_COMPLETED",
+        payload_template='{"x": {{data.missing | NaN}}}',
+    )
+    assert res_nan_fb.ok and res_nan_fb.data is not None
+    ndata = res_nan_fb.data
+    assert ndata["parse_error"] is None
+    assert ndata["preview_error"] is None
+    assert isinstance(ndata["preview_json"], str)
+    parsed_preview = json.loads(ndata["preview_json"], parse_constant=_reject_constant)
+    assert parsed_preview == {"x": "NaN"}
+
+    # 3. Hằng số NaN trực tiếp trong JSON mẫu -> báo lỗi ở cả parse_error & preview_error
+    res_raw_nan = get_webhook_mapper_context(
+        admin,
+        sample_event_type="INGEST_COMPLETED",
+        payload_template='{"x": NaN}',
+    )
+    assert res_raw_nan.ok and res_raw_nan.data is not None
+    assert res_raw_nan.data["initial_tree"] is None
+    assert isinstance(res_raw_nan.data["parse_error"], str) and "NaN" in res_raw_nan.data["parse_error"]
+    assert res_raw_nan.data["preview_json"] is None
+    assert isinstance(res_raw_nan.data["preview_error"], str) and "NaN" in res_raw_nan.data["preview_error"]

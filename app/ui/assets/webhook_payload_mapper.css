@@ -1,0 +1,774 @@
+/* ReconHub — Visual Webhook Payload Mapper (Fluent Compact, 100% Design Tokens)
+   Chỉ dùng biến CSS tồn tại trong tokens.css và --mantine-* (tương thích Sáng/Tối). */
+
+.wpm-root {
+  display: flex;
+  flex-direction: column;
+  height: 76vh;
+  max-height: calc(100vh - 130px);
+  min-height: 460px;
+  overflow: hidden;
+  gap: var(--space-10);
+  box-sizing: border-box;
+  color: var(--ink);
+  font-family: var(--font-ui);
+}
+
+.wpm-grid-3col {
+  display: grid;
+  grid-template-columns: minmax(230px, 27%) minmax(400px, 46%) minmax(250px, 27%);
+  grid-template-rows: minmax(0, 1fr);
+  gap: var(--space-10);
+  flex: 1 1 0%;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.wpm-col-card {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: 100%;
+  max-height: 100%;
+  overflow: hidden;
+  background-color: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+}
+
+.wpm-col-header {
+  flex-shrink: 0;
+  padding: var(--space-8) var(--space-12);
+  border-bottom: 1px solid var(--line);
+  background-color: var(--surface-2);
+}
+
+.wpm-col-scroll {
+  display: block;
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: clip;
+  padding: var(--space-10) var(--space-12) var(--space-20) var(--space-12);
+  scrollbar-gutter: stable;
+}
+
+.wpm-col-scroll::-webkit-scrollbar {
+  width: 8px;
+}
+
+.wpm-col-scroll::-webkit-scrollbar-track {
+  background-color: var(--surface-2);
+}
+
+.wpm-col-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--line);
+  border-radius: var(--radius-pill);
+  border: 2px solid var(--surface-2);
+}
+
+.wpm-col-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: var(--ink-soft);
+}
+
+.wpm-hidden {
+  display: none !important;
+}
+
+/* -------------------------------------------------------------------------- *
+ * Cột trái — Cây dữ liệu nguồn (Source Field Tree)                           *
+ * -------------------------------------------------------------------------- */
+.wpm-src-tree {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.wpm-src-branch {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.wpm-src-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  padding: var(--space-6) var(--space-8);
+  background-color: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  color: var(--ink);
+  cursor: grab;
+  user-select: none;
+  transition:
+    border-color var(--motion-fast) ease,
+    background-color var(--motion-fast) ease,
+    opacity var(--motion-fast) ease;
+}
+
+.wpm-src-row:hover {
+  border-color: var(--primary);
+  background-color: var(--primary-soft);
+}
+
+.wpm-src-row:active {
+  cursor: grabbing;
+}
+
+.wpm-src-row.wpm-dragging {
+  opacity: 0.45;
+  border-color: var(--primary);
+  background-color: var(--primary-soft);
+}
+
+.wpm-src-toggle {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background-color: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-chip);
+  color: var(--ink-soft);
+  font-size: var(--type-caption-size);
+  cursor: pointer;
+}
+
+.wpm-src-toggle:hover {
+  background-color: var(--surface-2);
+  border-color: var(--line);
+  color: var(--ink);
+}
+
+.wpm-src-toggle-spacer {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  display: inline-block;
+}
+
+.wpm-src-main {
+  flex: 1 1 0%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.wpm-src-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  min-width: 0;
+}
+
+.wpm-src-key {
+  font-family: var(--font-mono);
+  font-size: var(--type-code-size);
+  font-weight: var(--type-label-weight);
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wpm-type-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px var(--space-6);
+  border-radius: var(--radius-chip);
+  font-family: var(--font-mono);
+  font-size: var(--type-chip-size);
+  font-weight: var(--type-chip-weight);
+  line-height: var(--type-chip-line);
+  border: 1px solid var(--line);
+  background-color: var(--off-soft);
+  color: var(--off);
+}
+
+.wpm-type-badge.wpm-type-str {
+  background-color: var(--primary-soft);
+  color: var(--primary);
+  border-color: var(--primary);
+}
+
+.wpm-type-badge.wpm-type-num {
+  background-color: var(--ok-soft);
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
+.wpm-type-badge.wpm-type-bool {
+  background-color: var(--purple-soft);
+  color: var(--purple);
+  border-color: var(--purple);
+}
+
+.wpm-type-badge.wpm-type-null {
+  background-color: var(--off-soft);
+  color: var(--off);
+  border-color: var(--line-strong);
+}
+
+.wpm-type-badge.wpm-type-obj {
+  background-color: var(--warn-soft);
+  color: var(--warn);
+  border-color: var(--warn);
+}
+
+.wpm-type-badge.wpm-type-arr {
+  background-color: var(--info-soft);
+  color: var(--info);
+  border-color: var(--info);
+}
+
+.wpm-src-preview {
+  font-family: var(--font-mono);
+  font-size: var(--type-caption-size);
+  color: var(--ink-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wpm-src-insert-btn {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--line);
+  background-color: var(--surface-2);
+  color: var(--primary);
+  font-family: var(--font-mono);
+  font-size: var(--type-section-title-size);
+  font-weight: var(--type-label-weight);
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-fast) ease,
+    border-color var(--motion-fast) ease,
+    color var(--motion-fast) ease;
+}
+
+.wpm-src-insert-btn:hover {
+  background-color: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-primary);
+}
+
+.wpm-src-insert-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.wpm-src-children {
+  margin-left: var(--space-12);
+  padding-left: var(--space-8);
+  border-left: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.wpm-src-empty {
+  padding: var(--space-14) var(--space-10);
+  text-align: center;
+  font-size: var(--type-body-sm-size);
+  color: var(--ink-soft);
+  background-color: var(--surface-2);
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-control);
+}
+
+/* -------------------------------------------------------------------------- *
+ * Cột giữa — Bộ dựng cây JSON trực quan & Trình sửa Mã JSON                  *
+ * -------------------------------------------------------------------------- */
+.wpm-parse-notice {
+  margin-bottom: var(--space-8);
+  padding: var(--space-8) var(--space-10);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--warn);
+  background-color: var(--warn-soft);
+  color: var(--warn);
+  font-size: var(--type-body-sm-size);
+  line-height: var(--type-body-sm-line);
+}
+
+.wpm-parse-notice--error {
+  border-color: var(--crit);
+  background-color: var(--crit-soft);
+  color: var(--crit);
+}
+
+.wpm-tree-root {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.wpm-node-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  padding: var(--space-6) var(--space-8);
+  background-color: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  transition:
+    border-color var(--motion-fast) ease,
+    background-color var(--motion-fast) ease,
+    opacity var(--motion-fast) ease;
+}
+
+.wpm-node-card.wpm-node-dragging {
+  opacity: 0.45;
+  border-style: dashed;
+  border-color: var(--primary);
+}
+
+.wpm-node-card.wpm-node-drop-before {
+  border-top: 2px solid var(--primary);
+}
+
+.wpm-node-card.wpm-node-drop-after {
+  border-bottom: 2px solid var(--primary);
+}
+
+.wpm-node-card.wpm-node-drop-inside {
+  outline: 2px dashed var(--primary);
+  outline-offset: -2px;
+  background-color: var(--primary-soft);
+}
+
+.wpm-node-drag-handle {
+  flex-shrink: 0;
+  width: 20px;
+  height: var(--size-control-sm);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-chip);
+  color: var(--ink-soft);
+  font-family: var(--font-mono);
+  font-size: var(--type-body-sm-size);
+  line-height: 1;
+  letter-spacing: -1px;
+  cursor: grab;
+  user-select: none;
+  transition:
+    background-color var(--motion-fast) ease,
+    color var(--motion-fast) ease;
+}
+
+.wpm-node-drag-handle:hover {
+  background-color: var(--surface-2);
+  color: var(--primary);
+}
+
+.wpm-node-drag-handle:active {
+  cursor: grabbing;
+}
+
+.wpm-node-card--root {
+  background-color: var(--surface-2);
+}
+
+.wpm-node-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-6);
+  min-width: 0;
+}
+
+.wpm-node-root-label {
+  font-size: var(--type-label-size);
+  font-weight: var(--type-label-weight);
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.wpm-node-index-badge {
+  flex-shrink: 0;
+  padding: 2px var(--space-6);
+  border-radius: var(--radius-chip);
+  background-color: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--ink-soft);
+  font-family: var(--font-mono);
+  font-size: var(--type-chip-size);
+  font-weight: var(--type-chip-weight);
+}
+
+.wpm-node-key-input,
+.wpm-node-type-select,
+.wpm-node-val-input,
+.wpm-node-fb-input,
+.wpm-node-bool-select {
+  height: var(--size-control-sm);
+  min-height: var(--size-control-sm);
+  padding: 0 var(--space-8);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: var(--type-body-sm-size);
+  line-height: var(--type-body-sm-line);
+  box-sizing: border-box;
+  transition:
+    border-color var(--motion-fast) ease,
+    background-color var(--motion-fast) ease;
+}
+
+.wpm-node-key-input {
+  flex: 0 1 132px;
+  min-width: 88px;
+  font-weight: var(--type-label-weight);
+}
+
+.wpm-node-type-select {
+  flex: 0 0 auto;
+  min-width: 108px;
+  font-family: var(--font-ui);
+  cursor: pointer;
+}
+
+.wpm-node-val-wrap {
+  flex: 1 1 160px;
+  min-width: 120px;
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+}
+
+.wpm-node-val-input {
+  flex: 1 1 110px;
+  min-width: 90px;
+}
+
+.wpm-node-fb-input {
+  flex: 0 1 104px;
+  min-width: 74px;
+}
+
+.wpm-node-bool-select {
+  flex: 0 0 96px;
+  font-family: var(--font-mono);
+  cursor: pointer;
+}
+
+.wpm-node-null-pill {
+  display: inline-flex;
+  align-items: center;
+  height: var(--size-control-sm);
+  padding: 0 var(--space-8);
+  border-radius: var(--radius-control);
+  border: 1px dashed var(--line-strong);
+  background-color: var(--off-soft);
+  color: var(--off);
+  font-family: var(--font-mono);
+  font-size: var(--type-body-sm-size);
+}
+
+.wpm-node-key-input:focus,
+.wpm-node-type-select:focus,
+.wpm-node-val-input:focus,
+.wpm-node-fb-input:focus,
+.wpm-node-bool-select:focus {
+  outline: none;
+  border-color: var(--focus);
+  box-shadow: 0 0 0 1px var(--focus);
+}
+
+.wpm-drop-active,
+.wpm-node-val-input.wpm-drop-active,
+.wpm-code-textarea.wpm-drop-active {
+  border-color: var(--primary) !important;
+  background-color: var(--primary-soft) !important;
+  box-shadow: 0 0 0 1px var(--primary);
+}
+
+.wpm-node-children {
+  margin-left: var(--space-12);
+  padding-left: var(--space-10);
+  border-left: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.wpm-node-empty-hint {
+  font-size: var(--type-caption-size);
+  color: var(--ink-soft);
+  padding: var(--space-4) var(--space-6);
+}
+
+.wpm-node-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  flex-shrink: 0;
+}
+
+.wpm-node-btn {
+  height: var(--size-control-sm);
+  padding: 0 var(--space-8);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-4);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background-color: var(--surface-2);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: var(--type-caption-size);
+  font-weight: var(--type-label-weight);
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    border-color var(--motion-fast) ease,
+    background-color var(--motion-fast) ease,
+    color var(--motion-fast) ease;
+}
+
+.wpm-node-btn:hover {
+  border-color: var(--primary);
+  background-color: var(--primary-soft);
+  color: var(--primary);
+}
+
+.wpm-node-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.wpm-node-btn--add {
+  color: var(--primary);
+  border-color: var(--primary);
+  background-color: var(--primary-soft);
+}
+
+.wpm-node-btn--add:hover {
+  background-color: var(--primary);
+  color: var(--on-primary);
+}
+
+.wpm-node-btn--add-obj {
+  color: var(--warn);
+  border-color: var(--warn);
+  background-color: var(--warn-soft);
+}
+
+.wpm-node-btn--add-obj:hover {
+  background-color: var(--warn);
+  color: var(--on-primary);
+}
+
+.wpm-node-btn--expand {
+  color: var(--info);
+  border-color: var(--info);
+  background-color: var(--info-soft);
+}
+
+.wpm-node-btn--expand:hover {
+  background-color: var(--info);
+  color: var(--on-primary);
+}
+
+.wpm-node-btn--danger {
+  width: var(--size-control-sm);
+  padding: 0;
+  color: var(--crit);
+  border-color: var(--line);
+  background-color: transparent;
+  font-size: var(--type-section-title-size);
+  line-height: 1;
+}
+
+.wpm-node-btn--danger:hover {
+  border-color: var(--crit);
+  background-color: var(--crit-soft);
+  color: var(--crit);
+}
+
+.wpm-node-icon-btn {
+  width: var(--size-control-sm);
+  min-width: var(--size-control-sm);
+  height: var(--size-control-sm);
+  padding: 0;
+  position: relative;
+}
+
+.wpm-node-icon-btn:hover,
+.wpm-node-icon-btn:focus-visible {
+  z-index: 45;
+}
+
+.wpm-node-icon-btn svg,
+.wpm-svg-icon {
+  display: block;
+  flex-shrink: 0;
+  pointer-events: none;
+}
+
+.wpm-node-toggle-btn {
+  flex-shrink: 0;
+  border-color: transparent;
+  background-color: transparent;
+  color: var(--ink-soft);
+}
+
+.wpm-node-toggle-btn:hover {
+  border-color: var(--line);
+  background-color: var(--surface-2);
+  color: var(--primary);
+}
+
+.wpm-node-collapsed-badge {
+  display: inline-flex;
+  align-items: center;
+  height: var(--size-control-sm);
+  padding: 0 var(--space-8);
+  border-radius: var(--radius-chip);
+  background-color: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--ink-soft);
+  font-family: var(--font-mono);
+  font-size: var(--type-chip-size);
+  font-weight: var(--type-chip-weight);
+  white-space: nowrap;
+}
+
+.wpm-node-icon-btn[data-tooltip]::after {
+  content: attr(data-tooltip);
+  position: absolute;
+  bottom: calc(100% + 6px);
+  right: 0;
+  padding: var(--space-4) var(--space-8);
+  border-radius: var(--radius-chip);
+  background-color: var(--ink);
+  color: var(--surface);
+  font-family: var(--font-ui);
+  font-size: var(--type-caption-size);
+  font-weight: var(--type-label-weight);
+  line-height: 1.25;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: var(--shadow-popover);
+  z-index: 40;
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(2px);
+  transition:
+    opacity var(--motion-fast) ease,
+    transform var(--motion-fast) ease,
+    visibility var(--motion-fast) ease;
+}
+
+.wpm-node-toggle-btn[data-tooltip]::after {
+  right: auto;
+  left: 0;
+}
+
+.wpm-node-card--root > .wpm-node-row .wpm-node-icon-btn[data-tooltip]::after {
+  bottom: auto;
+  top: calc(100% + 6px);
+  transform: translateY(-2px);
+}
+
+.wpm-node-icon-btn[data-tooltip]:hover::after,
+.wpm-node-icon-btn[data-tooltip]:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
+  transform: translateY(0);
+}
+
+/* Editor Mã JSON */
+.wpm-code-wrap {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 320px;
+}
+
+.wpm-code-textarea {
+  width: 100%;
+  height: 100%;
+  min-height: 320px;
+  font-family: var(--font-mono);
+  font-size: var(--type-code-size);
+  line-height: var(--type-code-line);
+  resize: none;
+  background-color: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  padding: var(--space-10);
+  box-sizing: border-box;
+}
+
+.wpm-code-textarea:focus {
+  outline: none;
+  border-color: var(--focus);
+  box-shadow: 0 0 0 1px var(--focus);
+}
+
+/* -------------------------------------------------------------------------- *
+ * Cột phải — Live Preview                                                    *
+ * -------------------------------------------------------------------------- */
+.wpm-preview-pre {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: var(--type-code-size);
+  line-height: var(--type-code-line);
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--ink);
+}
+
+/* -------------------------------------------------------------------------- *
+ * Footer                                                                     *
+ * -------------------------------------------------------------------------- */
+.wpm-footer {
+  flex-shrink: 0;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: var(--space-10);
+  padding-top: var(--space-8);
+  border-top: 1px solid var(--line);
+}
+
+@media (max-width: 960px) {
+  .wpm-root {
+    height: auto;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .wpm-grid-3col {
+    grid-template-columns: 1fr;
+    grid-template-rows: auto;
+    height: auto;
+    overflow: visible;
+  }
+
+  .wpm-col-card {
+    height: auto;
+    max-height: 460px;
+  }
+}

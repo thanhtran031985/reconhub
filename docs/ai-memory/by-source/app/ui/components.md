@@ -6,3 +6,4 @@ _File sinh tự động bởi `rebuild_index.py` — không sửa tay._
 |---|---|---|---|---|
 | [UI-007](../../../lessons/UI-007-clean-field-labels-without-sample-values.md) | `active` | medium | `dmc.TextInput`, `dmc.Select`, `dmc.Textarea`, `dmc.NumberInput`, `dmc.PasswordInput` | Tiêu đề nhãn ô nhập (label) chỉ ghi ý nghĩa nội dung, không ghi tên biến hay giá trị mẫu |
 | [UI-008](../../../lessons/UI-008-inline-switch-checkbox-vertical-center-alignment.md) | `active` | medium | `dmc.Switch`, `dmc.Checkbox`, `rh-inline-switch-cell` | Canh giữa hàng dọc cho Checkbox và Switch khi đứng cùng hàng với TextInput hoặc Select có nhãn |
+| [UI-011](../../../lessons/UI-011-modal-substructure-crud-db-persistence-and-sync-store.md) | `active` | high | `handle_wpm_apply_to_form`, `update_webhook_subscription`, `wpm-latest-template-store`, `_resolve_working_template` | Đảm bảo vòng đời INSERT/UPDATE/DELETE xuống DB và đồng bộ State 0ms cho Modal thiết kế cấu trúc con |

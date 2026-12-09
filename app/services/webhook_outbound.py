@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import json
 import secrets
+import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -15,26 +17,52 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import Connection, Engine, delete, or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError, ProgrammingError
 
-from app.core.audit import write_audit_log
+from app.core.audit import (
+    SENSITIVE_AUDIT_TOKENS,
+    AuditLogEvent,
+    register_audit_listener,
+    write_audit_log,
+)
 from app.core.context import Ctx
 from app.core.crypto import decrypt_secret, encrypt_secret
 from app.core.logging import get_logger
 from app.core.time import to_iso, utc_now_naive
 from app.db.engine import get_recon_engine
 from app.db.helpers import chunked_ints, pk_from_insert
-from app.db.metadata import recon_api_connector, recon_webhook_outbox, recon_webhook_subscription
+from app.db.metadata import (
+    recon_api_connector,
+    recon_audit_log,
+    recon_webhook_outbox,
+    recon_webhook_subscription,
+)
 from app.engine.ssrf_guard import (
     ResolverFn,
     SafeRedirectHandler,
     SSRFViolationError,
     validate_url,
 )
+from app.engine.webhook_events import (
+    build_grouped_event_catalog,
+    canonicalize_audit_entity,
+    get_event_variable_hints,
+    is_excluded_audit_entity,
+    is_valid_emitted_event_type,
+    matches_event_pattern,
+    matches_payload_conditions,
+)
 from app.engine.webhook_payload import (
+    DEFAULT_CUSTOM_PAYLOAD_TEMPLATE,
     build_sample_preview_envelope,
     transform_outbound_payload,
     validate_payload_template,
+)
+from app.engine.webhook_payload_mapper import (
+    extract_source_field_tree,
+    get_mapper_presets,
+    import_partner_sample_json,
+    parse_template_to_mapper_tree,
 )
 from app.engine.webhook_sig import (
     compute_outbox_backoff_seconds,
@@ -44,7 +72,6 @@ from app.schemas.errors import ErrorCode, ServiceError
 from app.schemas.webhook import (
     _RESERVED_OUTBOUND_HEADERS_LOWER,
     OUTBOUND_PAYLOAD_MODES,
-    WEBHOOK_EVENT_TYPES,
     OutboundDestAuthConfig,
     OutboundDestAuthType,
     OutboundPayloadMode,
@@ -61,21 +88,73 @@ logger = get_logger("webhook_outbound")
 _MAX_SNIPPET_CHARS = 500
 _MAX_RESPONSE_READ_BYTES = 4096
 _STALE_SENDING_LOCK_MINUTES = 15
-_SENSITIVE_PAYLOAD_SUBSTRINGS: tuple[str, ...] = (
-    "password",
-    "secret",
-    "token",
-    "_enc",
-    "api_key",
-    "private_key",
-    "authorization",
-    "cookie",
-)
+_SUBS_CACHE_TTL_SEC = 2.0
+_SUBS_CACHE_LOCK = threading.Lock()
+_ACTIVE_SUBS_CACHE: dict[str, tuple[float, tuple[dict[str, Any], ...]]] = {}
+
+
+def _cache_key_for_engine(engine: Engine) -> str:
+    url_str = str(engine.url)
+    if url_str in ("sqlite://", "sqlite:///:memory:") or ":memory:" in url_str:
+        return f"{url_str}#{id(engine)}"
+    return url_str
+
+
+def invalidate_webhook_subscription_cache(db_url: str | None = None) -> None:
+    """Xóa bộ nhớ đệm danh sách Subscription đang bật theo db_url (hoặc toàn bộ nếu db_url là None)."""
+    with _SUBS_CACHE_LOCK:
+        if db_url is None:
+            _ACTIVE_SUBS_CACHE.clear()
+        else:
+            prefix = f"{db_url}#"
+            keys_to_pop = [k for k in _ACTIVE_SUBS_CACHE if k == db_url or k.startswith(prefix)]
+            for k in keys_to_pop:
+                _ACTIVE_SUBS_CACHE.pop(k, None)
+
+
+def _get_active_subscriptions_cached(conn: Connection) -> tuple[dict[str, Any], ...]:
+    cache_key = _cache_key_for_engine(conn.engine)
+    now_mono = time.monotonic()
+    with _SUBS_CACHE_LOCK:
+        cached = _ACTIVE_SUBS_CACHE.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < _SUBS_CACHE_TTL_SEC:
+            return cached[1]
+
+    try:
+        rows = (
+            conn.execute(
+                select(
+                    recon_webhook_subscription.c.ID,
+                    recon_webhook_subscription.c.EVENTS_JSON,
+                    recon_webhook_subscription.c.FILTER_JSON,
+                ).where(recon_webhook_subscription.c.IS_ACTIVE == "Y")
+            )
+            .mappings()
+            .all()
+        )
+    except (OperationalError, ProgrammingError) as exc:
+        err_low = str(exc).lower()
+        if "no such table" in err_low or "ora-00942" in err_low or "does not exist" in err_low:
+            with _SUBS_CACHE_LOCK:
+                _ACTIVE_SUBS_CACHE[cache_key] = (time.monotonic(), ())
+            return ()
+        raise
+    snapshot: tuple[dict[str, Any], ...] = tuple(
+        {
+            "ID": int(r["ID"]),
+            "EVENTS_JSON": list(r["EVENTS_JSON"]) if isinstance(r["EVENTS_JSON"], list) else [],
+            "FILTER_JSON": dict(r["FILTER_JSON"]) if isinstance(r["FILTER_JSON"], Mapping) else None,
+        }
+        for r in rows
+    )
+    with _SUBS_CACHE_LOCK:
+        _ACTIVE_SUBS_CACHE[cache_key] = (time.monotonic(), snapshot)
+    return snapshot
 
 
 def _is_sensitive_key(key: str) -> bool:
     lowered = str(key).lower()
-    return any(tok in lowered for tok in _SENSITIVE_PAYLOAD_SUBSTRINGS)
+    return any(tok in lowered for tok in SENSITIVE_AUDIT_TOKENS)
 
 
 def _coerce_opt_int(val: Any) -> int | None:
@@ -316,29 +395,85 @@ def _matches_subscription_filter(
     *,
     template_id: int | None,
     dataset_id: int | None,
+    report_id: int | None = None,
+    actor: str | None = None,
+    payload: Mapping[str, Any] | None = None,
 ) -> bool:
     if not isinstance(filter_obj, Mapping) or not filter_obj:
         return True
 
     allowed_tids: set[int] = set()
     if filter_obj.get("template_id") is not None:
-        allowed_tids.add(int(filter_obj["template_id"]))
+        tid_v = _coerce_opt_int(filter_obj["template_id"])
+        if tid_v is not None:
+            allowed_tids.add(tid_v)
     if isinstance(filter_obj.get("template_ids"), list):
         for tid in filter_obj["template_ids"]:
-            if tid is not None:
-                allowed_tids.add(int(tid))
-    if allowed_tids and (template_id is None or int(template_id) not in allowed_tids):
-        return False
+            tid_v = _coerce_opt_int(tid)
+            if tid_v is not None:
+                allowed_tids.add(tid_v)
+    if allowed_tids:
+        eff_tid = template_id
+        if eff_tid is None and isinstance(payload, Mapping):
+            eff_tid = _coerce_opt_int(payload.get("template_id"))
+        if eff_tid is None or int(eff_tid) not in allowed_tids:
+            return False
 
     allowed_dids: set[int] = set()
     if filter_obj.get("dataset_id") is not None:
-        allowed_dids.add(int(filter_obj["dataset_id"]))
+        did_v = _coerce_opt_int(filter_obj["dataset_id"])
+        if did_v is not None:
+            allowed_dids.add(did_v)
     if isinstance(filter_obj.get("dataset_ids"), list):
         for did in filter_obj["dataset_ids"]:
-            if did is not None:
-                allowed_dids.add(int(did))
-    if allowed_dids and (dataset_id is None or int(dataset_id) not in allowed_dids):
-        return False
+            did_v = _coerce_opt_int(did)
+            if did_v is not None:
+                allowed_dids.add(did_v)
+    if allowed_dids:
+        eff_did = dataset_id
+        if eff_did is None and isinstance(payload, Mapping):
+            eff_did = _coerce_opt_int(payload.get("dataset_id"))
+        if eff_did is None or int(eff_did) not in allowed_dids:
+            return False
+
+    allowed_rids: set[int] = set()
+    if filter_obj.get("report_id") is not None:
+        rid_v = _coerce_opt_int(filter_obj["report_id"])
+        if rid_v is not None:
+            allowed_rids.add(rid_v)
+    if isinstance(filter_obj.get("report_ids"), list):
+        for rid in filter_obj["report_ids"]:
+            rid_v = _coerce_opt_int(rid)
+            if rid_v is not None:
+                allowed_rids.add(rid_v)
+    if allowed_rids:
+        eff_rid = report_id
+        if eff_rid is None and isinstance(payload, Mapping):
+            eff_rid = _coerce_opt_int(payload.get("report_id"))
+        if eff_rid is None or int(eff_rid) not in allowed_rids:
+            return False
+
+    raw_filter_actor = filter_obj.get("actor")
+    if raw_filter_actor is not None and str(raw_filter_actor).strip():
+        expected_actor = str(raw_filter_actor).strip().lower()
+        cand_actor = actor
+        if (cand_actor is None or not str(cand_actor).strip()) and isinstance(payload, Mapping):
+            raw_p_actor = payload.get("actor")
+            if raw_p_actor is not None and str(raw_p_actor).strip():
+                cand_actor = str(raw_p_actor)
+            else:
+                raw_p_creator = payload.get("created_by")
+                if raw_p_creator is not None and str(raw_p_creator).strip():
+                    cand_actor = str(raw_p_creator)
+        if cand_actor is None or str(cand_actor).strip().lower() != expected_actor:
+            return False
+
+    field_equals = filter_obj.get("field_equals")
+    if isinstance(field_equals, Mapping) and field_equals:
+        if not isinstance(payload, Mapping):
+            return False
+        if not matches_payload_conditions(payload, field_equals):
+            return False
 
     return True
 
@@ -764,7 +899,9 @@ def create_webhook_subscription(
             now=now,
         )
         row = _load_subscription_or_404(conn, sub_id)
-        return _serialize_subscription_row(row, plain_secret=plain_secret, connector_code=conn_code_str)
+        result = _serialize_subscription_row(row, plain_secret=plain_secret, connector_code=conn_code_str)
+    invalidate_webhook_subscription_cache(_cache_key_for_engine(engine))
+    return result
 
 
 @service
@@ -882,9 +1019,7 @@ def update_webhook_subscription(
             new_custom_hdrs_enc = row.get("CUSTOM_HEADERS_ENC")
 
         prev_payload_mode: OutboundPayloadMode = str(row.get("PAYLOAD_MODE") or "STANDARD").upper()  # type: ignore[assignment]
-        new_payload_mode: OutboundPayloadMode = (
-            dto.payload_mode if dto.payload_mode is not None else prev_payload_mode
-        )
+        new_payload_mode: OutboundPayloadMode = dto.payload_mode if dto.payload_mode is not None else prev_payload_mode
         if new_payload_mode == "CUSTOM_JSON":
             cand_tpl = (
                 dto.payload_template
@@ -955,7 +1090,9 @@ def update_webhook_subscription(
             now=now,
         )
         updated = _load_subscription_or_404(conn, sub_id)
-        return _serialize_subscription_row(updated, connector_code=conn_code_upd)
+        result = _serialize_subscription_row(updated, connector_code=conn_code_upd)
+    invalidate_webhook_subscription_cache(_cache_key_for_engine(engine))
+    return result
 
 
 @service
@@ -982,6 +1119,7 @@ def delete_webhook_subscription(ctx: Ctx, sub_id: int) -> dict[str, Any]:
             },
             now=now,
         )
+    invalidate_webhook_subscription_cache(_cache_key_for_engine(engine))
     return {"deleted_id": int(sub_id), "code": str(row["CODE"])}
 
 
@@ -1171,6 +1309,23 @@ def ping_webhook_subscription(
 
 @service
 @requires_menu("integrations")
+def list_available_webhook_events(ctx: Ctx) -> list[dict[str, Any]]:
+    """Trả danh mục sự kiện động gom nhóm (Domain Events + Audit chuẩn + tự phát hiện từ RECON_AUDIT_LOG)."""
+    _ = ctx
+    engine = get_recon_engine()
+    with engine.connect() as conn:
+        rows = conn.execute(
+            select(recon_audit_log.c.ENTITY, recon_audit_log.c.ACTION)
+            .distinct()
+            .order_by(recon_audit_log.c.ENTITY.asc(), recon_audit_log.c.ACTION.asc())
+            .limit(500)
+        ).all()
+        observed_pairs = [(str(r[0]), str(r[1])) for r in rows if r[0] and r[1]]
+    return build_grouped_event_catalog(observed_pairs)
+
+
+@service
+@requires_menu("integrations")
 def preview_outbound_payload(
     ctx: Ctx,
     *,
@@ -1191,14 +1346,107 @@ def preview_outbound_payload(
             payload_mode=norm_mode,
             payload_template=payload_template,
         )
+        json_text = json.dumps(rendered, ensure_ascii=False, indent=2, default=str, allow_nan=False)
+    except ValueError as exc:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, str(exc)) from exc
+
+    resolved_event_type = str(sample_env.get("event_type") or "INGEST_COMPLETED")
+    return {
+        "payload_mode": norm_mode,
+        "sample_event_type": resolved_event_type,
+        "rendered": rendered,
+        "json_text": json_text,
+        "variable_hints": get_event_variable_hints(resolved_event_type),
+    }
+
+
+@service
+@requires_menu("integrations")
+def get_webhook_mapper_context(
+    ctx: Ctx,
+    *,
+    sample_event_type: str = "INGEST_COMPLETED",
+    payload_template: str | None = None,
+    fallback_to_default: bool = True,
+) -> dict[str, Any]:
+    """Cung cấp ngữ cảnh đầy đủ cho Trình thiết kế Mapping kéo thả Field -> JSON."""
+    _ = ctx
+    sample_env = build_sample_preview_envelope(sample_event_type)
+    resolved_event = str(sample_env.get("event_type") or "INGEST_COMPLETED")
+    source_tree = extract_source_field_tree(sample_env)
+    presets = get_mapper_presets(resolved_event)
+
+    if fallback_to_default:
+        effective_template = (
+            payload_template
+            if isinstance(payload_template, str) and payload_template.strip()
+            else DEFAULT_CUSTOM_PAYLOAD_TEMPLATE
+        )
+    else:
+        effective_template = payload_template if isinstance(payload_template, str) else ""
+
+    initial_tree: dict[str, Any] | None = None
+    parse_error: str | None = None
+    try:
+        initial_tree = parse_template_to_mapper_tree(effective_template)
+    except ValueError as exc:
+        parse_error = str(exc)
+
+    preview_json: str | None = None
+    preview_error: str | None = None
+    try:
+        rendered = transform_outbound_payload(
+            sample_env,
+            payload_mode="CUSTOM_JSON",
+            payload_template=effective_template,
+        )
+        preview_json = json.dumps(rendered, ensure_ascii=False, indent=2, default=str, allow_nan=False)
+    except ValueError as exc:
+        preview_error = str(exc)
+
+    return {
+        "sample_event_type": resolved_event,
+        "source_tree": source_tree,
+        "presets": presets,
+        "initial_template": effective_template,
+        "initial_tree": initial_tree,
+        "parse_error": parse_error,
+        "preview_json": preview_json,
+        "preview_error": preview_error,
+        "variable_hints": get_event_variable_hints(resolved_event),
+    }
+
+
+@service
+@requires_menu("integrations")
+def import_webhook_mapper_sample(
+    ctx: Ctx,
+    *,
+    sample_json_text: str,
+    sample_event_type: str = "INGEST_COMPLETED",
+) -> dict[str, Any]:
+    """Nhập cấu trúc từ JSON mẫu của đối tác sang cây trực quan và bản xem trước."""
+    _ = ctx
+    try:
+        tree, canonical_template = import_partner_sample_json(sample_json_text)
+    except ValueError as exc:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, str(exc)) from exc
+
+    sample_env = build_sample_preview_envelope(sample_event_type)
+    try:
+        rendered = transform_outbound_payload(
+            sample_env,
+            payload_mode="CUSTOM_JSON",
+            payload_template=canonical_template,
+        )
+        preview_json = json.dumps(rendered, ensure_ascii=False, indent=2, default=str, allow_nan=False)
     except ValueError as exc:
         raise ServiceError(ErrorCode.VALIDATION_ERROR, str(exc)) from exc
 
     return {
-        "payload_mode": norm_mode,
-        "sample_event_type": str(sample_env.get("event_type") or "INGEST_COMPLETED"),
-        "rendered": rendered,
-        "json_text": json.dumps(rendered, ensure_ascii=False, indent=2, default=str),
+        "tree": tree,
+        "template": canonical_template,
+        "preview_json": preview_json,
     }
 
 
@@ -1215,56 +1463,101 @@ def _emit_on_conn(
     *,
     template_id: int | None,
     dataset_id: int | None,
+    report_id: int | None = None,
+    actor: str | None = None,
     now: datetime,
 ) -> int:
-    subs = (
-        conn.execute(select(recon_webhook_subscription).where(recon_webhook_subscription.c.IS_ACTIVE == "Y"))
-        .mappings()
-        .all()
-    )
+    subs = _get_active_subscriptions_cached(conn)
     if not subs:
         return 0
 
-    eff_tid = template_id if template_id is not None else payload.get("template_id")
-    eff_did = dataset_id if dataset_id is not None else payload.get("dataset_id")
+    pattern_matched_subs = [
+        sub
+        for sub in subs
+        if isinstance(sub.get("EVENTS_JSON"), list) and matches_event_pattern(sub["EVENTS_JSON"], norm_event)
+    ]
+    if not pattern_matched_subs:
+        return 0
+
+    sanitized_data = _sanitize_payload_value(payload)
+    sanitized_map: Mapping[str, Any] = sanitized_data if isinstance(sanitized_data, Mapping) else {}
+
+    eff_tid = template_id if template_id is not None else sanitized_map.get("template_id")
+    eff_did = dataset_id if dataset_id is not None else sanitized_map.get("dataset_id")
+    eff_rid = report_id if report_id is not None else sanitized_map.get("report_id")
     tid_int = _coerce_opt_int(eff_tid)
     did_int = _coerce_opt_int(eff_did)
+    rid_int = _coerce_opt_int(eff_rid)
+
+    eff_actor = actor
+    if eff_actor is None:
+        raw_actor = sanitized_map.get("actor") or sanitized_map.get("created_by")
+        if raw_actor is not None and str(raw_actor).strip():
+            eff_actor = str(raw_actor).strip()
 
     matching_sub_ids: list[int] = []
-    for sub in subs:
-        ev_list = sub["EVENTS_JSON"]
-        if not isinstance(ev_list, list) or norm_event not in {str(e).upper() for e in ev_list}:
-            continue
-        if not _matches_subscription_filter(sub["FILTER_JSON"], template_id=tid_int, dataset_id=did_int):
+    for sub in pattern_matched_subs:
+        if not _matches_subscription_filter(
+            sub["FILTER_JSON"],
+            template_id=tid_int,
+            dataset_id=did_int,
+            report_id=rid_int,
+            actor=eff_actor,
+            payload=sanitized_map,
+        ):
             continue
         matching_sub_ids.append(int(sub["ID"]))
 
     if not matching_sub_ids:
         return 0
 
-    sanitized_data = _sanitize_payload_value(payload)
+    norm_event_key = str(event_key)[:120] if event_key is not None else None
+    col_event_type = norm_event[:60]
     envelope = {
         "event_type": norm_event,
-        "event_key": str(event_key)[:120] if event_key is not None else None,
+        "event_key": norm_event_key,
         "emitted_at": to_iso(now),
         "data": sanitized_data,
     }
 
-    rows_to_insert = [
-        {
-            "SUBSCRIPTION_ID": sid,
-            "EVENT_TYPE": norm_event,
-            "EVENT_KEY": str(event_key)[:120] if event_key is not None else None,
-            "PAYLOAD_JSON": envelope,
-            "STATUS": "PENDING",
-            "ATTEMPT_COUNT": 0,
-            "NEXT_RETRY_AT": None,
-            "CREATED_AT": now,
-        }
-        for sid in matching_sub_ids
-    ]
-    conn.execute(recon_webhook_outbox.insert(), rows_to_insert)
-    return len(rows_to_insert)
+    def _build_rows(sub_ids: list[int]) -> list[dict[str, Any]]:
+        return [
+            {
+                "SUBSCRIPTION_ID": sid,
+                "EVENT_TYPE": col_event_type,
+                "EVENT_KEY": norm_event_key,
+                "PAYLOAD_JSON": envelope,
+                "STATUS": "PENDING",
+                "ATTEMPT_COUNT": 0,
+                "NEXT_RETRY_AT": None,
+                "CREATED_AT": now,
+            }
+            for sid in sub_ids
+        ]
+
+    rows_to_insert = _build_rows(matching_sub_ids)
+    try:
+        if conn.in_transaction():
+            with conn.begin_nested():
+                conn.execute(recon_webhook_outbox.insert(), rows_to_insert)
+        else:
+            conn.execute(recon_webhook_outbox.insert(), rows_to_insert)
+        return len(rows_to_insert)
+    except IntegrityError:
+        # Cache đa tiến trình có thể chứa Subscription vừa bị xóa trong cửa sổ TTL 2s -> tải lại 1 lần và lọc lại
+        invalidate_webhook_subscription_cache(_cache_key_for_engine(conn.engine))
+        fresh_subs = _get_active_subscriptions_cached(conn)
+        valid_ids = {int(s["ID"]) for s in fresh_subs}
+        retry_sub_ids = [sid for sid in matching_sub_ids if sid in valid_ids]
+        if not retry_sub_ids:
+            return 0
+        retry_rows = _build_rows(retry_sub_ids)
+        if conn.in_transaction():
+            with conn.begin_nested():
+                conn.execute(recon_webhook_outbox.insert(), retry_rows)
+        else:
+            conn.execute(recon_webhook_outbox.insert(), retry_rows)
+        return len(retry_rows)
 
 
 def emit_outbound_event(
@@ -1274,13 +1567,15 @@ def emit_outbound_event(
     *,
     template_id: int | None = None,
     dataset_id: int | None = None,
+    report_id: int | None = None,
+    actor: str | None = None,
     conn: Connection | None = None,
     engine: Engine | None = None,
 ) -> int:
     """Phát sự kiện không ném ngoại lệ vào hàng đợi RECON_WEBHOOK_OUTBOX cho các Subscription khớp điều kiện."""
     try:
         norm_event = str(event_type or "").strip().upper()
-        if norm_event not in WEBHOOK_EVENT_TYPES:
+        if not is_valid_emitted_event_type(norm_event):
             logger.warning("webhook_unknown_event_type", event_type=event_type)
             return 0
 
@@ -1295,6 +1590,8 @@ def emit_outbound_event(
                         payload,
                         template_id=template_id,
                         dataset_id=dataset_id,
+                        report_id=report_id,
+                        actor=actor,
                         now=now,
                     )
             with conn.begin():
@@ -1305,6 +1602,8 @@ def emit_outbound_event(
                     payload,
                     template_id=template_id,
                     dataset_id=dataset_id,
+                    report_id=report_id,
+                    actor=actor,
                     now=now,
                 )
 
@@ -1317,6 +1616,8 @@ def emit_outbound_event(
                 payload,
                 template_id=template_id,
                 dataset_id=dataset_id,
+                report_id=report_id,
+                actor=actor,
                 now=now,
             )
     except Exception as exc:
@@ -1478,14 +1779,20 @@ def deliver_pending_outbox(
         timeout_sec = int(sub["TIMEOUT_SEC"] or 10)
 
         conn_row_ob = conns_by_id.get(int(sub["API_CONNECTOR_ID"])) if sub.get("API_CONNECTOR_ID") is not None else None
+        ob_payload = ob["PAYLOAD_JSON"]
+        effective_event_type = (
+            str(ob_payload.get("event_type"))
+            if isinstance(ob_payload, Mapping) and ob_payload.get("event_type")
+            else str(ob["EVENT_TYPE"])
+        )
         ok_2xx, http_status, snippet, err_msg, is_ssrf = _deliver_for_subscription(
             sub=sub,
             connector_row=conn_row_ob,
             db_url_key=db_url_key,
             secret_plain=secret_plain,
-            event_type=str(ob["EVENT_TYPE"]),
+            event_type=effective_event_type,
             delivery_id=str(ob_id),
-            payload_obj=ob["PAYLOAD_JSON"],
+            payload_obj=ob_payload,
             now_utc=eff_now,
             timeout_sec=timeout_sec,
             allow_private_net=allow_priv,
@@ -1561,3 +1868,121 @@ def deliver_pending_outbox(
         "retried": retried,
         "dead_letter": dead_letter,
     }
+
+
+# ---------------------------------------------------------------------------
+# Universal Audit Log Listener -> Transactional Outbox (Task 125)
+# ---------------------------------------------------------------------------
+
+
+def _coerce_pos_int(val: Any) -> int | None:
+    iv = _coerce_opt_int(val)
+    return iv if (iv is not None and iv > 0) else None
+
+
+def _extract_audit_ref_id(
+    field_key: str,
+    canon_entity: str,
+    target_canon_entities: tuple[str, ...],
+    entity_id: str,
+    new_data: Any,
+    old_data: Any,
+) -> int | None:
+    if isinstance(new_data, Mapping):
+        val = _coerce_pos_int(new_data.get(field_key))
+        if val is not None:
+            return val
+    if isinstance(old_data, Mapping):
+        val = _coerce_pos_int(old_data.get(field_key))
+        if val is not None:
+            return val
+    if canon_entity in target_canon_entities:
+        return _coerce_pos_int(entity_id)
+    return None
+
+
+def _should_run_audit_webhook(conn: Connection, event: AuditLogEvent) -> bool:
+    """Bộ lọc trước thuần bộ nhớ (0 SQL, 0 SAVEPOINT) quyết định có cần chạy listener webhook không."""
+    norm_entity = str(event.entity or "").strip().upper()
+    norm_action = str(event.action or "").strip().upper()
+    if not norm_entity or not norm_action:
+        return False
+    if is_excluded_audit_entity(norm_entity):
+        return False
+
+    audit_event_type = f"AUDIT.{norm_entity}.{norm_action}"
+    if not is_valid_emitted_event_type(audit_event_type):
+        return False
+
+    cache_key = _cache_key_for_engine(conn.engine)
+    now_mono = time.monotonic()
+    with _SUBS_CACHE_LOCK:
+        cached = _ACTIVE_SUBS_CACHE.get(cache_key)
+    if cached is None or (now_mono - cached[0]) >= _SUBS_CACHE_TTL_SEC:
+        return True
+
+    subs = cached[1]
+    if not subs:
+        return False
+    return any(
+        isinstance(sub.get("EVENTS_JSON"), list) and matches_event_pattern(sub["EVENTS_JSON"], audit_event_type)
+        for sub in subs
+    )
+
+
+def _on_audit_log_written(conn: Connection, event: AuditLogEvent) -> None:
+    """Tự động phát sự kiện AUDIT.<ENTITY>.<ACTION> vào Outbox trong cùng transaction của write_audit_log."""
+    norm_entity = str(event.entity or "").strip().upper()
+    norm_action = str(event.action or "").strip().upper()
+    if not norm_entity or not norm_action:
+        return
+    if is_excluded_audit_entity(norm_entity):
+        return
+    canon_entity = canonicalize_audit_entity(norm_entity)
+
+    audit_event_type = f"AUDIT.{norm_entity}.{norm_action}"
+    if not is_valid_emitted_event_type(audit_event_type):
+        return
+
+    subs = _get_active_subscriptions_cached(conn)
+    if not subs:
+        return
+    if not any(
+        isinstance(sub.get("EVENTS_JSON"), list) and matches_event_pattern(sub["EVENTS_JSON"], audit_event_type)
+        for sub in subs
+    ):
+        return
+
+    payload: dict[str, Any] = {
+        "entity": norm_entity,
+        "entity_id": event.entity_id,
+        "action": norm_action,
+        "actor": event.actor,
+        "old_data": event.old_data,
+        "new_data": event.new_data,
+    }
+    template_id = _extract_audit_ref_id(
+        "template_id", canon_entity, ("TEMPLATE",), event.entity_id, event.new_data, event.old_data
+    )
+    dataset_id = _extract_audit_ref_id(
+        "dataset_id", canon_entity, ("DATASET",), event.entity_id, event.new_data, event.old_data
+    )
+    report_id = _extract_audit_ref_id(
+        "report_id", canon_entity, ("REPORT",), event.entity_id, event.new_data, event.old_data
+    )
+    event_key = f"audit-{norm_entity.lower()}-{norm_action.lower()}-{event.entity_id}"[:120]
+
+    _emit_on_conn(
+        conn,
+        audit_event_type,
+        event_key,
+        payload,
+        template_id=template_id,
+        dataset_id=dataset_id,
+        report_id=report_id,
+        actor=event.actor,
+        now=event.created_at,
+    )
+
+
+register_audit_listener(_on_audit_log_written, prefilter=_should_run_audit_webhook)

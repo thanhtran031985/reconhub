@@ -143,3 +143,37 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     """Singleton trả về cấu hình ứng dụng."""
     return Settings()
+
+
+def get_public_base_url() -> str:
+    """Trả về URL gốc công khai của ứng dụng (không kèm dấu '/' ở cuối).
+
+    Thứ tự ưu tiên:
+    1. Biến cấu hình ``PUBLIC_BASE_URL`` nếu được khai báo.
+    2. ``flask.request.host_url`` nếu đang chạy trong HTTP request context.
+    3. Fallback ``http://localhost:<DASH_PORT>`` cho background worker.
+    """
+    settings = get_settings()
+    configured = (settings.PUBLIC_BASE_URL or "").strip().rstrip("/")
+    if configured:
+        return configured
+
+    try:
+        from flask import has_request_context, request
+
+        if has_request_context() and request.host_url:
+            host_url = str(request.host_url).strip().rstrip("/")
+            if host_url:
+                return host_url
+    except Exception:  # noqa: BLE001
+        pass
+
+    return f"http://localhost:{int(settings.DASH_PORT)}"
+
+
+def build_public_url(path: str) -> str:
+    """Ghép đường dẫn tương đối thành URL đầy đủ theo ``get_public_base_url()``."""
+    cleaned = str(path or "").strip()
+    if cleaned.lower().startswith(("http://", "https://")):
+        return cleaned
+    return f"{get_public_base_url()}/{cleaned.lstrip('/')}"

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Sequence
 from typing import Any, Literal
 
 import dash
@@ -27,6 +28,14 @@ import app.services.integration_flow as ig_flow_mod
 from app.core.context import Ctx
 from app.core.session import get_current_ctx
 from app.engine.curl_parser import parse_curl_for_connector, parse_curl_for_flow
+from app.engine.webhook_events import (
+    AUDIT_DOMAIN_GROUPS,
+    DOMAIN_EVENT_CATALOG,
+    build_grouped_event_catalog,
+    format_field_equals_text,
+    get_event_variable_hints,
+    parse_field_equals_text,
+)
 from app.engine.webhook_payload import DEFAULT_CUSTOM_PAYLOAD_TEMPLATE
 from app.schemas.webhook import WEBHOOK_EVENT_TYPES
 from app.services.api_connector import (
@@ -51,6 +60,7 @@ from app.services.integration_flow import (
     update_integration_flow,
 )
 from app.services.perm import has_role, is_admin, page_gate
+from app.services.report import list_reports
 from app.services.webhook_inbound import (
     create_webhook_endpoint,
     get_webhook_endpoint,
@@ -66,6 +76,7 @@ from app.services.webhook_outbound import (
     delete_webhook_subscription,
     deliver_pending_outbox,
     get_webhook_subscription,
+    list_available_webhook_events,
     list_webhook_outbox,
     list_webhook_subscriptions,
     ping_webhook_subscription,
@@ -82,6 +93,7 @@ from app.ui.components.notification import toast_error, toast_success
 from app.ui.components.page_header import page_header
 from app.ui.components.skeleton_grid import skeleton_grid
 from app.ui.components.status_chip import status_chip
+from app.ui.components.webhook_payload_mapper import render_webhook_payload_mapper_modal
 
 try:
     dash.register_page(  # type: ignore[no-untyped-call]
@@ -187,13 +199,27 @@ OUTBOUND_PAYLOAD_MODE_OPTIONS = [
     {"label": "CUSTOM_JSON — Mẫu JSON tùy chỉnh", "value": "CUSTOM_JSON"},
 ]
 
-OUTBOUND_EVENT_OPTIONS = [
-    {"label": "RECON_RUN_COMPLETED — Đối soát hoàn tất", "value": "RECON_RUN_COMPLETED"},
-    {"label": "RECON_MISMATCH_DETECTED — Phát hiện lệch đối soát", "value": "RECON_MISMATCH_DETECTED"},
-    {"label": "INGEST_COMPLETED — Nạp Dataset thành công", "value": "INGEST_COMPLETED"},
-    {"label": "INGEST_FAILED — Nạp Dataset thất bại", "value": "INGEST_FAILED"},
-    {"label": "REPORT_EXPORT_READY — Xuất báo cáo hoàn tất", "value": "REPORT_EXPORT_READY"},
-]
+OUTBOUND_PREVIEW_DEFAULT_EVENTS: tuple[str, ...] = (
+    "REPORT_EXPORT_READY",
+    "REPORT_EXPORT_FAILED",
+    "BATCH_RUN_COMPLETED",
+    "RECON_RUN_COMPLETED",
+    "INGEST_COMPLETED",
+    "AUDIT.USER.CREATE_USER",
+    "AUDIT.RECON_RPT_EXPORT.EXECUTE_EXPORT",
+    "AUDIT.*",
+)
+
+_OUTBOUND_PREVIEW_LABEL_MAP: dict[str, str] = {
+    **{item["value"]: item["label"] for item in DOMAIN_EVENT_CATALOG},
+    **{
+        str(item["value"]): str(item["label"])
+        for grp in AUDIT_DOMAIN_GROUPS
+        for item in grp.get("items", [])
+    },
+    "AUDIT.USER.CREATE_USER": "AUDIT.USER.CREATE_USER — Audit: Tạo người dùng",
+    "AUDIT.RECON_RPT_EXPORT.EXECUTE_EXPORT": "AUDIT.RECON_RPT_EXPORT.EXECUTE_EXPORT — Audit: Xuất file báo cáo",
+}
 
 WRITE_MODE_COLORS: dict[str, str] = {
     "APPEND": "teal",
@@ -2016,6 +2042,8 @@ def submit_outbound_sub_form(
     custom_headers_text: str | None = None,
     payload_mode: str | None = "STANDARD",
     payload_template: str | None = None,
+    filter_report_id: Any = None,
+    filter_field_equals_text: str | None = None,
 ) -> tuple[int | None, str | None, dict[str, Any] | None, str | None]:
     """Xác thực biểu mẫu Outbound Subscription (chỉ ADMIN) và trả (id, err, data, plain_secret_once)."""
     if ctx is None:
@@ -2026,6 +2054,7 @@ def submit_outbound_sub_form(
         m_ret = int(max_retries) if max_retries is not None and str(max_retries).strip() else 5
         f_tid = _opt_positive_int(filter_template_id)
         f_did = _opt_positive_int(filter_dataset_id)
+        f_rid = _opt_positive_int(filter_report_id)
         conn_int = _opt_positive_int(api_connector_id)
     except ValueError:
         return None, "Tham số thời gian chờ, số lần thử, kết nối API hoặc bộ lọc phải là số nguyên hợp lệ.", None, None
@@ -2034,13 +2063,24 @@ def submit_outbound_sub_form(
     if not ev_list:
         return None, "Vui lòng chọn ít nhất một sự kiện Outbound Webhook.", None, None
 
+    parsed_field_equals: dict[str, str] | None = None
+    if filter_field_equals_text is not None and str(filter_field_equals_text).strip():
+        try:
+            parsed_field_equals = parse_field_equals_text(str(filter_field_equals_text))
+        except ValueError as exc:
+            return None, str(exc).replace(chr(33), "."), None, None
+
     ev_filter: dict[str, Any] | None = None
-    if f_tid or f_did:
+    if f_tid or f_did or f_rid or parsed_field_equals:
         ev_filter = {}
         if f_tid:
             ev_filter["template_id"] = f_tid
         if f_did:
             ev_filter["dataset_id"] = f_did
+        if f_rid:
+            ev_filter["report_id"] = f_rid
+        if parsed_field_equals:
+            ev_filter["field_equals"] = parsed_field_equals
 
     d_auth_t = str(dest_auth_type or "NONE").strip().upper()
     d_sec_clean = str(dest_secret).strip() if dest_secret and str(dest_secret).strip() else None
@@ -2191,6 +2231,152 @@ def _load_select_options(ctx: Ctx) -> tuple[list[dict[str, str]], list[dict[str,
     return ds_opts, conn_opts, flow_opts
 
 
+def _load_report_options(ctx: Ctx) -> list[dict[str, str]]:
+    """Nạp danh sách báo cáo từ service hiện có cho bộ lọc Outbound Webhook."""
+    rpt_res = list_reports(ctx)
+    if not rpt_res.ok or not rpt_res.data:
+        return []
+    return [
+        {"label": f"{r['code']} — {r['name']}", "value": str(r["id"])}
+        for r in rpt_res.data
+    ]
+
+
+def _load_outbound_event_catalog(
+    ctx: Ctx | None,
+    *,
+    extra_events: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Nạp danh mục sự kiện Outbound gom nhóm từ service (fallback về catalog tĩnh, bổ sung sự kiện đã lưu nếu thiếu)."""
+    raw_groups: list[dict[str, Any]] | None = None
+    if ctx is not None:
+        ev_res = list_available_webhook_events(ctx)
+        if ev_res.ok and ev_res.data:
+            raw_groups = ev_res.data
+    if not raw_groups:
+        raw_groups = build_grouped_event_catalog()
+
+    groups: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for grp in raw_groups:
+        grp_name = str(grp.get("group") or "")
+        grp_items: list[dict[str, str]] = []
+        for it in grp.get("items") or []:
+            val = str(it.get("value") or "").strip().upper()
+            if not val or val in seen:
+                continue
+            seen.add(val)
+            grp_items.append({"value": val, "label": str(it.get("label") or val)})
+        if grp_items:
+            groups.append({"group": grp_name, "items": grp_items})
+
+    if extra_events:
+        custom_items: list[dict[str, str]] = []
+        for raw_ev in extra_events:
+            ev = str(raw_ev or "").strip().upper()
+            if not ev or ev in seen:
+                continue
+            seen.add(ev)
+            custom_items.append({"value": ev, "label": _OUTBOUND_PREVIEW_LABEL_MAP.get(ev, ev)})
+        if custom_items:
+            groups.append({"group": "Sự kiện đã lưu khác", "items": custom_items})
+
+    return groups
+
+
+def build_outbound_preview_event_options(selected_events: Sequence[str] | None = None) -> list[dict[str, str]]:
+    """Dựng danh sách sự kiện mẫu cho hộp thoại Xem trước JSON (gồm sự kiện đang chọn và các sự kiện phổ biến)."""
+    ordered_codes: list[str] = []
+    seen: set[str] = set()
+    for raw_ev in list(selected_events or []) + list(OUTBOUND_PREVIEW_DEFAULT_EVENTS):
+        ev = str(raw_ev or "").strip().upper()
+        if not ev or ev in seen:
+            continue
+        seen.add(ev)
+        ordered_codes.append(ev)
+    return [{"value": code, "label": _OUTBOUND_PREVIEW_LABEL_MAP.get(code, code)} for code in ordered_codes]
+
+
+def render_outbound_preview_body(data: dict[str, Any]) -> Any:
+    """Dựng nội dung động trong Modal Xem trước JSON Outbound (badge, gợi ý biến và khối JSON)."""
+    resolved_ev = str(data.get("sample_event_type") or "INGEST_COMPLETED")
+    hints = list(data.get("variable_hints") or get_event_variable_hints(resolved_ev))
+    hint_note = (
+        f"Các biến khả dụng: {', '.join(hints)} "
+        "(hỗ trợ giá trị mặc định sau dấu |, ví dụ {{data.row_count | 0}})."
+    )
+    return dmc.Stack(
+        gap="xs",
+        children=[
+            dmc.Group(
+                gap=8,
+                wrap="wrap",
+                children=[
+                    dmc.Badge(f"Chế độ: {data['payload_mode']}", color="indigo", variant="light", size="sm"),
+                    dmc.Badge(f"Sự kiện mẫu: {resolved_ev}", color="teal", variant="light", size="sm"),
+                ],
+            ),
+            dmc.Text(hint_note, id="ig-out-preview-hints", size="xs", c="dimmed", className="ig-mono"),
+            html.Pre(
+                str(data.get("json_text") or "{}"),
+                id="ig-json-modal-pre",
+                className="ig-json-modal-pre",
+            ),
+        ],
+    )
+
+
+def render_outbound_preview_modal_content(
+    data: dict[str, Any],
+    *,
+    selected_events: Sequence[str] | None = None,
+    active_event: str | None = None,
+) -> Any:
+    """Dựng toàn bộ hộp thoại Xem trước JSON Outbound kèm bộ chọn sự kiện mẫu."""
+    eff_event = str(active_event or data.get("sample_event_type") or "INGEST_COMPLETED").strip().upper()
+    preview_opts = build_outbound_preview_event_options([eff_event, *(selected_events or [])])
+    return dmc.Stack(
+        gap="xs",
+        children=[
+            dmc.Grid(
+                gutter="xs",
+                align="flex-end",
+                children=[
+                    dmc.GridCol(
+                        span=9,
+                        children=dmc.Select(
+                            id="ig-out-preview-event-select",
+                            label="Sự kiện mẫu",
+                            data=preview_opts,
+                            value=eff_event,
+                            searchable=True,
+                            clearable=False,
+                            size="xs",
+                        ),
+                    ),
+                    dmc.GridCol(
+                        span=3,
+                        children=dmc.Group(
+                            justify="flex-end",
+                            children=button_subtle(
+                                "Sao chép JSON",
+                                id="ig-json-copy-btn",
+                                icon="lucide:copy",
+                                size="xs",
+                                style={"whiteSpace": "nowrap"},
+                            ),
+                        ),
+                    ),
+                ],
+            ),
+            html.Div(
+                id="ig-out-preview-body",
+                children=render_outbound_preview_body(data),
+            ),
+        ],
+    )
+
+
 # ─── Page Layout ─────────────────────────────────────────────────────────────
 
 
@@ -2212,6 +2398,8 @@ def layout() -> Any:
     admin_flag = is_admin(ctx)
 
     ds_opts, conn_opts, flow_opts = _load_select_options(ctx)
+    report_opts = _load_report_options(ctx)
+    out_event_catalog = _load_outbound_event_catalog(ctx)
 
     flows_res = list_integration_flows(ctx)
     flows = flows_res.data if (flows_res.ok and flows_res.data is not None) else []
@@ -3876,6 +4064,7 @@ def layout() -> Any:
                                             ),
                                         ),
                                         html.Div(
+                                            id="ig-out-detail-scroll",
                                             className="ig-detail-flex",
                                             children=[
                                                 html.Div(id="ig-out-secret-banner"),
@@ -3926,21 +4115,28 @@ def layout() -> Any:
                                                                 gutter="xs",
                                                                 children=[
                                                                     dmc.GridCol(
-                                                                        span=10,
+                                                                        span=24,
                                                                         children=dmc.MultiSelect(
                                                                             id="ig-out-events",
                                                                             label="Sự kiện đăng ký nhận *",
-                                                                            data=OUTBOUND_EVENT_OPTIONS,
+                                                                            placeholder="Tìm theo tên phân hệ hoặc mã sự kiện...",
+                                                                            data=out_event_catalog,
                                                                             value=[
                                                                                 "RECON_RUN_COMPLETED",
                                                                                 "INGEST_COMPLETED",
                                                                             ],
                                                                             searchable=True,
-                                                                            clearable=False,
+                                                                            clearable=True,
                                                                             size="xs",
                                                                             disabled=not admin_flag,
                                                                         ),
                                                                     ),
+                                                                ],
+                                                            ),
+                                                            dmc.Grid(
+                                                                columns=24,
+                                                                gutter="xs",
+                                                                children=[
                                                                     dmc.GridCol(
                                                                         span=5,
                                                                         children=dmc.TextInput(
@@ -3964,12 +4160,26 @@ def layout() -> Any:
                                                                         ),
                                                                     ),
                                                                     dmc.GridCol(
-                                                                        span=4,
-                                                                        children=dmc.PasswordInput(
-                                                                            id="ig-out-custom-secret",
-                                                                            label="Khóa ký chữ ký tùy chỉnh",
-                                                                            placeholder="Tự sinh nếu trống",
+                                                                        span=6,
+                                                                        children=dmc.Select(
+                                                                            id="ig-out-filter-report",
+                                                                            label="Lọc theo báo cáo",
+                                                                            placeholder="Tất cả nếu trống",
+                                                                            data=report_opts,
+                                                                            searchable=True,
+                                                                            clearable=True,
                                                                             size="xs",
+                                                                            disabled=not admin_flag,
+                                                                        ),
+                                                                    ),
+                                                                    dmc.GridCol(
+                                                                        span=8,
+                                                                        children=dmc.TextInput(
+                                                                            id="ig-out-filter-field-equals",
+                                                                            label="Điều kiện lọc dữ liệu",
+                                                                            placeholder="new_data.status=DONE, action=CREATE_USER",
+                                                                            size="xs",
+                                                                            className="ig-mono",
                                                                             disabled=not admin_flag,
                                                                         ),
                                                                     ),
@@ -4063,7 +4273,7 @@ def layout() -> Any:
                                                                 gutter="xs",
                                                                 children=[
                                                                     dmc.GridCol(
-                                                                        span=7,
+                                                                        span=9,
                                                                         children=dmc.Select(
                                                                             id="ig-out-payload-mode",
                                                                             label="Định dạng nội dung gửi",
@@ -4075,7 +4285,7 @@ def layout() -> Any:
                                                                         ),
                                                                     ),
                                                                     dmc.GridCol(
-                                                                        span=3,
+                                                                        span=5,
                                                                         children=dmc.TextInput(
                                                                             id="ig-out-timeout",
                                                                             label="Thời gian chờ (giây)",
@@ -4086,7 +4296,7 @@ def layout() -> Any:
                                                                         ),
                                                                     ),
                                                                     dmc.GridCol(
-                                                                        span=3,
+                                                                        span=4,
                                                                         children=dmc.TextInput(
                                                                             id="ig-out-max-retries",
                                                                             label="Số lần thử lại",
@@ -4097,7 +4307,36 @@ def layout() -> Any:
                                                                         ),
                                                                     ),
                                                                     dmc.GridCol(
-                                                                        span=4,
+                                                                        span=6,
+                                                                        children=html.Div(
+                                                                            className="rh-inline-action-cell",
+                                                                            children=button_subtle(
+                                                                                "Xem thử JSON",
+                                                                                id="ig-out-preview-payload-btn",
+                                                                                icon="lucide:eye",
+                                                                                size="xs",
+                                                                                style={"whiteSpace": "nowrap"},
+                                                                            ),
+                                                                        ),
+                                                                    ),
+                                                                ],
+                                                            ),
+                                                            dmc.Grid(
+                                                                columns=24,
+                                                                gutter="xs",
+                                                                children=[
+                                                                    dmc.GridCol(
+                                                                        span=8,
+                                                                        children=dmc.PasswordInput(
+                                                                            id="ig-out-custom-secret",
+                                                                            label="Khóa ký chữ ký tùy chỉnh",
+                                                                            placeholder="Tự sinh nếu trống",
+                                                                            size="xs",
+                                                                            disabled=not admin_flag,
+                                                                        ),
+                                                                    ),
+                                                                    dmc.GridCol(
+                                                                        span=8,
                                                                         children=html.Div(
                                                                             className="rh-inline-switch-cell",
                                                                             children=dmc.Switch(
@@ -4110,7 +4349,7 @@ def layout() -> Any:
                                                                         ),
                                                                     ),
                                                                     dmc.GridCol(
-                                                                        span=4,
+                                                                        span=8,
                                                                         children=html.Div(
                                                                             className="rh-inline-switch-cell",
                                                                             children=dmc.Switch(
@@ -4122,33 +4361,57 @@ def layout() -> Any:
                                                                             ),
                                                                         ),
                                                                     ),
-                                                                    dmc.GridCol(
-                                                                        span=3,
-                                                                        children=html.Div(
-                                                                            className="rh-inline-action-cell",
-                                                                            children=button_subtle(
-                                                                                "Xem thử JSON",
-                                                                                id="ig-out-preview-payload-btn",
-                                                                                icon="lucide:eye",
-                                                                                size="xs",
-                                                                            ),
-                                                                        ),
-                                                                    ),
                                                                 ],
                                                             ),
                                                             html.Div(
                                                                 id="ig-out-row-payload-tpl",
                                                                 style={"display": "none"},
-                                                                children=dmc.Textarea(
-                                                                    id="ig-out-payload-template",
-                                                                    label="Mẫu nội dung JSON tùy chỉnh",
-                                                                    placeholder="Nhập mẫu JSON có biến đặt trong cặp ngoặc nhọn kép...",
-                                                                    autosize=False,
-                                                                    minRows=2,
-                                                                    maxRows=3,
-                                                                    size="xs",
-                                                                    className="ig-mono",
-                                                                    disabled=not admin_flag,
+                                                                children=dmc.Stack(
+                                                                    gap=4,
+                                                                    children=[
+                                                                        dmc.Group(
+                                                                            justify="space-between",
+                                                                            align="center",
+                                                                            gap="xs",
+                                                                            wrap="nowrap",
+                                                                            children=[
+                                                                                html.Label(
+                                                                                    "Mẫu nội dung JSON tùy chỉnh",
+                                                                                    htmlFor="ig-out-payload-template",
+                                                                                    className="mantine-InputWrapper-label",
+                                                                                    style={
+                                                                                        "fontSize": "var(--mantine-font-size-xs)",
+                                                                                        "fontWeight": 500,
+                                                                                        "lineHeight": 1.4,
+                                                                                    },
+                                                                                ),
+                                                                                dmc.Button(
+                                                                                    "Thiết kế kéo thả JSON",
+                                                                                    id="ig-out-open-mapper-btn",
+                                                                                    leftSection=DashIconify(
+                                                                                        icon="lucide:workflow",
+                                                                                        width=14,
+                                                                                    ),
+                                                                                    variant="light",
+                                                                                    color="primary",
+                                                                                    size="xs",
+                                                                                    radius="md",
+                                                                                    disabled=not admin_flag,
+                                                                                    style={"whiteSpace": "nowrap"},
+                                                                                ),
+                                                                            ],
+                                                                        ),
+                                                                        dmc.Textarea(
+                                                                            id="ig-out-payload-template",
+                                                                            placeholder="Nhập mẫu JSON có biến đặt trong cặp ngoặc nhọn kép...",
+                                                                            autosize=False,
+                                                                            minRows=2,
+                                                                            maxRows=3,
+                                                                            size="xs",
+                                                                            className="ig-mono",
+                                                                            disabled=not admin_flag,
+                                                                        ),
+                                                                    ],
                                                                 ),
                                                             ),
                                                         ],
@@ -4190,6 +4453,7 @@ def layout() -> Any:
                     ),
                 ),
             ),
+            render_webhook_payload_mapper_modal(),
             html.Button(id="ig-retry-btn", n_clicks=0, className="ig-hidden"),
         ],
     )
@@ -4421,6 +4685,8 @@ clientside_callback(
     Output("ig-out-connector-id", "data"),
     Output("ig-flow-dataset-id", "data", allow_duplicate=True),
     Output("ig-in-flow-id", "data"),
+    Output("ig-out-filter-report", "data"),
+    Output("ig-out-events", "data", allow_duplicate=True),
     Input("ig-refresh-seq", "data"),
     Input("ig-global-refresh-btn", "n_clicks"),
     Input("ig-retry-btn", "n_clicks"),
@@ -4432,6 +4698,7 @@ clientside_callback(
     State("ig-in-selected-id", "data"),
     State("ig-out-selected-id", "data"),
     State("ig-selected-batch-id", "data"),
+    State("ig-out-events", "value"),
     prevent_initial_call=True,
 )
 def refresh_all_integration_lists(
@@ -4446,14 +4713,26 @@ def refresh_all_integration_lists(
     sel_in_id: int | None,
     sel_out_id: int | None,
     cur_batch_id: int | None,
+    cur_out_events: list[str] | None,
 ) -> tuple[Any, ...]:
     ctx = get_current_ctx()
     if ctx is None:
-        return (dash.no_update,) * 15
+        return (dash.no_update,) * 17
+
+    try:
+        trig = dash.callback_context.triggered_id
+    except Exception:
+        trig = None
 
     can_edit = _can_edit_integrations(ctx)
     admin_flag = is_admin(ctx)
     ds_opts, conn_opts, flow_opts = _load_select_options(ctx)
+    if trig in (None, "ig-global-refresh-btn", "ig-retry-btn"):
+        report_opts: Any = _load_report_options(ctx)
+        out_event_catalog: Any = _load_outbound_event_catalog(ctx, extra_events=cur_out_events)
+    else:
+        report_opts = dash.no_update
+        out_event_catalog = dash.no_update
 
     fl_res = list_integration_flows(ctx)
     flows = fl_res.data if (fl_res.ok and fl_res.data is not None) else []
@@ -4517,6 +4796,8 @@ def refresh_all_integration_lists(
         conn_opts,
         ds_opts,
         flow_opts,
+        report_opts,
+        out_event_catalog,
     )
 
 
@@ -6500,9 +6781,12 @@ def handle_inbound_actions(
     Output("ig-out-code", "disabled"),
     Output("ig-out-name", "value"),
     Output("ig-out-target-url", "value"),
+    Output("ig-out-events", "data", allow_duplicate=True),
     Output("ig-out-events", "value"),
     Output("ig-out-filter-template-id", "value"),
     Output("ig-out-filter-dataset-id", "value"),
+    Output("ig-out-filter-report", "value"),
+    Output("ig-out-filter-field-equals", "value"),
     Output("ig-out-dest-auth-type", "value"),
     Output("ig-out-connector-id", "value"),
     Output("ig-out-dest-header-name", "value"),
@@ -6533,7 +6817,7 @@ def handle_outbound_select_or_new(
     _ = new_clicks, item_clicks
     ctx_dash = dash.callback_context
     if not ctx_dash.triggered or not ctx_dash.triggered[0].get("value"):
-        return (dash.no_update,) * 27
+        return (dash.no_update,) * 30
     trig = ctx_dash.triggered_id
     ctx = get_current_ctx()
     admin_flag = is_admin(ctx) if ctx else False
@@ -6547,8 +6831,11 @@ def handle_outbound_select_or_new(
             not admin_flag,
             "",
             "",
+            _load_outbound_event_catalog(ctx),
             ["RECON_RUN_COMPLETED", "INGEST_COMPLETED"],
             "",
+            "",
+            None,
             "",
             "NONE",
             None,
@@ -6571,16 +6858,17 @@ def handle_outbound_select_or_new(
 
     if isinstance(trig, dict) and trig.get("type") == "ig-out-item-btn":
         if ctx is None:
-            return (dash.no_update,) * 27
+            return (dash.no_update,) * 30
         sid = int(trig["id"])
         res = get_webhook_subscription(ctx, sid)
         if not res.ok or not res.data:
-            return (dash.no_update,) * 27
+            return (dash.no_update,) * 30
         d = res.data
         ef = d.get("event_filter") or {}
         d_meta = d.get("dest_auth_meta") or {}
         has_d_sec = bool(d.get("has_dest_auth_secret"))
         saved_hdr_names = list(d.get("custom_header_names") or [])
+        saved_events = list(d.get("events") or list(WEBHOOK_EVENT_TYPES[:1]))
         sec_ph = (
             "Đã mã hóa (••••) — để trống nếu giữ nguyên" if has_d_sec else "Nhập khóa hoặc token của hệ thống ngoài..."
         )
@@ -6597,9 +6885,12 @@ def handle_outbound_select_or_new(
             True,
             str(d["name"]),
             str(d["target_url"]),
-            list(d.get("events") or list(WEBHOOK_EVENT_TYPES[:1])),
+            _load_outbound_event_catalog(ctx, extra_events=saved_events),
+            saved_events,
             str(ef.get("template_id") or ""),
             str(ef.get("dataset_id") or ""),
+            str(ef["report_id"]) if ef.get("report_id") is not None else None,
+            format_field_equals_text(ef.get("field_equals")),
             str(d.get("dest_auth_type") or "NONE").upper(),
             str(d["api_connector_id"]) if d.get("api_connector_id") else None,
             str(d_meta.get("header_name") or "X-API-Key"),
@@ -6619,7 +6910,7 @@ def handle_outbound_select_or_new(
             int(seq or 0) + 1,
         )
 
-    return (dash.no_update,) * 27
+    return (dash.no_update,) * 30
 
 
 @callback(
@@ -6648,6 +6939,8 @@ def handle_outbound_select_or_new(
     State("ig-out-max-retries", "value"),
     State("ig-out-filter-template-id", "value"),
     State("ig-out-filter-dataset-id", "value"),
+    State("ig-out-filter-report", "value"),
+    State("ig-out-filter-field-equals", "value"),
     State("ig-out-custom-secret", "value"),
     State("ig-out-dest-auth-type", "value"),
     State("ig-out-connector-id", "value"),
@@ -6678,6 +6971,8 @@ def handle_outbound_actions(
     max_retries: str | None,
     f_tid: str | None,
     f_did: str | None,
+    f_rid: str | None,
+    f_field_eq: str | None,
     custom_sec: str | None,
     dest_auth_type: str | None,
     dest_conn_id: str | None,
@@ -6709,6 +7004,8 @@ def handle_outbound_actions(
             max_retries=max_retries,
             filter_template_id=f_tid,
             filter_dataset_id=f_did,
+            filter_report_id=f_rid,
+            filter_field_equals_text=f_field_eq,
             custom_secret=custom_sec,
             allow_private_net=bool(allow_priv),
             is_active=bool(is_active),
@@ -6830,7 +7127,7 @@ def handle_outbound_payload_preview(
     if ctx is None:
         return (dash.no_update,) * 3 + ([toast_error("Phiên đăng nhập đã hết hạn.")],)
 
-    sample_ev = str(events[0]) if events else "INGEST_COMPLETED"
+    sample_ev = str(events[0]).strip().upper() if events else "INGEST_COMPLETED"
     res = preview_outbound_payload(
         ctx,
         payload_mode=str(payload_mode or "STANDARD"),
@@ -6841,46 +7138,10 @@ def handle_outbound_payload_preview(
         err = _format_service_error(res, "Mẫu JSON Payload không hợp lệ.")
         return (dash.no_update,) * 3 + ([toast_error(err, title="Lỗi cú pháp mẫu Payload")],)
 
-    data = res.data
-    hint_note = (
-        "Các biến khả dụng: {{event_type}}, {{event_key}}, {{emitted_at}}, {{data}}, "
-        "{{data.dataset_code}}, {{data.batch_id}}, {{data.inserted_rows}}, {{data.updated_rows}}, "
-        "{{data.deleted_rows}}, {{data.run_id}}, {{data.cnt_matched}}, {{data.discrepancy_count}} "
-        "(hỗ trợ giá trị mặc định sau dấu |, ví dụ {{data.inserted_rows | 0}})."
-    )
-    modal_ui = dmc.Stack(
-        gap="xs",
-        children=[
-            dmc.Group(
-                justify="space-between",
-                align="center",
-                wrap="wrap",
-                gap="xs",
-                children=[
-                    dmc.Group(
-                        gap=8,
-                        children=[
-                            dmc.Badge(f"Chế độ: {data['payload_mode']}", color="indigo", variant="light", size="sm"),
-                            dmc.Badge(
-                                f"Sự kiện mẫu: {data['sample_event_type']}", color="teal", variant="light", size="sm"
-                            ),
-                        ],
-                    ),
-                    button_subtle(
-                        "Sao chép JSON",
-                        id="ig-json-copy-btn",
-                        icon="lucide:copy",
-                        size="xs",
-                    ),
-                ],
-            ),
-            dmc.Text(hint_note, size="xs", c="dimmed", className="ig-mono"),
-            html.Pre(
-                str(data.get("json_text") or "{}"),
-                id="ig-json-modal-pre",
-                className="ig-json-modal-pre",
-            ),
-        ],
+    modal_ui = render_outbound_preview_modal_content(
+        res.data,
+        selected_events=events,
+        active_event=sample_ev,
     )
     return (
         True,
@@ -6888,3 +7149,35 @@ def handle_outbound_payload_preview(
         modal_ui,
         dash.no_update,
     )
+
+
+@callback(
+    Output("ig-out-preview-body", "children"),
+    Output("ig-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("ig-out-preview-event-select", "value"),
+    State("ig-out-payload-mode", "value"),
+    State("ig-out-payload-template", "value"),
+    prevent_initial_call=True,
+)
+def handle_outbound_preview_event_change(
+    sample_event_type: str | None,
+    payload_mode: str | None,
+    payload_tpl_txt: str | None,
+) -> tuple[Any, Any]:
+    if not sample_event_type or not str(sample_event_type).strip():
+        return dash.no_update, dash.no_update
+    ctx = get_current_ctx()
+    if ctx is None:
+        return dash.no_update, [toast_error("Phiên đăng nhập đã hết hạn.")]
+
+    res = preview_outbound_payload(
+        ctx,
+        payload_mode=str(payload_mode or "STANDARD"),
+        payload_template=payload_tpl_txt,
+        sample_event_type=str(sample_event_type).strip().upper(),
+    )
+    if not res.ok or not res.data:
+        err = _format_service_error(res, "Mẫu JSON Payload không hợp lệ.")
+        return dash.no_update, [toast_error(err, title="Lỗi cú pháp mẫu Payload")]
+
+    return render_outbound_preview_body(res.data), dash.no_update
