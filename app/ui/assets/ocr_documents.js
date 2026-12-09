@@ -18,6 +18,12 @@
         FAILED: { label: "Lỗi quét", cls: "ocr-badge-crit" }
     };
 
+    var SOURCE_CHANNEL_META = {
+        WEB_UI: { label: "Web UI", cls: "ocr-badge-off" },
+        WATCH_FOLDER: { label: "Watch Folder", cls: "ocr-badge-info" },
+        HTTP_API: { label: "Web API", cls: "ocr-badge-ok" }
+    };
+
     var STANDARD_LINE_FIELDS = {
         line_no: true,
         item_code: true,
@@ -90,6 +96,8 @@
                 showProcessingBar("Đang gửi lệnh giải phóng RAM cho Ollama Local...");
             } else if (target.closest("#ocr-btn-ping-provider")) {
                 showProcessingBar("Đang kiểm tra kết nối tới LLM Provider...");
+            } else if (target.closest("#ocr-btn-scan-channel-now")) {
+                showProcessingBar("Đang quét thư mục Watch Folder và xử lý chứng từ mới...");
             }
         }, true);
     }
@@ -251,10 +259,26 @@
                 {
                     title: "Loại",
                     field: "doc_type_code",
-                    width: 82,
+                    width: 78,
                     hozAlign: "center",
                     formatter: function (cell) {
                         return createPillEl(String(cell.getValue() || "—"), "ocr-badge-info");
+                    }
+                },
+                {
+                    title: "Kênh nguồn",
+                    field: "source_channel",
+                    width: 96,
+                    hozAlign: "center",
+                    formatter: function (cell) {
+                        var d = cell.getRow().getData() || {};
+                        var sc = String(cell.getValue() || "WEB_UI").toUpperCase();
+                        var meta = SOURCE_CHANNEL_META[sc] || { label: sc, cls: "ocr-badge-off" };
+                        var pill = createPillEl(meta.label, meta.cls);
+                        if (d.channel_code) {
+                            pill.title = meta.label + " · " + String(d.channel_code);
+                        }
+                        return pill;
                     }
                 },
                 {

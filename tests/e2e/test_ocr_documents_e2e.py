@@ -38,7 +38,7 @@ from typing import Any
 
 import pytest
 from playwright.sync_api import Page, sync_playwright
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, select
 
 from app.core.auth import hash_password
 from app.core.config import get_settings
@@ -46,7 +46,7 @@ from app.core.context import Ctx
 from app.core.session import invalidate_user_session_cache
 from app.db.engine import dispose_db_engines
 from app.db.helpers import pk_from_insert
-from app.db.metadata import metadata, recon_user
+from app.db.metadata import metadata, recon_user, recon_webhook_outbox, recon_webhook_subscription
 from app.schemas.dataset import DatasetColSpec, DatasetCreateDTO
 from app.services.dataset import create_dataset
 from app.services.menu_sync import sync_from_code
@@ -118,13 +118,16 @@ def live_ocr_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator
 
     app_db = tmp_path / "e2e_ocr_documents.db"
     storage_dir = tmp_path / "storage"
+    watch_root = tmp_path / "watch_root"
     storage_dir.mkdir(parents=True, exist_ok=True)
+    watch_root.mkdir(parents=True, exist_ok=True)
     sample_xml_path = tmp_path / "hoa_don_tt78_e2e.xml"
     sample_xml_path.write_bytes(SAMPLE_TT78_XML)
 
     db_url = f"sqlite:///{app_db.as_posix()}"
     monkeypatch.setenv("RECON_DB_URL", db_url)
     monkeypatch.setenv("RECON_STORAGE_DIR", str(storage_dir))
+    monkeypatch.setenv("RECON_OCR_WATCH_ROOT", str(watch_root))
     monkeypatch.setenv("RECON_SECRET_KEY", "test-ocr-e2e-fernet-secret")
     monkeypatch.setenv("FLASK_SECRET_KEY", "test-ocr-playwright-secret")
     get_settings.cache_clear()
@@ -155,6 +158,24 @@ def live_ocr_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator
             )
         )
         seed_perm_basics(engine, {uid: ["ADMIN"]}, conn=conn)
+        conn.execute(
+            recon_webhook_subscription.insert().values(
+                CODE="E2E_OCR_ERP_HOOK",
+                NAME="ERP Nhận Chứng Từ OCR Đã Duyệt",
+                TARGET_URL="https://erp.example.com/webhooks/ocr",
+                EVENTS_JSON=["OCR_DOC_APPROVED", "OCR_DOC_READY"],
+                SECRET_ENC="e2e_dummy_secret_enc",
+                TIMEOUT_SEC=10,
+                MAX_RETRIES=3,
+                ALLOW_PRIVATE_NET="N",
+                IS_ACTIVE="Y",
+                CREATED_BY="ocr_e2e_admin",
+                CREATED_AT=now,
+                UPDATED_BY="ocr_e2e_admin",
+                UPDATED_AT=now,
+                ROW_VERSION=1,
+            )
+        )
 
     # Tạo 1 Dataset đích đang hoạt động để kiểm thử nút Đẩy Dataset
     admin_ctx = Ctx(user_id=uid, username="ocr_e2e_admin", full_name="OCR E2E Admin", roles=("ADMIN",), is_admin=True)
@@ -181,6 +202,7 @@ def live_ocr_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator
     srv_env = os.environ.copy()
     srv_env["RECON_DB_URL"] = db_url
     srv_env["RECON_STORAGE_DIR"] = str(storage_dir)
+    srv_env["RECON_OCR_WATCH_ROOT"] = str(watch_root)
     srv_env["RECON_SECRET_KEY"] = "test-ocr-e2e-fernet-secret"
     srv_env["FLASK_SECRET_KEY"] = "test-ocr-playwright-secret"
     srv_code = (
@@ -212,7 +234,7 @@ def live_ocr_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator
             except Exception:
                 time.sleep(0.25)
         assert ready, f"Live Dash server failed to start:\n{server_log_path.read_text(encoding='utf-8', errors='replace')}"
-        yield {"base_url": base_url, "db_url": db_url, "sample_xml": sample_xml_path}
+        yield {"base_url": base_url, "db_url": db_url, "sample_xml": sample_xml_path, "watch_root": watch_root}
     finally:
         proc.terminate()
         try:
@@ -882,6 +904,172 @@ def test_ocr_documents_full_e2e(
         _assert_ui_responsive(page, "tab3:btn-del-provider")
 
         # ===================================================================
+        # TAB 4 — KÊNH NẠP TỰ ĐỘNG (WATCH FOLDER & WEB API) + DUYỆT -> WEBHOOK
+        # ===================================================================
+        watch_root: Path = live_ocr_server["watch_root"]
+        db_url_str: str = live_ocr_server["db_url"]
+
+        page.get_by_role("tab", name="Kênh nạp tự động").click()
+        page.locator("#ocr-btn-new-channel").wait_for(state="visible", timeout=8000)
+        _assert_ui_responsive(page, "tab4:switch")
+
+        # 1. Tạo kênh WATCH_FOLDER: WF_E2E_HCM -> Lưu
+        page.locator("#ocr-btn-new-channel").click()
+        page.locator("#ocr-ch-code").fill("WF_E2E_HCM")
+        page.locator("#ocr-ch-name").fill("Thư mục hóa đơn HCM E2E")
+        page.locator("#ocr-ch-subpath").fill("hcm_e2e")
+        page.locator("#ocr-ch-description").fill("Kênh watch folder kiểm thử E2E")
+        page.locator("#ocr-btn-save-channel").click()
+        wf_card = page.locator("#ocr-channel-list-container button", has_text="WF_E2E_HCM")
+        wf_card.wait_for(state="visible", timeout=10000)
+        _assert_ui_responsive(page, "tab4:create-watch-channel")
+
+        # Thả tệp XML hóa đơn vào watch_root/hcm_e2e -> bấm Quét thư mục ngay
+        wf_inbox = watch_root / "hcm_e2e"
+        assert wf_inbox.exists()
+        wf_xml_file = wf_inbox / "hd_watch_e2e.xml"
+        wf_xml_file.write_bytes(SAMPLE_TT78_XML)
+
+        page.locator("#ocr-btn-scan-channel-now").click()
+        page.wait_for_function(
+            "() => ((document.getElementById('ocr-channel-scan-result')?.textContent) || '').includes('nạp mới 1')",
+            timeout=15000,
+        )
+        page.wait_for_function(
+            "() => document.getElementById('ocr-processing-bar')?.classList.contains('ocr-hidden') === true",
+            timeout=10000,
+        )
+        _assert_ui_responsive(page, "tab4:scan-watch-folder-now")
+        # Tệp nguồn đã được chuyển sang processed/ (tuyệt đối không xóa vĩnh viễn)
+        assert not wf_xml_file.exists()
+        assert len(list((wf_inbox / "processed").rglob("hd_watch_e2e.xml"))) == 1
+
+        # 2. Chuyển sang Tab 1 -> lọc Kênh nguồn = Watch Folder -> mở chứng từ -> bấm Duyệt -> kiểm chứng Outbox OCR_DOC_APPROVED
+        page.get_by_role("tab", name="Quét & Duyệt chứng từ").click()
+        page.locator("#ocr-filter-source-channel").wait_for(state="visible", timeout=8000)
+        _select_dmc_option(page, "#ocr-filter-source-channel", "Watch Folder")
+        page.wait_for_function(
+            "() => ((document.getElementById('ocr-doc-list-grid')?.textContent) || '').includes('hd_watch_e2e.xml')",
+            timeout=10000,
+        )
+        _assert_ui_responsive(page, "tab1:filter-source-watch-folder")
+
+        wf_row = page.locator("#ocr-doc-list-grid .tabulator-row", has_text="hd_watch_e2e.xml").first
+        wf_row.click()
+        page.wait_for_function(
+            "() => ((document.getElementById('ocr-doc-badges-bar')?.textContent) || '').includes('WF_E2E_HCM')",
+            timeout=10000,
+        )
+        _assert_ui_responsive(page, "tab1:select-watch-folder-doc")
+
+        page.locator("#ocr-btn-approve-doc").click()
+        page.wait_for_function(
+            "() => ((document.getElementById('ocr-doc-badges-bar')?.textContent) || '').includes('Đã duyệt')",
+            timeout=10000,
+        )
+        _assert_ui_responsive(page, "tab1:approve-watch-folder-doc")
+
+        # Kiểm chứng trực tiếp trong SQLite: RECON_WEBHOOK_OUTBOX chứa sự kiện OCR_DOC_APPROVED đầy đủ header & lines
+        chk_eng = create_engine(db_url_str)
+        try:
+            with chk_eng.connect() as conn:
+                approved_events = conn.execute(
+                    select(recon_webhook_outbox).where(recon_webhook_outbox.c.EVENT_TYPE == "OCR_DOC_APPROVED")
+                ).mappings().all()
+            assert len(approved_events) >= 1, "Phải phát ít nhất 1 sự kiện OCR_DOC_APPROVED vào Outbound Webhook Outbox"
+            wf_outbox = next(
+                (r for r in approved_events if (r["PAYLOAD_JSON"] or {}).get("data", {}).get("channel_code") == "WF_E2E_HCM"),
+                None,
+            )
+            assert wf_outbox is not None, "Thiếu sự kiện OCR_DOC_APPROVED cho kênh WF_E2E_HCM"
+            wf_data = wf_outbox["PAYLOAD_JSON"]["data"]
+            assert wf_data["header"]["doc_no"] == "00001234"
+            assert len(wf_data["lines"]) == 1
+            assert wf_data["download_url"].startswith("http")
+        finally:
+            chk_eng.dispose()
+
+        # Kiểm tra Switch Chạy nền qua Worker & Xóa bộ lọc reset Kênh nguồn
+        bg_switch = page.locator("#ocr-upload-bg-worker")
+        bg_switch.click(force=True)
+        page.wait_for_timeout(120)
+        bg_switch.click(force=True)
+        page.locator("#ocr-btn-clear-filter").click()
+        _assert_ui_responsive(page, "tab1:bg-switch-and-clear-source-filter")
+
+        # 3. Quay sang Tab 4 -> Tạo kênh HTTP_API: API_E2E_ERP -> Modal khóa 1 lần -> Xoay khóa -> Gọi API thật -> F5 -> Xóa
+        page.get_by_role("tab", name="Kênh nạp tự động").click()
+        page.locator("#ocr-btn-new-channel").wait_for(state="visible", timeout=8000)
+        page.locator("#ocr-btn-new-channel").click()
+        page.locator("#ocr-ch-code").fill("API_E2E_ERP")
+        page.locator("#ocr-ch-name").fill("Cổng ERP API E2E")
+        _select_dmc_option(page, "#ocr-ch-type", "HTTP_API")
+        page.locator("#ocr-ch-api-box").wait_for(state="visible", timeout=6000)
+        page.locator("#ocr-btn-save-channel").click()
+
+        page.locator("#ocr-ch-plain-key-box").wait_for(state="visible", timeout=10000)
+        first_api_key = page.locator("#ocr-ch-plain-key-box").inner_text().strip()
+        assert first_api_key.startswith("ocrk_"), f"API key không đúng định dạng: {first_api_key}"
+        _assert_ui_responsive(page, "tab4:create-http-api-channel-key-modal")
+        page.locator("#ocr-btn-close-channel-key-modal").click()
+        page.locator("#ocr-ch-plain-key-box").wait_for(state="hidden", timeout=8000)
+
+        # Xoay khóa API Key -> nhận khóa mới khác khóa cũ
+        page.locator("#ocr-btn-rotate-channel-key").click()
+        page.locator("#ocr-ch-plain-key-box").wait_for(state="visible", timeout=10000)
+        rotated_api_key = page.locator("#ocr-ch-plain-key-box").inner_text().strip()
+        assert rotated_api_key.startswith("ocrk_") and rotated_api_key != first_api_key
+        page.locator("#ocr-btn-close-channel-key-modal").click()
+        page.locator("#ocr-ch-plain-key-box").wait_for(state="hidden", timeout=8000)
+        _assert_ui_responsive(page, "tab4:rotate-http-api-key")
+
+        # Gọi HTTP POST thật tới /api/v1/ocr/ingest/API_E2E_ERP (JSON base64) + GET tra cứu
+        import base64
+
+        api_payload = json.dumps(
+            {
+                "filename": "hd_api_e2e.xml",
+                "content_base64": base64.b64encode(SAMPLE_TT78_XML).decode("ascii"),
+                "external_ref_id": "E2E-API-REF-001",
+            }
+        ).encode("utf-8")
+        req_post = urllib.request.Request(
+            f"{base_url}/api/v1/ocr/ingest/API_E2E_ERP",
+            data=api_payload,
+            headers={"Content-Type": "application/json", "X-API-Key": rotated_api_key},
+            method="POST",
+        )
+        with urllib.request.urlopen(req_post, timeout=10) as resp_post:
+            assert resp_post.status == 202
+            post_json = json.loads(resp_post.read().decode("utf-8"))
+            assert post_json["ok"] is True
+            api_doc_id = post_json["doc_ids"][0]
+
+        req_get = urllib.request.Request(
+            f"{base_url}/api/v1/ocr/ingest/API_E2E_ERP/docs/{api_doc_id}",
+            headers={"X-API-Key": rotated_api_key},
+            method="GET",
+        )
+        with urllib.request.urlopen(req_get, timeout=10) as resp_get:
+            assert resp_get.status == 200
+            get_json = json.loads(resp_get.read().decode("utf-8"))
+            assert get_json["data"]["external_ref_id"] == "E2E-API-REF-001"
+            assert get_json["data"]["review_status"] == "PENDING"
+
+        # F5 tải lại xác nhận 2 kênh lưu bền vững trong DB -> sau đó xóa gọn cả 2 kênh
+        page.reload(wait_until="domcontentloaded")
+        page.locator("#ocr-main-tabs").wait_for(state="visible", timeout=15000)
+        page.get_by_role("tab", name="Kênh nạp tự động").click()
+        for ch_code in ("API_E2E_ERP", "WF_E2E_HCM"):
+            ch_card = page.locator("#ocr-channel-list-container button", has_text=ch_code)
+            ch_card.wait_for(state="visible", timeout=10000)
+            ch_card.click()
+            page.wait_for_timeout(200)
+            page.locator("#ocr-btn-del-channel").click()
+            ch_card.wait_for(state="hidden", timeout=10000)
+            _assert_ui_responsive(page, f"tab4:del-channel-{ch_code}")
+
+        # ===================================================================
         # KIỂM TRA LAYOUT & RESPONSIVE: 1440×900 & 1366×768, LIGHT & DARK MODE
         # ===================================================================
         page.get_by_role("tab", name="Quét & Duyệt chứng từ").click()
@@ -913,6 +1101,10 @@ def test_ocr_documents_full_e2e(
         page.get_by_role("tab", name="Cấu hình Multi-LLM Provider").click()
         page.wait_for_timeout(150)
         _assert_no_horizontal_overflow(page, "1366x768-light-tab3")
+
+        page.get_by_role("tab", name="Kênh nạp tự động").click()
+        page.wait_for_timeout(150)
+        _assert_no_horizontal_overflow(page, "1366x768-light-tab4")
 
         browser.close()
 

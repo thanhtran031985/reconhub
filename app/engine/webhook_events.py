@@ -22,6 +22,8 @@ DOMAIN_EVENT_TYPES: Final[tuple[str, ...]] = (
     "INGEST_FAILED",
     "REPORT_EXPORT_READY",
     "REPORT_EXPORT_FAILED",
+    "OCR_DOC_APPROVED",
+    "OCR_DOC_READY",
 )
 
 _DOMAIN_EVENT_SET: Final[frozenset[str]] = frozenset(DOMAIN_EVENT_TYPES)
@@ -54,6 +56,14 @@ DOMAIN_EVENT_CATALOG: Final[tuple[dict[str, str], ...]] = (
     {
         "value": "REPORT_EXPORT_FAILED",
         "label": "REPORT_EXPORT_FAILED — Xuất file báo cáo thất bại",
+    },
+    {
+        "value": "OCR_DOC_APPROVED",
+        "label": "OCR_DOC_APPROVED — Chứng từ OCR đã được duyệt thủ công",
+    },
+    {
+        "value": "OCR_DOC_READY",
+        "label": "OCR_DOC_READY — Chứng từ OCR quét xong chờ duyệt",
     },
 )
 
@@ -127,6 +137,14 @@ AUDIT_DOMAIN_GROUPS: Final[tuple[dict[str, Any], ...]] = (
             {
                 "value": "AUDIT.RECON_API_CONNECTOR.*",
                 "label": "AUDIT.RECON_API_CONNECTOR.* — Kết nối REST API",
+            },
+            {
+                "value": "AUDIT.RECON_OCR_DOC.*",
+                "label": "AUDIT.RECON_OCR_DOC.* — Chứng từ OCR Document Studio",
+            },
+            {
+                "value": "AUDIT.RECON_OCR_INGEST_CHANNEL.*",
+                "label": "AUDIT.RECON_OCR_INGEST_CHANNEL.* — Kênh nạp chứng từ OCR tự động",
             },
         ],
     },
@@ -555,6 +573,27 @@ def get_event_variable_hints(event_type: str) -> list[str]:
             "{{data.dataset_code}}",
             "{{data.error_code}}",
             "{{data.error_message}}",
+            "{{data}}",
+        ]
+
+    if ev in ("OCR_DOC_APPROVED", "OCR_DOC_READY"):
+        return [
+            *base,
+            "{{data.doc_id}}",
+            "{{data.batch_id}}",
+            "{{data.doc_type_code}}",
+            "{{data.source_channel}}",
+            "{{data.channel_code}}",
+            "{{data.external_ref_id}}",
+            "{{data.file_name}}",
+            "{{data.download_url}}",
+            "{{data.review_status}}",
+            "{{data.approved_by}}",
+            "{{data.approved_at}}",
+            "{{data.confidence_score}}",
+            "{{data.review_note}}",
+            "{{data.header}}",
+            "{{data.lines}}",
             "{{data}}",
         ]
 

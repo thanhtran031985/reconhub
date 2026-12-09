@@ -125,6 +125,7 @@ TABLE_DESCRIPTIONS: dict[str, str] = {
     "RECON_OCR_DOC_TYPE": "Danh mục loại chứng từ cấu hình động cho OCR Document Studio",
     "RECON_OCR_PROVIDER": "Cấu hình nhà cung cấp OCR/LLM (Offline, OpenAI-compatible, Gemini, Anthropic, Ollama Local)",
     "RECON_OCR_PARTNER_HINT": "Ghi chú và few-shot theo đối tác/MST tăng độ chính xác trích xuất OCR",
+    "RECON_OCR_INGEST_CHANNEL": "Cấu hình kênh nạp chứng từ OCR tự động (Watch Folder máy chủ và Web API)",
     "RECON_OCR_BATCH": "Lô upload nhiều file chứng từ chờ OCR xử lý",
     "RECON_OCR_DOC": "Hồ sơ chứng từ đã trích xuất, trạng thái duyệt và liên kết Dataset",
     "RECON_OCR_LINE": "Chi tiết dòng hàng hóa của chứng từ OCR (lưu Decimal)",

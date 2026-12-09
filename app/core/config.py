@@ -42,6 +42,7 @@ class Settings(BaseSettings):
 
     # Thư mục lưu trữ
     RECON_STORAGE_DIR: str = "./storage"
+    RECON_OCR_WATCH_ROOT: str = ""
     BACKUP_DIR: str = "./backup"
     MAX_UPLOAD_SIZE_MB: int = 100
 
@@ -115,6 +116,15 @@ class Settings(BaseSettings):
     def storage_dir(self) -> Path:
         p = Path(self.RECON_STORAGE_DIR)
         return p if p.is_absolute() else (PROJECT_ROOT / p).resolve()
+
+    @property
+    def ocr_watch_root(self) -> Path:
+        """Thư mục gốc an toàn cho kênh tự động quét chứng từ OCR (Windows & Linux)."""
+        raw = (self.RECON_OCR_WATCH_ROOT or "").strip()
+        if raw:
+            p = Path(raw)
+            return p if p.is_absolute() else (PROJECT_ROOT / p).resolve()
+        return (self.storage_dir / "ocr_inbox").resolve()
 
     @property
     def backup_dir(self) -> Path:

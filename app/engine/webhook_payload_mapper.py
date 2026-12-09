@@ -483,6 +483,36 @@ class _EventPresetSpec:
 def _get_event_preset_spec(event_type: str) -> _EventPresetSpec:
     ev = str(event_type or "INGEST_COMPLETED").strip().upper()
 
+    if ev in ("OCR_DOC_APPROVED", "OCR_DOC_READY"):
+        is_approved = ev == "OCR_DOC_APPROVED"
+        return _EventPresetSpec(
+            title=(
+                "[ReconHub] Chứng từ OCR đã duyệt — {{data.doc_type_code | 'OCR'}} {{data.header.doc_no | '-'}}"
+                if is_approved
+                else "[ReconHub] Chứng từ OCR mới chờ duyệt — {{data.doc_type_code | 'OCR'}} ({{data.file_name | '-'}})"
+            ),
+            facts=(
+                ("Mã chứng từ", "#{{data.doc_id | '-'}}"),
+                ("Loại chứng từ", "{{data.doc_type_code | '-'}}"),
+                ("Số chứng từ", "{{data.header.doc_no | '-'}}"),
+                ("Tổng thanh toán", "{{data.header.total_amount | '-'}}"),
+                ("Kênh nguồn", "{{data.source_channel | '-'}} ({{data.channel_code | '-'}})"),
+                ("Người duyệt", "{{data.approved_by | '-'}}"),
+                ("Tệp gốc", "{{data.download_url | '-'}}"),
+            ),
+            flat_fields=(
+                ("docId", _n_raw("data.doc_id", fallback=None)),
+                ("docTypeCode", _n_raw("data.doc_type_code", fallback=None)),
+                ("sourceChannel", _n_raw("data.source_channel", fallback=None)),
+                ("channelCode", _n_raw("data.channel_code", fallback=None)),
+                ("externalRefId", _n_raw("data.external_ref_id", fallback=None)),
+                ("approvedBy", _n_raw("data.approved_by", fallback=None)),
+                ("downloadUrl", _n_raw("data.download_url", fallback=None)),
+                ("header", _n_raw("data.header", fallback=None)),
+                ("lines", _n_raw("data.lines", fallback=None)),
+            ),
+        )
+
     if ev == "REPORT_EXPORT_READY":
         return _EventPresetSpec(
             title="[ReconHub] Xuất báo cáo hoàn tất — {{data.report_code | '-'}}",

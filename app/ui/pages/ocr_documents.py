@@ -34,13 +34,17 @@ from dash import ctx as dash_ctx
 from dash_iconify import DashIconify
 from pydantic import ValidationError
 
+from app.core.config import build_public_url, get_settings
 from app.core.session import get_current_ctx
 from app.engine.ollama_client import DEFAULT_OLLAMA_BASE_URL
 from app.schemas.ocr import (
+    ALLOWED_OCR_EXTENSIONS,
     OcrDocReviewUpdateDTO,
     OcrDocTypeCreateDTO,
     OcrDocTypeUpdateDTO,
     OcrFieldSpec,
+    OcrIngestChannelCreateDTO,
+    OcrIngestChannelUpdateDTO,
     OcrLineDTO,
     OcrPartnerHintDTO,
     OcrProviderCreateDTO,
@@ -49,6 +53,15 @@ from app.schemas.ocr import (
     OllamaExtensionConfig,
 )
 from app.services.dataset import list_active_dataset_options
+from app.services.ocr_ingest import (
+    create_ocr_ingest_channel,
+    delete_ocr_ingest_channel,
+    get_ocr_ingest_channel,
+    list_ocr_ingest_channels,
+    rotate_ocr_channel_api_key,
+    trigger_watch_folder_scan,
+    update_ocr_ingest_channel,
+)
 from app.services.ocr_studio import (
     create_ocr_doc_type,
     create_ocr_partner_hint,
@@ -101,6 +114,33 @@ REVIEW_STATUS_OPTIONS: list[dict[str, str]] = [
     {"label": "Từ chối", "value": "REJECTED"},
     {"label": "Lỗi quét", "value": "FAILED"},
 ]
+
+SOURCE_CHANNEL_OPTIONS: list[dict[str, str]] = [
+    {"label": "Web UI", "value": "WEB_UI"},
+    {"label": "Watch Folder", "value": "WATCH_FOLDER"},
+    {"label": "Web API", "value": "HTTP_API"},
+]
+
+INGEST_CHANNEL_TYPE_OPTIONS: list[dict[str, str]] = [
+    {"label": "WATCH_FOLDER — Thư mục theo dõi trên máy chủ (Windows / Linux)", "value": "WATCH_FOLDER"},
+    {"label": "HTTP_API — Cổng Web API nhận tệp (Bearer / X-API-Key)", "value": "HTTP_API"},
+]
+
+DEDUP_MODE_OPTIONS: list[dict[str, str]] = [
+    {"label": "SHA256 — Chống trùng theo nội dung tệp", "value": "SHA256"},
+    {"label": "EXTERNAL_REF — Chống trùng theo mã tham chiếu ngoài", "value": "EXTERNAL_REF"},
+    {"label": "NONE — Không kiểm tra trùng lặp", "value": "NONE"},
+]
+
+ALLOWED_EXT_OPTIONS: list[dict[str, str]] = [
+    {"label": ext.upper(), "value": ext} for ext in sorted(ALLOWED_OCR_EXTENSIONS)
+]
+
+_SOURCE_CHANNEL_BADGE_MAP: dict[str, tuple[str, str, str]] = {
+    "WEB_UI": ("Web UI", "gray", "lucide:upload"),
+    "WATCH_FOLDER": ("Watch Folder", "indigo", "lucide:folder-sync"),
+    "HTTP_API": ("Web API", "cyan", "lucide:webhook"),
+}
 
 PROVIDER_TYPE_OPTIONS: list[dict[str, str]] = [
     {"label": "OFFLINE_RULE — Nội bộ (Rule + RapidOCR)", "value": "OFFLINE_RULE"},
@@ -198,6 +238,9 @@ def _normalize_doc_row(doc: dict[str, Any]) -> dict[str, Any]:
         "file_name": doc.get("file_name") or "",
         "doc_type_code": doc.get("doc_type_code") or "INVOICE",
         "source_kind": doc.get("source_kind") or "",
+        "source_channel": doc.get("source_channel") or "WEB_UI",
+        "channel_code": doc.get("channel_code") or "",
+        "external_ref_id": doc.get("external_ref_id") or "",
         "review_status": doc.get("review_status") or "PENDING",
         "confidence_score": doc.get("confidence_score"),
         "doc_no": str(header.get("doc_no") or ""),
@@ -438,6 +481,14 @@ def _build_scan_tab(
                 allowDeselect=False,
                 **{"aria-label": "Provider xử lý OCR"},
             ),
+            _inline_switch(
+                dmc.Switch(
+                    id="ocr-upload-bg-worker",
+                    label="Chạy nền qua Worker",
+                    size="xs",
+                    checked=False,
+                )
+            ),
             dmc.Button(
                 "Làm mới",
                 id="ocr-btn-refresh",
@@ -445,26 +496,6 @@ def _build_scan_tab(
                 size="xs",
                 leftSection=DashIconify(icon="lucide:refresh-cw", width=14),
             ),
-        ],
-    )
-
-    processing_bar = html.Div(
-        id="ocr-processing-bar",
-        className="ocr-processing-bar ocr-hidden",
-        children=[
-            dmc.Group(
-                [
-                    dmc.Loader(size="xs", type="oval"),
-                    dmc.Text(
-                        "Đang đọc tệp và trích xuất dữ liệu chứng từ...",
-                        id="ocr-processing-label",
-                        size="xs",
-                        fw=500,
-                    ),
-                ],
-                gap="xs",
-            ),
-            dmc.Progress(value=100, animated=True, striped=True, size="xs", radius="xs"),
         ],
     )
 
@@ -493,6 +524,14 @@ def _build_scan_tab(
                 clearable=True,
                 size="xs",
                 w=160,
+            ),
+            dmc.Select(
+                id="ocr-filter-source-channel",
+                data=SOURCE_CHANNEL_OPTIONS,
+                placeholder="Kênh nguồn",
+                clearable=True,
+                size="xs",
+                w=155,
             ),
             dmc.Button(
                 "Xóa bộ lọc",
@@ -824,7 +863,6 @@ def _build_scan_tab(
         className="ocr-tab-inner",
         children=[
             toolbar,
-            processing_bar,
             filter_bar,
             html.Div(className="ocr-workspace-grid", children=[master_card, detail_card]),
             purge_modal,
@@ -1608,6 +1646,427 @@ def _build_providers_tab(is_admin_user: bool) -> html.Div:
 
 
 # ---------------------------------------------------------------------------
+# Tab 4 — Kênh nạp tự động (Watch Folder Server & Web API) (Task 130)
+# ---------------------------------------------------------------------------
+
+
+def _build_curl_example(channel_code: str) -> str:
+    safe_code = (channel_code or "KENH_API").strip().upper()
+    ingest_url = build_public_url(f"/api/v1/ocr/ingest/{safe_code}")
+    status_url = build_public_url(f"/api/v1/ocr/ingest/{safe_code}/docs/<DOC_ID>")
+    return (
+        f'# 1. Đẩy tệp chứng từ (trả 202 Accepted và xếp hàng OCR nền)\n'
+        f'curl -X POST "{ingest_url}" \\\n'
+        f'  -H "X-API-Key: <API_KEY_CUA_KENH>" \\\n'
+        f'  -F "files=@hoa_don.pdf" \\\n'
+        f'  -F "external_ref_id=ERP-AP-2026-0001"\n\n'
+        f'# 2. Tra cứu trạng thái & dữ liệu OCR theo doc_id\n'
+        f'curl -X GET "{status_url}" \\\n'
+        f'  -H "X-API-Key: <API_KEY_CUA_KENH>"'
+    )
+
+
+def _render_channel_list_cards(channels: list[dict[str, Any]], selected_id: int | None) -> list[Any]:
+    if not channels:
+        return [
+            empty_state(
+                title="Chưa có kênh nạp tự động",
+                description="Bấm Thêm kênh để tạo thư mục theo dõi Watch Folder trên máy chủ hoặc cổng Web API nhận tệp chứng từ.",
+                icon="lucide:folder-sync",
+            )
+        ]
+    cards: list[Any] = []
+    for ch in channels:
+        ch_id = int(ch["id"])
+        is_sel = selected_id is not None and int(selected_id) == ch_id
+        ch_type = str(ch.get("channel_type") or "WATCH_FOLDER").upper()
+        type_label = "Watch Folder" if ch_type == "WATCH_FOLDER" else "Web API"
+        type_color = "indigo" if ch_type == "WATCH_FOLDER" else "cyan"
+        is_act = bool(ch.get("is_active", True))
+        last_status = str(ch.get("last_scan_status") or "").upper()
+        sub_detail = (
+            f"Thư mục con: {ch.get('watch_subpath') or '(gốc)'}"
+            if ch_type == "WATCH_FOLDER"
+            else str(ch.get("api_ingest_path") or "")
+        )
+        badges: list[Any] = [
+            dmc.Badge(type_label, size="xs", variant="light", color=type_color),
+            dmc.Badge(str(ch.get("doc_type_code") or "AUTO"), size="xs", variant="outline", color="blue"),
+            dmc.Badge(
+                "Hoạt động" if is_act else "Tạm ngưng",
+                size="xs",
+                variant="light",
+                color="teal" if is_act else "gray",
+            ),
+        ]
+        if last_status:
+            st_col = "teal" if last_status == "OK" else ("orange" if last_status == "PARTIAL" else "red")
+            badges.append(dmc.Badge(f"Quét: {last_status}", size="xs", variant="outline", color=st_col))
+
+        cards.append(
+            html.Button(
+                id={"type": "ocr-ch-card", "id": ch_id},
+                type="button",
+                className=f"ocr-list-card{' is-selected' if is_sel else ''}",
+                children=[
+                    dmc.Group(
+                        [
+                            dmc.Text(str(ch["code"]), size="xs", fw=700, className="rh-code"),
+                            dmc.Badge(str(ch.get("dedup_mode") or "SHA256"), size="xs", variant="outline", color="gray"),
+                        ],
+                        justify="space-between",
+                        gap="xs",
+                    ),
+                    dmc.Text(str(ch["name"]), size="xs", fw=500, lineClamp=1),
+                    dmc.Text(sub_detail, size="xs", c="dimmed", className="rh-code", lineClamp=1),
+                    dmc.Group(badges, gap=4, wrap="wrap"),
+                ],
+            )
+        )
+    return cards
+
+
+def _build_channels_tab(
+    is_admin_user: bool,
+    doctype_options: list[dict[str, str]],
+    provider_options: list[dict[str, str]],
+) -> html.Div:
+    disabled_edit = not is_admin_user
+    watch_root_display = str(get_settings().ocr_watch_root)
+    ch_doctype_opts = [{"label": "AUTO — Tự nhận diện loại chứng từ", "value": "AUTO"}, *doctype_options]
+    ch_provider_opts = [{"label": "OFFLINE — Offline Rule + RapidOCR", "value": "OFFLINE"}, *provider_options]
+
+    left_card = html.Div(
+        className="ocr-card",
+        children=[
+            html.Div(
+                className="ocr-card-header",
+                children=[
+                    dmc.Group(
+                        [
+                            DashIconify(icon="lucide:folder-sync", width=15),
+                            dmc.Text("Kênh nạp tự động", size="xs", fw=600),
+                        ],
+                        gap="xs",
+                    ),
+                    dmc.Button(
+                        "Thêm kênh",
+                        id="ocr-btn-new-channel",
+                        size="compact-xs",
+                        variant="light",
+                        disabled=disabled_edit,
+                        leftSection=DashIconify(icon="lucide:plus", width=13),
+                    ),
+                ],
+            ),
+            html.Div(id="ocr-channel-list-container", className="ocr-pane-scroll"),
+        ],
+    )
+
+    right_card = html.Div(
+        className="ocr-card",
+        children=[
+            html.Div(
+                className="ocr-card-header",
+                children=[
+                    dmc.Group(
+                        [
+                            DashIconify(icon="lucide:sliders-horizontal", width=15),
+                            dmc.Text("Cấu hình kênh nạp chứng từ", id="ocr-channel-form-title", size="xs", fw=600),
+                        ],
+                        gap="xs",
+                    ),
+                    dmc.Group(
+                        [
+                            dmc.Button(
+                                "Quét thư mục ngay",
+                                id="ocr-btn-scan-channel-now",
+                                size="xs",
+                                variant="light",
+                                color="indigo",
+                                disabled=disabled_edit,
+                                leftSection=DashIconify(icon="lucide:folder-search", width=14),
+                            ),
+                            dmc.Button(
+                                "Xoay khóa API",
+                                id="ocr-btn-rotate-channel-key",
+                                size="xs",
+                                variant="default",
+                                disabled=disabled_edit,
+                                leftSection=DashIconify(icon="lucide:key-round", width=14),
+                            ),
+                            dmc.Button(
+                                "Lưu kênh",
+                                id="ocr-btn-save-channel",
+                                size="xs",
+                                disabled=disabled_edit,
+                                leftSection=DashIconify(icon="lucide:save", width=14),
+                            ),
+                            dmc.Button(
+                                "Xóa",
+                                id="ocr-btn-del-channel",
+                                size="xs",
+                                color="red",
+                                variant="subtle",
+                                disabled=disabled_edit,
+                                leftSection=DashIconify(icon="lucide:trash-2", width=14),
+                            ),
+                        ],
+                        gap="xs",
+                        wrap="wrap",
+                    ),
+                ],
+            ),
+            html.Div(
+                className="ocr-pane-scroll",
+                children=[
+                    dmc.Stack(
+                        [
+                            html.Div(id="ocr-channel-scan-result"),
+                            dmc.Alert(
+                                dmc.Group(
+                                    [
+                                        dmc.Text(
+                                            "Mọi chứng từ từ Watch Folder hoặc Web API sẽ tự động chạy OCR nền và dừng ở bản nháp chờ duyệt thủ công. Khi bấm Duyệt trên Tab 1, hệ thống tự động phát sự kiện OCR_DOC_APPROVED sang Outbound Webhook.",
+                                            size="xs",
+                                        ),
+                                        dmc.Anchor(
+                                            "Cấu hình Outbound Webhook",
+                                            href="/integrations",
+                                            size="xs",
+                                            fw=600,
+                                        ),
+                                    ],
+                                    justify="space-between",
+                                    gap="xs",
+                                    wrap="wrap",
+                                ),
+                                color="blue",
+                                icon=DashIconify(icon="lucide:shield-check", width=16),
+                                p="xs",
+                            ),
+                            html.Div(
+                                className="ocr-form-grid-3",
+                                children=[
+                                    dmc.TextInput(
+                                        id="ocr-ch-code",
+                                        label="Mã kênh nạp",
+                                        placeholder="VD: WF_HD_HCM hoặc API_ERP_IN",
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                    ),
+                                    dmc.TextInput(
+                                        id="ocr-ch-name",
+                                        label="Tên kênh nạp",
+                                        placeholder="Thư mục hóa đơn HCM",
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                    ),
+                                    dmc.Select(
+                                        id="ocr-ch-type",
+                                        label="Loại kênh",
+                                        data=INGEST_CHANNEL_TYPE_OPTIONS,
+                                        value="WATCH_FOLDER",
+                                        allowDeselect=False,
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                    ),
+                                ],
+                            ),
+                            html.Div(
+                                className="ocr-form-grid-3",
+                                children=[
+                                    dmc.Select(
+                                        id="ocr-ch-doctype",
+                                        label="Loại chứng từ mặc định",
+                                        data=ch_doctype_opts,
+                                        value="AUTO",
+                                        allowDeselect=False,
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                    ),
+                                    dmc.Select(
+                                        id="ocr-ch-provider",
+                                        label="OCR / LLM Provider",
+                                        data=ch_provider_opts,
+                                        value="OFFLINE",
+                                        allowDeselect=False,
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                    ),
+                                    dmc.Select(
+                                        id="ocr-ch-dedup",
+                                        label="Chế độ chống nạp trùng",
+                                        data=DEDUP_MODE_OPTIONS,
+                                        value="SHA256",
+                                        allowDeselect=False,
+                                        size="xs",
+                                        disabled=disabled_edit,
+                                    ),
+                                ],
+                            ),
+                            # Khối cấu hình Watch Folder
+                            html.Div(
+                                id="ocr-ch-watch-box",
+                                className="ocr-ollama-panel",
+                                children=[
+                                    dmc.Group(
+                                        [
+                                            DashIconify(icon="lucide:folder-lock", width=15),
+                                            dmc.Text("Cấu hình Watch Folder máy chủ (Windows & Linux)", size="xs", fw=600),
+                                        ],
+                                        gap="xs",
+                                    ),
+                                    dmc.Text(
+                                        f"Thư mục gốc an toàn (RECON_OCR_WATCH_ROOT): {watch_root_display}",
+                                        size="xs",
+                                        c="dimmed",
+                                        className="rh-code",
+                                    ),
+                                    html.Div(
+                                        className="ocr-form-grid-3",
+                                        children=[
+                                            dmc.TextInput(
+                                                id="ocr-ch-subpath",
+                                                label="Đường dẫn con trong thư mục gốc",
+                                                placeholder="VD: hcm/hoa_don (không chứa ..)",
+                                                size="xs",
+                                                disabled=disabled_edit,
+                                            ),
+                                            dmc.NumberInput(
+                                                id="ocr-ch-poll-interval",
+                                                label="Chu kỳ Worker quét (giây)",
+                                                value=30,
+                                                min=5,
+                                                max=86400,
+                                                size="xs",
+                                                disabled=disabled_edit,
+                                            ),
+                                            dmc.NumberInput(
+                                                id="ocr-ch-max-mb",
+                                                label="Giới hạn dung lượng tệp (MB)",
+                                                value=25,
+                                                min=1,
+                                                max=100,
+                                                size="xs",
+                                                disabled=disabled_edit,
+                                            ),
+                                        ],
+                                    ),
+                                    dmc.Text(
+                                        "Sau khi nạp, tệp gốc được chuyển sang thư mục con processed/YYYY-MM-DD/ hoặc failed/YYYY-MM-DD/ và không bị tự xóa vĩnh viễn.",
+                                        size="xs",
+                                        c="dimmed",
+                                    ),
+                                ],
+                            ),
+                            # Khối cấu hình Web API
+                            html.Div(
+                                id="ocr-ch-api-box",
+                                className="ocr-ollama-panel ocr-hidden",
+                                children=[
+                                    dmc.Group(
+                                        [
+                                            dmc.Group(
+                                                [
+                                                    DashIconify(icon="lucide:webhook", width=15),
+                                                    dmc.Text("Cổng Web API nhận chứng từ", size="xs", fw=600),
+                                                ],
+                                                gap="xs",
+                                            ),
+                                            html.Div(id="ocr-ch-api-key-status"),
+                                        ],
+                                        justify="space-between",
+                                        gap="xs",
+                                        wrap="wrap",
+                                    ),
+                                    html.Pre(
+                                        _build_curl_example("KENH_API"),
+                                        id="ocr-ch-curl-preview",
+                                        className="rh-code ocr-code-block",
+                                    ),
+                                ],
+                            ),
+                            dmc.MultiSelect(
+                                id="ocr-ch-allowed-exts",
+                                label="Lọc đuôi tệp cho phép (để trống = cho phép toàn bộ định dạng OCR)",
+                                data=ALLOWED_EXT_OPTIONS,
+                                value=[],
+                                placeholder="Chọn đuôi tệp (VD: .PDF, .XML, .PNG)...",
+                                clearable=True,
+                                searchable=True,
+                                size="xs",
+                                disabled=disabled_edit,
+                            ),
+                            dmc.Group(
+                                [
+                                    dmc.TextInput(
+                                        id="ocr-ch-description",
+                                        label="Mô tả kênh nạp",
+                                        placeholder="Ghi chú nguồn máy scan hoặc hệ thống ERP gửi tệp...",
+                                        size="xs",
+                                        style={"flex": 1},
+                                        disabled=disabled_edit,
+                                    ),
+                                    _inline_switch(
+                                        dmc.Switch(
+                                            id="ocr-ch-is-active",
+                                            label="Đang hoạt động",
+                                            size="xs",
+                                            checked=True,
+                                            disabled=disabled_edit,
+                                        )
+                                    ),
+                                ],
+                                align="flex-end",
+                                gap="md",
+                                wrap="wrap",
+                            ),
+                        ],
+                        gap="xs",
+                    )
+                ],
+            ),
+        ],
+    )
+
+    key_modal = dmc.Modal(
+        id="ocr-channel-key-modal",
+        title="Khóa API kênh nạp chứng từ (chỉ hiển thị một lần)",
+        opened=False,
+        centered=True,
+        size="lg",
+        children=[
+            dmc.Stack(
+                [
+                    html.Div(id="ocr-channel-key-modal-content"),
+                    dmc.Group(
+                        [
+                            dmc.Button(
+                                "Đã lưu khóa API",
+                                id="ocr-btn-close-channel-key-modal",
+                                size="xs",
+                                leftSection=DashIconify(icon="lucide:check", width=14),
+                            )
+                        ],
+                        justify="flex-end",
+                    ),
+                ],
+                gap="md",
+            )
+        ],
+    )
+
+    return html.Div(
+        className="ocr-tab-inner",
+        children=[
+            html.Div(className="ocr-config-grid", children=[left_card, right_card]),
+            key_modal,
+        ],
+    )
+
+
+# ---------------------------------------------------------------------------
 # Layout chính
 # ---------------------------------------------------------------------------
 
@@ -1668,6 +2127,8 @@ def layout() -> Any:
             dcc.Store(id="ocr-selected-hint-id", data=None),
             dcc.Store(id="ocr-providers-store", data=[]),
             dcc.Store(id="ocr-selected-provider-id", data=None),
+            dcc.Store(id="ocr-channels-store", data=[]),
+            dcc.Store(id="ocr-selected-channel-id", data=None),
             html.Div(id="ocr-js-sink-docs", className="ocr-hidden"),
             html.Div(id="ocr-js-sink-lines", className="ocr-hidden"),
             html.Div(id="ocr-js-sink-line-act", className="ocr-hidden"),
@@ -1675,7 +2136,26 @@ def layout() -> Any:
             html.Div(id="ocr-js-sink-progress", className="ocr-hidden"),
             page_header(
                 title="OCR Chứng từ",
-                subtitle="Quét bóc tách đa chứng từ, hậu kiểm Decimal, duyệt Side-by-Side và đẩy dữ liệu vào Dataset",
+                subtitle="Quét bóc tách đa chứng từ, hậu kiểm Decimal, duyệt Side-by-Side, kênh nạp tự động và Outbound Webhook",
+            ),
+            html.Div(
+                id="ocr-processing-bar",
+                className="ocr-processing-bar ocr-hidden",
+                children=[
+                    dmc.Group(
+                        [
+                            dmc.Loader(size="xs", type="oval"),
+                            dmc.Text(
+                                "Đang đọc tệp và trích xuất dữ liệu chứng từ...",
+                                id="ocr-processing-label",
+                                size="xs",
+                                fw=500,
+                            ),
+                        ],
+                        gap="xs",
+                    ),
+                    dmc.Progress(value=100, animated=True, striped=True, size="xs", radius="xs"),
+                ],
             ),
             dmc.Tabs(
                 id="ocr-main-tabs",
@@ -1699,6 +2179,11 @@ def layout() -> Any:
                                 value="providers",
                                 leftSection=DashIconify(icon="lucide:cpu", width=15),
                             ),
+                            dmc.TabsTab(
+                                "Kênh nạp tự động",
+                                value="channels",
+                                leftSection=DashIconify(icon="lucide:folder-sync", width=15),
+                            ),
                         ]
                     ),
                     dmc.TabsPanel(
@@ -1715,6 +2200,11 @@ def layout() -> Any:
                         value="providers",
                         className="ocr-tab-panel",
                         children=_build_providers_tab(is_admin_user),
+                    ),
+                    dmc.TabsPanel(
+                        value="channels",
+                        className="ocr-tab-panel",
+                        children=_build_channels_tab(is_admin_user, doctype_options, provider_options),
                     ),
                 ],
             ),
@@ -1774,11 +2264,12 @@ clientside_callback(
     Output("ocr-filter-search", "value"),
     Output("ocr-filter-doctype", "value"),
     Output("ocr-filter-status", "value"),
+    Output("ocr-filter-source-channel", "value"),
     Input("ocr-btn-clear-filter", "n_clicks"),
     prevent_initial_call=True,
 )
-def clear_doc_filters(_n_clicks: int | None) -> tuple[str, None, None]:
-    return "", None, None
+def clear_doc_filters(_n_clicks: int | None) -> tuple[str, None, None, None]:
+    return "", None, None, None
 
 
 @callback(
@@ -1789,6 +2280,7 @@ def clear_doc_filters(_n_clicks: int | None) -> tuple[str, None, None]:
     Input("ocr-filter-search", "value"),
     Input("ocr-filter-doctype", "value"),
     Input("ocr-filter-status", "value"),
+    Input("ocr-filter-source-channel", "value"),
 )
 def load_ocr_docs_list(
     _seq: int | None,
@@ -1796,6 +2288,7 @@ def load_ocr_docs_list(
     search: str | None,
     doctype: str | None,
     status: str | None,
+    source_channel: str | None,
 ) -> tuple[list[dict[str, Any]], str]:
     ctx = get_current_ctx()
     if ctx is None:
@@ -1804,6 +2297,7 @@ def load_ocr_docs_list(
         ctx,
         doc_type_code=doctype or None,
         review_status=status or None,
+        source_channel=source_channel or None,
         search=(search or "").strip() or None,
     )
     if not res.ok or not isinstance(res.data, list):
@@ -1820,6 +2314,7 @@ def load_ocr_docs_list(
     State("ocr-upload-files", "filename"),
     State("ocr-upload-doctype", "value"),
     State("ocr-upload-provider", "value"),
+    State("ocr-upload-bg-worker", "checked"),
     State("ocr-refresh-seq", "data"),
     prevent_initial_call=True,
 )
@@ -1828,6 +2323,7 @@ def handle_upload_ocr_files(
     filenames: str | list[str] | None,
     doctype_code: str | None,
     provider_val: str | None,
+    bg_worker: bool | None,
     seq: int | None,
 ) -> tuple[Any, Any, list[dict[str, Any]]]:
     ctx = get_current_ctx()
@@ -1844,22 +2340,28 @@ def handle_upload_ocr_files(
         except ValueError:
             provider_id = None
 
+    run_bg = bool(bg_worker)
     res = create_ocr_upload_batch(
         ctx,
         files=files,
         doc_type_code=doctype_code or "AUTO",
         provider_id=provider_id,
-        process_immediately=True,
+        process_immediately=not run_bg,
     )
     if not res.ok or not isinstance(res.data, dict):
         return no_update, no_update, [toast_error(_clean_msg(res.message or "Không thể tải lên chứng từ."))]
 
     docs = list(res.data.get("docs") or [])
     first_id = docs[0]["id"] if docs else no_update
+    ok_msg = (
+        f"Đã đưa {len(docs)} tệp chứng từ vào hàng đợi OCR chạy nền qua Worker."
+        if run_bg
+        else f"Đã quét thành công {len(docs)} tệp chứng từ."
+    )
     return (
         int(seq or 0) + 1,
         first_id,
-        [toast_success(f"Đã quét thành công {len(docs)} tệp chứng từ.")],
+        [toast_success(ok_msg)],
     )
 
 
@@ -1923,10 +2425,23 @@ def load_ocr_doc_detail_view(
     conf_label = f"{round(float(conf) * 100)}%" if conf is not None else "—"
 
     raw_ocr = doc.get("raw_ocr") if isinstance(doc.get("raw_ocr"), dict) else {}
+    src_ch = str(doc.get("source_channel") or "WEB_UI").upper()
+    ch_code = str(doc.get("channel_code") or "").strip()
+    sc_label, sc_color, sc_icon = _SOURCE_CHANNEL_BADGE_MAP.get(src_ch, (src_ch, "gray", "lucide:file"))
+    if ch_code:
+        sc_label = f"{sc_label} · {ch_code}"
+
     badge_items: list[Any] = [
         dmc.Text(str(doc.get("file_name") or ""), size="xs", fw=600, lineClamp=1),
         dmc.Badge(str(doc.get("doc_type_code") or "INVOICE"), size="sm", variant="light", color="blue"),
         _status_badge(str(doc.get("review_status") or "PENDING")),
+        dmc.Badge(
+            sc_label,
+            size="sm",
+            variant="light",
+            color=sc_color,
+            leftSection=DashIconify(icon=sc_icon, width=12),
+        ),
         dmc.Badge(
             f"Tin cậy: {conf_label}",
             size="sm",
@@ -1935,6 +2450,20 @@ def load_ocr_doc_detail_view(
             leftSection=DashIconify(icon="lucide:gauge", width=12),
         ),
     ]
+    if str(doc.get("review_status") or "").upper() == "APPROVED":
+        badge_items.append(
+            dmc.Anchor(
+                dmc.Badge(
+                    "Outbound Webhook",
+                    size="sm",
+                    variant="outline",
+                    color="teal",
+                    leftSection=DashIconify(icon="lucide:send", width=11),
+                ),
+                href="/integrations",
+                underline="never",
+            )
+        )
     ollama_metrics = raw_ocr.get("ollama_metrics") if isinstance(raw_ocr, dict) else None
     if isinstance(ollama_metrics, dict) and ollama_metrics.get("model_used"):
         ol_model = str(ollama_metrics.get("model_used") or "")
@@ -2191,6 +2720,12 @@ def handle_doc_review_actions(
     res = update_ocr_doc_review(ctx, doc_id, dto)
     if not res.ok:
         return no_update, [toast_error(_clean_msg(res.message or "Không thể lưu chứng từ."))]
+    if trig == "ocr-btn-approve-doc" and isinstance(res.data, dict):
+        enq = int(res.data.get("webhook_enqueued_count") or 0)
+        if enq > 0:
+            success_msg = f"Đã duyệt chứng từ và đẩy sự kiện OCR_DOC_APPROVED vào {enq} hàng đợi Outbound Webhook."
+        else:
+            success_msg = "Đã duyệt chứng từ (chưa có Outbound Webhook nào đăng ký nhận OCR_DOC_APPROVED)."
     return int(seq or 0) + 1, [toast_success(success_msg)]
 
 
@@ -3326,3 +3861,407 @@ def handle_provider_crud(
     if not res.ok or not isinstance(res.data, dict):
         return no_update, no_update, no_update, [toast_error(_clean_msg(res.message or "Không thể tạo Provider."))]
     return int(seq or 0) + 1, int(res.data["id"]), [], [toast_success("Đã thêm Provider mới.")]
+
+
+# ---------------------------------------------------------------------------
+# Server Callbacks — Tab 4: Kênh nạp tự động (Watch Folder & Web API)
+# ---------------------------------------------------------------------------
+
+
+@callback(
+    Output("ocr-channels-store", "data"),
+    Output("ocr-channel-list-container", "children"),
+    Output("ocr-ch-doctype", "data"),
+    Output("ocr-ch-provider", "data"),
+    Input("ocr-refresh-seq", "data"),
+    Input("ocr-main-tabs", "value"),
+    State("ocr-selected-channel-id", "data"),
+)
+def load_channels_list(
+    _seq: int | None,
+    _active_tab: str | None,
+    selected_id: int | None,
+) -> tuple[list[dict[str, Any]], list[Any], list[dict[str, str]], list[dict[str, str]]]:
+    default_dt = [{"label": "AUTO — Tự nhận diện loại chứng từ", "value": "AUTO"}]
+    default_pv = [{"label": "OFFLINE — Offline Rule + RapidOCR", "value": "OFFLINE"}]
+    ctx = get_current_ctx()
+    if ctx is None:
+        return [], [], default_dt, default_pv
+    res = list_ocr_ingest_channels(ctx, only_active=False)
+    items = res.data if (res.ok and isinstance(res.data, list)) else []
+    dt_res = list_ocr_doc_types(ctx, only_active=True)
+    dt_opts = [
+        {"label": f"{d['code']} — {d['name']}", "value": str(d["code"])}
+        for d in (dt_res.data if dt_res.ok and isinstance(dt_res.data, list) else [])
+    ]
+    pv_res = list_ocr_providers(ctx, only_active=True)
+    pv_opts = [
+        {"label": f"{p['code']} — {p['name']}", "value": str(p["id"])}
+        for p in (pv_res.data if pv_res.ok and isinstance(pv_res.data, list) else [])
+    ]
+    return items, _render_channel_list_cards(items, selected_id), [*default_dt, *dt_opts], [*default_pv, *pv_opts]
+
+
+@callback(
+    Output("ocr-selected-channel-id", "data"),
+    Input({"type": "ocr-ch-card", "id": ALL}, "n_clicks"),
+    Input("ocr-btn-new-channel", "n_clicks"),
+    State("ocr-selected-channel-id", "data"),
+    prevent_initial_call=True,
+)
+def select_channel_card(
+    _card_clicks: list[int | None],
+    _new_clicks: int | None,
+    current_id: int | None,
+) -> Any:
+    trig = dash_ctx.triggered_id
+    if trig == "ocr-btn-new-channel":
+        return None
+    if isinstance(trig, dict) and trig.get("type") == "ocr-ch-card":
+        trig_val = dash_ctx.triggered[0].get("value") if dash_ctx.triggered else None
+        if not trig_val:
+            return no_update
+        return int(trig["id"])
+    return current_id
+
+
+@callback(
+    Output("ocr-channel-form-title", "children"),
+    Output("ocr-ch-code", "value"),
+    Output("ocr-ch-code", "disabled"),
+    Output("ocr-ch-name", "value"),
+    Output("ocr-ch-type", "value"),
+    Output("ocr-ch-doctype", "value"),
+    Output("ocr-ch-provider", "value"),
+    Output("ocr-ch-dedup", "value"),
+    Output("ocr-ch-subpath", "value"),
+    Output("ocr-ch-poll-interval", "value"),
+    Output("ocr-ch-max-mb", "value"),
+    Output("ocr-ch-allowed-exts", "value"),
+    Output("ocr-ch-description", "value"),
+    Output("ocr-ch-is-active", "checked"),
+    Output("ocr-ch-api-key-status", "children"),
+    Output("ocr-channel-scan-result", "children", allow_duplicate=True),
+    Input("ocr-selected-channel-id", "data"),
+    State("ocr-channels-store", "data"),
+    prevent_initial_call=True,
+)
+def populate_channel_form(
+    selected_id: int | None,
+    channels: list[dict[str, Any]] | None,
+) -> tuple[Any, ...]:
+    ctx = get_current_ctx()
+    is_admin_user = bool(ctx is not None and has_role(ctx, "ADMIN", "AD"))
+    target = next(
+        (c for c in (channels or []) if selected_id is not None and int(c["id"]) == int(selected_id)),
+        None,
+    )
+    if target is None and selected_id is not None and ctx is not None:
+        fresh = get_ocr_ingest_channel(ctx, int(selected_id))
+        if fresh.ok and isinstance(fresh.data, dict):
+            target = fresh.data
+    if target is None:
+        return (
+            "Thêm kênh nạp chứng từ mới",
+            "",
+            not is_admin_user,
+            "",
+            "WATCH_FOLDER",
+            "AUTO",
+            "OFFLINE",
+            "SHA256",
+            "",
+            30,
+            25,
+            [],
+            "",
+            True,
+            dmc.Badge("Khóa API sẽ tự sinh khi lưu", size="xs", variant="light", color="blue"),
+            [],
+        )
+
+    pv_val = str(target["provider_id"]) if target.get("provider_id") is not None else "OFFLINE"
+    has_key = bool(target.get("has_api_key"))
+    key_badge = (
+        dmc.Badge(
+            "Đã cấp khóa API (mã hóa Fernet)",
+            size="xs",
+            variant="light",
+            color="teal",
+            leftSection=DashIconify(icon="lucide:lock", width=11),
+        )
+        if has_key
+        else dmc.Badge("Chưa cấp khóa API", size="xs", variant="light", color="orange")
+    )
+    scan_banner: Any = []
+    if target.get("last_scan_at"):
+        st = str(target.get("last_scan_status") or "OK").upper()
+        err_txt = f" — Lỗi: {target.get('last_error')}" if target.get("last_error") else ""
+        scan_banner = dmc.Alert(
+            f"Lần quét gần nhất lúc {target['last_scan_at']} · Trạng thái: {st}{err_txt}",
+            color="teal" if st == "OK" else ("orange" if st == "PARTIAL" else "red"),
+            icon=DashIconify(icon="lucide:clock", width=15),
+            p="xs",
+        )
+
+    return (
+        f"Kênh nạp: {target['code']}",
+        str(target.get("code") or ""),
+        True,
+        str(target.get("name") or ""),
+        str(target.get("channel_type") or "WATCH_FOLDER"),
+        str(target.get("doc_type_code") or "AUTO"),
+        pv_val,
+        str(target.get("dedup_mode") or "SHA256"),
+        str(target.get("watch_subpath") or ""),
+        int(target.get("poll_interval_sec") or 30),
+        int(target.get("max_file_mb") or 25),
+        list(target.get("allowed_exts") or []),
+        str(target.get("description") or ""),
+        bool(target.get("is_active", True)),
+        key_badge,
+        scan_banner,
+    )
+
+
+@callback(
+    Output("ocr-ch-watch-box", "className"),
+    Output("ocr-ch-api-box", "className"),
+    Output("ocr-ch-curl-preview", "children"),
+    Output("ocr-btn-scan-channel-now", "className"),
+    Output("ocr-btn-rotate-channel-key", "className"),
+    Input("ocr-ch-type", "value"),
+    Input("ocr-ch-code", "value"),
+)
+def toggle_channel_type_sections(
+    channel_type: str | None,
+    channel_code: str | None,
+) -> tuple[str, str, str, str, str]:
+    is_api = str(channel_type or "").upper() == "HTTP_API"
+    watch_cls = "ocr-ollama-panel ocr-hidden" if is_api else "ocr-ollama-panel"
+    api_cls = "ocr-ollama-panel" if is_api else "ocr-ollama-panel ocr-hidden"
+    scan_btn_cls = "ocr-hidden" if is_api else ""
+    rot_btn_cls = "" if is_api else "ocr-hidden"
+    return watch_cls, api_cls, _build_curl_example(channel_code or "KENH_API"), scan_btn_cls, rot_btn_cls
+
+
+def _render_channel_key_modal_content(channel_code: str, plain_key: str) -> Any:
+    ingest_url = build_public_url(f"/api/v1/ocr/ingest/{channel_code}")
+    curl_cmd = (
+        f'curl -X POST "{ingest_url}" \\\n'
+        f'  -H "X-API-Key: {plain_key}" \\\n'
+        f'  -F "files=@hoa_don.pdf"'
+    )
+    return dmc.Stack(
+        [
+            dmc.Alert(
+                "Hãy sao chép và lưu trữ khóa API này ở nơi an toàn ngay bây giờ. Vì lý do bảo mật, hệ thống sẽ không hiển thị lại khóa này sau khi bạn đóng hộp thoại.",
+                title="Chỉ hiển thị một lần",
+                color="orange",
+                icon=DashIconify(icon="lucide:shield-alert", width=18),
+            ),
+            dmc.Text("Khóa API (X-API-Key / Bearer Token)", size="xs", fw=600),
+            html.Pre(
+                plain_key,
+                id="ocr-ch-plain-key-box",
+                className="rh-code ocr-code-block",
+            ),
+            dmc.Text("Lệnh cURL mẫu để kiểm tra nhanh", size="xs", fw=600),
+            html.Pre(curl_cmd, className="rh-code ocr-code-block"),
+        ],
+        gap="xs",
+    )
+
+
+@callback(
+    Output("ocr-refresh-seq", "data", allow_duplicate=True),
+    Output("ocr-selected-channel-id", "data", allow_duplicate=True),
+    Output("ocr-channel-scan-result", "children", allow_duplicate=True),
+    Output("ocr-channel-key-modal", "opened"),
+    Output("ocr-channel-key-modal-content", "children"),
+    Output("ocr-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("ocr-btn-save-channel", "n_clicks"),
+    Input("ocr-btn-del-channel", "n_clicks"),
+    Input("ocr-btn-scan-channel-now", "n_clicks"),
+    Input("ocr-btn-rotate-channel-key", "n_clicks"),
+    Input("ocr-btn-close-channel-key-modal", "n_clicks"),
+    State("ocr-selected-channel-id", "data"),
+    State("ocr-channels-store", "data"),
+    State("ocr-ch-code", "value"),
+    State("ocr-ch-name", "value"),
+    State("ocr-ch-type", "value"),
+    State("ocr-ch-doctype", "value"),
+    State("ocr-ch-provider", "value"),
+    State("ocr-ch-dedup", "value"),
+    State("ocr-ch-subpath", "value"),
+    State("ocr-ch-poll-interval", "value"),
+    State("ocr-ch-max-mb", "value"),
+    State("ocr-ch-allowed-exts", "value"),
+    State("ocr-ch-description", "value"),
+    State("ocr-ch-is-active", "checked"),
+    State("ocr-refresh-seq", "data"),
+    prevent_initial_call=True,
+)
+def handle_channel_crud(
+    _save_clicks: int | None,
+    _del_clicks: int | None,
+    _scan_clicks: int | None,
+    _rotate_clicks: int | None,
+    _close_modal_clicks: int | None,
+    selected_id: int | None,
+    channels: list[dict[str, Any]] | None,
+    code: str | None,
+    name: str | None,
+    channel_type: str | None,
+    doc_type_code: str | None,
+    provider_val: str | None,
+    dedup_mode: str | None,
+    watch_subpath: str | None,
+    poll_interval_sec: Any,
+    max_file_mb: Any,
+    allowed_exts: list[str] | None,
+    description: str | None,
+    is_active: bool | None,
+    seq: int | None,
+) -> tuple[Any, Any, Any, Any, Any, Any]:
+    trig = str(dash_ctx.triggered_id or "")
+    if trig == "ocr-btn-close-channel-key-modal":
+        return no_update, no_update, no_update, False, [], no_update
+
+    ctx = get_current_ctx()
+    if ctx is None:
+        return no_update, no_update, no_update, no_update, no_update, [toast_error("Phiên đăng nhập đã hết hạn.")]
+
+    if trig == "ocr-btn-del-channel":
+        if not selected_id:
+            return no_update, no_update, no_update, no_update, no_update, [toast_warning("Vui lòng chọn kênh nạp cần xóa.")]
+        res_del = delete_ocr_ingest_channel(ctx, int(selected_id))
+        if not res_del.ok:
+            return no_update, no_update, no_update, no_update, no_update, [toast_error(_clean_msg(res_del.message or "Không thể xóa kênh nạp."))]
+        return int(seq or 0) + 1, None, [], False, [], [toast_success("Đã xóa kênh nạp tự động.")]
+
+    if trig == "ocr-btn-rotate-channel-key":
+        if not selected_id:
+            return no_update, no_update, no_update, no_update, no_update, [toast_warning("Vui lòng lưu hoặc chọn kênh Web API trước khi xoay khóa.")]
+        res_rot = rotate_ocr_channel_api_key(ctx, int(selected_id))
+        if not res_rot.ok or not isinstance(res_rot.data, dict):
+            return no_update, no_update, no_update, no_update, no_update, [toast_error(_clean_msg(res_rot.message or "Không thể xoay khóa API."))]
+        new_key = str(res_rot.data.get("plain_api_key") or "")
+        ch_code = str(res_rot.data.get("code") or "")
+        return (
+            int(seq or 0) + 1,
+            int(selected_id),
+            no_update,
+            True,
+            _render_channel_key_modal_content(ch_code, new_key),
+            [toast_success("Đã tạo khóa API mới cho kênh nạp.")],
+        )
+
+    if trig == "ocr-btn-scan-channel-now":
+        if not selected_id:
+            return no_update, no_update, no_update, no_update, no_update, [toast_warning("Vui lòng lưu hoặc chọn kênh Watch Folder trước khi quét.")]
+        res_scan = trigger_watch_folder_scan(ctx, int(selected_id), process_immediately=True, stability_sec=0.0)
+        if not res_scan.ok or not isinstance(res_scan.data, dict):
+            msg = _clean_msg(res_scan.message or "Không thể quét thư mục.")
+            alert = dmc.Alert(msg, title="Quét thư mục thất bại", color="red", icon=DashIconify(icon="lucide:alert-circle", width=16))
+            return no_update, no_update, alert, no_update, no_update, [toast_error(msg)]
+        sdata = res_scan.data
+        scanned = int(sdata.get("scanned_files") or 0)
+        queued = int(sdata.get("queued_count") or 0)
+        dups = int(sdata.get("duplicate_count") or 0)
+        failed = int(sdata.get("failed_count") or 0)
+        summary_msg = f"Đã quét {scanned} tệp trong {sdata.get('watch_dir')}: nạp mới {queued}, trùng bỏ qua {dups}, lỗi {failed}."
+        alert = dmc.Alert(
+            summary_msg,
+            title="Hoàn tất quét thư mục Watch Folder",
+            color="teal" if failed == 0 else "orange",
+            icon=DashIconify(icon="lucide:folder-check", width=16),
+            p="xs",
+        )
+        return int(seq or 0) + 1, int(selected_id), alert, no_update, no_update, [toast_success(f"Đã quét xong thư mục: nạp mới {queued} chứng từ.")]
+
+    # Lưu (Create / Update)
+    ch_type: Literal["WATCH_FOLDER", "HTTP_API"] = "HTTP_API" if channel_type == "HTTP_API" else "WATCH_FOLDER"
+    d_mode: Literal["SHA256", "EXTERNAL_REF", "NONE"] = (
+        dedup_mode  # type: ignore[assignment]
+        if dedup_mode in {"SHA256", "EXTERNAL_REF", "NONE"}
+        else "SHA256"
+    )
+    pv_id: int | None = None
+    if provider_val and provider_val != "OFFLINE":
+        try:
+            pv_id = int(provider_val)
+        except ValueError:
+            pv_id = None
+
+    exts_clean = [str(e) for e in (allowed_exts or []) if str(e).strip()] or None
+
+    if selected_id:
+        existing = next((c for c in (channels or []) if int(c["id"]) == int(selected_id)), None)
+        try:
+            dto_upd = OcrIngestChannelUpdateDTO(
+                name=(name or "").strip() or None,
+                description=(description or "").strip() or None,
+                channel_type=ch_type,
+                doc_type_code=(doc_type_code or "AUTO").strip().upper(),
+                provider_id=pv_id,
+                watch_subpath=(watch_subpath or "").strip() or None,
+                poll_interval_sec=int(poll_interval_sec or 30),
+                allowed_exts=exts_clean,
+                max_file_mb=int(max_file_mb or 25),
+                dedup_mode=d_mode,
+                is_active=bool(is_active),
+                row_version=int(existing["row_version"]) if existing and existing.get("row_version") else None,
+            )
+        except ValidationError as exc:
+            return no_update, no_update, no_update, no_update, no_update, [toast_error(_format_validation_error(exc))]
+
+        res_upd = update_ocr_ingest_channel(ctx, int(selected_id), dto_upd)
+        if not res_upd.ok or not isinstance(res_upd.data, dict):
+            return no_update, no_update, no_update, no_update, no_update, [toast_error(_clean_msg(res_upd.message or "Không thể cập nhật kênh nạp."))]
+        plain_key = res_upd.data.get("plain_api_key")
+        if plain_key:
+            return (
+                int(seq or 0) + 1,
+                int(selected_id),
+                no_update,
+                True,
+                _render_channel_key_modal_content(str(res_upd.data["code"]), str(plain_key)),
+                [toast_success("Đã cập nhật kênh và cấp khóa API mới.")],
+            )
+        return int(seq or 0) + 1, int(selected_id), no_update, no_update, no_update, [toast_success("Đã cập nhật cấu hình kênh nạp.")]
+
+    try:
+        dto_new = OcrIngestChannelCreateDTO(
+            code=(code or "").strip(),
+            name=(name or "").strip(),
+            description=(description or "").strip() or None,
+            channel_type=ch_type,
+            doc_type_code=(doc_type_code or "AUTO").strip().upper(),
+            provider_id=pv_id,
+            watch_subpath=(watch_subpath or "").strip() or None,
+            poll_interval_sec=int(poll_interval_sec or 30),
+            allowed_exts=exts_clean,
+            max_file_mb=int(max_file_mb or 25),
+            dedup_mode=d_mode,
+            is_active=bool(is_active),
+        )
+    except ValidationError as exc:
+        return no_update, no_update, no_update, no_update, no_update, [toast_error(_format_validation_error(exc))]
+
+    res_new = create_ocr_ingest_channel(ctx, dto_new)
+    if not res_new.ok or not isinstance(res_new.data, dict):
+        return no_update, no_update, no_update, no_update, no_update, [toast_error(_clean_msg(res_new.message or "Không thể tạo kênh nạp."))]
+
+    new_id = int(res_new.data["id"])
+    plain_key = res_new.data.get("plain_api_key")
+    if plain_key:
+        return (
+            int(seq or 0) + 1,
+            new_id,
+            [],
+            True,
+            _render_channel_key_modal_content(str(res_new.data["code"]), str(plain_key)),
+            [toast_success("Đã tạo kênh Web API và cấp khóa xác thực.")],
+        )
+    return int(seq or 0) + 1, new_id, [], False, [], [toast_success("Đã tạo kênh Watch Folder mới.")]

@@ -375,6 +375,36 @@ def _format_human_summary_line(envelope: Mapping[str, Any]) -> tuple[str, str, s
         )
         return title, body, color
 
+    if ev_type == "OCR_DOC_APPROVED":
+        doc_id = data.get("doc_id") or ev_key
+        doc_type = data.get("doc_type_code") or "OCR"
+        raw_header = data.get("header")
+        header: Mapping[str, Any] = raw_header if isinstance(raw_header, Mapping) else {}
+        doc_no = header.get("doc_no") or data.get("file_name") or f"#{doc_id}"
+        total = header.get("total_amount")
+        approved_by = data.get("approved_by") or "-"
+        source_ch = data.get("source_channel") or "WEB_UI"
+        total_part = f" | Tổng tiền: {total}" if total is not None else ""
+        title = f"[ReconHub] Chứng từ OCR đã duyệt — {doc_type} {doc_no} (#{doc_id})"
+        body = (
+            f"Sự kiện: {ev_type} lúc {emitted} | Loại: {doc_type} | Số CT: {doc_no}{total_part} | "
+            f"Nguồn: {source_ch} | Người duyệt: {approved_by}"
+        )
+        return title, body, "107C41"
+
+    if ev_type == "OCR_DOC_READY":
+        doc_id = data.get("doc_id") or ev_key
+        doc_type = data.get("doc_type_code") or "OCR"
+        file_name = data.get("file_name") or f"#{doc_id}"
+        status = data.get("review_status") or "NEEDS_REVIEW"
+        source_ch = data.get("source_channel") or "WATCH_FOLDER"
+        title = f"[ReconHub] Chứng từ OCR mới chờ duyệt — {doc_type} ({file_name})"
+        body = (
+            f"Sự kiện: {ev_type} lúc {emitted} | Tệp: {file_name} | Loại: {doc_type} | "
+            f"Trạng thái OCR: {status} | Kênh nguồn: {source_ch}"
+        )
+        return title, body, ("107C41" if status == "AUTO_OK" else "D83B01")
+
     if ev_type.startswith("AUDIT."):
         parts = ev_type.split(".")
         entity = data.get("entity") or (parts[1] if len(parts) > 1 else "-")
@@ -441,6 +471,67 @@ def build_sample_preview_envelope(event_type: str = "INGEST_COMPLETED") -> dict[
     ev = str(event_type or "INGEST_COMPLETED").strip().upper()
     if ev.startswith("AUDIT."):
         return build_audit_sample_envelope(ev)
+
+    if ev in ("OCR_DOC_APPROVED", "OCR_DOC_READY"):
+        is_approved = ev == "OCR_DOC_APPROVED"
+        return {
+            "event_type": ev,
+            "event_key": f"ocr-doc-101-{'approved' if is_approved else 'ready'}",
+            "emitted_at": "2026-12-09T14:20:00",
+            "data": {
+                "doc_id": 101,
+                "batch_id": 24,
+                "doc_type_code": "INVOICE",
+                "source_channel": "WATCH_FOLDER",
+                "channel_code": "INBOX_HOA_DON_HCM",
+                "external_ref_id": "ERP-AP-20261209-001",
+                "file_name": "HD_00001234_ABC.xml",
+                "download_url": build_public_url("/download/ocr-doc/101"),
+                "review_status": "APPROVED" if is_approved else "AUTO_OK",
+                "approved_by": "ketoan01" if is_approved else None,
+                "approved_at": "2026-12-09T14:20:00" if is_approved else None,
+                "confidence_score": "0.98",
+                "review_note": "Đã đối chiếu khớp PO và duyệt đẩy sang ERP" if is_approved else None,
+                "header": {
+                    "doc_no": "00001234",
+                    "doc_series": "1C26TAA",
+                    "doc_date": "2026-12-09",
+                    "seller_name": "Công ty TNHH Cung Ứng ABC",
+                    "seller_tax_code": "0312345678",
+                    "buyer_name": "Công ty Cổ phần Logistics ReconHub",
+                    "buyer_tax_code": "0309998888",
+                    "currency": "VND",
+                    "subtotal_amount": "15000000",
+                    "tax_amount": "1500000",
+                    "total_amount": "16500000",
+                    "po_no": "PO-2026-0891",
+                },
+                "lines": [
+                    {
+                        "line_no": 1,
+                        "item_code": "DV-VC-01",
+                        "item_name": "Dịch vụ vận chuyển container tuyến HCM - Bình Dương",
+                        "unit": "Chuyến",
+                        "qty": "2",
+                        "unit_price": "5000000",
+                        "discount": "0",
+                        "tax_rate": "10",
+                        "line_amount": "10000000",
+                    },
+                    {
+                        "line_no": 2,
+                        "item_code": "DV-BX-02",
+                        "item_name": "Phí bốc xếp và nâng hạ tại kho",
+                        "unit": "Lần",
+                        "qty": "5",
+                        "unit_price": "1000000",
+                        "discount": "0",
+                        "tax_rate": "10",
+                        "line_amount": "5000000",
+                    },
+                ],
+            },
+        }
 
     if ev == "REPORT_EXPORT_READY":
         return {

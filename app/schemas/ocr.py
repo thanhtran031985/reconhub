@@ -20,6 +20,9 @@ OcrExecMode = Literal["TEXT_ONLY", "VISION"]
 OcrSourceKind = Literal["XML", "PDF_TEXT", "PDF_SCAN", "IMAGE", "EXCEL", "DOCX"]
 OcrReviewStatus = Literal["PENDING", "AUTO_OK", "NEEDS_REVIEW", "APPROVED", "REJECTED", "FAILED"]
 OcrBatchStatus = Literal["QUEUED", "PROCESSING", "DONE", "PARTIAL", "FAILED"]
+OcrIngestChannelType = Literal["WATCH_FOLDER", "HTTP_API"]
+OcrSourceChannel = Literal["WEB_UI", "WATCH_FOLDER", "HTTP_API"]
+OcrDedupMode = Literal["SHA256", "EXTERNAL_REF", "NONE"]
 
 ALLOWED_OCR_EXTENSIONS: frozenset[str] = frozenset(
     {
@@ -288,6 +291,121 @@ class OcrDocReviewUpdateDTO(BaseModel):
     review_status: Literal["AUTO_OK", "NEEDS_REVIEW", "APPROVED", "REJECTED"] | None = None
     review_note: str | None = Field(default=None, max_length=1000)
     row_version: int = Field(..., ge=1)
+
+
+def _normalize_watch_subpath(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip().replace("\\", "/")
+    if not cleaned:
+        return None
+    if cleaned.startswith("/") or ":" in cleaned:
+        raise ValueError("Đường dẫn con thư mục theo dõi phải là đường dẫn tương đối bên trong thư mục gốc.")
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts or any(p in {".", ".."} for p in parts):
+        raise ValueError("Đường dẫn con thư mục theo dõi không được chứa '.' hoặc '..'.")
+    if any(p.lower() in {"processed", "failed"} for p in parts):
+        raise ValueError("Đường dẫn con không được trùng với thư mục lưu trữ quy ước 'processed' hoặc 'failed'.")
+    return "/".join(parts)
+
+
+def _normalize_allowed_exts(exts: list[str] | None) -> list[str] | None:
+    if exts is None:
+        return None
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw_ext in exts:
+        tok = str(raw_ext or "").strip().lower()
+        if not tok:
+            continue
+        if not tok.startswith("."):
+            tok = f".{tok}"
+        if tok not in ALLOWED_OCR_EXTENSIONS:
+            raise ValueError(f"Đuôi tệp '{tok}' không thuộc danh sách định dạng OCR hỗ trợ.")
+        if tok not in seen:
+            seen.add(tok)
+            cleaned.append(tok)
+    return cleaned or None
+
+
+class OcrIngestChannelCreateDTO(BaseModel):
+    """DTO tạo mới kênh nạp chứng từ tự động (WATCH_FOLDER hoặc HTTP_API)."""
+
+    code: str = Field(..., min_length=2, max_length=60)
+    name: str = Field(..., min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=500)
+    channel_type: OcrIngestChannelType = "WATCH_FOLDER"
+    doc_type_code: str = Field(default="AUTO", min_length=2, max_length=60)
+    provider_id: int | None = None
+    watch_subpath: str | None = Field(default=None, max_length=300)
+    poll_interval_sec: int = Field(default=30, ge=5, le=86400)
+    allowed_exts: list[str] | None = None
+    max_file_mb: int = Field(default=25, ge=1, le=100)
+    dedup_mode: OcrDedupMode = "SHA256"
+    is_active: bool = True
+
+    @field_validator("code")
+    @classmethod
+    def _validate_channel_code(cls, v: str) -> str:
+        code = v.strip().upper()
+        if not _CODE_RE.match(code):
+            raise ValueError("Mã kênh nạp chỉ gồm chữ in hoa, số và dấu gạch dưới (2–60 ký tự).")
+        return code
+
+    @field_validator("doc_type_code")
+    @classmethod
+    def _validate_doc_type(cls, v: str) -> str:
+        cleaned = v.strip().upper()
+        if cleaned != "AUTO" and not _CODE_RE.match(cleaned):
+            raise ValueError("Mã loại chứng từ phải là AUTO hoặc mã loại chứng từ hợp lệ.")
+        return cleaned
+
+    @field_validator("watch_subpath")
+    @classmethod
+    def _validate_subpath(cls, v: str | None) -> str | None:
+        return _normalize_watch_subpath(v)
+
+    @field_validator("allowed_exts")
+    @classmethod
+    def _validate_exts(cls, v: list[str] | None) -> list[str] | None:
+        return _normalize_allowed_exts(v)
+
+
+class OcrIngestChannelUpdateDTO(BaseModel):
+    """DTO cập nhật kênh nạp chứng từ tự động (hỗ trợ optimistic locking ROW_VERSION)."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=500)
+    channel_type: OcrIngestChannelType | None = None
+    doc_type_code: str | None = Field(default=None, min_length=2, max_length=60)
+    provider_id: int | None = None
+    watch_subpath: str | None = Field(default=None, max_length=300)
+    poll_interval_sec: int | None = Field(default=None, ge=5, le=86400)
+    allowed_exts: list[str] | None = None
+    max_file_mb: int | None = Field(default=None, ge=1, le=100)
+    dedup_mode: OcrDedupMode | None = None
+    is_active: bool | None = None
+    row_version: int | None = Field(default=None, ge=1)
+
+    @field_validator("doc_type_code")
+    @classmethod
+    def _validate_doc_type(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        cleaned = v.strip().upper()
+        if cleaned != "AUTO" and not _CODE_RE.match(cleaned):
+            raise ValueError("Mã loại chứng từ phải là AUTO hoặc mã loại chứng từ hợp lệ.")
+        return cleaned
+
+    @field_validator("watch_subpath")
+    @classmethod
+    def _validate_subpath(cls, v: str | None) -> str | None:
+        return _normalize_watch_subpath(v)
+
+    @field_validator("allowed_exts")
+    @classmethod
+    def _validate_exts(cls, v: list[str] | None) -> list[str] | None:
+        return _normalize_allowed_exts(v)
 
 
 # --- Seed 4 loại chứng từ mặc định (INVOICE, PO, SO, DO) -----------------

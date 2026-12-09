@@ -30,11 +30,11 @@ from sqlalchemy import Engine
 from sqlalchemy.exc import IntegrityError
 
 from app.core.audit import write_audit_log
-from app.core.config import get_settings
+from app.core.config import build_public_url, get_settings
 from app.core.context import Ctx
 from app.core.crypto import decrypt_secret, encrypt_secret
 from app.core.logging import get_logger
-from app.core.time import utc_now_naive
+from app.core.time import to_iso, utc_now_naive
 from app.db.engine import get_recon_engine
 from app.engine.ocr_llm import (
     LlmProviderConfig,
@@ -1206,7 +1206,10 @@ def _run_doc_extraction_pipeline(
             ocr_repo.refresh_batch_counters(conn, doc["batch_id"], now=now)
         raise ServiceError(ErrorCode.OCR_FILE_PURGED, "Không tìm thấy file gốc trên máy chủ.")
 
-    target_type = (override_doc_type_code or doc["doc_type_code"] or "AUTO").strip().upper()
+    effective_override = override_doc_type_code
+    if effective_override is None and batch and doc.get("review_status") == "PENDING":
+        effective_override = batch.get("doc_type_code")
+    target_type = (effective_override or doc["doc_type_code"] or "AUTO").strip().upper()
     warnings: list[str] = []
     raw_text = ""
     page_count = 1
@@ -1471,6 +1474,37 @@ def _run_doc_extraction_pipeline(
             updated_doc = ocr_repo.get_doc_by_id(conn, doc_id)
             assert updated_doc is not None
             updated_doc["lines"] = ocr_repo.get_doc_lines(conn, doc_id)
+
+            # Phát sự kiện OCR_DOC_READY (trong cùng transaction) cho chứng từ nạp từ kênh tự động
+            if updated_doc.get("source_channel") != "WEB_UI" and updated_doc["review_status"] in (
+                "AUTO_OK",
+                "NEEDS_REVIEW",
+            ):
+                from app.services.webhook_outbound import emit_outbound_event
+
+                emit_outbound_event(
+                    "OCR_DOC_READY",
+                    f"ocr-doc-{doc_id}-ready",
+                    {
+                        "doc_id": updated_doc["id"],
+                        "batch_id": updated_doc["batch_id"],
+                        "doc_type_code": updated_doc["doc_type_code"],
+                        "source_channel": updated_doc.get("source_channel") or "WEB_UI",
+                        "channel_code": updated_doc.get("channel_code") or None,
+                        "external_ref_id": updated_doc.get("external_ref_id") or None,
+                        "file_name": updated_doc["file_name"],
+                        "download_url": build_public_url(f"/download/ocr-doc/{doc_id}"),
+                        "review_status": updated_doc["review_status"],
+                        "approved_by": None,
+                        "approved_at": None,
+                        "confidence_score": updated_doc.get("confidence_score"),
+                        "review_note": updated_doc.get("review_note") or "",
+                        "header": updated_doc.get("header") or {},
+                        "lines": updated_doc["lines"],
+                    },
+                    actor=actor,
+                    conn=conn,
+                )
             return updated_doc
 
     except Exception as exc:  # noqa: BLE001
@@ -1549,6 +1583,8 @@ def create_ocr_upload_batch(
                 "BATCH_NO": batch_no,
                 "DOC_TYPE_CODE": eff_doc_type,
                 "PROVIDER_ID": provider_id,
+                "CHANNEL_ID": None,
+                "SOURCE_CHANNEL": "WEB_UI",
                 "STATUS": "QUEUED",
                 "TOTAL_FILES": len(validated_files),
                 "DONE_FILES": 0,
@@ -1661,6 +1697,8 @@ def list_ocr_docs(
     batch_id: int | None = None,
     doc_type_code: str | None = None,
     review_status: str | None = None,
+    source_channel: str | None = None,
+    channel_id: int | None = None,
     search: str | None = None,
     limit: int = 200,
     engine: Engine | None = None,
@@ -1673,6 +1711,8 @@ def list_ocr_docs(
             batch_id=batch_id,
             doc_type_code=doc_type_code,
             review_status=review_status,
+            source_channel=source_channel,
+            channel_id=channel_id,
             search=search,
             limit=limit,
         )
@@ -1777,6 +1817,37 @@ def update_ocr_doc_review(
         updated = ocr_repo.get_doc_by_id(conn, doc_id)
         assert updated is not None
         updated["lines"] = ocr_repo.get_doc_lines(conn, doc_id)
+
+        # Duyệt thủ công 100% -> phát sự kiện OCR_DOC_APPROVED vào Outbox trong cùng transaction
+        webhook_enqueued = 0
+        if eff_status == "APPROVED" and existing["review_status"] != "APPROVED":
+            from app.services.webhook_outbound import emit_outbound_event
+
+            webhook_enqueued = emit_outbound_event(
+                "OCR_DOC_APPROVED",
+                f"ocr-doc-{doc_id}-approved",
+                {
+                    "doc_id": updated["id"],
+                    "batch_id": updated["batch_id"],
+                    "doc_type_code": updated["doc_type_code"],
+                    "source_channel": updated.get("source_channel") or "WEB_UI",
+                    "channel_code": updated.get("channel_code") or None,
+                    "external_ref_id": updated.get("external_ref_id") or None,
+                    "file_name": updated["file_name"],
+                    "download_url": build_public_url(f"/download/ocr-doc/{doc_id}"),
+                    "review_status": "APPROVED",
+                    "approved_by": ctx.username,
+                    "approved_at": to_iso(now),
+                    "confidence_score": updated.get("confidence_score"),
+                    "review_note": updated.get("review_note") or "",
+                    "header": updated.get("header") or {},
+                    "lines": updated["lines"],
+                },
+                actor=ctx.username,
+                conn=conn,
+            )
+
+        updated["webhook_enqueued_count"] = webhook_enqueued
         return updated
 
 

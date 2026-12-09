@@ -16,6 +16,7 @@ from app.dynamic_form import callbacks as _df_callbacks  # noqa: F401
 from app.routes.auth_routes import auth_bp
 from app.routes.file_routes import file_bp
 from app.routes.health import health_bp
+from app.routes.ocr_ingest_routes import ocr_ingest_bp
 from app.routes.webhook_routes import webhook_bp
 from app.services import webhook_outbound as _webhook_outbound_bus  # noqa: F401
 from app.services.data_source import sync_current_metadata_source
@@ -62,6 +63,7 @@ def create_app() -> Dash:
     flask_server.register_blueprint(auth_bp)
     flask_server.register_blueprint(file_bp)
     flask_server.register_blueprint(webhook_bp)
+    flask_server.register_blueprint(ocr_ingest_bp)
 
     try:
         sync_current_metadata_source()
@@ -95,6 +97,15 @@ def create_app() -> Dash:
         if request.method == "POST" and path.startswith("/api/v1/webhooks/"):
             wh_slug = path.removeprefix("/api/v1/webhooks/")
             if wh_slug and "/" not in wh_slug and ".." not in wh_slug and "\\" not in wh_slug:
+                return None
+
+        # 2b. Cổng OCR Auto-Ingest API (/api/v1/ocr/ingest/<channel_code>[/docs/<doc_id>]) tự xác thực bằng API Key
+        if path.startswith("/api/v1/ocr/ingest/") and ".." not in path and "\\" not in path:
+            rest = path.removeprefix("/api/v1/ocr/ingest/")
+            raw_parts = rest.split("/")
+            if request.method == "POST" and len(raw_parts) == 1 and raw_parts[0]:
+                return None
+            if request.method == "GET" and len(raw_parts) == 3 and raw_parts[0] and raw_parts[1] == "docs" and raw_parts[2].isdigit():
                 return None
 
         # 3. Danh sách đường dẫn mở công khai

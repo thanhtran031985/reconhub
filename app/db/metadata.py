@@ -2243,6 +2243,44 @@ recon_ocr_partner_hint = Table(
     Index("ix_recon_ocr_hint_doctype", "DOC_TYPE_CODE"),
 )
 
+recon_ocr_ingest_channel = Table(
+    "RECON_OCR_INGEST_CHANNEL",
+    metadata,
+    pk_id_column(),
+    Column("CODE", String(60), nullable=False),
+    Column("NAME", String(200), nullable=False),
+    Column("DESCRIPTION", String(500), nullable=True),
+    Column("CHANNEL_TYPE", String(20), nullable=False, default="WATCH_FOLDER"),
+    Column("DOC_TYPE_CODE", String(60), nullable=False, default="AUTO"),
+    Column(
+        "PROVIDER_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_OCR_PROVIDER.ID", name="fk_recon_ocr_channel_provider"),
+        nullable=True,
+    ),
+    Column("WATCH_SUBPATH", String(300), nullable=True),
+    Column("POLL_INTERVAL_SEC", Integer, nullable=False, default=30),
+    Column("ALLOWED_EXTS_JSON", JsonText, nullable=True),
+    Column("API_KEY_HASH", String(128), nullable=True),
+    Column("API_KEY_ENC", String(2000), nullable=True),
+    Column("MAX_FILE_MB", Integer, nullable=False, default=25),
+    Column("DEDUP_MODE", String(20), nullable=False, default="SHA256"),
+    Column("LAST_SCAN_AT", DateTime, nullable=True),
+    Column("LAST_SCAN_STATUS", String(20), nullable=True),
+    Column("LAST_ERROR", String(1000), nullable=True),
+    Column("IS_ACTIVE", String(1), nullable=False, default="Y"),
+    Column("CREATED_BY", String(60), nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Column("UPDATED_BY", String(60), nullable=False),
+    Column("UPDATED_AT", DateTime, nullable=False),
+    Column("ROW_VERSION", Integer, nullable=False, default=1),
+    UniqueConstraint("CODE", name="uq_recon_ocr_channel_code"),
+    CheckConstraint("CHANNEL_TYPE IN ('WATCH_FOLDER', 'HTTP_API')", name="ck_recon_ocr_channel_type"),
+    CheckConstraint("DEDUP_MODE IN ('SHA256', 'EXTERNAL_REF', 'NONE')", name="ck_recon_ocr_channel_dedup"),
+    CheckConstraint("IS_ACTIVE IN ('Y', 'N')", name="ck_recon_ocr_channel_active"),
+    Index("ix_recon_ocr_channel_type_active", "CHANNEL_TYPE", "IS_ACTIVE"),
+)
+
 recon_ocr_batch = Table(
     "RECON_OCR_BATCH",
     metadata,
@@ -2255,6 +2293,13 @@ recon_ocr_batch = Table(
         ForeignKey("RECON_OCR_PROVIDER.ID", name="fk_recon_ocr_batch_provider"),
         nullable=True,
     ),
+    Column(
+        "CHANNEL_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_OCR_INGEST_CHANNEL.ID", name="fk_recon_ocr_batch_channel"),
+        nullable=True,
+    ),
+    Column("SOURCE_CHANNEL", String(20), nullable=False, default="WEB_UI"),
     Column("STATUS", String(20), nullable=False, default="QUEUED"),
     Column("TOTAL_FILES", Integer, nullable=False, default=0),
     Column("DONE_FILES", Integer, nullable=False, default=0),
@@ -2267,7 +2312,13 @@ recon_ocr_batch = Table(
         "STATUS IN ('QUEUED', 'PROCESSING', 'DONE', 'PARTIAL', 'FAILED')",
         name="ck_recon_ocr_batch_status",
     ),
+    CheckConstraint(
+        "SOURCE_CHANNEL IN ('WEB_UI', 'WATCH_FOLDER', 'HTTP_API')",
+        name="ck_recon_ocr_batch_source_ch",
+    ),
     Index("ix_recon_ocr_batch_created", "CREATED_AT"),
+    Index("ix_recon_ocr_batch_channel", "CHANNEL_ID"),
+    Index("ix_recon_ocr_batch_source_channel", "SOURCE_CHANNEL"),
 )
 
 recon_ocr_doc = Table(
@@ -2303,6 +2354,8 @@ recon_ocr_doc = Table(
     ),
     Column("LOCKED_BY", String(100), nullable=True),
     Column("LOCKED_AT", DateTime, nullable=True),
+    Column("EXTERNAL_REF_ID", String(160), nullable=True),
+    Column("SOURCE_ORIGINAL_PATH", String(500), nullable=True),
     Column("PURGED_AT", DateTime, nullable=True),
     Column("PURGED_BY", String(60), nullable=True),
     Column("CREATED_BY", String(60), nullable=False),
@@ -2321,6 +2374,8 @@ recon_ocr_doc = Table(
     Index("ix_recon_ocr_doc_batch", "BATCH_ID"),
     Index("ix_recon_ocr_doc_status_created", "REVIEW_STATUS", "CREATED_AT"),
     Index("ix_recon_ocr_doc_type", "DOC_TYPE_CODE"),
+    Index("ix_recon_ocr_doc_sha256", "FILE_SHA256"),
+    Index("ix_recon_ocr_doc_ext_ref", "EXTERNAL_REF_ID"),
 )
 
 recon_ocr_line = Table(

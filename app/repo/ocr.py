@@ -18,6 +18,7 @@ from app.db.metadata import (
     recon_ocr_batch,
     recon_ocr_doc,
     recon_ocr_doc_type,
+    recon_ocr_ingest_channel,
     recon_ocr_line,
     recon_ocr_partner_hint,
     recon_ocr_provider,
@@ -98,12 +99,47 @@ def serialize_partner_hint(row: Any) -> dict[str, Any]:
     }
 
 
+def serialize_ingest_channel(row: Any) -> dict[str, Any]:
+    """Serialize kênh nạp tự động — TUYỆT ĐỐI không lộ API_KEY_ENC hay API_KEY_HASH."""
+    code = str(row["CODE"])
+    exts_raw = row["ALLOWED_EXTS_JSON"]
+    return {
+        "id": int(row["ID"]),
+        "code": code,
+        "name": str(row["NAME"]),
+        "description": row["DESCRIPTION"] or "",
+        "channel_type": str(row["CHANNEL_TYPE"]),
+        "doc_type_code": str(row["DOC_TYPE_CODE"]),
+        "provider_id": int(row["PROVIDER_ID"]) if row["PROVIDER_ID"] is not None else None,
+        "watch_subpath": row["WATCH_SUBPATH"] or "",
+        "poll_interval_sec": int(row["POLL_INTERVAL_SEC"] or 30),
+        "allowed_exts": list(exts_raw) if isinstance(exts_raw, list) else [],
+        "has_api_key": bool(row["API_KEY_ENC"] or row["API_KEY_HASH"]),
+        "api_ingest_path": f"/api/v1/ocr/ingest/{code}",
+        "max_file_mb": int(row["MAX_FILE_MB"] or 25),
+        "dedup_mode": str(row["DEDUP_MODE"] or "SHA256"),
+        "last_scan_at": to_iso(row["LAST_SCAN_AT"]),
+        "last_scan_status": row["LAST_SCAN_STATUS"] or "",
+        "last_error": row["LAST_ERROR"] or "",
+        "is_active": str(row["IS_ACTIVE"]).upper() == "Y",
+        "created_by": str(row["CREATED_BY"]),
+        "created_at": to_iso(row["CREATED_AT"]),
+        "updated_by": str(row["UPDATED_BY"]),
+        "updated_at": to_iso(row["UPDATED_AT"]),
+        "row_version": int(row["ROW_VERSION"]),
+    }
+
+
 def serialize_batch(row: Any) -> dict[str, Any]:
+    row_get = row.get if hasattr(row, "get") else lambda k, d=None: row[k] if k in row else d
+    raw_ch_id = row_get("CHANNEL_ID")
     return {
         "id": int(row["ID"]),
         "batch_no": str(row["BATCH_NO"]),
         "doc_type_code": str(row["DOC_TYPE_CODE"]),
         "provider_id": int(row["PROVIDER_ID"]) if row["PROVIDER_ID"] is not None else None,
+        "channel_id": int(raw_ch_id) if raw_ch_id is not None else None,
+        "source_channel": str(row_get("SOURCE_CHANNEL") or "WEB_UI"),
         "status": str(row["STATUS"]),
         "total_files": int(row["TOTAL_FILES"] or 0),
         "done_files": int(row["DONE_FILES"] or 0),
@@ -134,9 +170,11 @@ def serialize_line(row: Any) -> dict[str, Any]:
 
 
 def serialize_doc(row: Any, *, line_count: int | None = None) -> dict[str, Any]:
+    row_get = row.get if hasattr(row, "get") else lambda k, d=None: row[k] if k in row else d
     header = row["HEADER_JSON"] if isinstance(row["HEADER_JSON"], dict) else {}
     validation = row["VALIDATION_JSON"] if isinstance(row["VALIDATION_JSON"], dict) else {}
     raw_ocr = row["RAW_OCR_JSON"] if isinstance(row["RAW_OCR_JSON"], dict) else {}
+    raw_ch_id = row_get("_CHANNEL_ID")
     out: dict[str, Any] = {
         "id": int(row["ID"]),
         "batch_id": int(row["BATCH_ID"]),
@@ -146,6 +184,12 @@ def serialize_doc(row: Any, *, line_count: int | None = None) -> dict[str, Any]:
         "file_sha256": row["FILE_SHA256"] or "",
         "storage_path": row["STORAGE_PATH"] or "",
         "source_kind": str(row["SOURCE_KIND"]),
+        "source_channel": str(row_get("_SOURCE_CHANNEL") or "WEB_UI"),
+        "channel_id": int(raw_ch_id) if raw_ch_id is not None else None,
+        "channel_code": str(row_get("_CHANNEL_CODE") or ""),
+        "channel_name": str(row_get("_CHANNEL_NAME") or ""),
+        "external_ref_id": str(row_get("EXTERNAL_REF_ID") or ""),
+        "source_original_path": str(row_get("SOURCE_ORIGINAL_PATH") or ""),
         "doc_type_code": str(row["DOC_TYPE_CODE"]),
         "extraction_method": str(row["EXTRACTION_METHOD"]),
         "header": header,
@@ -343,10 +387,15 @@ def update_provider(
 
 
 def delete_provider(conn: Connection, provider_id: int) -> int:
-    # Gỡ liên kết FK ở batch lịch sử và fallback provider trước khi xóa (giữ nguyên dữ liệu chứng từ)
+    # Gỡ liên kết FK ở batch lịch sử, kênh nạp tự động và fallback provider trước khi xóa
     conn.execute(
         recon_ocr_batch.update()
         .where(recon_ocr_batch.c.PROVIDER_ID == provider_id)
+        .values(PROVIDER_ID=None)
+    )
+    conn.execute(
+        recon_ocr_ingest_channel.update()
+        .where(recon_ocr_ingest_channel.c.PROVIDER_ID == provider_id)
         .values(PROVIDER_ID=None)
     )
     conn.execute(
@@ -355,6 +404,131 @@ def delete_provider(conn: Connection, provider_id: int) -> int:
         .values(FALLBACK_PROVIDER_ID=None)
     )
     res = conn.execute(delete(recon_ocr_provider).where(recon_ocr_provider.c.ID == provider_id))
+    return int(res.rowcount or 0)
+
+
+# ---------------------------------------------------------------------------
+# RECON_OCR_INGEST_CHANNEL (Task 130)
+# ---------------------------------------------------------------------------
+
+
+def list_ingest_channels(
+    conn: Connection,
+    *,
+    channel_type: str | None = None,
+    only_active: bool = False,
+) -> list[dict[str, Any]]:
+    stmt = select(recon_ocr_ingest_channel).order_by(
+        recon_ocr_ingest_channel.c.IS_ACTIVE.desc(),
+        recon_ocr_ingest_channel.c.CHANNEL_TYPE.asc(),
+        recon_ocr_ingest_channel.c.CODE.asc(),
+    )
+    if channel_type and channel_type.strip().upper() != "ALL":
+        stmt = stmt.where(recon_ocr_ingest_channel.c.CHANNEL_TYPE == channel_type.strip().upper())
+    if only_active:
+        stmt = stmt.where(recon_ocr_ingest_channel.c.IS_ACTIVE == "Y")
+    return [serialize_ingest_channel(r) for r in conn.execute(stmt).mappings().fetchall()]
+
+
+def list_active_watch_channels_raw(conn: Connection) -> list[dict[str, Any]]:
+    stmt = (
+        select(recon_ocr_ingest_channel)
+        .where(
+            recon_ocr_ingest_channel.c.CHANNEL_TYPE == "WATCH_FOLDER",
+            recon_ocr_ingest_channel.c.IS_ACTIVE == "Y",
+        )
+        .order_by(recon_ocr_ingest_channel.c.ID.asc())
+    )
+    return [dict(r) for r in conn.execute(stmt).mappings().fetchall()]
+
+
+def get_ingest_channel_by_id(conn: Connection, channel_id: int) -> dict[str, Any] | None:
+    row = (
+        conn.execute(select(recon_ocr_ingest_channel).where(recon_ocr_ingest_channel.c.ID == int(channel_id)))
+        .mappings()
+        .first()
+    )
+    return serialize_ingest_channel(row) if row is not None else None
+
+
+def get_ingest_channel_raw_by_id(conn: Connection, channel_id: int) -> dict[str, Any] | None:
+    row = (
+        conn.execute(select(recon_ocr_ingest_channel).where(recon_ocr_ingest_channel.c.ID == int(channel_id)))
+        .mappings()
+        .first()
+    )
+    return dict(row) if row is not None else None
+
+
+def get_ingest_channel_by_code(conn: Connection, code: str) -> dict[str, Any] | None:
+    row = (
+        conn.execute(
+            select(recon_ocr_ingest_channel).where(recon_ocr_ingest_channel.c.CODE == code.strip().upper())
+        )
+        .mappings()
+        .first()
+    )
+    return serialize_ingest_channel(row) if row is not None else None
+
+
+def get_ingest_channel_raw_by_code(conn: Connection, code: str) -> dict[str, Any] | None:
+    row = (
+        conn.execute(
+            select(recon_ocr_ingest_channel).where(recon_ocr_ingest_channel.c.CODE == code.strip().upper())
+        )
+        .mappings()
+        .first()
+    )
+    return dict(row) if row is not None else None
+
+
+def create_ingest_channel(conn: Connection, values: dict[str, Any]) -> int:
+    res = conn.execute(recon_ocr_ingest_channel.insert().values(**values))
+    return pk_from_insert(res)
+
+
+def update_ingest_channel(
+    conn: Connection,
+    channel_id: int,
+    values: dict[str, Any],
+    *,
+    expected_row_version: int | None = None,
+) -> int:
+    stmt = recon_ocr_ingest_channel.update().where(recon_ocr_ingest_channel.c.ID == int(channel_id))
+    if expected_row_version is not None:
+        stmt = stmt.where(recon_ocr_ingest_channel.c.ROW_VERSION == expected_row_version)
+    res = conn.execute(stmt.values(**values, ROW_VERSION=recon_ocr_ingest_channel.c.ROW_VERSION + 1))
+    return int(res.rowcount or 0)
+
+
+def update_ingest_channel_scan_state(
+    conn: Connection,
+    channel_id: int,
+    *,
+    last_scan_at: datetime,
+    last_scan_status: str,
+    last_error: str | None = None,
+) -> int:
+    res = conn.execute(
+        recon_ocr_ingest_channel.update()
+        .where(recon_ocr_ingest_channel.c.ID == int(channel_id))
+        .values(
+            LAST_SCAN_AT=last_scan_at,
+            LAST_SCAN_STATUS=last_scan_status[:20],
+            LAST_ERROR=last_error[:980] if last_error else None,
+        )
+    )
+    return int(res.rowcount or 0)
+
+
+def delete_ingest_channel(conn: Connection, channel_id: int) -> int:
+    # Gỡ liên kết FK ở batch lịch sử trước khi xóa kênh (bảo toàn lịch sử chứng từ)
+    conn.execute(
+        recon_ocr_batch.update()
+        .where(recon_ocr_batch.c.CHANNEL_ID == int(channel_id))
+        .values(CHANNEL_ID=None)
+    )
+    res = conn.execute(delete(recon_ocr_ingest_channel).where(recon_ocr_ingest_channel.c.ID == int(channel_id)))
     return int(res.rowcount or 0)
 
 
@@ -473,8 +647,25 @@ def create_doc(conn: Connection, values: dict[str, Any]) -> int:
     return pk_from_insert(res)
 
 
+def _doc_select_with_channel() -> Any:
+    return (
+        select(
+            recon_ocr_doc,
+            recon_ocr_batch.c.SOURCE_CHANNEL.label("_SOURCE_CHANNEL"),
+            recon_ocr_batch.c.CHANNEL_ID.label("_CHANNEL_ID"),
+            recon_ocr_ingest_channel.c.CODE.label("_CHANNEL_CODE"),
+            recon_ocr_ingest_channel.c.NAME.label("_CHANNEL_NAME"),
+        )
+        .join(recon_ocr_batch, recon_ocr_batch.c.ID == recon_ocr_doc.c.BATCH_ID)
+        .outerjoin(
+            recon_ocr_ingest_channel,
+            recon_ocr_ingest_channel.c.ID == recon_ocr_batch.c.CHANNEL_ID,
+        )
+    )
+
+
 def get_doc_by_id(conn: Connection, doc_id: int) -> dict[str, Any] | None:
-    row = conn.execute(select(recon_ocr_doc).where(recon_ocr_doc.c.ID == doc_id)).mappings().first()
+    row = conn.execute(_doc_select_with_channel().where(recon_ocr_doc.c.ID == doc_id)).mappings().first()
     if row is None:
         return None
     cnt = int(
@@ -482,6 +673,55 @@ def get_doc_by_id(conn: Connection, doc_id: int) -> dict[str, Any] | None:
         or 0
     )
     return serialize_doc(row, line_count=cnt)
+
+
+def find_existing_doc_by_sha256(
+    conn: Connection,
+    file_sha256: str,
+    *,
+    channel_id: int | None = None,
+) -> int | None:
+    """Tìm chứng từ đã tồn tại theo SHA-256 (bỏ qua bản FAILED để cho phép nạp lại)."""
+    stmt = (
+        select(recon_ocr_doc.c.ID)
+        .join(recon_ocr_batch, recon_ocr_batch.c.ID == recon_ocr_doc.c.BATCH_ID)
+        .where(
+            recon_ocr_doc.c.FILE_SHA256 == file_sha256,
+            recon_ocr_doc.c.REVIEW_STATUS != "FAILED",
+        )
+        .order_by(recon_ocr_doc.c.ID.desc())
+        .limit(1)
+    )
+    if channel_id is not None:
+        stmt = stmt.where(recon_ocr_batch.c.CHANNEL_ID == int(channel_id))
+    row = conn.execute(stmt).first()
+    return int(row[0]) if row is not None else None
+
+
+def find_existing_doc_by_external_ref(
+    conn: Connection,
+    external_ref_id: str,
+    *,
+    channel_id: int | None = None,
+) -> int | None:
+    """Tìm chứng từ đã tồn tại theo EXTERNAL_REF_ID (bỏ qua bản FAILED)."""
+    ref = external_ref_id.strip()
+    if not ref:
+        return None
+    stmt = (
+        select(recon_ocr_doc.c.ID)
+        .join(recon_ocr_batch, recon_ocr_batch.c.ID == recon_ocr_doc.c.BATCH_ID)
+        .where(
+            recon_ocr_doc.c.EXTERNAL_REF_ID == ref,
+            recon_ocr_doc.c.REVIEW_STATUS != "FAILED",
+        )
+        .order_by(recon_ocr_doc.c.ID.desc())
+        .limit(1)
+    )
+    if channel_id is not None:
+        stmt = stmt.where(recon_ocr_batch.c.CHANNEL_ID == int(channel_id))
+    row = conn.execute(stmt).first()
+    return int(row[0]) if row is not None else None
 
 
 def get_doc_lines(conn: Connection, doc_id: int) -> list[dict[str, Any]]:
@@ -503,23 +743,31 @@ def list_docs(
     batch_id: int | None = None,
     doc_type_code: str | None = None,
     review_status: str | None = None,
+    source_channel: str | None = None,
+    channel_id: int | None = None,
     search: str | None = None,
     limit: int = 200,
 ) -> list[dict[str, Any]]:
-    """Liệt kê chứng từ OCR kèm line_count bằng 2 query (chống N+1)."""
-    stmt = select(recon_ocr_doc).order_by(recon_ocr_doc.c.ID.desc())
+    """Liệt kê chứng từ OCR kèm kênh nguồn và line_count bằng 2 query (chống N+1)."""
+    stmt = _doc_select_with_channel().order_by(recon_ocr_doc.c.ID.desc())
     if batch_id is not None:
         stmt = stmt.where(recon_ocr_doc.c.BATCH_ID == int(batch_id))
     if doc_type_code and doc_type_code.upper() not in {"ALL", "AUTO"}:
         stmt = stmt.where(recon_ocr_doc.c.DOC_TYPE_CODE == doc_type_code.strip().upper())
     if review_status and review_status.upper() != "ALL":
         stmt = stmt.where(recon_ocr_doc.c.REVIEW_STATUS == review_status.strip().upper())
+    if source_channel and source_channel.upper() != "ALL":
+        stmt = stmt.where(recon_ocr_batch.c.SOURCE_CHANNEL == source_channel.strip().upper())
+    if channel_id is not None:
+        stmt = stmt.where(recon_ocr_batch.c.CHANNEL_ID == int(channel_id))
     if search and search.strip():
         pat = f"%{search.strip().lower()}%"
         stmt = stmt.where(
             or_(
                 func.lower(recon_ocr_doc.c.FILE_NAME).like(pat),
                 func.lower(recon_ocr_doc.c.DOC_TYPE_CODE).like(pat),
+                func.lower(func.coalesce(recon_ocr_doc.c.EXTERNAL_REF_ID, "")).like(pat),
+                func.lower(func.coalesce(recon_ocr_ingest_channel.c.CODE, "")).like(pat),
             )
         )
     stmt = stmt.limit(max(1, min(int(limit), 500)))

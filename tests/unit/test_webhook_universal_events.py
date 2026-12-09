@@ -61,6 +61,8 @@ class TestCatalogAndCanonicalEntity:
             "INGEST_FAILED",
             "REPORT_EXPORT_READY",
             "REPORT_EXPORT_FAILED",
+            "OCR_DOC_APPROVED",
+            "OCR_DOC_READY",
         )
         assert DOMAIN_EVENT_TYPES == expected
         assert [item["value"] for item in DOMAIN_EVENT_CATALOG] == list(expected)

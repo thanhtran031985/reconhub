@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-09T07:18:19.331551+00:00",
+  "generated_at": "2026-12-09T15:07:17.020921+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -5538,6 +5538,24 @@
           "unique": false
         },
         {
+          "default": null,
+          "foreign_key": "RECON_OCR_INGEST_CHANNEL.ID",
+          "name": "CHANNEL_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "WEB_UI",
+          "foreign_key": null,
+          "name": "SOURCE_CHANNEL",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
           "default": "QUEUED",
           "foreign_key": null,
           "name": "STATUS",
@@ -5606,6 +5624,13 @@
       "domain_label": "Đối soát",
       "foreign_keys": [
         {
+          "column": "CHANNEL_ID",
+          "constraint_name": "fk_recon_ocr_batch_channel",
+          "on_delete": null,
+          "references_column": "ID",
+          "references_table": "RECON_OCR_INGEST_CHANNEL"
+        },
+        {
           "column": "PROVIDER_ID",
           "constraint_name": "fk_recon_ocr_batch_provider",
           "on_delete": null,
@@ -5616,9 +5641,23 @@
       "indexes": [
         {
           "columns": [
+            "CHANNEL_ID"
+          ],
+          "name": "ix_recon_ocr_batch_channel",
+          "unique": false
+        },
+        {
+          "columns": [
             "CREATED_AT"
           ],
           "name": "ix_recon_ocr_batch_created",
+          "unique": false
+        },
+        {
+          "columns": [
+            "SOURCE_CHANNEL"
+          ],
+          "name": "ix_recon_ocr_batch_source_channel",
           "unique": false
         }
       ],
@@ -5824,6 +5863,24 @@
         {
           "default": null,
           "foreign_key": null,
+          "name": "EXTERNAL_REF_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(160)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SOURCE_ORIGINAL_PATH",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
           "name": "PURGED_AT",
           "nullable": true,
           "primary_key": false,
@@ -5910,6 +5967,20 @@
             "BATCH_ID"
           ],
           "name": "ix_recon_ocr_doc_batch",
+          "unique": false
+        },
+        {
+          "columns": [
+            "EXTERNAL_REF_ID"
+          ],
+          "name": "ix_recon_ocr_doc_ext_ref",
+          "unique": false
+        },
+        {
+          "columns": [
+            "FILE_SHA256"
+          ],
+          "name": "ix_recon_ocr_doc_sha256",
           "unique": false
         },
         {
@@ -6121,6 +6192,255 @@
             "CODE"
           ],
           "name": "uq_recon_ocr_doctype_code"
+        }
+      ]
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": true
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "NAME",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(200)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "DESCRIPTION",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": "WATCH_FOLDER",
+          "foreign_key": null,
+          "name": "CHANNEL_TYPE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": "AUTO",
+          "foreign_key": null,
+          "name": "DOC_TYPE_CODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_OCR_PROVIDER.ID",
+          "name": "PROVIDER_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "WATCH_SUBPATH",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(300)",
+          "unique": false
+        },
+        {
+          "default": "30",
+          "foreign_key": null,
+          "name": "POLL_INTERVAL_SEC",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ALLOWED_EXTS_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "API_KEY_HASH",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(128)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "API_KEY_ENC",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(2000)",
+          "unique": false
+        },
+        {
+          "default": "25",
+          "foreign_key": null,
+          "name": "MAX_FILE_MB",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "SHA256",
+          "foreign_key": null,
+          "name": "DEDUP_MODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "LAST_SCAN_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "LAST_SCAN_STATUS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "LAST_ERROR",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(1000)",
+          "unique": false
+        },
+        {
+          "default": "Y",
+          "foreign_key": null,
+          "name": "IS_ACTIVE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_BY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_BY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "ROW_VERSION",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        }
+      ],
+      "description": "Cấu hình kênh nạp chứng từ OCR tự động (Watch Folder máy chủ và Web API)",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [
+        {
+          "column": "PROVIDER_ID",
+          "constraint_name": "fk_recon_ocr_channel_provider",
+          "on_delete": null,
+          "references_column": "ID",
+          "references_table": "RECON_OCR_PROVIDER"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "CHANNEL_TYPE",
+            "IS_ACTIVE"
+          ],
+          "name": "ix_recon_ocr_channel_type_active",
+          "unique": false
+        }
+      ],
+      "name": "RECON_OCR_INGEST_CHANNEL",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0035_ocr_auto_ingest_hub",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": [
+        {
+          "columns": [
+            "CODE"
+          ],
+          "name": "uq_recon_ocr_channel_code"
         }
       ]
     },
@@ -12920,6 +13240,6 @@
       ]
     }
   ],
-  "version": "0034_ocr_document_studio",
+  "version": "0035_ocr_auto_ingest_hub",
   "warnings": []
 }

@@ -1186,5 +1186,77 @@
     "migration_id": "0034_ocr_document_studio",
     "task_id": null,
     "timestamp": "2026-12-09T07:18:19.499509+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_OCR_INGEST_CHANNEL",
+    "migration_id": "0035_ocr_auto_ingest_hub",
+    "task_id": null,
+    "timestamp": "2026-12-09T15:07:17.191035+00:00"
+  },
+  {
+    "after": "INTEGER, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_OCR_BATCH.CHANNEL_ID",
+    "migration_id": "0035_ocr_auto_ingest_hub",
+    "task_id": null,
+    "timestamp": "2026-12-09T15:07:17.191035+00:00"
+  },
+  {
+    "after": "VARCHAR(20), nullable=False",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_OCR_BATCH.SOURCE_CHANNEL",
+    "migration_id": "0035_ocr_auto_ingest_hub",
+    "task_id": null,
+    "timestamp": "2026-12-09T15:07:17.191035+00:00"
+  },
+  {
+    "after": "CHANNEL_ID->RECON_OCR_INGEST_CHANNEL.ID; PROVIDER_ID->RECON_OCR_PROVIDER.ID",
+    "before": "PROVIDER_ID->RECON_OCR_PROVIDER.ID",
+    "change_type": "FK_CHANGED",
+    "entity": "RECON_OCR_BATCH",
+    "migration_id": "0035_ocr_auto_ingest_hub",
+    "task_id": null,
+    "timestamp": "2026-12-09T15:07:17.191035+00:00"
+  },
+  {
+    "after": "ix_recon_ocr_batch_channel(CHANNEL_ID); ix_recon_ocr_batch_created(CREATED_AT); ix_recon_ocr_batch_source_channel(SOURCE_CHANNEL)",
+    "before": "ix_recon_ocr_batch_created(CREATED_AT)",
+    "change_type": "INDEX_CHANGED",
+    "entity": "RECON_OCR_BATCH",
+    "migration_id": "0035_ocr_auto_ingest_hub",
+    "task_id": null,
+    "timestamp": "2026-12-09T15:07:17.191035+00:00"
+  },
+  {
+    "after": "VARCHAR(160), nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_OCR_DOC.EXTERNAL_REF_ID",
+    "migration_id": "0035_ocr_auto_ingest_hub",
+    "task_id": null,
+    "timestamp": "2026-12-09T15:07:17.191035+00:00"
+  },
+  {
+    "after": "VARCHAR(500), nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_OCR_DOC.SOURCE_ORIGINAL_PATH",
+    "migration_id": "0035_ocr_auto_ingest_hub",
+    "task_id": null,
+    "timestamp": "2026-12-09T15:07:17.191035+00:00"
+  },
+  {
+    "after": "ix_recon_ocr_doc_batch(BATCH_ID); ix_recon_ocr_doc_ext_ref(EXTERNAL_REF_ID); ix_recon_ocr_doc_sha256(FILE_SHA256); ix_recon_ocr_doc_status_created(REVIEW_STATUS,CREATED_AT); ix_recon_ocr_doc_type(DOC_TYPE_CODE)",
+    "before": "ix_recon_ocr_doc_batch(BATCH_ID); ix_recon_ocr_doc_status_created(REVIEW_STATUS,CREATED_AT); ix_recon_ocr_doc_type(DOC_TYPE_CODE)",
+    "change_type": "INDEX_CHANGED",
+    "entity": "RECON_OCR_DOC",
+    "migration_id": "0035_ocr_auto_ingest_hub",
+    "task_id": null,
+    "timestamp": "2026-12-09T15:07:17.191035+00:00"
   }
 ]
