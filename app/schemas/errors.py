@@ -206,6 +206,13 @@ class ErrorCode(StrEnum):
     APPROVAL_BULK_NOT_ALLOWED = "APPROVAL_BULK_NOT_ALLOWED"
     APPROVAL_SLA_CONFIG_INVALID = "APPROVAL_SLA_CONFIG_INVALID"
 
+    # AI Engineering Playbook & Screen Knowledge Base (task 999)
+    KB_ITEM_NOT_FOUND = "KB_ITEM_NOT_FOUND"
+    KB_ITEM_CODE_EXISTS = "KB_ITEM_CODE_EXISTS"
+    KB_PROJECT_NOT_FOUND = "KB_PROJECT_NOT_FOUND"
+    KB_BUNDLE_INVALID = "KB_BUNDLE_INVALID"
+    KB_REVISION_NOT_FOUND = "KB_REVISION_NOT_FOUND"
+
 
 class ServiceError(Exception):
     """Exception nghiệp vụ được ném trong service, bắt bởi decorator @service."""

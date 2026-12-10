@@ -1,0 +1,2618 @@
+"""Trang Kho tri thức AI & Màn hình (/ai-playbook) — Task 999 Bước 5.
+
+Giao diện Master–Detail Fluent Compact (không cuộn toàn trang ở 1440x900 và 1366x768):
+- Thanh công cụ trên 1 dòng gọn: chuyển phân khu (Tất cả / Khung chuẩn / Hồ sơ màn hình),
+  tìm kiếm, lọc Tầng / Danh mục / Dự án nguồn, chip báo Screen Drift (chỉ hiện khi > 0),
+  và cụm nút hành động phân nhóm bằng dấu `|` (Đồng bộ Repo, Nhập gói dự án, Thêm mục,
+  Đóng gói cho Dự án mới).
+- Cột trái Master (~42%): Tabulator Grid dùng chung `00_tabulator_shared.js`, đủ 4 trạng thái
+  dữ liệu (đang tải, trống, lỗi giữ dữ liệu cũ kèm Thử lại, có dữ liệu).
+- Cột phải Detail (~58%): Header gọn kèm nút quản trị inline + 3 Tab cuộn nội bộ độc lập:
+  1. Tổng quan & Cảnh báo lỗi (metadata kiến trúc, 2 thẻ Cảnh báo Nghiệp vụ & Kỹ thuật, Markdown).
+  2. Trình sinh Prompt Đa-Stack (chọn 6 Tech Stack đích, biến mẫu, bật/tắt cảnh báo, Sao chép).
+  3. Xem trước Chuẩn Đa-AI (5 hệ sinh thái AI) & Lịch sử phiên bản (Khôi phục phiên bản).
+- 5 Modal: Thêm/Chỉnh sửa mục, Thăng hạng tầng, Xác nhận xóa, Nhập gói kb-bundle.json,
+  Đóng gói Starter Kit (.zip) cho Dự án mới.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+from typing import Any
+from urllib.parse import urlencode
+
+import dash
+import dash_mantine_components as dmc
+from dash import (
+    ALL,
+    ClientsideFunction,
+    Input,
+    Output,
+    State,
+    callback,
+    clientside_callback,
+    dcc,
+    html,
+    no_update,
+)
+from dash import ctx as dash_ctx
+from dash_iconify import DashIconify
+from pydantic import ValidationError
+
+from app.core.context import Ctx
+from app.core.session import get_current_ctx
+from app.schemas.ai_playbook import (
+    KB_AI_TARGET_LABELS,
+    KB_AI_TARGETS,
+    KB_CATEGORIES,
+    KB_CATEGORY_LABELS,
+    KB_SCOPE_TIER_LABELS,
+    KB_SCOPE_TIERS,
+    KbBundlePayloadDTO,
+    KbItemCreateDTO,
+    KbItemUpdateDTO,
+    KbPromoteTierDTO,
+    KbPromptCompileRequestDTO,
+)
+from app.services.ai_playbook import (
+    compile_kb_item_prompt,
+    create_kb_item,
+    delete_kb_item,
+    get_kb_item_detail,
+    import_kb_bundle,
+    list_kb_overview,
+    preview_kb_item_ai_format,
+    promote_kb_item_tier,
+    restore_kb_item_revision,
+    sync_from_reconhub_repo,
+    update_kb_item,
+)
+from app.services.perm import has_role, page_gate
+from app.ui.components.alert_box import alert_box
+from app.ui.components.button import button_danger, button_primary
+from app.ui.components.empty_state import empty_state
+from app.ui.components.notification import toast_error, toast_success
+from app.ui.formatters import format_number, format_vn_minute_dt
+
+try:
+    dash.register_page(  # type: ignore[no-untyped-call]
+        __name__,
+        path="/ai-playbook",
+        title="Kho tri thức AI & Màn hình — ReconHub",
+        name="Kho tri thức AI & Màn hình",
+    )
+except Exception:
+    pass
+
+MENU_CODE = "ai_playbook"
+
+_BANG_CHAR = chr(33)
+
+VIEW_MODE_OPTIONS: list[dict[str, str]] = [
+    {"value": "ALL", "label": "Tất cả"},
+    {"value": "STANDARDS", "label": "Khung chuẩn"},
+    {"value": "BLUEPRINTS", "label": "Hồ sơ màn hình"},
+]
+
+TIER_FILTER_OPTIONS: list[dict[str, str]] = [
+    {"value": "ALL", "label": "Tất cả tầng"},
+    *[{"value": tier, "label": KB_SCOPE_TIER_LABELS[tier]} for tier in KB_SCOPE_TIERS],
+]
+
+TIER_SELECT_OPTIONS: list[dict[str, str]] = [
+    {"value": tier, "label": KB_SCOPE_TIER_LABELS[tier]} for tier in KB_SCOPE_TIERS
+]
+
+CATEGORY_FILTER_OPTIONS: list[dict[str, str]] = [
+    {"value": "ALL", "label": "Tất cả danh mục"},
+    *[{"value": cat, "label": KB_CATEGORY_LABELS[cat]} for cat in KB_CATEGORIES],
+]
+
+CATEGORY_SELECT_OPTIONS: list[dict[str, str]] = [
+    {"value": cat, "label": KB_CATEGORY_LABELS[cat]} for cat in KB_CATEGORIES
+]
+
+AI_TARGET_SEGMENT_OPTIONS: list[dict[str, str]] = [
+    {"value": "antigravity", "label": "Antigravity / Codex"},
+    {"value": "claude", "label": "Claude Code"},
+    {"value": "cursor", "label": "Cursor (.mdc)"},
+    {"value": "copilot", "label": "GitHub Copilot"},
+    {"value": "windsurf", "label": "Windsurf / Cline"},
+]
+
+AI_TARGET_MULTI_OPTIONS: list[dict[str, str]] = [
+    {"value": code, "label": KB_AI_TARGET_LABELS[code]} for code in KB_AI_TARGETS
+]
+
+KNOWN_STACK_PACKS: list[dict[str, str]] = [
+    {"value": "python-dash-mantine", "label": "python-dash-mantine"},
+    {"value": "sqlalchemy-sqlite-oracle", "label": "sqlalchemy-sqlite-oracle"},
+    {"value": "nextjs-ts-tailwind", "label": "nextjs-ts-tailwind"},
+    {"value": "react-fastapi-postgres", "label": "react-fastapi-postgres"},
+    {"value": "angular-dotnet-sqlserver", "label": "angular-dotnet-sqlserver"},
+]
+
+DEFAULT_STACK_PROFILE_OPTIONS: list[dict[str, str]] = [
+    {"value": "python-dash-mantine", "label": "Python 3.12 + Dash 3 + Mantine v8 (DMC 2.x)"},
+    {"value": "nextjs-ts-tailwind", "label": "Next.js App Router + TypeScript + Tailwind CSS"},
+    {"value": "react-fastapi-postgres", "label": "React + TypeScript + FastAPI + PostgreSQL"},
+    {"value": "vue-nestjs-postgres", "label": "Vue 3 + TypeScript + NestJS + PostgreSQL"},
+    {"value": "angular-dotnet-sqlserver", "label": "Angular + .NET 8 + SQL Server"},
+    {"value": "custom", "label": "Tech Stack tùy chỉnh"},
+]
+
+_TIER_BADGE_COLORS: dict[str, str] = {
+    "UNIVERSAL": "ok",
+    "STACK_PACK": "info",
+    "PROJECT_LOCAL": "purple",
+}
+
+_SEVERITY_COLORS: dict[str, str] = {
+    "HIGH": "crit",
+    "MEDIUM": "warn",
+    "LOW": "info",
+}
+
+_SEVERITY_LABELS: dict[str, str] = {
+    "HIGH": "Cao",
+    "MEDIUM": "Trung bình",
+    "LOW": "Thấp",
+}
+
+
+# ---------------------------------------------------------------------------
+# Pure Helpers (chuẩn hóa dữ liệu, dựng URL tải gói, render thành phần)
+# ---------------------------------------------------------------------------
+
+
+def _can_edit_kb(ctx: Ctx | None) -> bool:
+    return bool(ctx is not None and has_role(ctx, "ADMIN"))
+
+
+def _clean_msg(text: str | None) -> str:
+    return str(text or "").replace(_BANG_CHAR, ".").strip()
+
+
+def _format_validation_error(exc: ValidationError) -> str:
+    parts: list[str] = []
+    for err in exc.errors()[:3]:
+        loc = ".".join(str(x) for x in err.get("loc", []))
+        raw_msg = str(err.get("msg") or "Dữ liệu không hợp lệ").replace("Value error, ", "")
+        msg = _clean_msg(raw_msg)
+        parts.append(f"{loc}: {msg}" if loc else msg)
+    return "; ".join(parts) if parts else "Dữ liệu chưa hợp lệ."
+
+
+def _inline_switch(switch_el: Any) -> html.Div:
+    return html.Div(className="rh-inline-switch-cell", children=[switch_el])
+
+
+def _toolbar_sep(*, visible: bool = True, comp_id: str | None = None) -> html.Span:
+    kwargs: dict[str, Any] = {
+        "className": "kb-toolbar-sep",
+        "style": {} if visible else {"display": "none"},
+        "children": "|",
+    }
+    if comp_id:
+        kwargs["id"] = comp_id
+    return html.Span(**kwargs)
+
+
+def build_stack_profile_options(stack_profiles: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    if not stack_profiles:
+        return list(DEFAULT_STACK_PROFILE_OPTIONS)
+    opts: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for prof in stack_profiles:
+        code = str(prof.get("code") or "").strip()
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        label = str(prof.get("name") or prof.get("label") or code).strip()
+        opts.append({"value": code, "label": label})
+    return opts or list(DEFAULT_STACK_PROFILE_OPTIONS)
+
+
+def build_project_filter_options(projects: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    opts: list[dict[str, str]] = [{"value": "ALL", "label": "Tất cả dự án"}]
+    seen: set[str] = set()
+    for proj in projects or []:
+        code = str(proj.get("code") or "").strip().upper()
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        opts.append({"value": code, "label": code})
+    return opts
+
+
+def build_project_select_options(projects: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    opts: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for proj in projects or []:
+        code = str(proj.get("code") or "").strip().upper()
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        name = str(proj.get("name") or code).strip()
+        opts.append({"value": code, "label": f"{code} — {name}" if name != code else code})
+    if not opts:
+        opts = [
+            {"value": "GLOBAL", "label": "GLOBAL — Chuẩn chung"},
+            {"value": "RECONHUB", "label": "RECONHUB — ReconHub"},
+        ]
+    return opts
+
+
+def build_master_grid_rows(items: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for it in items or []:
+        cat = str(it.get("category") or "").upper()
+        biz_cnt = len(it.get("business_pitfalls") or [])
+        tech_cnt = len(it.get("tech_pitfalls") or [])
+        rows.append(
+            {
+                "id": int(it["id"]),
+                "code": str(it.get("code") or ""),
+                "title": str(it.get("title") or ""),
+                "summary": str(it.get("summary") or ""),
+                "scope_tier": str(it.get("scope_tier") or "PROJECT_LOCAL").upper(),
+                "category": cat,
+                "category_label": KB_CATEGORY_LABELS.get(cat, cat),
+                "project_code": str(it.get("project_code") or "GLOBAL").upper(),
+                "business_pitfall_count": biz_cnt,
+                "tech_pitfall_count": tech_cnt,
+                "pitfall_count": biz_cnt + tech_cnt,
+                "item_version": int(it.get("item_version") or 1),
+            }
+        )
+    return rows
+
+
+def build_starter_kit_download_url(
+    *,
+    project_name: str | None,
+    project_code: str | None,
+    target_stack: str | None,
+    db_dialect: str | None,
+    tiers: list[str] | None,
+    stack_packs: list[str] | None,
+    ai_targets: list[str] | None,
+    include_blueprints: bool | None,
+    include_explorer: bool | None,
+) -> str:
+    """Dựng URL GET `/download/ai-playbook-kit?...` tương thích hoàn toàn với `app/routes/kb_routes.py`."""
+    eff_name = str(project_name or "NewProject").strip() or "NewProject"
+    eff_code = str(project_code or "NEW_PROJECT").strip().upper() or "NEW_PROJECT"
+    eff_stack = str(target_stack or "python-dash-mantine").strip() or "python-dash-mantine"
+    eff_db = str(db_dialect or "PostgreSQL").strip() or "PostgreSQL"
+    eff_tiers = [str(t).strip().upper() for t in (tiers or []) if str(t).strip()] or [
+        "UNIVERSAL",
+        "STACK_PACK",
+    ]
+    eff_packs = [str(p).strip() for p in (stack_packs or []) if str(p).strip()]
+    eff_ai = [str(a).strip().lower() for a in (ai_targets or []) if str(a).strip()] or list(
+        KB_AI_TARGETS
+    )
+
+    params: dict[str, str] = {
+        "project_name": eff_name,
+        "project_code": eff_code,
+        "target_stack": eff_stack,
+        "db_dialect": eff_db,
+        "tiers": ",".join(eff_tiers),
+        "ai_targets": ",".join(eff_ai),
+        "include_blueprints": "1" if include_blueprints else "0",
+        "include_explorer": "1" if include_explorer else "0",
+    }
+    if eff_packs:
+        params["stack_packs"] = ",".join(eff_packs)
+    return f"/download/ai-playbook-kit?{urlencode(params)}"
+
+
+def _render_master_stats_chips(stats: dict[str, Any] | None) -> list[Any]:
+    st = stats or {}
+    return [
+        dmc.Badge(f"Chung {int(st.get('universal') or 0)}", color="ok", variant="light", size="xs"),
+        dmc.Badge(f"Stack {int(st.get('stack_pack') or 0)}", color="info", variant="light", size="xs"),
+        dmc.Badge(f"Riêng {int(st.get('project_local') or 0)}", color="purple", variant="light", size="xs"),
+    ]
+
+
+def _render_drift_chip_props(drift: dict[str, Any] | None) -> tuple[str, dict[str, str]]:
+    uncovered = list((drift or {}).get("uncovered_business_pages") or [])
+    if not uncovered:
+        return "", {"display": "none"}
+    return f"Thiếu hồ sơ: {len(uncovered)} màn hình", {}
+
+
+def render_detail_header_info(item: dict[str, Any] | None) -> Any:
+    if not item:
+        return dmc.Text("Chưa chọn mục tri thức", size="sm", fw=600, c="dimmed")
+    tier = str(item.get("scope_tier") or "PROJECT_LOCAL").upper()
+    cat = str(item.get("category") or "").upper()
+    ver = int(item.get("item_version") or 1)
+    return html.Div(
+        className="kb-detail-header-left",
+        children=[
+            html.Div(
+                className="kb-detail-header-title-row",
+                children=[
+                    dmc.Badge(
+                        str(item.get("code") or ""),
+                        variant="outline",
+                        color="primary",
+                        size="sm",
+                        className="kb-mono",
+                    ),
+                    dmc.Text(str(item.get("title") or ""), size="sm", fw=600, c="var(--ink)"),
+                ],
+            ),
+            dmc.Group(
+                gap=6,
+                wrap="wrap",
+                children=[
+                    dmc.Badge(
+                        KB_SCOPE_TIER_LABELS.get(tier, tier),
+                        color=_TIER_BADGE_COLORS.get(tier, "gray"),
+                        variant="light",
+                        size="xs",
+                    ),
+                    dmc.Badge(
+                        KB_CATEGORY_LABELS.get(cat, cat),
+                        color="gray",
+                        variant="light",
+                        size="xs",
+                    ),
+                    dmc.Badge(
+                        str(item.get("project_code") or "GLOBAL"),
+                        color="gray",
+                        variant="outline",
+                        size="xs",
+                        className="kb-mono",
+                    ),
+                    dmc.Badge(
+                        f"v{ver}",
+                        color="info",
+                        variant="outline",
+                        size="xs",
+                        className="kb-mono",
+                    ),
+                ],
+            ),
+        ],
+    )
+
+
+def _as_str_list(val: Any) -> list[str]:
+    if isinstance(val, str):
+        s = val.strip()
+        return [s] if s else []
+    if isinstance(val, (list, tuple, set)):
+        out: list[str] = []
+        for entry in val:
+            s = str(entry or "").strip()
+            if s:
+                out.append(s)
+        return out
+    return []
+
+
+def _render_meta_cell(label: str, values: list[str]) -> html.Div | None:
+    if not values:
+        return None
+    return html.Div(
+        className="kb-meta-cell",
+        children=[
+            html.Span(label, className="kb-meta-label"),
+            html.Div(
+                className="kb-meta-chips",
+                children=[html.Span(v, className="kb-chip-mono", title=v) for v in values[:12]],
+            ),
+        ],
+    )
+
+
+def render_detail_meta_panel(item: dict[str, Any] | None) -> Any:
+    if not item:
+        return None
+    meta = dict(item.get("meta") or {})
+    routes = _as_str_list(meta.get("routes") or meta.get("route"))
+    page_files = _as_str_list(meta.get("page_files") or meta.get("source_files"))
+    ux_pattern = _as_str_list(meta.get("ux_pattern") or item.get("archetype_code"))
+    roles = _as_str_list(meta.get("roles"))
+    tables = _as_str_list(meta.get("tables"))
+    services = _as_str_list(meta.get("services"))
+    lessons = _as_str_list(meta.get("related_lessons"))
+    stack_pack = _as_str_list(item.get("stack_pack_code"))
+    source_ref = _as_str_list(item.get("source_ref"))
+
+    cells = [
+        c
+        for c in [
+            _render_meta_cell("Tuyến đường (Routes)", routes),
+            _render_meta_cell("Tệp màn hình (Page Files)", page_files),
+            _render_meta_cell("Mẫu UX / Kiến trúc", ux_pattern),
+            _render_meta_cell("Phân quyền (Roles)", roles),
+            _render_meta_cell("Bảng CSDL (Tables)", tables),
+            _render_meta_cell("Dịch vụ liên quan (Services)", services),
+            _render_meta_cell("Bài học liên kết", lessons),
+            _render_meta_cell("Gói công nghệ (Stack Pack)", stack_pack),
+            _render_meta_cell("Tệp nguồn tham chiếu", source_ref),
+        ]
+        if c is not None
+    ]
+    summary = str(item.get("summary") or "").strip()
+    children: list[Any] = []
+    if summary:
+        children.append(dmc.Text(summary, size="xs", c="dimmed"))
+    if cells:
+        children.append(html.Div(className="kb-meta-grid", children=cells))
+    return dmc.Stack(gap="xs", children=children) if children else None
+
+
+def _render_pitfall_card(
+    *,
+    title: str,
+    subtitle: str,
+    icon: str,
+    tone_cls: str,
+    pitfalls: list[dict[str, Any]],
+) -> html.Div:
+    items_ui: list[Any] = []
+    if not pitfalls:
+        items_ui.append(
+            dmc.Text("Chưa ghi nhận cảnh báo lỗi cho mục này.", size="xs", c="dimmed")
+        )
+    else:
+        for pf in pitfalls:
+            sev = str(pf.get("severity") or "HIGH").upper()
+            sev_color = _SEVERITY_COLORS.get(sev, "gray")
+            sev_label = _SEVERITY_LABELS.get(sev, sev)
+            pf_title = str(pf.get("title") or "Cảnh báo")
+            pf_detail = str(pf.get("detail") or "")
+            pf_guard = str(pf.get("guard") or "").strip()
+            body_nodes: list[Any] = [
+                dmc.Group(
+                    gap=6,
+                    align="center",
+                    wrap="nowrap",
+                    children=[
+                        dmc.Badge(sev_label, color=sev_color, variant="light", size="xs"),
+                        dmc.Text(pf_title, size="xs", fw=600, c="var(--ink)"),
+                    ],
+                ),
+            ]
+            if pf_detail:
+                body_nodes.append(html.Div(pf_detail, className="kb-pitfall-detail"))
+            if pf_guard:
+                body_nodes.append(
+                    html.Div(f"Phòng tránh: {pf_guard}", className="kb-pitfall-guard")
+                )
+            items_ui.append(html.Div(className="kb-pitfall-item", children=body_nodes))
+
+    return html.Div(
+        className=f"kb-pitfall-card {tone_cls}",
+        children=[
+            dmc.Group(
+                justify="space-between",
+                align="center",
+                gap=6,
+                children=[
+                    dmc.Group(
+                        gap=6,
+                        align="center",
+                        children=[
+                            DashIconify(icon=icon, width=16),
+                            dmc.Text(title, size="sm", fw=600, c="var(--ink)"),
+                        ],
+                    ),
+                    dmc.Badge(f"{len(pitfalls)} mục", color="gray", variant="light", size="xs"),
+                ],
+            ),
+            dmc.Text(subtitle, size="xs", c="dimmed"),
+            dmc.Stack(gap=6, children=items_ui),
+        ],
+    )
+
+
+def render_detail_pitfalls_panel(item: dict[str, Any] | None) -> Any:
+    if not item:
+        return None
+    biz = list(item.get("business_pitfalls") or [])
+    tech = list(item.get("tech_pitfalls") or [])
+    return html.Div(
+        className="kb-pitfall-grid",
+        children=[
+            _render_pitfall_card(
+                title="Cảnh báo Lỗi Nghiệp vụ & Biên dữ liệu",
+                subtitle="Độc lập ngôn ngữ và framework, giữ nguyên khi đổi Tech Stack",
+                icon="lucide:shield-alert",
+                tone_cls="is-business",
+                pitfalls=biz,
+            ),
+            _render_pitfall_card(
+                title="Cảnh báo Lỗi Kỹ thuật & UI/UX",
+                subtitle="Ràng buộc triển khai, hiệu năng, bảo mật và trải nghiệm giao diện",
+                icon="lucide:wrench",
+                tone_cls="is-tech",
+                pitfalls=tech,
+            ),
+        ],
+    )
+
+
+def render_detail_content_panel(item: dict[str, Any] | None) -> Any:
+    if not item:
+        return None
+    content = str(item.get("content_md") or "").strip()
+    if not content:
+        return None
+    return html.Div(
+        className="kb-markdown-card",
+        children=[
+            dcc.Markdown(content, dangerously_allow_html=False),
+        ],
+    )
+
+
+def render_revisions_panel(
+    revisions: list[dict[str, Any]] | None,
+    *,
+    current_version: int,
+    can_edit: bool,
+) -> Any:
+    if not revisions:
+        return dmc.Text("Chưa có lịch sử phiên bản nào được ghi nhận.", size="xs", c="dimmed")
+    rows: list[Any] = []
+    for rev in revisions:
+        ver = int(rev.get("item_version") or 1)
+        created_vn = format_vn_minute_dt(rev.get("created_at"))
+        author = str(rev.get("created_by") or "system")
+        note = str(rev.get("change_note") or "Cập nhật nội dung")
+        is_current = ver == current_version
+
+        right_el: Any = None
+        if is_current:
+            right_el = dmc.Badge("Hiện tại", color="ok", variant="light", size="xs")
+        elif can_edit:
+            right_el = dmc.Button(
+                "Khôi phục",
+                id={"type": "kb-btn-restore-rev", "version": ver},
+                variant="light",
+                color="primary",
+                size="xs",
+                leftSection=DashIconify(icon="lucide:history", width=13),
+            )
+
+        rows.append(
+            html.Div(
+                className="kb-rev-row",
+                children=[
+                    html.Div(
+                        className="kb-rev-meta",
+                        children=[
+                            dmc.Badge(f"v{ver}", color="info", variant="outline", size="xs", className="kb-mono"),
+                            dmc.Text(created_vn, size="xs", c="dimmed", className="kb-mono"),
+                            dmc.Text(author, size="xs", fw=600, c="var(--ink)"),
+                            dmc.Text(note, size="xs", c="var(--ink)"),
+                        ],
+                    ),
+                    right_el,
+                ],
+            )
+        )
+    return html.Div(className="kb-revisions-list", children=rows)
+
+
+def _format_prompt_stats(compiled: dict[str, Any] | None) -> str:
+    if not compiled:
+        return "0 ký tự"
+    chars = format_number(compiled.get("char_count") or 0)
+    biz = int(compiled.get("business_pitfall_count") or 0)
+    tech = int(compiled.get("tech_pitfall_count") or 0)
+    return f"{chars} ký tự · {biz} bẫy nghiệp vụ · {tech} bẫy kỹ thuật"
+
+
+def _parse_pitfalls_json_input(raw_text: str | None, field_label: str) -> tuple[list[dict[str, Any]] | None, str | None]:
+    text = str(raw_text or "").strip()
+    if not text:
+        return [], None
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        return None, f"{field_label} không phải JSON hợp lệ: {exc.msg}."
+    if not isinstance(parsed, list):
+        return None, f"{field_label} phải là mảng JSON các đối tượng cảnh báo."
+    return parsed, None
+
+
+# ---------------------------------------------------------------------------
+# Modals Builders (0 child ID trùng `<modal-id>-body`, `-header`, `-title`)
+# ---------------------------------------------------------------------------
+
+
+def _build_editor_modal(project_options: list[dict[str, str]]) -> dmc.Modal:
+    stack_pack_values = [o["value"] for o in KNOWN_STACK_PACKS]
+    return dmc.Modal(
+        id="kb-editor-modal",
+        title="Thêm / Chỉnh sửa Mục Tri thức",
+        size="xl",
+        centered=True,
+        opened=False,
+        children=dmc.Stack(
+            id="kb-ed-content",
+            gap="xs",
+            children=[
+                html.Div(id="kb-ed-feedback"),
+                dmc.SimpleGrid(
+                    cols=3,
+                    spacing="xs",
+                    children=[
+                        dmc.Select(
+                            id="kb-ed-project",
+                            label="Dự án nguồn",
+                            data=project_options,
+                            value="GLOBAL",
+                            allowDeselect=False,
+                            size="xs",
+                        ),
+                        dmc.TextInput(
+                            id="kb-ed-code",
+                            label="Mã mục tri thức",
+                            placeholder="Nhập mã định danh chữ hoa",
+                            size="xs",
+                            className="kb-mono-input",
+                        ),
+                        dmc.Select(
+                            id="kb-ed-category",
+                            label="Danh mục",
+                            data=CATEGORY_SELECT_OPTIONS,
+                            value="ARCHITECTURE",
+                            allowDeselect=False,
+                            size="xs",
+                        ),
+                    ],
+                ),
+                dmc.SimpleGrid(
+                    cols=3,
+                    spacing="xs",
+                    children=[
+                        dmc.TextInput(
+                            id="kb-ed-title",
+                            label="Tiêu đề",
+                            placeholder="Nhập tiêu đề mục tri thức",
+                            size="xs",
+                        ),
+                        dmc.Select(
+                            id="kb-ed-tier",
+                            label="Tầng tri thức",
+                            data=TIER_SELECT_OPTIONS,
+                            value="UNIVERSAL",
+                            allowDeselect=False,
+                            size="xs",
+                        ),
+                        dmc.Autocomplete(
+                            id="kb-ed-stack-pack",
+                            label="Mã Stack Pack",
+                            placeholder="Chỉ nhập khi chọn tầng Theo Stack",
+                            data=stack_pack_values,
+                            value="",
+                            size="xs",
+                        ),
+                    ],
+                ),
+                dmc.SimpleGrid(
+                    cols=2,
+                    spacing="xs",
+                    children=[
+                        dmc.TextInput(
+                            id="kb-ed-archetype",
+                            label="Mẫu kiến trúc (Archetype)",
+                            placeholder="Nhập mã mẫu kiến trúc nếu có",
+                            size="xs",
+                            className="kb-mono-input",
+                        ),
+                        dmc.TextInput(
+                            id="kb-ed-summary",
+                            label="Tóm tắt ngắn",
+                            placeholder="Mô tả ngắn gọn mục đích của mục tri thức",
+                            size="xs",
+                        ),
+                    ],
+                ),
+                dmc.Textarea(
+                    id="kb-ed-content-md",
+                    label="Nội dung chi tiết (Markdown)",
+                    placeholder="Nhập tài liệu quy chuẩn hoặc hồ sơ kiến trúc bằng Markdown",
+                    minRows=5,
+                    autosize=True,
+                    maxRows=10,
+                    size="xs",
+                ),
+                dmc.Textarea(
+                    id="kb-ed-prompt-md",
+                    label="Khuôn Prompt cốt lõi (Markdown)",
+                    placeholder="Nhập khuôn đặc tả triển khai dùng cho Trình sinh Prompt Đa-Stack",
+                    minRows=4,
+                    autosize=True,
+                    maxRows=8,
+                    size="xs",
+                ),
+                dmc.SimpleGrid(
+                    cols=2,
+                    spacing="xs",
+                    children=[
+                        dmc.Textarea(
+                            id="kb-ed-biz-pitfalls-json",
+                            label="Cảnh báo Lỗi Nghiệp vụ (JSON)",
+                            placeholder="Nhập danh sách cảnh báo lỗi nghiệp vụ dạng mảng JSON",
+                            minRows=3,
+                            autosize=True,
+                            maxRows=6,
+                            size="xs",
+                            className="kb-mono-input",
+                        ),
+                        dmc.Textarea(
+                            id="kb-ed-tech-pitfalls-json",
+                            label="Cảnh báo Lỗi Kỹ thuật và UI/UX (JSON)",
+                            placeholder="Nhập danh sách cảnh báo kỹ thuật dạng mảng JSON",
+                            minRows=3,
+                            autosize=True,
+                            maxRows=6,
+                            size="xs",
+                            className="kb-mono-input",
+                        ),
+                    ],
+                ),
+                dmc.TextInput(
+                    id="kb-ed-change-note",
+                    label="Ghi chú thay đổi phiên bản",
+                    placeholder="Ghi ngắn lý do tạo mới hoặc cập nhật phiên bản",
+                    size="xs",
+                ),
+                dmc.Group(
+                    justify="flex-end",
+                    gap="xs",
+                    mt="xs",
+                    children=[
+                        dmc.Button("Hủy", id="kb-ed-cancel", variant="subtle", color="gray", size="xs"),
+                        button_primary("Lưu mục", id="kb-ed-save", icon="lucide:save", size="xs"),
+                    ],
+                ),
+            ],
+        ),
+    )
+
+
+def _build_promote_modal() -> dmc.Modal:
+    stack_pack_values = [o["value"] for o in KNOWN_STACK_PACKS]
+    return dmc.Modal(
+        id="kb-promote-modal",
+        title="Thăng hạng tầng tri thức",
+        size="md",
+        centered=True,
+        opened=False,
+        children=dmc.Stack(
+            id="kb-prom-content",
+            gap="xs",
+            children=[
+                html.Div(id="kb-prom-feedback"),
+                html.Div(id="kb-prom-info"),
+                dmc.Select(
+                    id="kb-prom-target-tier",
+                    label="Tầng đích",
+                    data=[
+                        {"value": "UNIVERSAL", "label": KB_SCOPE_TIER_LABELS["UNIVERSAL"]},
+                        {"value": "STACK_PACK", "label": KB_SCOPE_TIER_LABELS["STACK_PACK"]},
+                    ],
+                    value="UNIVERSAL",
+                    allowDeselect=False,
+                    size="xs",
+                ),
+                dmc.Autocomplete(
+                    id="kb-prom-stack-pack",
+                    label="Mã gói công nghệ (Stack Pack)",
+                    placeholder="Bắt buộc khi thăng hạng lên tầng Theo Stack",
+                    data=stack_pack_values,
+                    value="",
+                    size="xs",
+                ),
+                dmc.TextInput(
+                    id="kb-prom-note",
+                    label="Ghi chú thăng hạng",
+                    placeholder="Nêu lý do chuẩn hóa thành tri thức dùng chung",
+                    size="xs",
+                ),
+                dmc.Group(
+                    justify="flex-end",
+                    gap="xs",
+                    mt="xs",
+                    children=[
+                        dmc.Button("Hủy", id="kb-prom-cancel", variant="subtle", color="gray", size="xs"),
+                        dmc.Button(
+                            "Xác nhận thăng hạng",
+                            id="kb-prom-confirm",
+                            color="teal",
+                            variant="filled",
+                            size="xs",
+                            leftSection=DashIconify(icon="lucide:arrow-up-circle", width=14),
+                        ),
+                    ],
+                ),
+            ],
+        ),
+    )
+
+
+def _build_delete_modal() -> dmc.Modal:
+    return dmc.Modal(
+        id="kb-delete-modal",
+        title="Xác nhận xóa mục tri thức",
+        size="sm",
+        centered=True,
+        opened=False,
+        children=dmc.Stack(
+            id="kb-del-content",
+            gap="sm",
+            children=[
+                html.Div(
+                    id="kb-del-summary",
+                    children=dmc.Text(
+                        "Thao tác này sẽ xóa mục tri thức cùng toàn bộ lịch sử phiên bản liên quan.",
+                        size="sm",
+                    ),
+                ),
+                dmc.Group(
+                    justify="flex-end",
+                    gap="xs",
+                    children=[
+                        dmc.Button("Hủy", id="kb-del-cancel", variant="subtle", color="gray", size="xs"),
+                        button_danger("Xác nhận xóa", id="kb-del-confirm", size="xs"),
+                    ],
+                ),
+            ],
+        ),
+    )
+
+
+def _build_import_modal() -> dmc.Modal:
+    return dmc.Modal(
+        id="kb-import-modal",
+        title="Nhập gói tri thức kb-bundle.json",
+        size="lg",
+        centered=True,
+        opened=False,
+        children=dmc.Stack(
+            id="kb-imp-content",
+            gap="xs",
+            children=[
+                html.Div(id="kb-import-feedback"),
+                dcc.Upload(
+                    id="kb-import-upload",
+                    accept=".json,application/json",
+                    multiple=False,
+                    children=html.Div(
+                        className="kb-upload-dropzone",
+                        children=[
+                            dmc.Group(
+                                justify="center",
+                                gap=6,
+                                children=[
+                                    DashIconify(icon="lucide:file-up", width=16),
+                                    dmc.Text(
+                                        "Kéo thả hoặc bấm để chọn tệp kb-bundle.json từ dự án khác",
+                                        size="xs",
+                                        fw=600,
+                                    ),
+                                ],
+                            ),
+                        ],
+                    ),
+                ),
+                html.Div(id="kb-import-file-status"),
+                dmc.Textarea(
+                    id="kb-import-json-text",
+                    label="Nội dung gói JSON (có thể dán trực tiếp)",
+                    placeholder="Chọn tệp hoặc dán nội dung JSON gói trao đổi tri thức tại đây",
+                    minRows=8,
+                    autosize=True,
+                    maxRows=14,
+                    size="xs",
+                    className="kb-mono-input",
+                ),
+                dmc.Group(
+                    justify="flex-end",
+                    gap="xs",
+                    mt="xs",
+                    children=[
+                        dmc.Button("Hủy", id="kb-import-cancel", variant="subtle", color="gray", size="xs"),
+                        button_primary(
+                            "Nhập và hợp nhất",
+                            id="kb-import-confirm",
+                            icon="lucide:upload",
+                            size="xs",
+                        ),
+                    ],
+                ),
+            ],
+        ),
+    )
+
+
+def _build_export_modal(stack_options: list[dict[str, str]]) -> dmc.Modal:
+    default_href = build_starter_kit_download_url(
+        project_name="NewProject",
+        project_code="NEW_PROJECT",
+        target_stack="python-dash-mantine",
+        db_dialect="PostgreSQL",
+        tiers=["UNIVERSAL", "STACK_PACK"],
+        stack_packs=["python-dash-mantine", "sqlalchemy-sqlite-oracle"],
+        ai_targets=list(KB_AI_TARGETS),
+        include_blueprints=True,
+        include_explorer=True,
+    )
+    return dmc.Modal(
+        id="kb-export-modal",
+        title="Đóng gói Starter Kit cho Dự án mới",
+        size="lg",
+        centered=True,
+        opened=False,
+        children=dmc.Stack(
+            id="kb-exp-content",
+            gap="xs",
+            children=[
+                dmc.SimpleGrid(
+                    cols=2,
+                    spacing="xs",
+                    children=[
+                        dmc.TextInput(
+                            id="kb-exp-project-name",
+                            label="Tên dự án mới",
+                            value="NewProject",
+                            size="xs",
+                        ),
+                        dmc.TextInput(
+                            id="kb-exp-project-code",
+                            label="Mã dự án",
+                            value="NEW_PROJECT",
+                            size="xs",
+                            className="kb-mono-input",
+                        ),
+                    ],
+                ),
+                dmc.SimpleGrid(
+                    cols=2,
+                    spacing="xs",
+                    children=[
+                        dmc.Select(
+                            id="kb-exp-target-stack",
+                            label="Tech Stack đích",
+                            data=stack_options,
+                            value="python-dash-mantine",
+                            allowDeselect=False,
+                            size="xs",
+                        ),
+                        dmc.TextInput(
+                            id="kb-exp-db-dialect",
+                            label="Hệ quản trị CSDL",
+                            value="PostgreSQL",
+                            size="xs",
+                        ),
+                    ],
+                ),
+                dmc.SimpleGrid(
+                    cols=2,
+                    spacing="xs",
+                    children=[
+                        dmc.MultiSelect(
+                            id="kb-exp-tiers",
+                            label="Các tầng tri thức đóng gói",
+                            data=TIER_SELECT_OPTIONS,
+                            value=["UNIVERSAL", "STACK_PACK"],
+                            size="xs",
+                        ),
+                        dmc.MultiSelect(
+                            id="kb-exp-stack-packs",
+                            label="Gói công nghệ đi kèm",
+                            data=KNOWN_STACK_PACKS,
+                            value=["python-dash-mantine", "sqlalchemy-sqlite-oracle"],
+                            size="xs",
+                        ),
+                    ],
+                ),
+                dmc.MultiSelect(
+                    id="kb-exp-ai-targets",
+                    label="Hệ sinh thái AI đích",
+                    data=AI_TARGET_MULTI_OPTIONS,
+                    value=list(KB_AI_TARGETS),
+                    size="xs",
+                ),
+                dmc.SimpleGrid(
+                    cols=2,
+                    spacing="xs",
+                    children=[
+                        _inline_switch(
+                            dmc.Switch(
+                                id="kb-exp-inc-blueprints",
+                                label="Đính kèm Hồ sơ Màn hình tham chiếu",
+                                checked=True,
+                                size="xs",
+                            )
+                        ),
+                        _inline_switch(
+                            dmc.Switch(
+                                id="kb-exp-inc-explorer",
+                                label="Đính kèm trang tra cứu kb-explorer.html",
+                                checked=True,
+                                size="xs",
+                            )
+                        ),
+                    ],
+                ),
+                dmc.Text(
+                    id="kb-exp-summary",
+                    size="xs",
+                    c="dimmed",
+                    children="Gói xuất gồm đủ 5 chuẩn AI, khung tài liệu khởi tạo, kb-bundle.json và kb-explorer.html.",
+                ),
+                dmc.Group(
+                    justify="space-between",
+                    align="center",
+                    mt="xs",
+                    children=[
+                        html.A(
+                            id="kb-exp-bundle-link",
+                            href="/download/ai-playbook-bundle",
+                            target="_blank",
+                            className="kb-download-anchor",
+                            children=dmc.Button(
+                                "Tải kb-bundle.json",
+                                variant="default",
+                                size="xs",
+                                leftSection=DashIconify(icon="lucide:file-json", width=14),
+                            ),
+                        ),
+                        dmc.Group(
+                            gap="xs",
+                            children=[
+                                dmc.Button("Đóng", id="kb-exp-close", variant="subtle", color="gray", size="xs"),
+                                html.A(
+                                    id="kb-exp-download-link",
+                                    href=default_href,
+                                    target="_blank",
+                                    className="kb-download-anchor",
+                                    children=dmc.Button(
+                                        "Tải gói Starter Kit (.zip)",
+                                        id="kb-exp-download-btn",
+                                        variant="filled",
+                                        color="primary",
+                                        size="xs",
+                                        leftSection=DashIconify(icon="lucide:download", width=14),
+                                    ),
+                                ),
+                            ],
+                        ),
+                    ],
+                ),
+            ],
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Page Layout
+# ---------------------------------------------------------------------------
+
+
+def layout(**_: Any) -> Any:
+    """Layout chính của màn hình Kho tri thức AI & Màn hình (/ai-playbook)."""
+    ctx = get_current_ctx()
+    gate = page_gate(ctx, MENU_CODE)
+    if gate:
+        return html.Div(
+            className="ds-gate-wrap",
+            children=[
+                dcc.Location(id="kb-gate-redirect", href=gate),
+                alert_box(
+                    "Bạn không có quyền truy cập trang Kho tri thức AI và Màn hình.",
+                    tone="crit",
+                ),
+            ],
+        )
+
+    assert ctx is not None
+    can_edit = _can_edit_kb(ctx)
+
+    overview_res = list_kb_overview(ctx)
+    if overview_res.ok and isinstance(overview_res.data, dict):
+        ov_data = overview_res.data
+        projects = list(ov_data.get("projects") or [])
+        items = list(ov_data.get("items") or [])
+        stats = dict(ov_data.get("stats") or {})
+        drift = dict(ov_data.get("drift") or {})
+        stack_profiles = list(ov_data.get("stack_profiles") or [])
+        can_edit = bool(ov_data.get("can_edit", can_edit))
+        overview_err: str | None = None
+    else:
+        projects = []
+        items = []
+        stats = {}
+        drift = {}
+        stack_profiles = []
+        overview_err = _clean_msg(overview_res.message or "Không thể tải danh sách kho tri thức.")
+
+    grid_rows = build_master_grid_rows(items)
+    initial_selected_id: int | None = int(grid_rows[0]["id"]) if grid_rows else None
+    project_filter_opts = build_project_filter_options(projects)
+    project_select_opts = build_project_select_options(projects)
+    stack_options = build_stack_profile_options(stack_profiles)
+
+    initial_item: dict[str, Any] | None = None
+    initial_revisions: list[dict[str, Any]] = []
+    initial_prompt_text = ""
+    initial_prompt_stats = "0 ký tự"
+    initial_ai_path = ""
+    initial_ai_code = ""
+
+    if initial_selected_id is not None:
+        det_res = get_kb_item_detail(ctx, initial_selected_id)
+        if det_res.ok and isinstance(det_res.data, dict):
+            initial_item = dict(det_res.data.get("item") or {})
+            initial_revisions = list(det_res.data.get("revisions") or [])
+
+            prompt_res = compile_kb_item_prompt(
+                ctx,
+                KbPromptCompileRequestDTO(
+                    item_id=initial_selected_id,
+                    target_stack="python-dash-mantine",
+                    variables={
+                        "project_name": "NewProject",
+                        "entity_name": "Entity",
+                        "db_dialect": "PostgreSQL",
+                    },
+                    include_business_pitfalls=True,
+                    include_tech_pitfalls=True,
+                ),
+            )
+            if prompt_res.ok and isinstance(prompt_res.data, dict):
+                initial_prompt_text = str(prompt_res.data.get("prompt_md") or "")
+                initial_prompt_stats = _format_prompt_stats(prompt_res.data)
+
+            ai_res = preview_kb_item_ai_format(
+                ctx,
+                initial_selected_id,
+                "antigravity",
+                project_name="NewProject",
+                target_stack="python-dash-mantine",
+            )
+            if ai_res.ok and isinstance(ai_res.data, dict):
+                initial_ai_path = str(ai_res.data.get("file_path") or "")
+                initial_ai_code = str(ai_res.data.get("content") or "")
+
+    drift_text, drift_style = _render_drift_chip_props(drift)
+    admin_style: dict[str, str] = {} if can_edit else {"display": "none"}
+    show_promote = bool(
+        can_edit
+        and initial_item is not None
+        and str(initial_item.get("scope_tier") or "").upper() != "UNIVERSAL"
+    )
+    promote_style: dict[str, str] = {} if show_promote else {"display": "none"}
+    has_item = initial_item is not None
+
+    return html.Div(
+        className="kb-page-root",
+        children=[
+            # Stores & Toast slot
+            dcc.Store(id="kb-items-store", data=grid_rows),
+            dcc.Store(id="kb-projects-store", data=projects),
+            dcc.Store(id="kb-selected-item-id", data=initial_selected_id),
+            dcc.Store(id="kb-active-item-store", data=initial_item),
+            dcc.Store(id="kb-refresh-seq", data=0),
+            dcc.Store(id="kb-editor-state", data=None),
+            dmc.NotificationContainer(id="kb-toast-slot", position="top-right", zIndex=9999),
+            html.Div(id="kb-js-sink-grid", style={"display": "none"}),
+            html.Div(id="kb-js-sink-copy", style={"display": "none"}),
+            # Row 1: Single-row Filter & Action Toolbar
+            html.Div(
+                className="kb-toolbar",
+                children=[
+                    html.Div(
+                        className="kb-toolbar-group",
+                        children=[
+                            dmc.SegmentedControl(
+                                id="kb-view-mode",
+                                data=VIEW_MODE_OPTIONS,
+                                value="ALL",
+                                size="xs",
+                            ),
+                            dmc.Badge(
+                                drift_text,
+                                id="kb-drift-badge",
+                                color="warn",
+                                variant="light",
+                                size="xs",
+                                leftSection=DashIconify(icon="lucide:alert-triangle", width=12),
+                                style=drift_style,
+                            ),
+                            dmc.TextInput(
+                                id="kb-search",
+                                placeholder="Tìm mã, tiêu đề, tuyến, bảng...",
+                                leftSection=DashIconify(icon="lucide:search", width=14),
+                                size="xs",
+                                w=200,
+                                debounce=250,
+                                **{"aria-label": "Tìm kiếm mục tri thức"},
+                            ),
+                            dmc.Select(
+                                id="kb-filter-tier",
+                                data=TIER_FILTER_OPTIONS,
+                                value="ALL",
+                                allowDeselect=False,
+                                size="xs",
+                                w=142,
+                                **{"aria-label": "Lọc theo tầng tri thức"},
+                            ),
+                            dmc.Select(
+                                id="kb-filter-category",
+                                data=CATEGORY_FILTER_OPTIONS,
+                                value="ALL",
+                                allowDeselect=False,
+                                size="xs",
+                                w=156,
+                                **{"aria-label": "Lọc theo danh mục"},
+                            ),
+                            dmc.Select(
+                                id="kb-filter-project",
+                                data=project_filter_opts,
+                                value="ALL",
+                                allowDeselect=False,
+                                size="xs",
+                                w=128,
+                                **{"aria-label": "Lọc theo dự án"},
+                            ),
+                        ],
+                    ),
+                    html.Div(
+                        className="kb-toolbar-actions",
+                        children=[
+                            dmc.Button(
+                                "Đồng bộ Repo",
+                                id="kb-btn-sync-repo",
+                                variant="default",
+                                size="xs",
+                                leftSection=DashIconify(icon="lucide:refresh-cw", width=14),
+                                disabled=not can_edit,
+                                style=admin_style,
+                            ),
+                            dmc.Button(
+                                "Nhập gói dự án",
+                                id="kb-btn-open-import",
+                                variant="default",
+                                size="xs",
+                                leftSection=DashIconify(icon="lucide:upload", width=14),
+                                disabled=not can_edit,
+                                style=admin_style,
+                            ),
+                            _toolbar_sep(visible=can_edit),
+                            dmc.Button(
+                                "Thêm mục",
+                                id="kb-btn-new-item",
+                                variant="light",
+                                color="primary",
+                                size="xs",
+                                leftSection=DashIconify(icon="lucide:plus", width=14),
+                                disabled=not can_edit,
+                                style=admin_style,
+                            ),
+                            _toolbar_sep(visible=can_edit),
+                            dmc.Button(
+                                "Đóng gói cho Dự án mới",
+                                id="kb-btn-open-export",
+                                variant="filled",
+                                color="primary",
+                                size="xs",
+                                leftSection=DashIconify(icon="lucide:package-plus", width=14),
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+            # Row 2: Master-Detail Split Workspace
+            html.Div(
+                className="kb-workspace",
+                children=[
+                    # Left Master Pane (~42%)
+                    html.Div(
+                        className="kb-master-pane",
+                        children=[
+                            html.Div(
+                                className="kb-pane-header",
+                                children=[
+                                    dmc.Group(
+                                        gap=6,
+                                        align="center",
+                                        children=[
+                                            DashIconify(icon="lucide:book-open-check", width=15),
+                                            dmc.Text("Kho tri thức", size="xs", fw=600, c="var(--ink)"),
+                                            dmc.Badge(
+                                                f"{len(grid_rows)} mục",
+                                                id="kb-master-count",
+                                                color="primary",
+                                                variant="light",
+                                                size="xs",
+                                            ),
+                                        ],
+                                    ),
+                                    dmc.Group(
+                                        id="kb-master-stats",
+                                        gap=4,
+                                        children=_render_master_stats_chips(stats),
+                                    ),
+                                ],
+                            ),
+                            # Trạng thái lỗi (giữ dữ liệu cũ + Thử lại, mount tĩnh tuân thủ CAND-UI-005)
+                            html.Div(
+                                id="kb-master-error-bar",
+                                className="kb-master-error-bar",
+                                style={} if overview_err else {"display": "none"},
+                                children=dmc.Group(
+                                    justify="space-between",
+                                    align="center",
+                                    gap="xs",
+                                    children=[
+                                        dmc.Group(
+                                            gap=6,
+                                            align="center",
+                                            children=[
+                                                DashIconify(icon="lucide:alert-circle", width=15),
+                                                dmc.Text(
+                                                    overview_err or "",
+                                                    id="kb-master-error-text",
+                                                    size="xs",
+                                                    c="crit",
+                                                ),
+                                            ],
+                                        ),
+                                        dmc.Button(
+                                            "Thử lại",
+                                            id="kb-btn-retry",
+                                            variant="light",
+                                            color="red",
+                                            size="xs",
+                                            leftSection=DashIconify(icon="lucide:refresh-cw", width=13),
+                                        ),
+                                    ],
+                                ),
+                            ),
+                            html.Div(
+                                id="kb-master-empty",
+                                className="kb-master-empty",
+                                style={"display": "none"} if grid_rows else {},
+                                children=empty_state(
+                                    title="Không có mục tri thức phù hợp",
+                                    description="Thay đổi bộ lọc tìm kiếm hoặc chọn phân khu khác để xem toàn bộ kho tri thức.",
+                                    icon="lucide:search-x",
+                                ),
+                            ),
+                            html.Div(
+                                id="kb-master-grid-wrap",
+                                className="kb-master-grid-wrap",
+                                style={} if grid_rows else {"display": "none"},
+                                children=dcc.Loading(
+                                    type="circle",
+                                    color="var(--primary)",
+                                    delay_show=250,
+                                    children=html.Div(
+                                        id="kb-master-grid",
+                                        className="kb-tabulator-host",
+                                    ),
+                                ),
+                            ),
+                        ],
+                    ),
+                    # Right Detail Pane (~58%)
+                    html.Div(
+                        className="kb-detail-pane",
+                        children=[
+                            html.Div(
+                                className="kb-detail-header",
+                                children=[
+                                    html.Div(
+                                        id="kb-detail-header-info",
+                                        children=render_detail_header_info(initial_item),
+                                    ),
+                                    html.Div(
+                                        className="kb-detail-header-actions",
+                                        style=admin_style,
+                                        children=[
+                                            dmc.Button(
+                                                "Chỉnh sửa",
+                                                id="kb-btn-edit-item",
+                                                variant="default",
+                                                size="xs",
+                                                leftSection=DashIconify(icon="lucide:pencil", width=13),
+                                                disabled=(not can_edit) or (not has_item),
+                                            ),
+                                            _toolbar_sep(visible=show_promote, comp_id="kb-btn-open-promote-sep"),
+                                            dmc.Button(
+                                                "Thăng hạng",
+                                                id="kb-btn-open-promote",
+                                                variant="light",
+                                                color="teal",
+                                                size="xs",
+                                                leftSection=DashIconify(icon="lucide:arrow-up-circle", width=13),
+                                                disabled=(not can_edit) or (not has_item),
+                                                style=promote_style,
+                                            ),
+                                            _toolbar_sep(visible=can_edit),
+                                            dmc.Button(
+                                                "Xóa",
+                                                id="kb-btn-open-delete",
+                                                variant="subtle",
+                                                color="red",
+                                                size="xs",
+                                                leftSection=DashIconify(icon="lucide:trash-2", width=13),
+                                                disabled=(not can_edit) or (not has_item),
+                                            ),
+                                        ],
+                                    ),
+                                ],
+                            ),
+                            html.Div(
+                                id="kb-detail-empty",
+                                className="kb-detail-empty",
+                                style={"display": "none"} if has_item else {},
+                                children=empty_state(
+                                    title="Chọn một mục tri thức ở danh sách bên trái",
+                                    description="Xem hồ sơ kiến trúc, cảnh báo lỗi nghiệp vụ và biên dịch Prompt Đa-Stack cho dự án mới.",
+                                    icon="lucide:file-code-2",
+                                ),
+                            ),
+                            html.Div(
+                                id="kb-detail-tabs-shell",
+                                className="kb-detail-tabs-shell",
+                                style={} if has_item else {"display": "none"},
+                                children=dmc.Tabs(
+                                    id="kb-detail-tabs",
+                                    value="overview",
+                                    className="kb-tabs-root",
+                                    children=[
+                                        dmc.TabsList(
+                                            px="sm",
+                                            children=[
+                                                dmc.TabsTab(
+                                                    "Tổng quan & Cảnh báo lỗi",
+                                                    value="overview",
+                                                    leftSection=DashIconify(icon="lucide:shield-alert", width=14),
+                                                ),
+                                                dmc.TabsTab(
+                                                    "Trình sinh Prompt Đa-Stack",
+                                                    value="prompt",
+                                                    leftSection=DashIconify(icon="lucide:sparkles", width=14),
+                                                ),
+                                                dmc.TabsTab(
+                                                    "Xem trước Chuẩn Đa-AI & Lịch sử",
+                                                    value="cross_ai",
+                                                    leftSection=DashIconify(icon="lucide:layers", width=14),
+                                                ),
+                                            ],
+                                        ),
+                                        # Tab 1: Tổng quan & Cảnh báo lỗi
+                                        dmc.TabsPanel(
+                                            value="overview",
+                                            className="kb-tab-panel",
+                                            children=html.Div(
+                                                className="kb-tab-scroll",
+                                                children=[
+                                                    html.Div(
+                                                        id="kb-detail-meta-panel",
+                                                        children=render_detail_meta_panel(initial_item),
+                                                    ),
+                                                    html.Div(
+                                                        id="kb-detail-pitfalls-panel",
+                                                        children=render_detail_pitfalls_panel(initial_item),
+                                                    ),
+                                                    html.Div(
+                                                        id="kb-detail-content-panel",
+                                                        children=render_detail_content_panel(initial_item),
+                                                    ),
+                                                ],
+                                            ),
+                                        ),
+                                        # Tab 2: Trình sinh Prompt Đa-Stack
+                                        dmc.TabsPanel(
+                                            value="prompt",
+                                            className="kb-tab-panel",
+                                            children=html.Div(
+                                                className="kb-tab-flex",
+                                                children=[
+                                                    html.Div(
+                                                        className="kb-prompt-controls",
+                                                        children=[
+                                                            dmc.SimpleGrid(
+                                                                cols=4,
+                                                                spacing="xs",
+                                                                children=[
+                                                                    dmc.Select(
+                                                                        id="kb-prompt-stack",
+                                                                        label="Tech Stack đích",
+                                                                        data=stack_options,
+                                                                        value="python-dash-mantine",
+                                                                        allowDeselect=False,
+                                                                        size="xs",
+                                                                    ),
+                                                                    dmc.TextInput(
+                                                                        id="kb-prompt-var-project",
+                                                                        label="Tên dự án",
+                                                                        value="NewProject",
+                                                                        size="xs",
+                                                                        debounce=250,
+                                                                    ),
+                                                                    dmc.TextInput(
+                                                                        id="kb-prompt-var-entity",
+                                                                        label="Đối tượng nghiệp vụ",
+                                                                        value="Entity",
+                                                                        size="xs",
+                                                                        debounce=250,
+                                                                    ),
+                                                                    dmc.TextInput(
+                                                                        id="kb-prompt-var-db",
+                                                                        label="Hệ quản trị CSDL",
+                                                                        value="PostgreSQL",
+                                                                        size="xs",
+                                                                        debounce=250,
+                                                                    ),
+                                                                ],
+                                                            ),
+                                                            dmc.Group(
+                                                                gap="md",
+                                                                align="center",
+                                                                children=[
+                                                                    _inline_switch(
+                                                                        dmc.Switch(
+                                                                            id="kb-prompt-inc-biz",
+                                                                            label="Kèm bẫy nghiệp vụ",
+                                                                            checked=True,
+                                                                            size="xs",
+                                                                        )
+                                                                    ),
+                                                                    _inline_switch(
+                                                                        dmc.Switch(
+                                                                            id="kb-prompt-inc-tech",
+                                                                            label="Kèm bẫy kỹ thuật",
+                                                                            checked=True,
+                                                                            size="xs",
+                                                                        )
+                                                                    ),
+                                                                ],
+                                                            ),
+                                                        ],
+                                                    ),
+                                                    html.Div(
+                                                        className="kb-preview-bar",
+                                                        children=[
+                                                            dmc.Group(
+                                                                gap="xs",
+                                                                align="center",
+                                                                children=[
+                                                                    dmc.Button(
+                                                                        "Sao chép Prompt",
+                                                                        id="kb-btn-copy-prompt",
+                                                                        variant="light",
+                                                                        color="primary",
+                                                                        size="xs",
+                                                                        leftSection=DashIconify(icon="lucide:copy", width=14),
+                                                                    ),
+                                                                    html.Span(
+                                                                        id="kb-copy-prompt-status",
+                                                                        className="kb-copy-feedback",
+                                                                    ),
+                                                                ],
+                                                            ),
+                                                            dmc.Text(
+                                                                initial_prompt_stats,
+                                                                id="kb-prompt-stats",
+                                                                size="xs",
+                                                                c="dimmed",
+                                                                className="kb-mono",
+                                                            ),
+                                                        ],
+                                                    ),
+                                                    html.Pre(
+                                                        initial_prompt_text,
+                                                        id="kb-prompt-output",
+                                                        className="kb-code-preview",
+                                                    ),
+                                                ],
+                                            ),
+                                        ),
+                                        # Tab 3: Xem trước Chuẩn Đa-AI & Lịch sử
+                                        dmc.TabsPanel(
+                                            value="cross_ai",
+                                            className="kb-tab-panel",
+                                            children=html.Div(
+                                                className="kb-tab-scroll",
+                                                children=[
+                                                    dmc.SegmentedControl(
+                                                        id="kb-ai-preview-target",
+                                                        data=AI_TARGET_SEGMENT_OPTIONS,
+                                                        value="antigravity",
+                                                        size="xs",
+                                                        fullWidth=True,
+                                                    ),
+                                                    html.Div(
+                                                        className="kb-preview-bar",
+                                                        children=[
+                                                            html.Span(
+                                                                initial_ai_path,
+                                                                id="kb-ai-preview-path",
+                                                                className="kb-chip-mono",
+                                                            ),
+                                                            dmc.Group(
+                                                                gap="xs",
+                                                                align="center",
+                                                                children=[
+                                                                    html.Span(
+                                                                        id="kb-copy-ai-status",
+                                                                        className="kb-copy-feedback",
+                                                                    ),
+                                                                    dmc.Button(
+                                                                        "Sao chép nội dung",
+                                                                        id="kb-btn-copy-ai-preview",
+                                                                        variant="light",
+                                                                        color="primary",
+                                                                        size="xs",
+                                                                        leftSection=DashIconify(icon="lucide:copy", width=14),
+                                                                    ),
+                                                                ],
+                                                            ),
+                                                        ],
+                                                    ),
+                                                    html.Pre(
+                                                        initial_ai_code,
+                                                        id="kb-ai-preview-code",
+                                                        className="kb-code-preview kb-code-preview-sm",
+                                                    ),
+                                                    dmc.Group(
+                                                        gap=6,
+                                                        align="center",
+                                                        children=[
+                                                            DashIconify(icon="lucide:history", width=15),
+                                                            dmc.Text(
+                                                                "Lịch sử phiên bản",
+                                                                size="sm",
+                                                                fw=600,
+                                                                c="var(--ink)",
+                                                            ),
+                                                        ],
+                                                    ),
+                                                    html.Div(
+                                                        id="kb-revisions-panel",
+                                                        children=render_revisions_panel(
+                                                            initial_revisions,
+                                                            current_version=int(
+                                                                (initial_item or {}).get("item_version") or 1
+                                                            ),
+                                                            can_edit=can_edit,
+                                                        ),
+                                                    ),
+                                                ],
+                                            ),
+                                        ),
+                                    ],
+                                ),
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+            # 5 Modals
+            _build_editor_modal(project_select_opts),
+            _build_promote_modal(),
+            _build_delete_modal(),
+            _build_import_modal(),
+            _build_export_modal(stack_options),
+        ],
+    )
+
+
+# ---------------------------------------------------------------------------
+# Clientside Callbacks (Tabulator Master Grid + Clipboard Copy)
+# ---------------------------------------------------------------------------
+
+clientside_callback(
+    ClientsideFunction(namespace="kb_playbook", function_name="renderMasterGrid"),
+    Output("kb-js-sink-grid", "children"),
+    Input("kb-items-store", "data"),
+    Input("kb-selected-item-id", "data"),
+)
+
+clientside_callback(
+    ClientsideFunction(namespace="kb_playbook", function_name="copyPrompt"),
+    Output("kb-js-sink-copy", "children"),
+    Input("kb-btn-copy-prompt", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+clientside_callback(
+    ClientsideFunction(namespace="kb_playbook", function_name="copyAiPreview"),
+    Output("kb-js-sink-copy", "children", allow_duplicate=True),
+    Input("kb-btn-copy-ai-preview", "n_clicks"),
+    prevent_initial_call=True,
+)
+
+
+# ---------------------------------------------------------------------------
+# Server Callbacks (tuân thủ nghiêm CAND-UI-005 — không trộn static + dynamic)
+# ---------------------------------------------------------------------------
+
+
+@callback(
+    Output("kb-items-store", "data"),
+    Output("kb-projects-store", "data"),
+    Output("kb-filter-project", "data"),
+    Output("kb-ed-project", "data"),
+    Output("kb-selected-item-id", "data"),
+    Output("kb-master-count", "children"),
+    Output("kb-master-stats", "children"),
+    Output("kb-drift-badge", "children"),
+    Output("kb-drift-badge", "style"),
+    Output("kb-master-error-bar", "style"),
+    Output("kb-master-error-text", "children"),
+    Output("kb-master-empty", "style"),
+    Output("kb-master-grid-wrap", "style"),
+    Input("kb-view-mode", "value"),
+    Input("kb-search", "value"),
+    Input("kb-filter-tier", "value"),
+    Input("kb-filter-category", "value"),
+    Input("kb-filter-project", "value"),
+    Input("kb-refresh-seq", "data"),
+    Input("kb-btn-retry", "n_clicks"),
+    State("kb-selected-item-id", "data"),
+    State("kb-items-store", "data"),
+    prevent_initial_call=True,
+)
+def load_kb_overview_cb(
+    view_mode: str | None,
+    search: str | None,
+    tier: str | None,
+    category: str | None,
+    project_code: str | None,
+    _refresh_seq: int | None,
+    _retry_clicks: int | None,
+    current_selected_id: int | None,
+    previous_rows: list[dict[str, Any]] | None,
+) -> tuple[Any, ...]:
+    ctx = get_current_ctx()
+    if ctx is None:
+        return (
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            {},
+            "Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại.",
+            no_update,
+            no_update,
+        )
+
+    eff_tier = None if (not tier or tier == "ALL") else str(tier).strip().upper()
+    eff_cat = None if (not category or category == "ALL") else str(category).strip().upper()
+    eff_proj = None if (not project_code or project_code == "ALL") else str(project_code).strip().upper()
+    eff_view = str(view_mode or "ALL").strip().upper()
+
+    res = list_kb_overview(
+        ctx,
+        search=(search or "").strip() or None,
+        category=eff_cat,
+        scope_tier=eff_tier,
+        project_code=eff_proj,
+        view_mode=eff_view,
+    )
+    if not res.ok or not isinstance(res.data, dict):
+        # Giữ nguyên dữ liệu cũ khi gặp lỗi (4-state UI)
+        has_prev = bool(previous_rows)
+        return (
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            {},
+            _clean_msg(res.message or "Không thể tải danh sách kho tri thức."),
+            {"display": "none"} if has_prev else {},
+            {} if has_prev else {"display": "none"},
+        )
+
+    data = res.data
+    projects = list(data.get("projects") or [])
+    rows = build_master_grid_rows(list(data.get("items") or []))
+    row_ids = {int(r["id"]) for r in rows}
+
+    next_selected: int | None
+    if current_selected_id is not None and int(current_selected_id) in row_ids:
+        next_selected = int(current_selected_id)
+    elif rows:
+        next_selected = int(rows[0]["id"])
+    else:
+        next_selected = None
+
+    drift_text, drift_style = _render_drift_chip_props(data.get("drift"))
+    has_rows = bool(rows)
+
+    return (
+        rows,
+        projects,
+        build_project_filter_options(projects),
+        build_project_select_options(projects),
+        next_selected,
+        f"{len(rows)} mục",
+        _render_master_stats_chips(data.get("stats")),
+        drift_text,
+        drift_style,
+        {"display": "none"},
+        "",
+        {"display": "none"} if has_rows else {},
+        {} if has_rows else {"display": "none"},
+    )
+
+
+@callback(
+    Output("kb-active-item-store", "data"),
+    Output("kb-detail-header-info", "children"),
+    Output("kb-detail-meta-panel", "children"),
+    Output("kb-detail-pitfalls-panel", "children"),
+    Output("kb-detail-content-panel", "children"),
+    Output("kb-revisions-panel", "children"),
+    Output("kb-detail-empty", "style"),
+    Output("kb-detail-tabs-shell", "style"),
+    Output("kb-btn-open-promote", "style"),
+    Output("kb-btn-open-promote-sep", "style"),
+    Output("kb-btn-edit-item", "disabled"),
+    Output("kb-btn-open-delete", "disabled"),
+    Input("kb-selected-item-id", "data"),
+    Input("kb-refresh-seq", "data"),
+    prevent_initial_call=True,
+)
+def load_kb_detail_cb(
+    selected_item_id: int | None,
+    _refresh_seq: int | None,
+) -> tuple[Any, ...]:
+    ctx = get_current_ctx()
+    can_edit = _can_edit_kb(ctx)
+    if ctx is None or not selected_item_id:
+        return (
+            None,
+            render_detail_header_info(None),
+            None,
+            None,
+            None,
+            render_revisions_panel([], current_version=1, can_edit=can_edit),
+            {},
+            {"display": "none"},
+            {"display": "none"},
+            {"display": "none"},
+            True,
+            True,
+        )
+
+    res = get_kb_item_detail(ctx, int(selected_item_id))
+    if not res.ok or not isinstance(res.data, dict):
+        return (
+            None,
+            render_detail_header_info(None),
+            alert_box(_clean_msg(res.message or "Không thể tải chi tiết mục tri thức."), tone="crit"),
+            None,
+            None,
+            render_revisions_panel([], current_version=1, can_edit=can_edit),
+            {"display": "none"},
+            {},
+            {"display": "none"},
+            {"display": "none"},
+            True,
+            True,
+        )
+
+    item = dict(res.data.get("item") or {})
+    revisions = list(res.data.get("revisions") or [])
+    eff_can_edit = bool(res.data.get("can_edit", can_edit))
+    show_promote = eff_can_edit and str(item.get("scope_tier") or "").upper() != "UNIVERSAL"
+    promote_style: dict[str, str] = {} if show_promote else {"display": "none"}
+
+    return (
+        item,
+        render_detail_header_info(item),
+        render_detail_meta_panel(item),
+        render_detail_pitfalls_panel(item),
+        render_detail_content_panel(item),
+        render_revisions_panel(
+            revisions,
+            current_version=int(item.get("item_version") or 1),
+            can_edit=eff_can_edit,
+        ),
+        {"display": "none"},
+        {},
+        promote_style,
+        promote_style,
+        not eff_can_edit,
+        not eff_can_edit,
+    )
+
+
+@callback(
+    Output("kb-prompt-output", "children"),
+    Output("kb-prompt-stats", "children"),
+    Input("kb-selected-item-id", "data"),
+    Input("kb-prompt-stack", "value"),
+    Input("kb-prompt-var-project", "value"),
+    Input("kb-prompt-var-entity", "value"),
+    Input("kb-prompt-var-db", "value"),
+    Input("kb-prompt-inc-biz", "checked"),
+    Input("kb-prompt-inc-tech", "checked"),
+    Input("kb-refresh-seq", "data"),
+    prevent_initial_call=True,
+)
+def compile_prompt_cb(
+    selected_item_id: int | None,
+    target_stack: str | None,
+    project_name: str | None,
+    entity_name: str | None,
+    db_dialect: str | None,
+    include_biz: bool | None,
+    include_tech: bool | None,
+    _refresh_seq: int | None,
+) -> tuple[str, str]:
+    ctx = get_current_ctx()
+    if ctx is None or not selected_item_id:
+        return "", "0 ký tự"
+    res = compile_kb_item_prompt(
+        ctx,
+        KbPromptCompileRequestDTO(
+            item_id=int(selected_item_id),
+            target_stack=str(target_stack or "python-dash-mantine").strip() or "python-dash-mantine",
+            variables={
+                "project_name": str(project_name or "NewProject").strip() or "NewProject",
+                "entity_name": str(entity_name or "Entity").strip() or "Entity",
+                "db_dialect": str(db_dialect or "PostgreSQL").strip() or "PostgreSQL",
+            },
+            include_business_pitfalls=bool(include_biz),
+            include_tech_pitfalls=bool(include_tech),
+        ),
+    )
+    if not res.ok or not isinstance(res.data, dict):
+        return _clean_msg(res.message or "Không thể biên dịch Prompt."), "0 ký tự"
+    return str(res.data.get("prompt_md") or ""), _format_prompt_stats(res.data)
+
+
+@callback(
+    Output("kb-ai-preview-path", "children"),
+    Output("kb-ai-preview-code", "children"),
+    Input("kb-selected-item-id", "data"),
+    Input("kb-ai-preview-target", "value"),
+    Input("kb-prompt-stack", "value"),
+    Input("kb-prompt-var-project", "value"),
+    Input("kb-refresh-seq", "data"),
+    prevent_initial_call=True,
+)
+def preview_cross_ai_cb(
+    selected_item_id: int | None,
+    ai_target: str | None,
+    target_stack: str | None,
+    project_name: str | None,
+    _refresh_seq: int | None,
+) -> tuple[str, str]:
+    ctx = get_current_ctx()
+    if ctx is None or not selected_item_id:
+        return "", ""
+    res = preview_kb_item_ai_format(
+        ctx,
+        int(selected_item_id),
+        str(ai_target or "antigravity").strip().lower() or "antigravity",
+        project_name=str(project_name or "NewProject").strip() or "NewProject",
+        target_stack=str(target_stack or "python-dash-mantine").strip() or "python-dash-mantine",
+    )
+    if not res.ok or not isinstance(res.data, dict):
+        return "", _clean_msg(res.message or "Không thể xem trước định dạng AI.")
+    return str(res.data.get("file_path") or ""), str(res.data.get("content") or "")
+
+
+@callback(
+    Output("kb-refresh-seq", "data", allow_duplicate=True),
+    Output("kb-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("kb-btn-sync-repo", "n_clicks"),
+    State("kb-refresh-seq", "data"),
+    running=[(Output("kb-btn-sync-repo", "loading"), True, False)],
+    prevent_initial_call=True,
+)
+def sync_repo_cb(
+    n_clicks: int | None,
+    refresh_seq: int | None,
+) -> tuple[Any, Any]:
+    if not n_clicks:
+        return no_update, no_update
+    ctx = get_current_ctx()
+    if ctx is None:
+        return no_update, [toast_error("Phiên đăng nhập đã hết hạn.")]
+    res = sync_from_reconhub_repo(ctx, write_markdown_tree=False)
+    if not res.ok or not isinstance(res.data, dict):
+        return no_update, [toast_error(_clean_msg(res.message or "Không thể đồng bộ từ repository."))]
+    d = res.data
+    msg = (
+        f"Đã đồng bộ từ Repo ReconHub: thêm mới {int(d.get('inserted') or 0)}, "
+        f"cập nhật metadata {int(d.get('updated_meta') or 0)}, "
+        f"bảo toàn chỉnh sửa {int(d.get('skipped_customized') or 0)}."
+    )
+    return int(refresh_seq or 0) + 1, [toast_success(msg, title="Đồng bộ hoàn tất")]
+
+
+@callback(
+    Output("kb-editor-modal", "opened"),
+    Output("kb-editor-modal", "title"),
+    Output("kb-editor-state", "data"),
+    Output("kb-ed-project", "value"),
+    Output("kb-ed-code", "value"),
+    Output("kb-ed-title", "value"),
+    Output("kb-ed-category", "value"),
+    Output("kb-ed-tier", "value"),
+    Output("kb-ed-stack-pack", "value"),
+    Output("kb-ed-archetype", "value"),
+    Output("kb-ed-summary", "value"),
+    Output("kb-ed-content-md", "value"),
+    Output("kb-ed-prompt-md", "value"),
+    Output("kb-ed-biz-pitfalls-json", "value"),
+    Output("kb-ed-tech-pitfalls-json", "value"),
+    Output("kb-ed-change-note", "value"),
+    Output("kb-ed-feedback", "children"),
+    Input("kb-btn-new-item", "n_clicks"),
+    Input("kb-btn-edit-item", "n_clicks"),
+    Input("kb-ed-cancel", "n_clicks"),
+    State("kb-active-item-store", "data"),
+    prevent_initial_call=True,
+)
+def toggle_editor_modal_cb(
+    new_clicks: int | None,
+    edit_clicks: int | None,
+    cancel_clicks: int | None,
+    active_item: dict[str, Any] | None,
+) -> tuple[Any, ...]:
+    trig = dash_ctx.triggered_id
+    if trig == "kb-ed-cancel" and cancel_clicks:
+        return (False,) + (no_update,) * 16
+
+    if trig == "kb-btn-new-item" and new_clicks:
+        return (
+            True,
+            "Thêm mục tri thức mới",
+            {"mode": "create", "item_id": None, "row_version": None},
+            "GLOBAL",
+            "",
+            "",
+            "ARCHITECTURE",
+            "UNIVERSAL",
+            "",
+            "",
+            "",
+            "",
+            "",
+            "[]",
+            "[]",
+            "Khởi tạo mục tri thức mới",
+            None,
+        )
+
+    if trig == "kb-btn-edit-item" and edit_clicks and isinstance(active_item, dict) and active_item.get("id"):
+        return (
+            True,
+            f"Chỉnh sửa mục tri thức: {active_item.get('code') or ''}",
+            {
+                "mode": "edit",
+                "item_id": int(active_item["id"]),
+                "row_version": int(active_item.get("row_version") or 1),
+            },
+            str(active_item.get("project_code") or "GLOBAL"),
+            str(active_item.get("code") or ""),
+            str(active_item.get("title") or ""),
+            str(active_item.get("category") or "ARCHITECTURE"),
+            str(active_item.get("scope_tier") or "UNIVERSAL"),
+            str(active_item.get("stack_pack_code") or ""),
+            str(active_item.get("archetype_code") or ""),
+            str(active_item.get("summary") or ""),
+            str(active_item.get("content_md") or ""),
+            str(active_item.get("prompt_core_md") or ""),
+            json.dumps(active_item.get("business_pitfalls") or [], ensure_ascii=False, indent=2),
+            json.dumps(active_item.get("tech_pitfalls") or [], ensure_ascii=False, indent=2),
+            "",
+            None,
+        )
+
+    return (no_update,) * 17
+
+
+@callback(
+    Output("kb-editor-modal", "opened", allow_duplicate=True),
+    Output("kb-ed-feedback", "children", allow_duplicate=True),
+    Output("kb-selected-item-id", "data", allow_duplicate=True),
+    Output("kb-refresh-seq", "data", allow_duplicate=True),
+    Output("kb-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("kb-ed-save", "n_clicks"),
+    State("kb-editor-state", "data"),
+    State("kb-ed-project", "value"),
+    State("kb-ed-code", "value"),
+    State("kb-ed-title", "value"),
+    State("kb-ed-category", "value"),
+    State("kb-ed-tier", "value"),
+    State("kb-ed-stack-pack", "value"),
+    State("kb-ed-archetype", "value"),
+    State("kb-ed-summary", "value"),
+    State("kb-ed-content-md", "value"),
+    State("kb-ed-prompt-md", "value"),
+    State("kb-ed-biz-pitfalls-json", "value"),
+    State("kb-ed-tech-pitfalls-json", "value"),
+    State("kb-ed-change-note", "value"),
+    State("kb-refresh-seq", "data"),
+    running=[(Output("kb-ed-save", "loading"), True, False)],
+    prevent_initial_call=True,
+)
+def save_editor_item_cb(
+    n_clicks: int | None,
+    editor_state: dict[str, Any] | None,
+    project_code: str | None,
+    code: str | None,
+    title: str | None,
+    category: str | None,
+    scope_tier: str | None,
+    stack_pack_code: str | None,
+    archetype_code: str | None,
+    summary: str | None,
+    content_md: str | None,
+    prompt_core_md: str | None,
+    biz_json: str | None,
+    tech_json: str | None,
+    change_note: str | None,
+    refresh_seq: int | None,
+) -> tuple[Any, ...]:
+    if not n_clicks:
+        return no_update, no_update, no_update, no_update, no_update
+    ctx = get_current_ctx()
+    if ctx is None:
+        return no_update, alert_box("Phiên đăng nhập đã hết hạn.", tone="crit"), no_update, no_update, no_update
+
+    biz_list, biz_err = _parse_pitfalls_json_input(biz_json, "Cảnh báo Lỗi Nghiệp vụ")
+    if biz_err is not None or biz_list is None:
+        return no_update, alert_box(biz_err or "JSON cảnh báo nghiệp vụ không hợp lệ.", tone="crit"), no_update, no_update, no_update
+
+    tech_list, tech_err = _parse_pitfalls_json_input(tech_json, "Cảnh báo Lỗi Kỹ thuật")
+    if tech_err is not None or tech_list is None:
+        return no_update, alert_box(tech_err or "JSON cảnh báo kỹ thuật không hợp lệ.", tone="crit"), no_update, no_update, no_update
+
+    state_obj = editor_state or {"mode": "create", "item_id": None, "row_version": None}
+    mode = str(state_obj.get("mode") or "create")
+
+    payload: dict[str, Any] = {
+        "code": str(code or "").strip(),
+        "project_code": str(project_code or "GLOBAL").strip(),
+        "title": str(title or "").strip(),
+        "category": str(category or "ARCHITECTURE").strip(),
+        "scope_tier": str(scope_tier or "UNIVERSAL").strip(),
+        "stack_pack_code": str(stack_pack_code or "").strip() or None,
+        "archetype_code": str(archetype_code or "").strip() or None,
+        "summary": str(summary or "").strip() or None,
+        "content_md": str(content_md or ""),
+        "prompt_core_md": str(prompt_core_md or "").strip() or None,
+        "business_pitfalls": biz_list,
+        "tech_pitfalls": tech_list,
+        "change_note": str(change_note or "").strip() or None,
+    }
+
+    try:
+        if mode == "edit" and state_obj.get("item_id"):
+            dto_u = KbItemUpdateDTO.model_validate(payload)
+            res = update_kb_item(
+                ctx,
+                int(state_obj["item_id"]),
+                dto_u,
+                expected_row_version=state_obj.get("row_version"),
+            )
+        else:
+            dto_c = KbItemCreateDTO.model_validate(payload)
+            res = create_kb_item(ctx, dto_c)
+    except ValidationError as exc:
+        return no_update, alert_box(_format_validation_error(exc), tone="crit"), no_update, no_update, no_update
+
+    if not res.ok or not isinstance(res.data, dict):
+        return (
+            no_update,
+            alert_box(_clean_msg(res.message or "Không thể lưu mục tri thức."), tone="crit"),
+            no_update,
+            no_update,
+            no_update,
+        )
+
+    saved = res.data
+    action_txt = "Đã cập nhật" if mode == "edit" else "Đã thêm mới"
+    return (
+        False,
+        None,
+        int(saved["id"]),
+        int(refresh_seq or 0) + 1,
+        [toast_success(f"{action_txt} mục {saved.get('code')} (v{saved.get('item_version')}).")],
+    )
+
+
+@callback(
+    Output("kb-promote-modal", "opened"),
+    Output("kb-prom-info", "children"),
+    Output("kb-prom-target-tier", "data"),
+    Output("kb-prom-target-tier", "value"),
+    Output("kb-prom-stack-pack", "value"),
+    Output("kb-prom-note", "value"),
+    Output("kb-prom-feedback", "children"),
+    Input("kb-btn-open-promote", "n_clicks"),
+    Input("kb-prom-cancel", "n_clicks"),
+    State("kb-active-item-store", "data"),
+    prevent_initial_call=True,
+)
+def toggle_promote_modal_cb(
+    open_clicks: int | None,
+    cancel_clicks: int | None,
+    active_item: dict[str, Any] | None,
+) -> tuple[Any, ...]:
+    trig = dash_ctx.triggered_id
+    if trig == "kb-prom-cancel" and cancel_clicks:
+        return (False,) + (no_update,) * 6
+
+    if trig == "kb-btn-open-promote" and open_clicks and isinstance(active_item, dict) and active_item.get("id"):
+        cur_tier = str(active_item.get("scope_tier") or "PROJECT_LOCAL").upper()
+        if cur_tier == "STACK_PACK":
+            opts = [{"value": "UNIVERSAL", "label": KB_SCOPE_TIER_LABELS["UNIVERSAL"]}]
+            default_target = "UNIVERSAL"
+        else:
+            opts = [
+                {"value": "UNIVERSAL", "label": KB_SCOPE_TIER_LABELS["UNIVERSAL"]},
+                {"value": "STACK_PACK", "label": KB_SCOPE_TIER_LABELS["STACK_PACK"]},
+            ]
+            default_target = "UNIVERSAL"
+        info_node = dmc.Text(
+            f"Mục {active_item.get('code')} hiện ở tầng {KB_SCOPE_TIER_LABELS.get(cur_tier, cur_tier)} "
+            f"(dự án {active_item.get('project_code')}). Khi thăng hạng, mục sẽ chuyển về kho GLOBAL.",
+            size="xs",
+            c="dimmed",
+        )
+        return (
+            True,
+            info_node,
+            opts,
+            default_target,
+            str(active_item.get("stack_pack_code") or ""),
+            "",
+            None,
+        )
+
+    return (no_update,) * 7
+
+
+@callback(
+    Output("kb-promote-modal", "opened", allow_duplicate=True),
+    Output("kb-prom-feedback", "children", allow_duplicate=True),
+    Output("kb-refresh-seq", "data", allow_duplicate=True),
+    Output("kb-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("kb-prom-confirm", "n_clicks"),
+    State("kb-active-item-store", "data"),
+    State("kb-prom-target-tier", "value"),
+    State("kb-prom-stack-pack", "value"),
+    State("kb-prom-note", "value"),
+    State("kb-refresh-seq", "data"),
+    running=[(Output("kb-prom-confirm", "loading"), True, False)],
+    prevent_initial_call=True,
+)
+def confirm_promote_cb(
+    n_clicks: int | None,
+    active_item: dict[str, Any] | None,
+    target_tier: str | None,
+    stack_pack_code: str | None,
+    change_note: str | None,
+    refresh_seq: int | None,
+) -> tuple[Any, ...]:
+    if not n_clicks or not isinstance(active_item, dict) or not active_item.get("id"):
+        return no_update, no_update, no_update, no_update
+    ctx = get_current_ctx()
+    if ctx is None:
+        return no_update, alert_box("Phiên đăng nhập đã hết hạn.", tone="crit"), no_update, no_update
+
+    try:
+        dto = KbPromoteTierDTO.model_validate(
+            {
+                "target_tier": str(target_tier or "UNIVERSAL").strip().upper(),
+                "stack_pack_code": str(stack_pack_code or "").strip() or None,
+                "change_note": str(change_note or "").strip() or None,
+                "row_version": active_item.get("row_version"),
+            }
+        )
+    except ValidationError as exc:
+        return no_update, alert_box(_format_validation_error(exc), tone="crit"), no_update, no_update
+
+    res = promote_kb_item_tier(
+        ctx,
+        int(active_item["id"]),
+        dto,
+        expected_row_version=active_item.get("row_version"),
+    )
+    if not res.ok or not isinstance(res.data, dict):
+        return no_update, alert_box(_clean_msg(res.message or "Không thể thăng hạng mục tri thức."), tone="crit"), no_update, no_update
+
+    promoted = res.data
+    tier_lbl = KB_SCOPE_TIER_LABELS.get(str(promoted.get("scope_tier")), str(promoted.get("scope_tier")))
+    return (
+        False,
+        None,
+        int(refresh_seq or 0) + 1,
+        [toast_success(f"Đã thăng hạng {promoted.get('code')} lên tầng {tier_lbl}.")],
+    )
+
+
+@callback(
+    Output("kb-delete-modal", "opened"),
+    Output("kb-del-summary", "children"),
+    Input("kb-btn-open-delete", "n_clicks"),
+    Input("kb-del-cancel", "n_clicks"),
+    State("kb-active-item-store", "data"),
+    prevent_initial_call=True,
+)
+def toggle_delete_modal_cb(
+    open_clicks: int | None,
+    cancel_clicks: int | None,
+    active_item: dict[str, Any] | None,
+) -> tuple[Any, Any]:
+    trig = dash_ctx.triggered_id
+    if trig == "kb-del-cancel" and cancel_clicks:
+        return False, no_update
+    if trig == "kb-btn-open-delete" and open_clicks and isinstance(active_item, dict) and active_item.get("id"):
+        summary = dmc.Text(
+            f"Bạn có chắc chắn muốn xóa mục {active_item.get('code')} — {active_item.get('title')} "
+            "cùng toàn bộ lịch sử phiên bản. Thao tác này sẽ được ghi nhận vào nhật ký kiểm toán.",
+            size="sm",
+        )
+        return True, summary
+    return no_update, no_update
+
+
+@callback(
+    Output("kb-delete-modal", "opened", allow_duplicate=True),
+    Output("kb-selected-item-id", "data", allow_duplicate=True),
+    Output("kb-refresh-seq", "data", allow_duplicate=True),
+    Output("kb-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("kb-del-confirm", "n_clicks"),
+    State("kb-active-item-store", "data"),
+    State("kb-refresh-seq", "data"),
+    running=[(Output("kb-del-confirm", "loading"), True, False)],
+    prevent_initial_call=True,
+)
+def confirm_delete_cb(
+    n_clicks: int | None,
+    active_item: dict[str, Any] | None,
+    refresh_seq: int | None,
+) -> tuple[Any, ...]:
+    if not n_clicks or not isinstance(active_item, dict) or not active_item.get("id"):
+        return no_update, no_update, no_update, no_update
+    ctx = get_current_ctx()
+    if ctx is None:
+        return False, no_update, no_update, [toast_error("Phiên đăng nhập đã hết hạn.")]
+
+    res = delete_kb_item(ctx, int(active_item["id"]))
+    if not res.ok:
+        return False, no_update, no_update, [toast_error(_clean_msg(res.message or "Không thể xóa mục tri thức."))]
+
+    return (
+        False,
+        None,
+        int(refresh_seq or 0) + 1,
+        [toast_success(f"Đã xóa mục tri thức {active_item.get('code')}.")],
+    )
+
+
+@callback(
+    Output("kb-refresh-seq", "data", allow_duplicate=True),
+    Output("kb-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input({"type": "kb-btn-restore-rev", "version": ALL}, "n_clicks"),
+    State("kb-selected-item-id", "data"),
+    State("kb-refresh-seq", "data"),
+    prevent_initial_call=True,
+)
+def restore_revision_cb(
+    n_clicks_list: list[int | None],
+    selected_item_id: int | None,
+    refresh_seq: int | None,
+) -> tuple[Any, Any]:
+    if not n_clicks_list or not any(c for c in n_clicks_list if c):
+        return no_update, no_update
+    trig = dash_ctx.triggered_id
+    if not isinstance(trig, dict) or trig.get("type") != "kb-btn-restore-rev" or not selected_item_id:
+        return no_update, no_update
+    ctx = get_current_ctx()
+    if ctx is None:
+        return no_update, [toast_error("Phiên đăng nhập đã hết hạn.")]
+
+    target_ver = int(trig["version"])
+    res = restore_kb_item_revision(ctx, int(selected_item_id), target_ver)
+    if not res.ok or not isinstance(res.data, dict):
+        return no_update, [toast_error(_clean_msg(res.message or "Không thể khôi phục phiên bản."))]
+
+    return (
+        int(refresh_seq or 0) + 1,
+        [toast_success(f"Đã khôi phục nội dung từ phiên bản v{target_ver} thành v{res.data.get('item_version')}.")],
+    )
+
+
+@callback(
+    Output("kb-import-modal", "opened"),
+    Output("kb-import-feedback", "children"),
+    Output("kb-import-file-status", "children"),
+    Input("kb-btn-open-import", "n_clicks"),
+    Input("kb-import-cancel", "n_clicks"),
+    prevent_initial_call=True,
+)
+def toggle_import_modal_cb(
+    open_clicks: int | None,
+    cancel_clicks: int | None,
+) -> tuple[Any, Any, Any]:
+    trig = dash_ctx.triggered_id
+    if trig == "kb-import-cancel" and cancel_clicks:
+        return False, None, None
+    if trig == "kb-btn-open-import" and open_clicks:
+        return True, None, None
+    return no_update, no_update, no_update
+
+
+@callback(
+    Output("kb-import-json-text", "value"),
+    Output("kb-import-file-status", "children", allow_duplicate=True),
+    Output("kb-import-feedback", "children", allow_duplicate=True),
+    Input("kb-import-upload", "contents"),
+    State("kb-import-upload", "filename"),
+    prevent_initial_call=True,
+)
+def parse_import_upload_cb(
+    contents: str | None,
+    filename: str | None,
+) -> tuple[Any, Any, Any]:
+    if not contents or "," not in contents:
+        return no_update, no_update, no_update
+    try:
+        _, b64_part = contents.split(",", 1)
+        decoded = base64.b64decode(b64_part).decode("utf-8")
+        json.loads(decoded)
+    except Exception:
+        return (
+            no_update,
+            None,
+            alert_box("Tệp tải lên không phải JSON UTF-8 hợp lệ.", tone="crit"),
+        )
+    safe_name = str(filename or "kb-bundle.json")
+    return (
+        decoded,
+        dmc.Badge(f"Đã nạp tệp: {safe_name}", color="ok", variant="light", size="xs"),
+        None,
+    )
+
+
+@callback(
+    Output("kb-import-modal", "opened", allow_duplicate=True),
+    Output("kb-import-feedback", "children", allow_duplicate=True),
+    Output("kb-refresh-seq", "data", allow_duplicate=True),
+    Output("kb-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("kb-import-confirm", "n_clicks"),
+    State("kb-import-json-text", "value"),
+    State("kb-refresh-seq", "data"),
+    running=[(Output("kb-import-confirm", "loading"), True, False)],
+    prevent_initial_call=True,
+)
+def confirm_import_cb(
+    n_clicks: int | None,
+    json_text: str | None,
+    refresh_seq: int | None,
+) -> tuple[Any, ...]:
+    if not n_clicks:
+        return no_update, no_update, no_update, no_update
+    ctx = get_current_ctx()
+    if ctx is None:
+        return no_update, alert_box("Phiên đăng nhập đã hết hạn.", tone="crit"), no_update, no_update
+
+    raw = str(json_text or "").strip()
+    if not raw:
+        return no_update, alert_box("Vui lòng chọn tệp hoặc dán nội dung kb-bundle.json.", tone="warn"), no_update, no_update
+
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return no_update, alert_box("Gói kb-bundle.json phải là đối tượng JSON.", tone="crit"), no_update, no_update
+        dto = KbBundlePayloadDTO.model_validate(parsed)
+    except json.JSONDecodeError as exc:
+        return no_update, alert_box(f"Cú pháp JSON không hợp lệ: {exc.msg}.", tone="crit"), no_update, no_update
+    except ValidationError as exc:
+        return no_update, alert_box(_format_validation_error(exc), tone="crit"), no_update, no_update
+
+    res = import_kb_bundle(ctx, dto)
+    if not res.ok or not isinstance(res.data, dict):
+        return no_update, alert_box(_clean_msg(res.message or "Không thể nhập gói tri thức."), tone="crit"), no_update, no_update
+
+    d = res.data
+    msg = (
+        f"Đã nhập gói thành công: thêm {int(d.get('inserted') or 0)}, "
+        f"cập nhật {int(d.get('updated') or 0)}, bỏ qua trùng {int(d.get('skipped') or 0)}."
+    )
+    return False, None, int(refresh_seq or 0) + 1, [toast_success(msg, title="Nhập gói dự án")]
+
+
+@callback(
+    Output("kb-export-modal", "opened"),
+    Input("kb-btn-open-export", "n_clicks"),
+    Input("kb-exp-close", "n_clicks"),
+    prevent_initial_call=True,
+)
+def toggle_export_modal_cb(
+    open_clicks: int | None,
+    close_clicks: int | None,
+) -> Any:
+    trig = dash_ctx.triggered_id
+    if trig == "kb-exp-close" and close_clicks:
+        return False
+    if trig == "kb-btn-open-export" and open_clicks:
+        return True
+    return no_update
+
+
+@callback(
+    Output("kb-exp-download-link", "href"),
+    Output("kb-exp-summary", "children"),
+    Input("kb-exp-project-name", "value"),
+    Input("kb-exp-project-code", "value"),
+    Input("kb-exp-target-stack", "value"),
+    Input("kb-exp-db-dialect", "value"),
+    Input("kb-exp-tiers", "value"),
+    Input("kb-exp-stack-packs", "value"),
+    Input("kb-exp-ai-targets", "value"),
+    Input("kb-exp-inc-blueprints", "checked"),
+    Input("kb-exp-inc-explorer", "checked"),
+    running=[(Output("kb-exp-download-btn", "loading"), True, False)],
+)
+def update_export_download_link_cb(
+    project_name: str | None,
+    project_code: str | None,
+    target_stack: str | None,
+    db_dialect: str | None,
+    tiers: list[str] | None,
+    stack_packs: list[str] | None,
+    ai_targets: list[str] | None,
+    include_blueprints: bool | None,
+    include_explorer: bool | None,
+) -> tuple[str, str]:
+    href = build_starter_kit_download_url(
+        project_name=project_name,
+        project_code=project_code,
+        target_stack=target_stack,
+        db_dialect=db_dialect,
+        tiers=tiers,
+        stack_packs=stack_packs,
+        ai_targets=ai_targets,
+        include_blueprints=include_blueprints,
+        include_explorer=include_explorer,
+    )
+    eff_ai = ai_targets or list(KB_AI_TARGETS)
+    eff_tiers = tiers or ["UNIVERSAL", "STACK_PACK"]
+    summary = (
+        f"Sẵn sàng đóng gói {len(eff_ai)} chuẩn AI · "
+        f"{len(eff_tiers)} tầng tri thức · "
+        f"Stack đích: {target_stack or 'python-dash-mantine'} · "
+        f"CSDL: {db_dialect or 'PostgreSQL'}."
+    )
+    return href, summary

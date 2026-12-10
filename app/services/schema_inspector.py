@@ -138,6 +138,9 @@ TABLE_DESCRIPTIONS: dict[str, str] = {
     "RECON_APPROVAL_INSTANCE": "Phiên trình phê duyệt đang chạy hoặc đã hoàn tất kèm bản chụp cấu hình và SHA-256 dữ liệu",
     "RECON_APPROVAL_STEP_TASK": "Nhiệm vụ duyệt từng cấp theo vòng duyệt (ROUND_NO), lưu chữ ký đồng thuận và lý do trả về/từ chối",
     "RECON_APPROVAL_DELEGATION": "Ủy quyền phê duyệt tạm thời theo phạm vi và khoảng thời gian hiệu lực",
+    "RECON_KB_PROJECT": "Danh mục dự án nguồn trong Kho tri thức AI & Màn hình (AI Engineering Playbook)",
+    "RECON_KB_ITEM": "Mục tri thức kỹ thuật, khuôn Prompt đa-stack, cảnh báo lỗi và Hồ sơ Màn hình theo 3 tầng kế thừa",
+    "RECON_KB_ITEM_REVISION": "Lịch sử phiên bản chỉnh sửa và bản chụp nội dung của từng mục trong Kho tri thức AI",
 }
 
 _SQLITE_DIALECT = sqlite_dialect.dialect()

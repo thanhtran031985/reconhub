@@ -110,6 +110,7 @@ class TestEffectiveMenus:
             "datasets",
             "integrations",
             "approval_workflows",
+            "ai_playbook",
             "report_center",
             "report_history",
             "report_model",

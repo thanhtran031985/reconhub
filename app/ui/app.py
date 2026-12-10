@@ -17,6 +17,7 @@ from app.routes.auth_routes import auth_bp
 from app.routes.chat_routes import chat_bp
 from app.routes.file_routes import file_bp
 from app.routes.health import health_bp
+from app.routes.kb_routes import kb_bp
 from app.routes.ocr_ingest_routes import ocr_ingest_bp
 from app.routes.webhook_routes import webhook_bp
 from app.services import webhook_outbound as _webhook_outbound_bus  # noqa: F401
@@ -63,6 +64,7 @@ def create_app() -> Dash:
     flask_server.register_blueprint(health_bp)
     flask_server.register_blueprint(auth_bp)
     flask_server.register_blueprint(file_bp)
+    flask_server.register_blueprint(kb_bp)
     flask_server.register_blueprint(webhook_bp)
     flask_server.register_blueprint(ocr_ingest_bp)
     flask_server.register_blueprint(chat_bp)
