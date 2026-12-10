@@ -8,7 +8,7 @@ from sqlalchemy import Connection, desc, func, or_, select, update
 from app.core.audit import write_audit_log
 from app.core.context import Ctx, Role, require_role
 from app.db.engine import get_recon_engine
-from app.db.helpers import pk_from_insert
+from app.db.helpers import chunked_ints, pk_from_insert
 from app.db.metadata import (
     recon_issue,
     recon_issue_reason,
@@ -18,8 +18,11 @@ from app.db.metadata import (
     recon_template,
     recon_user,
 )
+from app.engine.approval_rules import match_active_policy
+from app.repo import approval_repo
 from app.schemas.errors import ErrorCode, ServiceError
 from app.services import service
+from app.services.approval_adapters import load_issue_eval_context_in_conn
 from app.services.perm import check_owned, owner_filter, requires_menu
 
 ALL_ROLES = (Role.VIEWER, Role.OPERATOR, Role.TEMPLATE_OWNER, Role.ADMIN)
@@ -40,6 +43,40 @@ def _check_issue_owner(conn: Connection, issue_row: Any, ctx: Ctx, engine: Any =
     """Issue thuộc về người chạy run FIRST_RUN_ID (Q9, task 19)."""
     first_run_id = issue_row["FIRST_RUN_ID"]
     check_owned(conn, recon_run, "ID", int(first_run_id), ctx, engine=engine)
+
+
+def _guard_issue_approval_mutation(
+    conn: Connection,
+    issue_row: Any,
+    *,
+    target_status: str | None,
+    active_issue_policies: list[dict[str, Any]] | None = None,
+) -> None:
+    """Chặn sửa trực tiếp khi Issue đang trình/đã phê duyệt hoặc vượt rào chốt RESOLVED/ACCEPTED khi có quy trình khớp."""
+    app_state = str(issue_row.get("APPROVAL_STATE") or "NONE").strip().upper()
+    if app_state in ("IN_PROGRESS", "APPROVED"):
+        msg = (
+            "Chênh lệch đang trình phê duyệt — không thể chỉnh sửa trực tiếp."
+            if app_state == "IN_PROGRESS"
+            else "Chênh lệch đã được phê duyệt hoàn tất — không thể chỉnh sửa trực tiếp."
+        )
+        raise ServiceError(ErrorCode.APPROVAL_DOC_LOCKED, msg)
+
+    if target_status in ("RESOLVED", "ACCEPTED") and app_state != "APPROVED":
+        policies = (
+            active_issue_policies
+            if active_issue_policies is not None
+            else approval_repo.list_active_policies_with_steps(conn, entity_type="ISSUE")
+        )
+        if policies:
+            eval_ctx, _, _ = load_issue_eval_context_in_conn(conn, issue_row)
+            matched = match_active_policy(policies, "ISSUE", eval_ctx)
+            if matched is not None:
+                raise ServiceError(
+                    ErrorCode.APPROVAL_INVALID_STATE,
+                    f"Chênh lệch thuộc quy trình phê duyệt '{matched['name']}'. "
+                    f"Vui lòng bấm Trình phê duyệt thay vì chuyển trạng thái trực tiếp.",
+                )
 
 
 def ensure_default_reasons(conn: Connection) -> None:
@@ -174,6 +211,7 @@ def update_issue_by_id(
         if not issue:
             raise ServiceError(ErrorCode.NOT_FOUND, f"Không tìm thấy Issue với ID {issue_id}.")
         _check_issue_owner(conn, issue, ctx, engine)
+        _guard_issue_approval_mutation(conn, dict(issue), target_status=status)
 
         upd_values: dict[str, Any] = {
             "UPDATED_BY": ctx.username,
@@ -246,12 +284,26 @@ def bulk_update_issues_by_ids(
                     ErrorCode.VALIDATION_ERROR,
                     f"Trạng thái '{status}' không hợp lệ. Phải là một trong: {', '.join(sorted(allowed_statuses))}.",
                 )
-        rows = conn.execute(select(recon_issue).where(recon_issue.c.ID.in_(issue_ids))).mappings().all()
+        rows: list[Any] = []
+        for chunk in chunked_ints(issue_ids):
+            rows.extend(conn.execute(select(recon_issue).where(recon_issue.c.ID.in_(chunk))).mappings().all())
         if len(rows) != len(set(issue_ids)):
             raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy một số Issue yêu cầu.")
+        active_issue_policies = (
+            approval_repo.list_active_policies_with_steps(conn, entity_type="ISSUE")
+            if status in ("RESOLVED", "ACCEPTED")
+            else []
+        )
         for row in rows:
             _check_issue_owner(conn, row, ctx, engine)
-        conn.execute(update(recon_issue).where(recon_issue.c.ID.in_(issue_ids)).values(**upd_values))
+            _guard_issue_approval_mutation(
+                conn,
+                dict(row),
+                target_status=status,
+                active_issue_policies=active_issue_policies,
+            )
+        for chunk in chunked_ints(issue_ids):
+            conn.execute(update(recon_issue).where(recon_issue.c.ID.in_(chunk)).values(**upd_values))
 
         write_audit_log(
             conn=conn,
@@ -299,9 +351,52 @@ def get_issue(ctx: Ctx, issue_id: int) -> dict[str, Any]:
 
     if not row:
         raise ServiceError(ErrorCode.NOT_FOUND, f"Không tìm thấy Issue với ID {issue_id}.")
+    issue_dict = dict(row)
+    issue_dict["approval_instance_id"] = (
+        int(issue_dict["APPROVAL_INSTANCE_ID"]) if issue_dict.get("APPROVAL_INSTANCE_ID") is not None else None
+    )
+    issue_dict["approval_state"] = str(issue_dict.get("APPROVAL_STATE") or "NONE")
     with engine.connect() as conn:
-        _check_issue_owner(conn, row, ctx, engine)
-    return dict(row)
+        is_owner_ok = True
+        try:
+            _check_issue_owner(conn, row, ctx, engine)
+        except ServiceError:
+            is_owner_ok = False
+
+        timeline: dict[str, Any] | None = None
+        try:
+            from app.services.approval_workflow import build_entity_approval_timeline_in_conn
+
+            timeline = build_entity_approval_timeline_in_conn(
+                conn,
+                ctx,
+                "ISSUE",
+                int(issue_id),
+                preloaded_issue=issue_dict,
+            )
+        except Exception:  # noqa: BLE001 — fallback an toàn nếu chưa cấu hình quy trình
+            timeline = None
+
+        if not is_owner_ok:
+            can_view_via_approval = False
+            if timeline is not None:
+                if timeline.get("can_act_current_step"):
+                    can_view_via_approval = True
+                else:
+                    for t in timeline.get("current_round_tasks") or []:
+                        if ctx.username in (t.get("eligible_approvers") or []):
+                            can_view_via_approval = True
+                            break
+                    if not can_view_via_approval:
+                        for t in timeline.get("all_tasks") or []:
+                            if t.get("acted_by") == ctx.username:
+                                can_view_via_approval = True
+                                break
+            if not can_view_via_approval:
+                raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy dữ liệu yêu cầu")
+
+        issue_dict["approval_timeline"] = timeline
+    return issue_dict
 
 
 @service
@@ -450,6 +545,7 @@ def upsert_issue_for_row(
         old_data = dict(existing_issue) if existing_issue else None
 
         if existing_issue:
+            _guard_issue_approval_mutation(conn, dict(existing_issue), target_status=status)
             issue_id = int(existing_issue["ID"])
             conn.execute(
                 update(recon_issue)
@@ -591,6 +687,18 @@ def bulk_upsert_issues(
         )
 
         existing_by_hash = {r["KEY_HASH"]: dict(r) for r in existing_issues}
+        active_issue_policies = (
+            approval_repo.list_active_policies_with_steps(conn, entity_type="ISSUE")
+            if status in ("RESOLVED", "ACCEPTED")
+            else []
+        )
+        for iss in existing_by_hash.values():
+            _guard_issue_approval_mutation(
+                conn,
+                iss,
+                target_status=status,
+                active_issue_policies=active_issue_policies,
+            )
 
         target_status = status or "OPEN"
         updated_ids: list[int] = []
@@ -698,17 +806,25 @@ def list_issues(
             .outerjoin(recon_user, recon_issue.c.ASSIGNEE_ID == recon_user.c.ID)
             .outerjoin(recon_issue_reason, recon_issue.c.REASON_CODE == recon_issue_reason.c.CODE)
         )
-        # Phạm vi dữ liệu (task 19): chỉ issue của run mình chạy
+        # Phạm vi dữ liệu (task 19 + task 133): issue của run mình chạy HOẶC issue đang chờ mình duyệt
+        scope_cond: Any = None
         if not scope["is_admin"]:
-            stmt = stmt.join(recon_run, recon_run.c.ID == recon_issue.c.FIRST_RUN_ID).where(
-                recon_run.c.CREATED_BY == scope["username"]
-            )
+            from app.services.approval_workflow import list_pending_entity_ids_for_user_in_conn
+
+            pending_rows = list_pending_entity_ids_for_user_in_conn(conn, ctx, entity_type="ISSUE")
+            pending_issue_ids = [int(r["entity_id"]) for r in pending_rows]
+            if pending_issue_ids:
+                scope_cond = or_(
+                    recon_run.c.CREATED_BY == scope["username"],
+                    *[recon_issue.c.ID.in_(chunk) for chunk in chunked_ints(pending_issue_ids)],
+                )
+            else:
+                scope_cond = recon_run.c.CREATED_BY == scope["username"]
+            stmt = stmt.join(recon_run, recon_run.c.ID == recon_issue.c.FIRST_RUN_ID).where(scope_cond)
 
         count_stmt = select(func.count()).select_from(recon_issue)
-        if not scope["is_admin"]:
-            count_stmt = count_stmt.join(recon_run, recon_run.c.ID == recon_issue.c.FIRST_RUN_ID).where(
-                recon_run.c.CREATED_BY == scope["username"]
-            )
+        if scope_cond is not None:
+            count_stmt = count_stmt.join(recon_run, recon_run.c.ID == recon_issue.c.FIRST_RUN_ID).where(scope_cond)
 
         conditions = []
         if template_id:
@@ -747,16 +863,23 @@ def list_issues(
         # Thống kê KPI tổng thể (theo phạm vi dữ liệu)
         kpi_counts: dict[str, int] = {st: 0 for st in VALID_ISSUE_STATUSES}
         kpi_stmt = select(recon_issue.c.STATUS, func.count()).group_by(recon_issue.c.STATUS)
-        if not scope["is_admin"]:
-            kpi_stmt = kpi_stmt.join(recon_run, recon_run.c.ID == recon_issue.c.FIRST_RUN_ID).where(
-                recon_run.c.CREATED_BY == scope["username"]
-            )
+        if scope_cond is not None:
+            kpi_stmt = kpi_stmt.join(recon_run, recon_run.c.ID == recon_issue.c.FIRST_RUN_ID).where(scope_cond)
         for st_val, c_val in conn.execute(kpi_stmt).fetchall():
             if st_val in kpi_counts:
                 kpi_counts[st_val] = c_val
 
+    items_out: list[dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["approval_instance_id"] = (
+            int(item["APPROVAL_INSTANCE_ID"]) if item.get("APPROVAL_INSTANCE_ID") is not None else None
+        )
+        item["approval_state"] = str(item.get("APPROVAL_STATE") or "NONE")
+        items_out.append(item)
+
     return {
-        "items": [dict(r) for r in rows],
+        "items": items_out,
         "total": total_count,
         "page": page,
         "page_size": page_size,

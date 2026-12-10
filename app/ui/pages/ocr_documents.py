@@ -39,7 +39,12 @@ from pydantic import ValidationError
 from app.core.config import build_public_url, get_settings
 from app.core.session import get_current_ctx
 from app.engine.ollama_client import DEFAULT_OLLAMA_BASE_URL
-from app.schemas.approval import ApprovalActionDTO
+from app.schemas.approval import (
+    ApprovalActionDTO,
+    ApprovalAdminReassignDTO,
+    ApprovalBulkApproveDTO,
+    ApprovalDelegationSaveDTO,
+)
 from app.schemas.ocr import (
     ALLOWED_OCR_EXTENSIONS,
     OcrDocReviewUpdateDTO,
@@ -57,9 +62,16 @@ from app.schemas.ocr import (
 )
 from app.services.approval_workflow import (
     act_on_approval_step,
+    admin_reassign_step_task,
+    bulk_approve_entities,
+    get_delegation_form_options,
     get_entity_approval_timeline,
+    get_rule_builder_catalog,
+    list_approval_delegations,
     list_pending_for_user,
     recall_submission,
+    revoke_approval_delegation,
+    save_approval_delegation,
     submit_for_approval,
 )
 from app.services.dataset import list_active_dataset_options
@@ -99,6 +111,12 @@ from app.services.ocr_studio import (
     update_ocr_provider,
 )
 from app.services.perm import effective_menus, has_role, page_gate
+from app.ui.components.approval_delegation_drawer import (
+    default_delegation_window_vn,
+    render_delegation_drawer,
+    render_delegation_list,
+    vn_datetime_local_to_utc_iso,
+)
 from app.ui.components.approval_flow_diagram import (
     render_approval_flow_tracker,
     render_approval_history_modal_content,
@@ -304,6 +322,40 @@ def _format_vn_datetime(iso_val: str | None) -> str:
         return dt_vn.strftime("%d/%m/%Y %H:%M")
     except ValueError:
         return raw[:16]
+
+
+def _parse_checked_doc_ids(raw: Any) -> list[int]:
+    if not isinstance(raw, list):
+        return []
+    out: list[int] = []
+    seen: set[int] = set()
+    for item in raw:
+        try:
+            val = int(item)
+        except (TypeError, ValueError):
+            continue
+        if val > 0 and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return out
+
+
+def _load_delegation_dropdown_options(ctx: Any) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """Tải danh sách người dùng và quy trình phục vụ Drawer Ủy quyền qua service dùng chung."""
+    res = get_delegation_form_options(ctx)
+    if not res.ok or not isinstance(res.data, dict):
+        return [], []
+    user_options = [
+        {"value": str(item["value"]), "label": str(item["label"])}
+        for item in (res.data.get("users") or [])
+        if isinstance(item, dict) and item.get("value") is not None
+    ]
+    policy_options = [
+        {"value": str(item["value"]), "label": str(item["label"])}
+        for item in (res.data.get("policies") or [])
+        if isinstance(item, dict) and item.get("value") is not None
+    ]
+    return user_options, policy_options
 
 
 def _normalize_doc_row(doc: dict[str, Any]) -> dict[str, Any]:
@@ -599,6 +651,13 @@ def _build_scan_tab(
             size="xs",
             leftSection=DashIconify(icon="lucide:git-pull-request-arrow", width=14),
         ),
+        dmc.Button(
+            "Ủy quyền của tôi",
+            id="ocr-btn-open-my-delegation",
+            variant="default",
+            size="xs",
+            leftSection=DashIconify(icon="lucide:arrow-left-right", width=14),
+        ),
     ]
     _ = can_open_workflows
 
@@ -646,6 +705,14 @@ def _build_scan_tab(
                 color="gray",
                 radius="xl",
                 leftSection=DashIconify(icon="lucide:user-check", width=13),
+            ),
+            dmc.Button(
+                "Duyệt hàng loạt",
+                id="ocr-btn-bulk-approve-open",
+                size="xs",
+                variant="light",
+                color="teal",
+                leftSection=DashIconify(icon="lucide:layers", width=14),
             ),
             dmc.Select(
                 id="ocr-filter-source-channel",
@@ -1118,6 +1185,124 @@ def _build_scan_tab(
         ],
     )
 
+    bulk_approve_modal = dmc.Modal(
+        id="ocr-bulk-approve-modal",
+        title="Duyệt hàng loạt chứng từ",
+        opened=False,
+        size="md",
+        centered=True,
+        children=[
+            dmc.Stack(
+                [
+                    html.Div(id="ocr-bulk-approve-summary"),
+                    dmc.Textarea(
+                        id="ocr-bulk-approve-comment",
+                        label="Ghi chú phê duyệt chung",
+                        placeholder="Nhập ghi chú áp dụng cho tất cả chứng từ được duyệt...",
+                        minRows=2,
+                        autosize=True,
+                        size="xs",
+                    ),
+                    dmc.Progress(
+                        id="ocr-bulk-approve-progress",
+                        value=100,
+                        animated=True,
+                        striped=True,
+                        size="sm",
+                        color="teal",
+                        className="ocr-hidden",
+                    ),
+                    html.Div(id="ocr-bulk-approve-result"),
+                    dmc.Group(
+                        [
+                            dmc.Button(
+                                "Đóng",
+                                id="ocr-bulk-approve-cancel",
+                                variant="default",
+                                size="xs",
+                            ),
+                            dmc.Button(
+                                "Xác nhận duyệt hàng loạt",
+                                id="ocr-bulk-approve-confirm",
+                                size="xs",
+                                color="teal",
+                                leftSection=DashIconify(icon="lucide:layers", width=14),
+                            ),
+                        ],
+                        justify="flex-end",
+                        gap="xs",
+                    ),
+                ],
+                gap="sm",
+            )
+        ],
+    )
+
+    reassign_modal = dmc.Modal(
+        id="ocr-reassign-modal",
+        title="Điều phối lại bước phê duyệt",
+        opened=False,
+        size="md",
+        centered=True,
+        children=[
+            dmc.Stack(
+                [
+                    html.Div(id="ocr-reassign-info"),
+                    dmc.Select(
+                        id="ocr-reassign-target-type",
+                        label="Đối tượng nhận điều phối",
+                        data=[
+                            {"value": "ROLE", "label": "Theo vai trò"},
+                            {"value": "USERS", "label": "Theo người dùng"},
+                        ],
+                        value="ROLE",
+                        allowDeselect=False,
+                        size="xs",
+                    ),
+                    dmc.MultiSelect(
+                        id="ocr-reassign-target-refs",
+                        label="Danh sách vai trò / người dùng nhận điều phối",
+                        placeholder="Chọn ít nhất một vai trò hoặc người dùng",
+                        data=[],
+                        value=[],
+                        searchable=True,
+                        clearable=True,
+                        size="xs",
+                    ),
+                    dmc.Textarea(
+                        id="ocr-reassign-reason",
+                        label="Lý do điều phối lại",
+                        placeholder="Nhập lý do chuyển giao cấp phê duyệt (tối thiểu 3 ký tự)...",
+                        withAsterisk=True,
+                        minRows=3,
+                        autosize=True,
+                        size="xs",
+                    ),
+                    dmc.Group(
+                        [
+                            dmc.Button(
+                                "Hủy",
+                                id="ocr-reassign-cancel",
+                                variant="default",
+                                size="xs",
+                            ),
+                            dmc.Button(
+                                "Xác nhận điều phối",
+                                id="ocr-reassign-confirm",
+                                size="xs",
+                                color="orange",
+                                leftSection=DashIconify(icon="lucide:user-cog", width=14),
+                            ),
+                        ],
+                        justify="flex-end",
+                        gap="xs",
+                    ),
+                ],
+                gap="sm",
+            )
+        ],
+    )
+
     return html.Div(
         className="ocr-tab-inner",
         children=[
@@ -1130,6 +1315,8 @@ def _build_scan_tab(
             trace_modal,
             approval_history_modal,
             approval_action_modal,
+            bulk_approve_modal,
+            reassign_modal,
         ],
     )
 
@@ -2385,8 +2572,10 @@ def layout(doc_id: str | int | None = None, **_kwargs: Any) -> Any:
             dcc.Store(id="ocr-refresh-seq", data=0),
             dcc.Store(id="ocr-docs-store", data=[]),
             dcc.Store(id="ocr-selected-doc-id", data=initial_doc_id),
+            dcc.Store(id="ocr-checked-doc-ids", data=[]),
             dcc.Store(id="ocr-active-doc-meta", data=None),
             dcc.Store(id="ocr-approval-pending-action", data=None),
+            dcc.Store(id="ocr-reassign-catalog-store", data=None),
             dcc.Store(id="ocr-lines-initial-store", data=[]),
             dcc.Store(id="ocr-lines-schema-store", data=[]),
             dcc.Store(id="ocr-lines-draft-store", data=[]),
@@ -2401,6 +2590,7 @@ def layout(doc_id: str | int | None = None, **_kwargs: Any) -> Any:
             dcc.Store(id="ocr-selected-channel-id", data=None),
             dcc.Interval(id="ocr-queue-poll-interval", interval=3000, disabled=True),
             html.Div(id="ocr-js-sink-docs", className="ocr-hidden"),
+            html.Div(id="ocr-js-sink-checked", className="ocr-hidden"),
             html.Div(id="ocr-js-sink-lines", className="ocr-hidden"),
             html.Div(id="ocr-js-sink-line-act", className="ocr-hidden"),
             html.Div(id="ocr-js-sink-hints", className="ocr-hidden"),
@@ -2484,6 +2674,13 @@ def layout(doc_id: str | int | None = None, **_kwargs: Any) -> Any:
                     ),
                 ],
             ),
+            render_delegation_drawer(
+                "ocr",
+                is_admin=is_admin_user,
+                user_options=[],
+                policy_options=[],
+                current_user_id=int(ctx.user_id) if ctx is not None else None,
+            ),
         ],
     )
 
@@ -2497,6 +2694,13 @@ clientside_callback(
     Output("ocr-js-sink-docs", "children"),
     Input("ocr-docs-store", "data"),
     Input("ocr-selected-doc-id", "data"),
+)
+
+clientside_callback(
+    ClientsideFunction(namespace="ocr_studio", function_name="syncCheckedDocCheckboxes"),
+    Output("ocr-js-sink-checked", "children"),
+    Input("ocr-checked-doc-ids", "data"),
+    prevent_initial_call=True,
 )
 
 clientside_callback(
@@ -3113,7 +3317,10 @@ def _build_approval_history_modal_response(
     return (
         True,
         f"Quy trình phê duyệt & Track Log — {fname}",
-        render_approval_history_modal_content(timeline),
+        render_approval_history_modal_content(
+            timeline,
+            reassign_btn_id="ocr-btn-open-reassign",
+        ),
     )
 
 
@@ -3448,6 +3655,673 @@ def confirm_approval_action_modal(
         ok_msg = "Đã từ chối phê duyệt chứng từ."
 
     return False, [], int(seq or 0) + 1, [toast_success(ok_msg)]
+
+
+# ---------------------------------------------------------------------------
+# Duyệt hàng loạt (Bulk Approval), Ủy quyền của tôi & Điều phối lại (Task 133)
+# ---------------------------------------------------------------------------
+
+
+@callback(
+    Output("ocr-btn-bulk-approve-open", "children"),
+    Input("ocr-checked-doc-ids", "data"),
+)
+def sync_bulk_approve_button_label(checked_ids: list[Any] | None) -> str:
+    ids = _parse_checked_doc_ids(checked_ids)
+    return f"Duyệt hàng loạt ({len(ids)})" if ids else "Duyệt hàng loạt"
+
+
+@callback(
+    Output("ocr-bulk-approve-modal", "opened"),
+    Output("ocr-bulk-approve-summary", "children"),
+    Output("ocr-bulk-approve-comment", "value"),
+    Output("ocr-bulk-approve-result", "children", allow_duplicate=True),
+    Output("ocr-bulk-approve-confirm", "disabled"),
+    Input("ocr-btn-bulk-approve-open", "n_clicks"),
+    Input("ocr-bulk-approve-cancel", "n_clicks"),
+    State("ocr-checked-doc-ids", "data"),
+    State("ocr-docs-store", "data"),
+    prevent_initial_call=True,
+)
+def open_or_cancel_bulk_approve_modal(
+    _open_clicks: int | None,
+    _cancel_clicks: int | None,
+    checked_ids: list[Any] | None,
+    docs_rows: list[dict[str, Any]] | None,
+) -> tuple[Any, Any, Any, Any, Any]:
+    if not dash_ctx.triggered or not dash_ctx.triggered[0].get("value"):
+        return (no_update,) * 5
+    trig = str(dash_ctx.triggered_id or "")
+    if trig == "ocr-bulk-approve-cancel":
+        return False, no_update, no_update, [], no_update
+
+    ids = _parse_checked_doc_ids(checked_ids)
+    if not ids:
+        empty_alert = dmc.Alert(
+            "Vui lòng tích chọn ít nhất 1 chứng từ trong danh sách bên trái.",
+            color="blue",
+            icon=DashIconify(icon="lucide:info", width=16),
+            p="xs",
+        )
+        return True, empty_alert, "", [], True
+
+    docs_map = {
+        int(r["id"]): str(r.get("file_name") or f"Chứng từ {r['id']}")
+        for r in (docs_rows or [])
+        if isinstance(r, dict) and r.get("id") is not None
+    }
+    preview_badges = [
+        dmc.Badge(
+            docs_map.get(doc_id, f"ID {doc_id}"),
+            size="xs",
+            variant="light",
+            color="blue",
+        )
+        for doc_id in ids[:6]
+    ]
+    if len(ids) > 6:
+        preview_badges.append(
+            dmc.Badge(
+                f"và {len(ids) - 6} chứng từ khác",
+                size="xs",
+                variant="outline",
+                color="gray",
+            )
+        )
+    summary_ui = dmc.Stack(
+        [
+            dmc.Alert(
+                f"Đã chọn {len(ids)} chứng từ để phê duyệt hàng loạt. Chỉ các chứng từ đang ở cấp cho phép duyệt hàng loạt và hợp lệ Maker–Checker mới được duyệt.",
+                color="teal",
+                icon=DashIconify(icon="lucide:layers", width=16),
+                p="xs",
+            ),
+            dmc.Group(preview_badges, gap=4, wrap="wrap"),
+        ],
+        gap="xs",
+    )
+    return True, summary_ui, "", [], False
+
+
+@callback(
+    Output("ocr-bulk-approve-result", "children", allow_duplicate=True),
+    Output("ocr-refresh-seq", "data", allow_duplicate=True),
+    Output("ocr-checked-doc-ids", "data"),
+    Output("ocr-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("ocr-bulk-approve-confirm", "n_clicks"),
+    State("ocr-checked-doc-ids", "data"),
+    State("ocr-bulk-approve-comment", "value"),
+    State("ocr-refresh-seq", "data"),
+    State("ocr-docs-store", "data"),
+    running=[
+        (Output("ocr-bulk-approve-confirm", "loading"), True, False),
+        (Output("ocr-bulk-approve-progress", "className"), "", "ocr-hidden"),
+    ],
+    prevent_initial_call=True,
+)
+def confirm_bulk_approve_modal(
+    n_clicks: int | None,
+    checked_ids: list[Any] | None,
+    comment: str | None,
+    seq: int | None,
+    docs_rows: list[dict[str, Any]] | None,
+) -> tuple[Any, Any, Any, Any]:
+    if not n_clicks:
+        return no_update, no_update, no_update, no_update
+    ctx = get_current_ctx()
+    if ctx is None:
+        return (
+            dmc.Alert("Phiên đăng nhập đã hết hạn.", color="red", icon=DashIconify(icon="lucide:alert-circle", width=16), p="xs"),
+            no_update,
+            no_update,
+            [toast_error("Phiên đăng nhập đã hết hạn.")],
+        )
+
+    ids = _parse_checked_doc_ids(checked_ids)
+    if not ids:
+        warn_msg = "Vui lòng tích chọn ít nhất 1 chứng từ trong danh sách bên trái."
+        return (
+            dmc.Alert(warn_msg, color="blue", icon=DashIconify(icon="lucide:info", width=16), p="xs"),
+            no_update,
+            no_update,
+            [toast_warning(warn_msg)],
+        )
+
+    try:
+        dto = ApprovalBulkApproveDTO(
+            entity_type="OCR_DOC",
+            entity_ids=ids,
+            comment=(comment or "").strip() or None,
+        )
+    except ValidationError as exc:
+        err_msg = _format_validation_error(exc)
+        return (
+            dmc.Alert(err_msg, color="red", icon=DashIconify(icon="lucide:alert-circle", width=16), p="xs"),
+            no_update,
+            no_update,
+            [toast_error(err_msg)],
+        )
+
+    res = bulk_approve_entities(ctx, dto)
+    if not res.ok or not isinstance(res.data, dict):
+        err_msg = _clean_msg(res.message or "Không thể thực hiện phê duyệt hàng loạt.")
+        return (
+            dmc.Alert(err_msg, color="red", icon=DashIconify(icon="lucide:alert-circle", width=16), p="xs"),
+            no_update,
+            no_update,
+            [toast_error(err_msg)],
+        )
+
+    succeeded_ids = list(res.data.get("succeeded_ids") or [])
+    skipped_items = list(res.data.get("skipped") or [])
+    docs_map = {
+        int(r["id"]): str(r.get("file_name") or f"ID {r['id']}")
+        for r in (docs_rows or [])
+        if isinstance(r, dict) and r.get("id") is not None
+    }
+
+    summary_line = f"Thành công: {len(succeeded_ids)} · Bỏ qua: {len(skipped_items)}"
+    result_blocks: list[Any] = [
+        dmc.Alert(
+            summary_line,
+            color="teal" if succeeded_ids and not skipped_items else ("orange" if succeeded_ids else "red"),
+            icon=DashIconify(
+                icon="lucide:check-circle-2" if succeeded_ids and not skipped_items else "lucide:alert-triangle",
+                width=16,
+            ),
+            p="xs",
+        )
+    ]
+    if skipped_items:
+        skip_rows: list[Any] = []
+        for item in skipped_items[:15]:
+            if not isinstance(item, dict):
+                continue
+            eid = item.get("entity_id")
+            doc_label = docs_map.get(int(eid), f"ID {eid}") if eid is not None else "Chứng từ"
+            reason = _clean_msg(str(item.get("reason") or "Không đủ điều kiện duyệt hàng loạt."))
+            skip_rows.append(
+                dmc.Text(f"{doc_label}: {reason}", size="xs", c="dimmed")
+            )
+        if len(skipped_items) > 15:
+            skip_rows.append(
+                dmc.Text(f"Và {len(skipped_items) - 15} chứng từ bỏ qua khác.", size="xs", c="dimmed")
+            )
+        result_blocks.append(dmc.Stack(skip_rows, gap=2))
+
+    result_ui = dmc.Stack(result_blocks, gap="xs")
+    if succeeded_ids:
+        toast_item = (
+            toast_success(f"Đã duyệt hàng loạt {len(succeeded_ids)} chứng từ.")
+            if not skipped_items
+            else toast_warning(f"Đã duyệt {len(succeeded_ids)} chứng từ, bỏ qua {len(skipped_items)} chứng từ.")
+        )
+        return result_ui, int(seq or 0) + 1, [], [toast_item]
+    return result_ui, no_update, no_update, [toast_warning(f"Không có chứng từ nào được duyệt ({summary_line}).")]
+
+
+def _render_ocr_delegation_list_for_ctx(ctx: Any, *, is_admin_user: bool) -> Any:
+    res = list_approval_delegations(ctx)
+    if not res.ok or not isinstance(res.data, list):
+        return dmc.Alert(
+            _clean_msg(res.message or "Không tải được danh sách ủy quyền phê duyệt."),
+            color="red",
+            icon=DashIconify(icon="lucide:alert-circle", width=16),
+            p="xs",
+        )
+    return render_delegation_list(
+        res.data,
+        prefix="ocr",
+        current_user_id=int(ctx.user_id),
+        is_admin=is_admin_user,
+        can_revoke_all=is_admin_user,
+    )
+
+
+@callback(
+    Output("ocr-delegation-drawer", "opened"),
+    Output("ocr-del-from-user", "data"),
+    Output("ocr-del-from-user", "value", allow_duplicate=True),
+    Output("ocr-del-to-user", "data"),
+    Output("ocr-del-to-user", "value", allow_duplicate=True),
+    Output("ocr-del-entity", "value", allow_duplicate=True),
+    Output("ocr-del-policy", "data"),
+    Output("ocr-del-policy", "value", allow_duplicate=True),
+    Output("ocr-del-valid-from", "value", allow_duplicate=True),
+    Output("ocr-del-valid-to", "value", allow_duplicate=True),
+    Output("ocr-del-reason", "value", allow_duplicate=True),
+    Output("ocr-del-feedback", "children", allow_duplicate=True),
+    Output("ocr-del-list-wrap", "children", allow_duplicate=True),
+    Input("ocr-btn-open-my-delegation", "n_clicks"),
+    prevent_initial_call=True,
+)
+def open_ocr_delegation_drawer(n_clicks: int | None) -> tuple[Any, ...]:
+    if not n_clicks:
+        return (no_update,) * 13
+    ctx = get_current_ctx()
+    if ctx is None:
+        return (False, [], None, [], None, "*", [], None, "", "", "", [], [])
+
+    is_admin_user = bool(has_role(ctx, "ADMIN", "AD"))
+    user_options, policy_options = _load_delegation_dropdown_options(ctx)
+    vf_default, vt_default = default_delegation_window_vn()
+    list_ui = _render_ocr_delegation_list_for_ctx(ctx, is_admin_user=is_admin_user)
+    return (
+        True,
+        user_options,
+        str(ctx.user_id),
+        user_options,
+        None,
+        "OCR_DOC",
+        policy_options,
+        None,
+        vf_default,
+        vt_default,
+        "",
+        [],
+        list_ui,
+    )
+
+
+@callback(
+    Output("ocr-del-from-user", "value", allow_duplicate=True),
+    Output("ocr-del-to-user", "value", allow_duplicate=True),
+    Output("ocr-del-entity", "value", allow_duplicate=True),
+    Output("ocr-del-policy", "value", allow_duplicate=True),
+    Output("ocr-del-valid-from", "value", allow_duplicate=True),
+    Output("ocr-del-valid-to", "value", allow_duplicate=True),
+    Output("ocr-del-reason", "value", allow_duplicate=True),
+    Output("ocr-del-feedback", "children", allow_duplicate=True),
+    Input("ocr-del-reset-btn", "n_clicks"),
+    prevent_initial_call=True,
+)
+def reset_ocr_delegation_form(n_clicks: int | None) -> tuple[Any, ...]:
+    if not n_clicks:
+        return (no_update,) * 8
+    ctx = get_current_ctx()
+    vf_default, vt_default = default_delegation_window_vn()
+    from_val = str(ctx.user_id) if ctx is not None else None
+    return from_val, None, "OCR_DOC", None, vf_default, vt_default, "", []
+
+
+@callback(
+    Output("ocr-del-feedback", "children", allow_duplicate=True),
+    Output("ocr-del-list-wrap", "children", allow_duplicate=True),
+    Output("ocr-del-to-user", "value", allow_duplicate=True),
+    Output("ocr-del-reason", "value", allow_duplicate=True),
+    Output("ocr-refresh-seq", "data", allow_duplicate=True),
+    Output("ocr-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("ocr-del-save-btn", "n_clicks"),
+    State("ocr-del-from-user", "value"),
+    State("ocr-del-to-user", "value"),
+    State("ocr-del-entity", "value"),
+    State("ocr-del-policy", "value"),
+    State("ocr-del-valid-from", "value"),
+    State("ocr-del-valid-to", "value"),
+    State("ocr-del-reason", "value"),
+    State("ocr-refresh-seq", "data"),
+    running=[(Output("ocr-del-save-btn", "loading"), True, False)],
+    prevent_initial_call=True,
+)
+def save_ocr_delegation(
+    n_clicks: int | None,
+    from_user_val: str | None,
+    to_user_val: str | None,
+    entity_val: str | None,
+    policy_val: str | None,
+    valid_from_val: str | None,
+    valid_to_val: str | None,
+    reason_val: str | None,
+    seq: int | None,
+) -> tuple[Any, ...]:
+    if not n_clicks:
+        return (no_update,) * 6
+    ctx = get_current_ctx()
+    if ctx is None:
+        return (
+            dmc.Alert("Phiên đăng nhập đã hết hạn.", color="red", icon=DashIconify(icon="lucide:alert-circle", width=16), p="xs"),
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            [toast_error("Phiên đăng nhập đã hết hạn.")],
+        )
+
+    if not to_user_val:
+        msg = "Vui lòng chọn người nhận ủy quyền phê duyệt."
+        return (
+            dmc.Alert(msg, color="red", icon=DashIconify(icon="lucide:alert-circle", width=16), p="xs"),
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            [toast_warning(msg)],
+        )
+
+    vf_iso = vn_datetime_local_to_utc_iso(valid_from_val)
+    vt_iso = vn_datetime_local_to_utc_iso(valid_to_val)
+    if not vf_iso or not vt_iso:
+        msg = "Vui lòng nhập đầy đủ thời điểm bắt đầu và kết thúc ủy quyền."
+        return (
+            dmc.Alert(msg, color="red", icon=DashIconify(icon="lucide:alert-circle", width=16), p="xs"),
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            [toast_warning(msg)],
+        )
+
+    is_admin_user = bool(has_role(ctx, "ADMIN", "AD"))
+    try:
+        dto = ApprovalDelegationSaveDTO(
+            from_user_id=int(from_user_val) if (is_admin_user and from_user_val) else int(ctx.user_id),
+            to_user_id=int(to_user_val),
+            entity_type=(entity_val or "*").strip().upper(),
+            policy_id=int(policy_val) if policy_val else None,
+            valid_from=vf_iso,
+            valid_to=vt_iso,
+            reason=(reason_val or "").strip() or None,
+        )
+    except (ValidationError, ValueError) as exc:
+        err_msg = _format_validation_error(exc) if isinstance(exc, ValidationError) else _clean_msg(str(exc))
+        return (
+            dmc.Alert(err_msg, color="red", icon=DashIconify(icon="lucide:alert-circle", width=16), p="xs"),
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            [toast_error(err_msg)],
+        )
+
+    res = save_approval_delegation(ctx, dto)
+    if not res.ok:
+        err_msg = _clean_msg(res.message or "Không thể lưu lịch ủy quyền phê duyệt.")
+        return (
+            dmc.Alert(err_msg, color="red", icon=DashIconify(icon="lucide:alert-circle", width=16), p="xs"),
+            no_update,
+            no_update,
+            no_update,
+            no_update,
+            [toast_error(err_msg)],
+        )
+
+    list_ui = _render_ocr_delegation_list_for_ctx(ctx, is_admin_user=is_admin_user)
+    ok_msg = "Đã lưu lịch ủy quyền phê duyệt thành công."
+    return (
+        dmc.Alert(ok_msg, color="teal", icon=DashIconify(icon="lucide:check-circle-2", width=16), p="xs"),
+        list_ui,
+        None,
+        "",
+        int(seq or 0) + 1,
+        [toast_success(ok_msg)],
+    )
+
+
+@callback(
+    Output("ocr-del-feedback", "children", allow_duplicate=True),
+    Output("ocr-del-list-wrap", "children", allow_duplicate=True),
+    Output("ocr-refresh-seq", "data", allow_duplicate=True),
+    Output("ocr-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input({"type": "ocr-del-revoke", "id": ALL}, "n_clicks"),
+    State("ocr-refresh-seq", "data"),
+    prevent_initial_call=True,
+)
+def revoke_ocr_delegation(
+    _revoke_clicks: list[int | None],
+    seq: int | None,
+) -> tuple[Any, Any, Any, Any]:
+    if not dash_ctx.triggered or not dash_ctx.triggered[0].get("value"):
+        return no_update, no_update, no_update, no_update
+    trig_id = dash_ctx.triggered_id
+    if not isinstance(trig_id, dict) or trig_id.get("id") is None:
+        return no_update, no_update, no_update, no_update
+
+    ctx = get_current_ctx()
+    if ctx is None:
+        return (
+            dmc.Alert("Phiên đăng nhập đã hết hạn.", color="red", icon=DashIconify(icon="lucide:alert-circle", width=16), p="xs"),
+            no_update,
+            no_update,
+            [toast_error("Phiên đăng nhập đã hết hạn.")],
+        )
+
+    res = revoke_approval_delegation(ctx, int(trig_id["id"]))
+    if not res.ok:
+        err_msg = _clean_msg(res.message or "Không thể thu hồi lịch ủy quyền.")
+        return (
+            dmc.Alert(err_msg, color="red", icon=DashIconify(icon="lucide:alert-circle", width=16), p="xs"),
+            no_update,
+            no_update,
+            [toast_error(err_msg)],
+        )
+
+    is_admin_user = bool(has_role(ctx, "ADMIN", "AD"))
+    list_ui = _render_ocr_delegation_list_for_ctx(ctx, is_admin_user=is_admin_user)
+    ok_msg = "Đã thu hồi lịch ủy quyền phê duyệt."
+    return (
+        dmc.Alert(ok_msg, color="teal", icon=DashIconify(icon="lucide:check-circle-2", width=16), p="xs"),
+        list_ui,
+        int(seq or 0) + 1,
+        [toast_success(ok_msg)],
+    )
+
+
+@callback(
+    Output("ocr-reassign-modal", "opened", allow_duplicate=True),
+    Output("ocr-reassign-info", "children", allow_duplicate=True),
+    Output("ocr-reassign-target-type", "value"),
+    Output("ocr-reassign-target-refs", "data", allow_duplicate=True),
+    Output("ocr-reassign-target-refs", "value", allow_duplicate=True),
+    Output("ocr-reassign-reason", "value"),
+    Output("ocr-reassign-catalog-store", "data"),
+    Input("ocr-btn-open-reassign", "n_clicks"),
+    State("ocr-active-doc-meta", "data"),
+    prevent_initial_call=True,
+)
+def open_ocr_reassign_modal(
+    n_clicks: int | None,
+    meta: dict[str, Any] | None,
+) -> tuple[Any, ...]:
+    """Mở Modal Điều phối lại từ nút động trong Modal Quy trình (callback riêng chuẩn CAND-UI-005)."""
+    if not n_clicks:
+        return (no_update,) * 7
+    ctx = get_current_ctx()
+    if ctx is None or not isinstance(meta, dict) or not meta.get("id"):
+        return (no_update,) * 7
+
+    doc_id = int(meta["id"])
+    tl_res = get_entity_approval_timeline(ctx, "OCR_DOC", doc_id)
+    timeline = tl_res.data if (tl_res.ok and isinstance(tl_res.data, dict)) else (meta.get("approval_timeline") or {})
+    inst = timeline.get("instance") if isinstance(timeline, dict) else None
+    if not isinstance(inst, dict) or not inst.get("id") or str(inst.get("status") or "").upper() != "IN_PROGRESS":
+        return (no_update,) * 7
+
+    step_no = timeline.get("current_step_no") or inst.get("current_step_no")
+    if step_no is None:
+        return (no_update,) * 7
+    step_name = str(timeline.get("current_step_name") or f"Cấp {step_no}")
+    fname = str(meta.get("file_name") or f"Chứng từ {doc_id}")
+
+    curr_tasks = list(timeline.get("current_round_tasks") or [])
+    pending_task = next(
+        (t for t in curr_tasks if isinstance(t, dict) and str(t.get("status") or "").upper() == "PENDING"),
+        None,
+    )
+    default_type = (
+        str(pending_task.get("assigned_type") or "ROLE").upper()
+        if isinstance(pending_task, dict)
+        else "ROLE"
+    )
+    if default_type not in ("ROLE", "USERS"):
+        default_type = "ROLE"
+
+    role_opts: list[dict[str, str]] = []
+    user_opts: list[dict[str, str]] = []
+    cat_res = get_rule_builder_catalog(ctx, entity_type="OCR_DOC")
+    if cat_res.ok and isinstance(cat_res.data, dict):
+        role_opts = [
+            {"value": str(r["code"]), "label": f"{r['code']} — {r.get('name') or r['code']}"}
+            for r in (cat_res.data.get("roles") or [])
+            if isinstance(r, dict) and r.get("code")
+        ]
+        user_opts = [
+            {"value": str(u["username"]), "label": f"{u['username']} — {u.get('full_name') or u['username']}"}
+            for u in (cat_res.data.get("users") or [])
+            if isinstance(u, dict) and u.get("username")
+        ]
+
+    active_opts = role_opts if default_type == "ROLE" else user_opts
+    info_alert = dmc.Alert(
+        f"Điều phối lại Cấp {step_no}: {step_name} cho chứng từ {fname}. Mọi thay đổi được ghi vết kiểm toán đầy đủ.",
+        color="orange",
+        icon=DashIconify(icon="lucide:user-cog", width=16),
+        p="xs",
+    )
+    catalog_payload = {
+        "instance_id": int(inst["id"]),
+        "step_no": int(step_no),
+        "step_name": step_name,
+        "role_opts": role_opts,
+        "user_opts": user_opts,
+    }
+    return True, info_alert, default_type, active_opts, [], "", catalog_payload
+
+
+@callback(
+    Output("ocr-reassign-modal", "opened", allow_duplicate=True),
+    Input("ocr-reassign-cancel", "n_clicks"),
+    prevent_initial_call=True,
+)
+def cancel_ocr_reassign_modal(n_clicks: int | None) -> Any:
+    if not n_clicks:
+        return no_update
+    return False
+
+
+@callback(
+    Output("ocr-reassign-target-refs", "data", allow_duplicate=True),
+    Output("ocr-reassign-target-refs", "value", allow_duplicate=True),
+    Input("ocr-reassign-target-type", "value"),
+    State("ocr-reassign-catalog-store", "data"),
+    prevent_initial_call=True,
+)
+def sync_ocr_reassign_target_options(
+    target_type: str | None,
+    catalog: dict[str, Any] | None,
+) -> tuple[Any, Any]:
+    if not isinstance(catalog, dict):
+        return no_update, no_update
+    eff_type = str(target_type or "ROLE").upper()
+    opts = list(catalog.get("user_opts") or []) if eff_type == "USERS" else list(catalog.get("role_opts") or [])
+    return opts, []
+
+
+@callback(
+    Output("ocr-reassign-modal", "opened", allow_duplicate=True),
+    Output("ocr-reassign-info", "children", allow_duplicate=True),
+    Output("ocr-refresh-seq", "data", allow_duplicate=True),
+    Output("ocr-approval-history-content", "children", allow_duplicate=True),
+    Output("ocr-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("ocr-reassign-confirm", "n_clicks"),
+    State("ocr-reassign-target-type", "value"),
+    State("ocr-reassign-target-refs", "value"),
+    State("ocr-reassign-reason", "value"),
+    State("ocr-reassign-catalog-store", "data"),
+    State("ocr-active-doc-meta", "data"),
+    State("ocr-refresh-seq", "data"),
+    running=[(Output("ocr-reassign-confirm", "loading"), True, False)],
+    prevent_initial_call=True,
+)
+def confirm_ocr_reassign_modal(
+    n_clicks: int | None,
+    target_type: str | None,
+    target_refs: list[str] | None,
+    reason: str | None,
+    catalog: dict[str, Any] | None,
+    meta: dict[str, Any] | None,
+    seq: int | None,
+) -> tuple[Any, Any, Any, Any, Any]:
+    if not n_clicks:
+        return (no_update,) * 5
+    ctx = get_current_ctx()
+    if ctx is None:
+        return (
+            False,
+            [],
+            no_update,
+            no_update,
+            [toast_error("Phiên đăng nhập đã hết hạn.")],
+        )
+    if not isinstance(catalog, dict) or not catalog.get("instance_id") or not catalog.get("step_no"):
+        msg = "Không xác định được bước phê duyệt đang chờ để điều phối lại."
+        return (
+            True,
+            dmc.Alert(msg, color="red", icon=DashIconify(icon="lucide:alert-circle", width=16), p="xs"),
+            no_update,
+            no_update,
+            [toast_warning(msg)],
+        )
+
+    clean_reason = (reason or "").strip()
+    if len(clean_reason) < 3:
+        msg = "Vui lòng nhập lý do điều phối lại (tối thiểu 3 ký tự)."
+        return (
+            True,
+            dmc.Alert(msg, color="red", icon=DashIconify(icon="lucide:alert-circle", width=16), p="xs"),
+            no_update,
+            no_update,
+            [toast_warning(msg)],
+        )
+
+    clean_refs = [str(x).strip() for x in (target_refs or []) if str(x or "").strip()]
+    if not clean_refs:
+        msg = "Vui lòng chọn ít nhất một vai trò hoặc người dùng nhận điều phối."
+        return (
+            True,
+            dmc.Alert(msg, color="red", icon=DashIconify(icon="lucide:alert-circle", width=16), p="xs"),
+            no_update,
+            no_update,
+            [toast_warning(msg)],
+        )
+
+    eff_target_type: Literal["ROLE", "USERS"] = "USERS" if str(target_type or "").upper() == "USERS" else "ROLE"
+    try:
+        dto = ApprovalAdminReassignDTO(
+            instance_id=int(catalog["instance_id"]),
+            step_no=int(catalog["step_no"]),
+            target_type=eff_target_type,
+            target_refs=clean_refs,
+            reason=clean_reason,
+        )
+    except ValidationError as exc:
+        err_msg = _format_validation_error(exc)
+        return (
+            True,
+            dmc.Alert(err_msg, color="red", icon=DashIconify(icon="lucide:alert-circle", width=16), p="xs"),
+            no_update,
+            no_update,
+            [toast_error(err_msg)],
+        )
+
+    res = admin_reassign_step_task(ctx, dto)
+    if not res.ok:
+        err_msg = _clean_msg(res.message or "Không thể điều phối lại bước phê duyệt.")
+        return (
+            True,
+            dmc.Alert(err_msg, color="red", icon=DashIconify(icon="lucide:alert-circle", width=16), p="xs"),
+            no_update,
+            no_update,
+            [toast_error(err_msg)],
+        )
+
+    _, _, refreshed_history_ui = _build_approval_history_modal_response(meta)
+    return (
+        False,
+        [],
+        int(seq or 0) + 1,
+        refreshed_history_ui,
+        [toast_success(f"Đã điều phối lại Cấp {dto.step_no} thành công.")],
+    )
 
 
 @callback(

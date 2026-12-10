@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-10T09:13:47.815337+00:00",
+  "generated_at": "2026-12-10T13:40:18.944778+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -191,6 +191,191 @@
           "name": "uq_recon_api_conn_code"
         }
       ]
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_USER.ID",
+          "name": "FROM_USER_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_USER.ID",
+          "name": "TO_USER_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "*",
+          "foreign_key": null,
+          "name": "ENTITY_TYPE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(40)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_APPROVAL_POLICY.ID",
+          "name": "POLICY_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "VALID_FROM",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "VALID_TO",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REASON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": "Y",
+          "foreign_key": null,
+          "name": "IS_ACTIVE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_BY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_BY",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "ROW_VERSION",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        }
+      ],
+      "description": "Ủy quyền phê duyệt tạm thời theo phạm vi và khoảng thời gian hiệu lực",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [
+        {
+          "column": "FROM_USER_ID",
+          "constraint_name": "fk_app_del_from_user",
+          "on_delete": null,
+          "references_column": "ID",
+          "references_table": "RECON_USER"
+        },
+        {
+          "column": "POLICY_ID",
+          "constraint_name": "fk_app_del_policy",
+          "on_delete": "SET NULL",
+          "references_column": "ID",
+          "references_table": "RECON_APPROVAL_POLICY"
+        },
+        {
+          "column": "TO_USER_ID",
+          "constraint_name": "fk_app_del_to_user",
+          "on_delete": null,
+          "references_column": "ID",
+          "references_table": "RECON_USER"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "FROM_USER_ID",
+            "IS_ACTIVE",
+            "VALID_FROM",
+            "VALID_TO"
+          ],
+          "name": "ix_app_del_from_active",
+          "unique": false
+        },
+        {
+          "columns": [
+            "TO_USER_ID",
+            "IS_ACTIVE"
+          ],
+          "name": "ix_app_del_to_active",
+          "unique": false
+        }
+      ],
+      "name": "RECON_APPROVAL_DELEGATION",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0038_approval_sla_delegation",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": []
     },
     {
       "columns": [
@@ -694,6 +879,78 @@
           "unique": false
         },
         {
+          "default": "N",
+          "foreign_key": null,
+          "name": "ALLOW_BULK",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SLA_HOURS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "WALL_CLOCK",
+          "foreign_key": null,
+          "name": "SLA_CALENDAR_MODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REMIND_BEFORE_MINUTES",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "NOTIFY_CHANNELS_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "NONE",
+          "foreign_key": null,
+          "name": "ESCALATION_ACTION",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(30)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ESCALATE_TO_TYPE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ESCALATE_TO_REFS_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
           "default": null,
           "foreign_key": null,
           "name": "CREATED_AT",
@@ -888,12 +1145,82 @@
           "primary_key": false,
           "type": "DATETIME",
           "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "QUORUM_REQUIRED",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "N",
+          "foreign_key": null,
+          "name": "ALLOW_BULK",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "DUE_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REMINDED_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ESCALATED_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ESCALATED_TO_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_USER.ID",
+          "name": "DELEGATED_FROM_USER_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
         }
       ],
       "description": "Nhiệm vụ duyệt từng cấp theo vòng duyệt (ROUND_NO), lưu chữ ký đồng thuận và lý do trả về/từ chối",
       "domain": "recon",
       "domain_label": "Đối soát",
       "foreign_keys": [
+        {
+          "column": "DELEGATED_FROM_USER_ID",
+          "constraint_name": "fk_app_task_del_from",
+          "on_delete": null,
+          "references_column": "ID",
+          "references_table": "RECON_USER"
+        },
         {
           "column": "INSTANCE_ID",
           "constraint_name": "fk_recon_approval_task_inst",
@@ -903,6 +1230,14 @@
         }
       ],
       "indexes": [
+        {
+          "columns": [
+            "STATUS",
+            "DUE_AT"
+          ],
+          "name": "ix_app_task_status_due",
+          "unique": false
+        },
         {
           "columns": [
             "INSTANCE_ID",
@@ -5353,12 +5688,37 @@
           "primary_key": false,
           "type": "INTEGER",
           "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_APPROVAL_INSTANCE.ID",
+          "name": "APPROVAL_INSTANCE_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "NONE",
+          "foreign_key": null,
+          "name": "APPROVAL_STATE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
         }
       ],
       "description": "Chênh lệch cần xử lý (issue)",
       "domain": "recon",
       "domain_label": "Đối soát",
       "foreign_keys": [
+        {
+          "column": "APPROVAL_INSTANCE_ID",
+          "constraint_name": "fk_recon_issue_app_inst",
+          "on_delete": "SET NULL",
+          "references_column": "ID",
+          "references_table": "RECON_APPROVAL_INSTANCE"
+        },
         {
           "column": "ASSIGNEE_ID",
           "constraint_name": "fk_RECON_ISSUE_ASSIGNEE_ID_RECON_USER",
@@ -5374,7 +5734,15 @@
           "references_table": "RECON_ISSUE_REASON"
         }
       ],
-      "indexes": [],
+      "indexes": [
+        {
+          "columns": [
+            "APPROVAL_STATE"
+          ],
+          "name": "ix_recon_issue_app_state",
+          "unique": false
+        }
+      ],
       "name": "RECON_ISSUE",
       "primary_key": [
         "ID"
@@ -14604,6 +14972,6 @@
       ]
     }
   ],
-  "version": "0037_approval_workflow_core",
+  "version": "0038_approval_sla_delegation",
   "warnings": []
 }

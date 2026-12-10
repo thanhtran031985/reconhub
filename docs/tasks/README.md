@@ -77,7 +77,8 @@ Bảng tổng các task, chia theo giai đoạn GĐ0–GĐ3 (docs/PRD.md Phần 
 | 130 | [130-ocr-auto-ingest-hub](130-ocr-auto-ingest-hub/task.md) — Kênh nạp chứng từ tự động đa nguồn (Watch Folder Server · Web API · Web UI Queue) → OCR tự động → Duyệt thủ công & Outbound Webhook | ✅ | 123, 125, 126, 128, 129 | feat/130-ocr-auto-ingest-hub |
 | 131 | [131-internal-chat-core](131-internal-chat-core/task.md) — Ứng dụng Chat nội bộ GĐ1 nhúng trực tiếp trong ReconHub (Phương án C: Chat 1–1 · Nhóm · Đính kèm · Realtime SSE · Badge Topbar) | ✅ | 19, 31, 118 | feat/131-internal-chat-core |
 | 132 | [132-approval-workflow-core](132-approval-workflow-core/task.md) — Hệ thống Quy trình phê duyệt nhiều cấp GĐ1, Sơ đồ luồng trực quan (Visual Flow Builder & Tracker), Mô phỏng Dry-run và Phê duyệt Chứng từ OCR | ✅ | 19, 31, 120, 125, 128, 130 | feat/132-approval-workflow-core |
-| 133 | [133-approval-workflow-sla-delegation](133-approval-workflow-sla-delegation/task.md) — Quy trình phê duyệt GĐ2: SLA & Leo thang tự động, Ủy quyền vắng mặt, Duyệt hàng loạt, Quorum và Mở rộng đa phân hệ | ⬜ | 14, 98, 124, 131, 132 | feat/133-approval-workflow-sla-delegation |
+| 133 | [133-approval-workflow-sla-delegation](133-approval-workflow-sla-delegation/task.md) — Quy trình phê duyệt GĐ2: SLA & Leo thang tự động, Ủy quyền vắng mặt, Duyệt hàng loạt, Quorum và Mở rộng đa phân hệ | ✅ | 14, 98, 124, 131, 132 | feat/133-approval-workflow-sla-delegation |
+| 999 | [999-ai-engineering-playbook](999-ai-engineering-playbook/task.md) — AI Engineering Playbook & Screen Knowledge Base (Kho tri thức cách code dự án bằng AI, Hồ sơ Màn hình Đa-Stack & Xuất gói Hybrid Đa-AI) | ⬜ | 19, 31, 112, 118, 132 | feat/999-ai-engineering-playbook |
 
 Thiết kế: 11 màn (designs/components/Screen01–Screen11), 13 thành phần, Gallery. Giao diện dựng bằng Dash Mantine Components.
 

@@ -193,6 +193,29 @@ def test_ocr_page_menu_code_and_layout_renders(monkeypatch: Any) -> None:
         "ocr-channel-key-modal",
         "ocr-channel-key-modal-content",
         "ocr-btn-close-channel-key-modal",
+        # Task 133 Step 5A: Bulk Approval, My Delegation Drawer & Admin Reassign Modal
+        "ocr-checked-doc-ids",
+        "ocr-reassign-catalog-store",
+        "ocr-btn-bulk-approve-open",
+        "ocr-bulk-approve-modal",
+        "ocr-bulk-approve-summary",
+        "ocr-bulk-approve-comment",
+        "ocr-bulk-approve-progress",
+        "ocr-bulk-approve-result",
+        "ocr-bulk-approve-cancel",
+        "ocr-bulk-approve-confirm",
+        "ocr-btn-open-my-delegation",
+        "ocr-delegation-drawer",
+        "ocr-del-save-btn",
+        "ocr-del-reset-btn",
+        "ocr-del-list-wrap",
+        "ocr-reassign-modal",
+        "ocr-reassign-info",
+        "ocr-reassign-target-type",
+        "ocr-reassign-target-refs",
+        "ocr-reassign-reason",
+        "ocr-reassign-cancel",
+        "ocr-reassign-confirm",
     }
     missing = expected_ids - ids
     assert not missing, f"Thiếu component ID bắt buộc: {sorted(missing)}"
@@ -244,6 +267,9 @@ def test_ocr_js_security_and_shared_tabulator_usage() -> None:
     assert ".innerHTML" not in js_src, "ocr_documents.js không được dùng .innerHTML"
     assert "bindResizeAndSidebarRedraw" in js_src
     assert "ocr-lines-draft-store" in js_src
+    assert "ocr-checked-doc-ids" in js_src
+    assert "syncCheckedDocCheckboxes" in js_src
+    assert "ocr-bulk-row-chk" in js_src
 
 
 def test_ocr_detail_lock_sync_for_approved_in_progress_and_legacy_none(monkeypatch: Any) -> None:
@@ -421,3 +447,331 @@ def test_open_approval_history_modal_from_toolbar_and_remount_guard(monkeypatch:
         no_update,
         no_update,
     )
+
+
+def test_ocr_bulk_approve_modal_and_confirm(monkeypatch: Any) -> None:
+    """Task 133 Step 5A: Duyệt hàng loạt chặn chọn rỗng, gọi bulk_approve_entities và hiện chi tiết bỏ qua."""
+    from types import SimpleNamespace
+
+    from dash import no_update
+
+    import app.ui.pages.ocr_documents as page
+
+    mgr_ctx = Ctx(user_id=5, username="mgr_01", full_name="Trưởng phòng", roles=["OPERATOR"])
+    monkeypatch.setattr(page, "get_current_ctx", lambda: mgr_ctx)
+
+    # 1. Nút label cập nhật theo số lượng checkbox đã chọn
+    assert page.sync_bulk_approve_button_label([]) == "Duyệt hàng loạt"
+    assert page.sync_bulk_approve_button_label([10, 11, 10]) == "Duyệt hàng loạt (2)"
+
+    # 2. Mở modal khi chưa tích chọn chứng từ -> hiện Alert hướng dẫn & khóa nút xác nhận
+    monkeypatch.setattr(
+        page,
+        "dash_ctx",
+        SimpleNamespace(
+            triggered_id="ocr-btn-bulk-approve-open",
+            triggered=[{"prop_id": "ocr-btn-bulk-approve-open.n_clicks", "value": 1}],
+        ),
+    )
+    opened_empty, summary_empty, _, _, disabled_empty = page.open_or_cancel_bulk_approve_modal(1, None, [], [])
+    assert opened_empty is True
+    assert disabled_empty is True
+    assert "Vui lòng tích chọn ít nhất 1 chứng từ" in str(summary_empty)
+
+    # 3. Xác nhận với danh sách rỗng -> không gọi service
+    called: list[Any] = []
+
+    def _fake_bulk_empty(_ctx: Any, dto: Any) -> ServiceResult[dict[str, Any]]:
+        called.append(dto)
+        return ServiceResult.success({"succeeded_ids": [], "skipped": [], "total": 0})
+
+    monkeypatch.setattr(page, "bulk_approve_entities", _fake_bulk_empty)
+    res_empty, seq_empty, checked_empty, toast_empty = page.confirm_bulk_approve_modal(1, [], "", 3, [])
+    assert not called
+    assert seq_empty is no_update
+    assert checked_empty is no_update
+    assert "Vui lòng tích chọn ít nhất 1 chứng từ" in str(res_empty)
+    assert toast_empty
+
+    # 4. Xác nhận với 3 chứng từ -> gọi bulk_approve_entities, hiển thị thành công + lý do bỏ qua, reset checked IDs
+    captured: list[Any] = []
+
+    def _fake_bulk(_ctx: Any, dto: Any) -> ServiceResult[dict[str, Any]]:
+        captured.append(dto)
+        return ServiceResult.success(
+            {
+                "succeeded_ids": [10, 11],
+                "skipped": [
+                    {
+                        "entity_id": 12,
+                        "code": "APPROVAL_BULK_NOT_ALLOWED",
+                        "reason": "Cấp duyệt hiện tại không cho phép duyệt hàng loạt.",
+                    }
+                ],
+                "total": 3,
+            }
+        )
+
+    monkeypatch.setattr(page, "bulk_approve_entities", _fake_bulk)
+    docs_store = [
+        {"id": 10, "file_name": "hd_10.pdf"},
+        {"id": 11, "file_name": "hd_11.pdf"},
+        {"id": 12, "file_name": "hd_12.pdf"},
+    ]
+    result_ui, next_seq, cleared_ids, toasts = page.confirm_bulk_approve_modal(
+        1, [10, 11, 12], "  Duyệt nhanh cuối ngày  ", 7, docs_store
+    )
+    assert len(captured) == 1
+    assert captured[0].entity_type == "OCR_DOC"
+    assert captured[0].entity_ids == [10, 11, 12]
+    assert captured[0].comment == "Duyệt nhanh cuối ngày"
+    assert "Thành công: 2 · Bỏ qua: 1" in str(result_ui)
+    assert "hd_12.pdf" in str(result_ui)
+    assert "không cho phép duyệt hàng loạt" in str(result_ui)
+    assert next_seq == 8
+    assert cleared_ids == []
+    assert toasts
+
+
+def test_ocr_delegation_drawer_open_save_and_revoke(monkeypatch: Any) -> None:
+    """Task 133 Step 5A: Drawer Ủy quyền của tôi tải danh sách, lưu ủy quyền mới và thu hồi."""
+    from types import SimpleNamespace
+
+    from dash import no_update
+
+    import app.ui.pages.ocr_documents as page
+
+    op_ctx = Ctx(user_id=2, username="op_01", full_name="Operator 1", roles=["OPERATOR"])
+    monkeypatch.setattr(page, "get_current_ctx", lambda: op_ctx)
+    monkeypatch.setattr(page, "has_role", lambda _ctx, *_roles: False)
+    monkeypatch.setattr(
+        page,
+        "_load_delegation_dropdown_options",
+        lambda _ctx: (
+            [{"value": "2", "label": "op_01 — Operator 1"}, {"value": "3", "label": "rev_01 — Reviewer 1"}],
+            [{"value": "10", "label": "WF_OCR — Quy trình OCR"}],
+        ),
+    )
+    monkeypatch.setattr(
+        page,
+        "list_approval_delegations",
+        lambda _ctx: ServiceResult.success(
+            [
+                {
+                    "id": 7,
+                    "from_user_id": 2,
+                    "from_username": "op_01",
+                    "to_user_id": 3,
+                    "to_username": "rev_01",
+                    "entity_type": "OCR_DOC",
+                    "policy_code": "WF_OCR",
+                    "valid_from": "2026-12-10T01:00:00",
+                    "valid_to": "2026-12-15T10:00:00",
+                    "is_active": True,
+                    "status": "ACTIVE",
+                }
+            ]
+        ),
+    )
+
+    # 1. Mở Drawer
+    open_res = page.open_ocr_delegation_drawer(1)
+    assert open_res[0] is True
+    assert open_res[2] == "2"
+    assert len(open_res[3]) == 2
+    assert "op_01 ⇄ rev_01" in str(open_res[12])
+
+    # 2. Lưu thiếu người nhận -> chặn và không gọi service
+    saved_dtos: list[Any] = []
+
+    def _fake_save_del(_ctx: Any, dto: Any) -> ServiceResult[dict[str, Any]]:
+        saved_dtos.append(dto)
+        return ServiceResult.success({"id": 8})
+
+    monkeypatch.setattr(page, "save_approval_delegation", _fake_save_del)
+    fb_err, _, _, _, seq_err, _ = page.save_ocr_delegation(
+        1, "2", None, "OCR_DOC", None, "2026-12-11T08:00", "2026-12-12T17:30", "Nghỉ phép", 4
+    )
+    assert not saved_dtos
+    assert seq_err is no_update
+    assert "chọn người nhận ủy quyền" in str(fb_err)
+
+    # 3. Lưu hợp lệ -> chuẩn hóa giờ VN (+07:00) sang UTC ISO và gọi save_approval_delegation
+    fb_ok, list_ok, to_cleared, reason_cleared, seq_ok, toast_ok = page.save_ocr_delegation(
+        1, "2", "3", "OCR_DOC", "10", "2026-12-11T08:00", "2026-12-12T17:30", "Đi công tác", 4
+    )
+    assert len(saved_dtos) == 1
+    assert saved_dtos[0].from_user_id == 2
+    assert saved_dtos[0].to_user_id == 3
+    assert saved_dtos[0].policy_id == 10
+    assert saved_dtos[0].valid_from == "2026-12-11T01:00:00"
+    assert saved_dtos[0].valid_to == "2026-12-12T10:30:00"
+    assert "thành công" in str(fb_ok)
+    assert "op_01 ⇄ rev_01" in str(list_ok)
+    assert to_cleared is None
+    assert reason_cleared == ""
+    assert seq_ok == 5
+    assert toast_ok
+
+    # 4. Thu hồi lịch ủy quyền
+    revoked_ids: list[int] = []
+
+    def _fake_revoke_del(_ctx: Any, did: int) -> ServiceResult[dict[str, Any]]:
+        revoked_ids.append(did)
+        return ServiceResult.success({"id": did, "is_active": False})
+
+    monkeypatch.setattr(page, "revoke_approval_delegation", _fake_revoke_del)
+    monkeypatch.setattr(
+        page,
+        "dash_ctx",
+        SimpleNamespace(
+            triggered_id={"type": "ocr-del-revoke", "id": 7},
+            triggered=[{"prop_id": '{"id":7,"type":"ocr-del-revoke"}.n_clicks', "value": 1}],
+        ),
+    )
+    fb_rev, _, seq_rev, toast_rev = page.revoke_ocr_delegation([1], 5)
+    assert revoked_ids == [7]
+    assert seq_rev == 6
+    assert "Đã thu hồi" in str(fb_rev)
+    assert toast_rev
+
+
+def test_ocr_admin_reassign_modal_open_and_confirm(monkeypatch: Any) -> None:
+    """Task 133 Step 5A: Admin điều phối lại bước đang chờ, chặn lý do rỗng và cập nhật lại Modal Quy trình."""
+    from dash import no_update
+
+    import app.ui.pages.ocr_documents as page
+
+    admin_ctx = Ctx(user_id=1, username="admin", full_name="Administrator", roles=["ADMIN"])
+    monkeypatch.setattr(page, "get_current_ctx", lambda: admin_ctx)
+
+    sample_timeline = {
+        "can_admin_reassign": True,
+        "current_step_no": 1,
+        "current_step_name": "Kiểm soát",
+        "instance": {
+            "id": 55,
+            "policy_code": "WF_TEST",
+            "policy_name": "Quy trình test",
+            "policy_version": 1,
+            "round_no": 1,
+            "status": "IN_PROGRESS",
+            "submitted_by": "op_01",
+            "submitted_at": "2026-12-10T03:00:00+00:00",
+        },
+        "current_round_tasks": [
+            {
+                "round_no": 1,
+                "step_no": 1,
+                "step_name": "Kiểm soát",
+                "status": "PENDING",
+                "assigned_type": "ROLE",
+                "assigned_refs": ["OPERATOR"],
+                "pending_approvers": ["rev_01"],
+                "created_at": "2026-12-10T03:00:00+00:00",
+            }
+        ],
+        "track_log": [],
+    }
+    monkeypatch.setattr(
+        page,
+        "get_entity_approval_timeline",
+        lambda _ctx, _et, _eid: ServiceResult.success(sample_timeline),
+    )
+    monkeypatch.setattr(
+        page,
+        "get_rule_builder_catalog",
+        lambda _ctx, **_kw: ServiceResult.success(
+            {
+                "roles": [{"code": "ADMIN", "name": "Quản trị"}, {"code": "OPERATOR", "name": "Vận hành"}],
+                "users": [{"id": 3, "username": "rev_02", "full_name": "Reviewer 2"}],
+            }
+        ),
+    )
+
+    # 1. Modal 2 tab hiện nút ocr-btn-open-reassign khi can_admin_reassign=True
+    _, _, hist_ui = page._build_approval_history_modal_response({"id": 99, "file_name": "hd_99.pdf"})
+    assert "ocr-btn-open-reassign" in _collect_ids(hist_ui)
+
+    # 2. Mở Modal điều phối từ nút động
+    opened, info_ui, ttype, opts, vals, reason, cat = page.open_ocr_reassign_modal(
+        1, {"id": 99, "file_name": "hd_99.pdf"}
+    )
+    assert opened is True
+    assert "Cấp 1: Kiểm soát" in str(info_ui)
+    assert ttype == "ROLE"
+    assert [o["value"] for o in opts] == ["ADMIN", "OPERATOR"]
+    assert vals == []
+    assert reason == ""
+    assert cat["instance_id"] == 55 and cat["step_no"] == 1
+
+    # 3. Đổi sang USERS cập nhật danh sách lựa chọn người dùng
+    user_opts, cleared_vals = page.sync_ocr_reassign_target_options("USERS", cat)
+    assert [o["value"] for o in user_opts] == ["rev_02"]
+    assert cleared_vals == []
+
+    # 4. Xác nhận khi lý do rỗng -> chặn trước khi gọi service
+    reassign_calls: list[Any] = []
+
+    def _fake_reassign(_ctx: Any, dto: Any) -> ServiceResult[dict[str, Any]]:
+        reassign_calls.append(dto)
+        return ServiceResult.success({"instance": {"id": 55}})
+
+    monkeypatch.setattr(page, "admin_reassign_step_task", _fake_reassign)
+    still_open, err_ui, seq_no, hist_no, _ = page.confirm_ocr_reassign_modal(
+        1, "USERS", ["rev_02"], "  ", cat, {"id": 99, "file_name": "hd_99.pdf"}, 10
+    )
+    assert still_open is True
+    assert not reassign_calls
+    assert seq_no is no_update
+    assert hist_no is no_update
+    assert "lý do điều phối lại" in str(err_ui)
+
+    # 5. Xác nhận hợp lệ -> gọi admin_reassign_step_task, đóng modal, tăng refresh seq & dựng lại modal quy trình
+    closed, _, seq_ok, refreshed_hist, toast_ok = page.confirm_ocr_reassign_modal(
+        1, "USERS", ["rev_02"], "Người duyệt cũ đi công tác", cat, {"id": 99, "file_name": "hd_99.pdf"}, 10
+    )
+    assert closed is False
+    assert len(reassign_calls) == 1
+    assert reassign_calls[0].instance_id == 55
+    assert reassign_calls[0].step_no == 1
+    assert reassign_calls[0].target_type == "USERS"
+    assert reassign_calls[0].target_refs == ["rev_02"]
+    assert reassign_calls[0].reason == "Người duyệt cũ đi công tác"
+    assert seq_ok == 11
+    assert "ocr-btn-open-reassign" in _collect_ids(refreshed_hist)
+    assert toast_ok
+
+
+def test_ocr_page_has_no_direct_repo_or_engine_import_and_uses_service_options(monkeypatch: Any) -> None:
+    """Finding #13: ocr_documents.py không import approval_repo hay get_recon_engine và gọi get_delegation_form_options."""
+    py_src = PAGE_PY.read_text(encoding="utf-8")
+    tree = ast.parse(py_src)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            names = [a.name for a in node.names]
+            assert not mod.startswith("app.repo"), f"Không được import trực tiếp từ app.repo: {mod}"
+            assert "approval_repo" not in names, "Không được import approval_repo trong ocr_documents.py"
+            assert "get_recon_engine" not in names, "Không được import get_recon_engine trong ocr_documents.py"
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("app.repo"), f"Không được import {alias.name}"
+                assert "approval_repo" not in alias.name
+
+    import app.ui.pages.ocr_documents as page
+
+    op_ctx = Ctx(user_id=2, username="op_01", full_name="Operator 1", roles=["OPERATOR"])
+    monkeypatch.setattr(
+        page,
+        "get_delegation_form_options",
+        lambda _ctx: ServiceResult.success(
+            {
+                "users": [{"value": "2", "label": "op_01 — Operator 1"}],
+                "policies": [{"value": "10", "label": "WF_OCR — Quy trình OCR"}],
+            }
+        ),
+    )
+    u_opts, p_opts = page._load_delegation_dropdown_options(op_ctx)
+    assert u_opts == [{"value": "2", "label": "op_01 — Operator 1"}]
+    assert p_opts == [{"value": "10", "label": "WF_OCR — Quy trình OCR"}]

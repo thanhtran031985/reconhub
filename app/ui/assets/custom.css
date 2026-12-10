@@ -3792,7 +3792,7 @@ tr.menus-drop-into > td {
 }
 
 .ocr-toolbar-sep {
-  color: var(--border-strong);
+  color: var(--line-strong);
   user-select: none;
   padding: 0 2px;
   font-size: 13px;
@@ -6322,4 +6322,279 @@ tr.menus-drop-into > td {
 .aflow-history-note {
   color: var(--ink-soft);
   word-break: break-word;
+}
+
+/* =========================================================================
+   Task 133: SLA & Escalation Branches, Chips & Delegation Drawer (.aflow-sla-*, .aflow-delegation-*)
+   ========================================================================= */
+
+.aflow-sla-branch {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-6);
+  padding: var(--space-6) var(--space-8);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--info);
+  background-color: var(--info-soft);
+  color: var(--ink);
+  font-size: var(--type-body-sm-size);
+  line-height: 1.4;
+}
+
+.aflow-sla-branch-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1 1 0%;
+}
+
+.aflow-sla-branch-main {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.aflow-sla-branch-esc {
+  color: var(--ink-soft);
+}
+
+.aflow-sla-channel-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  margin-top: var(--space-2);
+}
+
+.aflow-sla-channel-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-6);
+  border-radius: var(--radius-chip);
+  border: 1px solid var(--line);
+  background-color: var(--surface);
+  color: var(--ink-soft);
+  font-size: var(--type-caption-size);
+  font-weight: 600;
+}
+
+.aflow-sla-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-2) var(--space-6);
+  border-radius: var(--radius-chip);
+  border: 1px solid var(--line);
+  font-size: var(--type-caption-size);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.aflow-sla-chip.is-on-track {
+  border-color: var(--ok);
+  background-color: var(--ok-soft);
+  color: var(--ok);
+}
+
+.aflow-sla-chip.is-warning {
+  border-color: var(--warn);
+  background-color: var(--warn-soft);
+  color: var(--warn);
+}
+
+.aflow-sla-chip.is-breached {
+  border-color: var(--crit);
+  background-color: var(--crit-soft);
+  color: var(--crit);
+}
+
+.aflow-tracker-pill-extras {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  margin-top: var(--space-2);
+}
+
+.aflow-pending-banner-text {
+  flex: 1 1 0%;
+  min-width: 0;
+}
+
+.aflow-sim-detail {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  padding: var(--space-4) var(--space-8);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--line);
+  background-color: var(--surface-2);
+  color: var(--ink);
+  font-size: var(--type-body-sm-size);
+}
+
+.aflow-sim-delegation {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  padding: var(--space-4) var(--space-8);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--primary);
+  background-color: var(--primary-soft);
+  color: var(--primary);
+  font-size: var(--type-body-sm-size);
+  font-weight: 600;
+}
+
+.aflow-sim-blocked {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-6);
+  padding: var(--space-4) var(--space-8);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--warn);
+  background-color: var(--warn-soft);
+  color: var(--warn);
+  font-size: var(--type-body-sm-size);
+}
+
+.aflow-delegation-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-2) var(--space-6);
+  border-radius: var(--radius-chip);
+  border: 1px solid var(--primary);
+  background-color: var(--primary-soft);
+  color: var(--primary);
+  font-size: var(--type-caption-size);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.aflow-delegation-note {
+  color: var(--primary);
+  font-weight: 500;
+}
+
+.aflow-delegation-drawer-content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-12);
+}
+
+.aflow-delegation-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  padding: var(--space-10);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background-color: var(--surface-2);
+}
+
+.aflow-delegation-from-col.is-hidden {
+  display: none;
+}
+
+.aflow-delegation-feedback:empty {
+  display: none;
+}
+
+.aflow-delegation-section-title {
+  font-size: var(--type-section-title-size);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.aflow-delegation-list-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.aflow-delegation-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.aflow-delegation-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-6);
+  padding: var(--space-16) var(--space-12);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-card);
+  background-color: var(--surface-2);
+  color: var(--ink-soft);
+  font-size: var(--type-body-sm-size);
+}
+
+.aflow-delegation-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-8) var(--space-10);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--line-strong);
+  border-radius: var(--radius-card);
+  background-color: var(--surface);
+  color: var(--ink);
+}
+
+.aflow-delegation-card.is-active {
+  border-left-color: var(--ok);
+}
+
+.aflow-delegation-card.is-upcoming {
+  border-left-color: var(--info);
+}
+
+.aflow-delegation-card.is-expired {
+  border-left-color: var(--off);
+  background-color: var(--surface-2);
+}
+
+.aflow-delegation-card.is-revoked {
+  border-left-color: var(--crit);
+  background-color: var(--surface-2);
+}
+
+.aflow-delegation-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-6);
+  flex-wrap: wrap;
+}
+
+.aflow-delegation-pair-row {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  color: var(--ink);
+  font-size: var(--type-body-size);
+  font-weight: 600;
+}
+
+.aflow-delegation-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+}
+
+.aflow-delegation-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  font-size: var(--type-body-sm-size);
+  color: var(--ink-soft);
+}
+
+.aflow-delegation-reason {
+  color: var(--ink);
 }

@@ -38,7 +38,7 @@
     };
 
     var state = {
-        docsCtrl: { table: null, retryTimer: null },
+        docsCtrl: { table: null, retryTimer: null, checkedIds: {}, headerChk: null },
         linesCtrl: { table: null, docId: null, schemaSig: "", extraSpecs: [], retryTimer: null },
         hintsCtrl: { table: null, retryTimer: null },
         progressListenersBound: false
@@ -202,6 +202,69 @@
         }, attempt);
     }
 
+    function getValidCheckedDocIds() {
+        var ids = [];
+        if (!state.docsCtrl.table) return ids;
+        var rows = state.docsCtrl.table.getData() || [];
+        var seen = {};
+        rows.forEach(function (r) {
+            if (!r || r.id == null) return;
+            var key = String(r.id);
+            if (state.docsCtrl.checkedIds[key] && !seen[key]) {
+                seen[key] = true;
+                var num = Number(r.id);
+                if (!isNaN(num) && num > 0) {
+                    ids.push(num);
+                }
+            }
+        });
+        return ids;
+    }
+
+    function updateBulkHeaderCheckbox() {
+        var hdr = state.docsCtrl.headerChk;
+        if (!hdr || !state.docsCtrl.table) return;
+        var rows = state.docsCtrl.table.getData() || [];
+        var total = rows.length;
+        var checkedCount = getValidCheckedDocIds().length;
+        hdr.checked = total > 0 && checkedCount === total;
+        hdr.indeterminate = checkedCount > 0 && checkedCount < total;
+    }
+
+    function pushCheckedDocIdsToDash() {
+        updateBulkHeaderCheckbox();
+        setDashProp("ocr-checked-doc-ids", { data: getValidCheckedDocIds() });
+    }
+
+    function syncCheckedDocCheckboxes(checkedIds) {
+        var nextMap = {};
+        if (Array.isArray(checkedIds)) {
+            checkedIds.forEach(function (id) {
+                if (id != null && id !== "") {
+                    nextMap[String(id)] = true;
+                }
+            });
+        }
+        state.docsCtrl.checkedIds = nextMap;
+        if (state.docsCtrl.table) {
+            try {
+                state.docsCtrl.table.getRows().forEach(function (row) {
+                    var d = row.getData();
+                    var el = row.getElement();
+                    if (!d || !el) return;
+                    var inp = el.querySelector("input.ocr-bulk-row-chk");
+                    if (inp) {
+                        inp.checked = Boolean(nextMap[String(d.id)]);
+                    }
+                });
+            } catch (err) {
+                // ignore redraw timing error
+            }
+            updateBulkHeaderCheckbox();
+        }
+        return "";
+    }
+
     function renderDocList(rows, selectedDocId, attempt) {
         var container = document.getElementById("ocr-doc-list-grid");
         if (!container) {
@@ -221,6 +284,7 @@
         if (state.docsCtrl.table && state.docsCtrl.table.element === container) {
             state.docsCtrl.table.replaceData(data).then(function () {
                 highlightSelectedRow(state.docsCtrl.table, selectedDocId);
+                updateBulkHeaderCheckbox();
             });
             return "";
         }
@@ -240,9 +304,83 @@
             index: "id",
             columns: [
                 {
+                    field: "_bulk_select",
+                    width: 32,
+                    minWidth: 32,
+                    hozAlign: "center",
+                    headerHozAlign: "center",
+                    headerSort: false,
+                    resizable: false,
+                    cssClass: "ocr-bulk-chk-cell",
+                    titleFormatter: function () {
+                        var chk = document.createElement("input");
+                        chk.type = "checkbox";
+                        chk.className = "ocr-bulk-hdr-chk";
+                        chk.setAttribute("aria-label", "Chọn tất cả chứng từ");
+                        chk.addEventListener("click", function (ev) {
+                            ev.stopPropagation();
+                        });
+                        chk.addEventListener("change", function (ev) {
+                            ev.stopPropagation();
+                            var checkAll = Boolean(chk.checked);
+                            var nextMap = {};
+                            if (checkAll && state.docsCtrl.table) {
+                                (state.docsCtrl.table.getData() || []).forEach(function (r) {
+                                    if (r && r.id != null) {
+                                        nextMap[String(r.id)] = true;
+                                    }
+                                });
+                            }
+                            state.docsCtrl.checkedIds = nextMap;
+                            if (state.docsCtrl.table) {
+                                state.docsCtrl.table.getRows().forEach(function (row) {
+                                    var d = row.getData();
+                                    var el = row.getElement();
+                                    if (!d || !el) return;
+                                    var rowInp = el.querySelector("input.ocr-bulk-row-chk");
+                                    if (rowInp) {
+                                        rowInp.checked = Boolean(nextMap[String(d.id)]);
+                                    }
+                                });
+                            }
+                            pushCheckedDocIdsToDash();
+                        });
+                        state.docsCtrl.headerChk = chk;
+                        return chk;
+                    },
+                    formatter: function (cell) {
+                        var d = cell.getRow().getData() || {};
+                        var key = d.id != null ? String(d.id) : "";
+                        var chk = document.createElement("input");
+                        chk.type = "checkbox";
+                        chk.className = "ocr-bulk-row-chk";
+                        chk.setAttribute("aria-label", "Chọn chứng từ " + key);
+                        chk.checked = Boolean(key && state.docsCtrl.checkedIds[key]);
+                        chk.addEventListener("click", function (ev) {
+                            ev.stopPropagation();
+                        });
+                        chk.addEventListener("change", function (ev) {
+                            ev.stopPropagation();
+                            if (!key) return;
+                            if (chk.checked) {
+                                state.docsCtrl.checkedIds[key] = true;
+                            } else {
+                                delete state.docsCtrl.checkedIds[key];
+                            }
+                            pushCheckedDocIdsToDash();
+                        });
+                        return chk;
+                    },
+                    cellClick: function (ev) {
+                        if (ev && ev.stopPropagation) {
+                            ev.stopPropagation();
+                        }
+                    }
+                },
+                {
                     title: "Chứng từ · Thời gian chạy",
                     field: "file_name",
-                    minWidth: 160,
+                    minWidth: 140,
                     widthGrow: 3,
                     formatter: function (cell) {
                         var d = cell.getRow().getData() || {};
@@ -305,6 +443,9 @@
         });
 
         state.docsCtrl.table.on("rowClick", function (e, row) {
+            if (e && e.target && e.target.closest && e.target.closest(".ocr-bulk-chk-cell")) {
+                return;
+            }
             var d = row.getData();
             if (!d || d.id == null) return;
             highlightSelectedRow(state.docsCtrl.table, d.id);
@@ -313,6 +454,7 @@
 
         state.docsCtrl.table.on("tableBuilt", function () {
             highlightSelectedRow(state.docsCtrl.table, selectedDocId);
+            updateBulkHeaderCheckbox();
         });
 
         bindSharedRedraw(state.docsCtrl, container, "_ocrDocsBound");
@@ -640,6 +782,7 @@
 
     window.ReconOcrStudio = {
         renderDocList: renderDocList,
+        syncCheckedDocCheckboxes: syncCheckedDocCheckboxes,
         renderLinesGrid: renderLinesGrid,
         addLineRow: addLineRow,
         deleteSelectedLines: deleteSelectedLines,
@@ -653,6 +796,9 @@
     window.dash_clientside.ocr_studio = {
         renderDocList: function (rows, selectedDocId) {
             return renderDocList(rows, selectedDocId);
+        },
+        syncCheckedDocCheckboxes: function (checkedIds) {
+            return syncCheckedDocCheckboxes(checkedIds);
         },
         renderLinesGrid: function (lines, lineSchema, docId) {
             return renderLinesGrid(lines, lineSchema, docId);

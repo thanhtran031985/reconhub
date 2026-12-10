@@ -1,14 +1,17 @@
-"""Component Sơ đồ luồng các bước duyệt trực quan dùng chung (Task 132 — Bước 4A).
+"""Component Sơ đồ luồng các bước duyệt trực quan dùng chung (Task 132–133 — Bước 4A).
 
 Kiến trúc Structured HTML Cards + CSS Design Tokens (`.aflow-*`) + Lucide Icons:
 - Không phụ thuộc thư viện JS ngoài (không dùng ``mermaid.min.js``), render nhanh (< 5 ms).
 - Tương thích 100% chế độ Sáng / Tối qua biến CSS trong ``app/ui/assets/tokens.css``.
 - Tham số hóa theo ``entity_type`` để tái sử dụng cho OCR Chứng từ, Issue, Template, Dataset Batch.
+- Hỗ trợ hiển thị Quorum, Duyệt hàng loạt, nhánh SLA & Leo thang quá hạn, Ủy quyền phê duyệt
+  và nút Điều phối lại cấp đang chờ dành cho Admin.
 
 Hàm public:
 1. ``render_approval_flow_builder(...)`` — Canvas dọc có cấu trúc cho ``/approval-workflows``.
-2. ``render_approval_flow_tracker(...)`` — Thanh tiến độ ngang gọn cho ``/ocr-documents``.
+2. ``render_approval_flow_tracker(...)`` — Thanh tiến độ ngang gọn cho ``/ocr-documents`` & ``/issues``.
 3. ``render_approval_history_modal_content(...)`` — Nội dung Modal sơ đồ đầy đủ và lịch sử vòng duyệt.
+4. ``format_vn_datetime(...)`` — Định dạng chuỗi thời gian UTC sang giờ Việt Nam (+07).
 """
 
 from __future__ import annotations
@@ -51,6 +54,244 @@ INSTANCE_STATUS_META: dict[str, tuple[str, str, str]] = {
     "REJECTED": ("crit", "lucide:x-circle", "Đã từ chối"),
     "CANCELLED": ("off", "lucide:ban", "Đã hủy"),
 }
+
+_BUILDER_ENTITY_LABELS: dict[str, str] = {
+    **ENTITY_TYPE_LABELS,
+    "ISSUE": "Chênh lệch đối soát (ISSUE)",
+}
+
+_NOTIFY_CHANNEL_CHIP_META: dict[str, tuple[str, str]] = {
+    "IN_APP": ("Chuông", "lucide:bell"),
+    "EMAIL": ("Email", "lucide:mail"),
+    "CHAT": ("Chat", "lucide:message-square"),
+}
+
+_SLA_STATUS_META: dict[str, tuple[str, str, str]] = {
+    # status -> (lucide_icon, css_class, default_label)
+    "ON_TRACK": ("lucide:clock", "is-on-track", "Đúng hạn SLA"),
+    "WARNING": ("lucide:alert-triangle", "is-warning", "Sắp quá hạn"),
+    "BREACHED": ("lucide:flame", "is-breached", "Quá hạn SLA"),
+}
+
+
+def _is_truthy_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val != 0
+    if isinstance(val, str):
+        return val.strip().upper() in {"Y", "TRUE", "1", "YES"}
+    return False
+
+
+def _safe_positive_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _render_step_feature_badges(step: dict[str, Any]) -> list[Any]:
+    """Dựng các badge gọn cho Quorum và Duyệt hàng loạt trên thẻ cấp duyệt."""
+    badges: list[Any] = []
+    mode = str(step.get("approval_mode") or "ANY_ONE").strip().upper()
+    quorum = _safe_positive_int(step.get("quorum_count"))
+    if mode == "QUORUM" and quorum is not None:
+        badges.append(
+            dmc.Badge(
+                f"Quorum {quorum}",
+                color="purple",
+                variant="light",
+                size="xs",
+                leftSection=DashIconify(icon="lucide:users", width=11),
+            )
+        )
+    if _is_truthy_flag(step.get("allow_bulk")):
+        badges.append(
+            dmc.Badge(
+                "Duyệt hàng loạt",
+                color="teal",
+                variant="light",
+                size="xs",
+                leftSection=DashIconify(icon="lucide:layers", width=11),
+            )
+        )
+    return badges
+
+
+def _render_sla_branch(step: dict[str, Any]) -> html.Div | None:
+    """Dựng nhánh cấu hình SLA & Leo thang quá hạn trên thẻ cấp duyệt (Builder mode)."""
+    sla_hours = _safe_positive_int(step.get("sla_hours"))
+    if sla_hours is None:
+        return None
+
+    cal_mode = str(step.get("sla_calendar_mode") or "WALL_CLOCK").strip().upper()
+    cal_label = "Giờ làm việc" if cal_mode == "BUSINESS_HOURS" else "Giờ thực"
+    sla_text = f"SLA {sla_hours} giờ ({cal_label})"
+
+    remind_min = _safe_positive_int(step.get("remind_before_minutes"))
+    if remind_min is not None:
+        sla_text += f" · Nhắc trước {remind_min} phút"
+
+    esc_action = str(step.get("escalation_action") or "NONE").strip().upper()
+    esc_refs = [str(x).strip() for x in (step.get("escalate_to_refs") or []) if str(x).strip()]
+    esc_refs_txt = ", ".join(esc_refs) if esc_refs else "Chưa chỉ định"
+    if esc_action == "WARN_ONLY":
+        esc_text = "→ Quá hạn: Cảnh báo quá hạn"
+    elif esc_action == "ESCALATE_TO":
+        esc_text = f"→ Quá hạn: Leo thang sang {esc_refs_txt}"
+    elif esc_action == "AUTO_SKIP_IF_CLEAN":
+        esc_text = "→ Quá hạn: Tự bỏ qua nếu sạch lỗi"
+    else:
+        esc_text = "→ Không leo thang"
+
+    channel_chips: list[Any] = []
+    seen_channels: set[str] = set()
+    for raw_ch in step.get("notify_channels") or []:
+        ch = str(raw_ch or "").strip().upper()
+        if ch in _NOTIFY_CHANNEL_CHIP_META and ch not in seen_channels:
+            seen_channels.add(ch)
+            ch_label, ch_icon = _NOTIFY_CHANNEL_CHIP_META[ch]
+            channel_chips.append(
+                html.Span(
+                    [
+                        DashIconify(icon=ch_icon, width=11),
+                        html.Span(ch_label),
+                    ],
+                    className="aflow-sla-channel-chip",
+                )
+            )
+
+    content_rows: list[Any] = [
+        html.Div(sla_text, className="aflow-sla-branch-main"),
+        html.Div(esc_text, className="aflow-sla-branch-esc"),
+    ]
+    if channel_chips:
+        content_rows.append(html.Div(channel_chips, className="aflow-sla-channel-row"))
+
+    return html.Div(
+        [
+            DashIconify(icon="lucide:timer", width=13),
+            html.Div(content_rows, className="aflow-sla-branch-body"),
+        ],
+        className="aflow-sla-branch",
+    )
+
+
+def _render_sla_chip(
+    task: dict[str, Any],
+    *,
+    include_escalated_suffix: bool = True,
+) -> html.Div | None:
+    """Dựng chip trạng thái SLA 3 mức (ON_TRACK / WARNING / BREACHED) kèm icon + chữ tiếng Việt."""
+    sla_info = task.get("sla_info")
+    if not isinstance(sla_info, dict):
+        return None
+    sla_status = str(sla_info.get("status") or "NONE").strip().upper()
+    meta = _SLA_STATUS_META.get(sla_status)
+    if meta is None:
+        return None
+    icon_name, state_cls, default_label = meta
+    label = str(sla_info.get("label") or "").strip() or default_label
+    if include_escalated_suffix and task.get("escalated_at"):
+        label = f"{label} · Đã leo thang"
+    return html.Div(
+        [
+            DashIconify(icon=icon_name, width=12),
+            html.Span(label),
+        ],
+        className=f"aflow-sla-chip {state_cls}",
+    )
+
+
+def _render_delegation_pair_chips(pairs: Any) -> list[Any]:
+    """Dựng các chip gọn `user_A ⇄ user_B` khi cấp đang chờ có ủy quyền hiệu lực."""
+    if not isinstance(pairs, list) or not pairs:
+        return []
+    chips: list[Any] = []
+    for item in pairs:
+        if not isinstance(item, dict):
+            continue
+        frm = str(item.get("from_username") or "").strip()
+        to = str(item.get("to_username") or "").strip()
+        if not frm or not to:
+            continue
+        reason = str(item.get("reason") or "").strip()
+        chips.append(
+            html.Span(
+                [
+                    DashIconify(icon="lucide:arrow-left-right", width=11),
+                    html.Span(f"{frm} ⇄ {to}"),
+                ],
+                className="aflow-delegation-chip",
+                title=reason or None,
+            )
+        )
+    return chips
+
+
+def _render_sim_extras(sim_step: dict[str, Any]) -> list[Any]:
+    """Dựng thông tin mở rộng của Dry-run: hạn SLA dự kiến, ủy quyền hiệu lực và ủy quyền bị chặn."""
+    extras: list[Any] = []
+    predicted_due = sim_step.get("predicted_due_at")
+    if predicted_due:
+        extras.append(
+            html.Div(
+                [
+                    DashIconify(icon="lucide:calendar-clock", width=13),
+                    html.Span(f"Hạn SLA dự kiến: {format_vn_datetime(predicted_due)}"),
+                ],
+                className="aflow-sim-detail",
+            )
+        )
+
+    for pair in sim_step.get("delegation_pairs") or []:
+        if not isinstance(pair, dict):
+            continue
+        frm = str(pair.get("from_username") or "").strip()
+        to = str(pair.get("to_username") or "").strip()
+        if not frm or not to:
+            continue
+        reason = str(pair.get("reason") or "").strip()
+        text = f"Ủy quyền: {frm} ⇄ {to}" + (f" · {reason}" if reason else "")
+        extras.append(
+            html.Div(
+                [
+                    DashIconify(icon="lucide:arrow-left-right", width=13),
+                    html.Span(text),
+                ],
+                className="aflow-sim-delegation",
+            )
+        )
+
+    blocked = sim_step.get("blocked_delegations") or []
+    if isinstance(blocked, list) and blocked:
+        for item in blocked:
+            if isinstance(item, dict):
+                frm = str(item.get("from_username") or "").strip()
+                to = str(item.get("to_username") or "").strip()
+                reason = str(item.get("reason") or "").strip()
+                if frm and to:
+                    b_text = f"Chặn ủy quyền (Maker-Checker): {frm} ⇄ {to}" + (
+                        f" · {reason}" if reason else ""
+                    )
+                else:
+                    b_text = reason or "Chặn ủy quyền do quy tắc kiểm soát Maker-Checker"
+            else:
+                b_text = str(item or "").strip() or "Chặn ủy quyền do quy tắc kiểm soát Maker-Checker"
+            extras.append(
+                html.Div(
+                    [
+                        DashIconify(icon="lucide:shield-alert", width=13),
+                        html.Span(b_text),
+                    ],
+                    className="aflow-sim-blocked",
+                )
+            )
+    return extras
 
 # ---------------------------------------------------------------------------
 # Hàm thuần hỗ trợ định dạng điều kiện & trích xuất dữ liệu an toàn
@@ -288,7 +529,7 @@ def render_approval_flow_builder(
 
     # --- Node 1: Trigger Card ---
     entity_type = str(policy_data.get("entity_type") or "OCR_DOC").upper()
-    entity_label = ENTITY_TYPE_LABELS.get(entity_type, entity_type)
+    entity_label = _BUILDER_ENTITY_LABELS.get(entity_type, entity_type)
     priority = policy_data.get("priority")
     priority_txt = f"Ưu tiên {priority}" if priority is not None else "Ưu tiên 100"
     trigger_mode = str(policy_data.get("trigger_mode") or "MANUAL_SUBMIT").upper()
@@ -299,17 +540,24 @@ def render_approval_flow_builder(
     scope = policy_data.get("scope_filter") or {}
     doc_types = [str(x) for x in (scope.get("doc_type_codes") or []) if str(x).strip()]
     channels = [str(x) for x in (scope.get("source_channels") or []) if str(x).strip()]
-    scope_parts: list[str] = [
-        f"Loại chứng từ: {', '.join(doc_types)}" if doc_types else "Mọi loại chứng từ",
-        f"Kênh: {', '.join(channels)}" if channels else "Mọi kênh tiếp nhận",
-    ]
+    if entity_type == "ISSUE" and not doc_types and not channels:
+        scope_parts = ["Mọi bản ghi chênh lệch đối soát"]
+    else:
+        scope_parts = [
+            f"Loại chứng từ: {', '.join(doc_types)}" if doc_types else "Mọi loại chứng từ",
+            f"Kênh: {', '.join(channels)}" if channels else "Mọi kênh tiếp nhận",
+        ]
 
     resolved_cond = condition_summary.strip() or summarize_condition_group(
         policy_data.get("condition_rules"),
         field_labels=field_labels,
     )
     if not resolved_cond:
-        resolved_cond = "Áp dụng cho mọi chứng từ trong phạm vi"
+        resolved_cond = (
+            "Áp dụng cho mọi hồ sơ chênh lệch trong phạm vi"
+            if entity_type == "ISSUE"
+            else "Áp dụng cho mọi chứng từ trong phạm vi"
+        )
 
     trigger_badges: list[Any] = [
         dmc.Badge(
@@ -514,6 +762,25 @@ def render_approval_flow_builder(
             approver_icon, approver_text = _format_approver_line(step)
             mode_text = _format_approval_mode(step)
             send_back_text = _format_send_back_target(step)
+            feature_badges = _render_step_feature_badges(step)
+
+            meta_row_items: list[Any] = [
+                html.Span(
+                    [
+                        DashIconify(icon="lucide:check-check", width=13),
+                        html.Span(f"Đồng thuận: {mode_text}"),
+                    ],
+                    className="aflow-meta-chip",
+                ),
+                html.Span(
+                    [
+                        DashIconify(icon="lucide:corner-up-left", width=13),
+                        html.Span(send_back_text),
+                    ],
+                    className="aflow-meta-chip",
+                ),
+                *feature_badges,
+            ]
 
             body_items: list[Any] = [
                 html.Div(
@@ -523,25 +790,7 @@ def render_approval_flow_builder(
                     ],
                     className="aflow-meta-line",
                 ),
-                html.Div(
-                    [
-                        html.Span(
-                            [
-                                DashIconify(icon="lucide:check-check", width=13),
-                                html.Span(f"Đồng thuận: {mode_text}"),
-                            ],
-                            className="aflow-meta-chip",
-                        ),
-                        html.Span(
-                            [
-                                DashIconify(icon="lucide:corner-up-left", width=13),
-                                html.Span(send_back_text),
-                            ],
-                            className="aflow-meta-chip",
-                        ),
-                    ],
-                    className="aflow-meta-row",
-                ),
+                html.Div(meta_row_items, className="aflow-meta-row"),
             ]
 
             skip_summary_txt = str(step.get("skip_summary") or "").strip() or summarize_condition_group(
@@ -559,12 +808,19 @@ def render_approval_flow_builder(
                     )
                 )
 
+            sla_branch_node = _render_sla_branch(step)
+            if sla_branch_node is not None:
+                body_items.append(sla_branch_node)
+
             step_lint_node = _render_lint_badges(step_lint_map.get(step_no, []))
             if step_lint_node is not None:
                 body_items.append(step_lint_node)
 
             if sim_badge_node is not None:
                 body_items.append(sim_badge_node)
+
+            if step_no in sim_step_map:
+                body_items.extend(_render_sim_extras(sim_step_map[step_no]))
 
             flow_nodes.append(
                 html.Div(
@@ -592,9 +848,10 @@ def render_approval_flow_builder(
     auto_push = bool(post_action.get("auto_push_dataset", False))
     post_chips: list[Any] = []
     if emit_webhook:
+        webhook_event = "ISSUE_APPROVED" if entity_type == "ISSUE" else "OCR_DOC_APPROVED"
         post_chips.append(
             dmc.Badge(
-                "Phát Webhook OCR_DOC_APPROVED",
+                f"Phát Webhook {webhook_event}",
                 color="info",
                 variant="light",
                 size="xs",
@@ -790,20 +1047,41 @@ def render_approval_flow_tracker(
             t_status, ("off", "lucide:circle", t_status, "is-waiting")
         )
         progress_txt = _extract_task_progress(task)
-        sub_txt = f"{t_label} · {progress_txt}" if progress_txt else t_label
+        acted_by = str(task.get("acted_by") or "").strip()
+        delegated_from = str(task.get("delegated_from_username") or "").strip()
+        if t_status in ("APPROVED", "SENT_BACK", "REJECTED") and acted_by and delegated_from:
+            delegated_actor = f"{acted_by} (ủy quyền từ {delegated_from})"
+            mode = str(task.get("approval_mode") or "ANY_ONE").upper()
+            if mode in ("ALL", "QUORUM") and progress_txt and progress_txt != acted_by:
+                sub_txt = f"{t_label} · {progress_txt} · {delegated_actor}"
+            else:
+                sub_txt = f"{t_label} · {delegated_actor}"
+        else:
+            sub_txt = f"{t_label} · {progress_txt}" if progress_txt else t_label
+
+        pill_children: list[Any] = [
+            html.Div(
+                [
+                    DashIconify(icon=t_icon, width=13),
+                    html.Span(f"Cấp {step_no}: {step_name}", className="aflow-tracker-step-title"),
+                ],
+                className="aflow-tracker-pill-top",
+            ),
+            html.Div(sub_txt, className="aflow-tracker-pill-sub"),
+        ]
+
+        if t_status == "PENDING":
+            extra_items: list[Any] = []
+            sla_chip = _render_sla_chip(task, include_escalated_suffix=True)
+            if sla_chip is not None:
+                extra_items.append(sla_chip)
+            extra_items.extend(_render_delegation_pair_chips(task.get("delegation_pairs")))
+            if extra_items:
+                pill_children.append(html.Div(extra_items, className="aflow-tracker-pill-extras"))
 
         nodes.append(
             html.Div(
-                [
-                    html.Div(
-                        [
-                            DashIconify(icon=t_icon, width=13),
-                            html.Span(f"Cấp {step_no}: {step_name}", className="aflow-tracker-step-title"),
-                        ],
-                        className="aflow-tracker-pill-top",
-                    ),
-                    html.Div(sub_txt, className="aflow-tracker-pill-sub"),
-                ],
+                pill_children,
                 className=f"aflow-tracker-pill {t_cls}",
             )
         )
@@ -875,11 +1153,19 @@ _TRACK_EVENT_META: dict[str, tuple[str, str, str]] = {
     "REJECTED": ("crit", "lucide:x-circle", "Từ chối"),
     "CANCELLED": ("off", "lucide:ban", "Thu hồi / Đã hủy"),
     "COMPLETED": ("ok", "lucide:award", "Hoàn tất phê duyệt"),
+    "SLA_WARNING": ("warn", "lucide:alert-triangle", "Cảnh báo SLA"),
+    "SLA_BREACHED": ("crit", "lucide:flame", "Quá hạn SLA"),
+    "ESCALATED": ("warn", "lucide:arrow-up-right", "Đã leo thang"),
+    "REASSIGNED": ("orange", "lucide:user-cog", "Điều phối lại"),
 }
 
 
-def _format_vn_datetime(raw: Any) -> str:
-    """Định dạng chuỗi ISO UTC sang giờ Việt Nam (DD/MM/YYYY HH:mm:ss)."""
+def format_vn_datetime(raw: Any) -> str:
+    """Định dạng chuỗi ISO UTC (hoặc datetime) sang giờ Việt Nam (DD/MM/YYYY HH:mm:ss)."""
+    if isinstance(raw, datetime):
+        dt = raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+        dt_vn = dt.astimezone(timezone(timedelta(hours=7)))
+        return dt_vn.strftime("%d/%m/%Y %H:%M:%S")
     text = str(raw or "").strip()
     if not text or text == "—":
         return "—"
@@ -891,6 +1177,9 @@ def _format_vn_datetime(raw: Any) -> str:
         return dt_vn.strftime("%d/%m/%Y %H:%M:%S")
     except ValueError:
         return text
+
+
+_format_vn_datetime = format_vn_datetime
 
 
 def _render_horizontal_connector() -> html.Div:
@@ -905,6 +1194,7 @@ def render_approval_history_modal_content(
     timeline: dict[str, Any] | None,
     *,
     can_open_config: bool = False,
+    reassign_btn_id: str | None = None,
 ) -> html.Div:
     """Dựng nội dung Modal 2 tab: Tab 1 Sơ đồ luồng ngang gọn (không scroll), Tab 2 Nhật ký Track Log."""
     _ = can_open_config  # Không hiển thị nút điều hướng trang cấu hình trong Modal chứng từ
@@ -982,6 +1272,9 @@ def render_approval_history_modal_content(
                 st_body: list[Any] = [
                     html.Div([DashIconify(icon=approver_icon, width=13), html.Span(approver_text)], className="aflow-meta-line"),
                 ]
+                st_feature_badges = _render_step_feature_badges(st)
+                if st_feature_badges:
+                    st_body.append(html.Div(st_feature_badges, className="aflow-badge-row"))
                 if elig and sim_st != "WILL_SKIP":
                     st_body.append(
                         html.Div(
@@ -989,6 +1282,9 @@ def render_approval_history_modal_content(
                             className="aflow-meta-line",
                         )
                     )
+                st_del_chips = _render_delegation_pair_chips(st.get("delegation_pairs"))
+                if st_del_chips:
+                    st_body.append(html.Div(st_del_chips, className="aflow-badge-row"))
                 if st.get("skip_summary"):
                     st_body.append(html.Div(f"Điều kiện bỏ qua: {st['skip_summary']}", className="aflow-cond-box"))
 
@@ -1120,8 +1416,32 @@ def render_approval_history_modal_content(
         waiters = pending_task.get("pending_approvers") or pending_task.get("eligible_approvers") or pending_task.get("assigned_refs") or []
         waiters_txt = ", ".join(str(u) for u in waiters if str(u).strip()) or "Chưa xác định"
         since_txt = _format_vn_datetime(pending_task.get("created_at"))
+        pending_msg = (
+            f"Đang chờ phê duyệt (PENDING) tại Cấp {p_no}: {p_name} · "
+            f"Người chờ xử lý: {waiters_txt} · Chuyển tới lúc: {since_txt}."
+        )
+        can_reassign = bool(data.get("can_admin_reassign")) and bool(reassign_btn_id)
+        banner_content: Any = pending_msg
+        if can_reassign and reassign_btn_id is not None:
+            banner_content = dmc.Group(
+                [
+                    html.Span(pending_msg, className="aflow-pending-banner-text"),
+                    dmc.Button(
+                        "Điều phối lại cấp đang chờ",
+                        id=reassign_btn_id,
+                        variant="light",
+                        color="orange",
+                        size="xs",
+                        leftSection=DashIconify(icon="lucide:user-cog", width=13),
+                    ),
+                ],
+                justify="space-between",
+                align="center",
+                wrap="wrap",
+                gap="xs",
+            )
         status_banner = dmc.Alert(
-            f"Đang chờ phê duyệt (PENDING) tại Cấp {p_no}: {p_name} · Người chờ xử lý: {waiters_txt} · Chuyển tới lúc: {since_txt}.",
+            banner_content,
             color="blue",
             icon=DashIconify(icon="lucide:clock", width=15),
             py=6,
@@ -1253,6 +1573,24 @@ def render_approval_history_modal_content(
                 className="aflow-meta-line",
             )
         ]
+
+        card_badges: list[Any] = _render_step_feature_badges(task)
+        modal_sla_chip = _render_sla_chip(task, include_escalated_suffix=False)
+        if modal_sla_chip is not None:
+            card_badges.append(modal_sla_chip)
+        if task.get("escalated_at"):
+            card_badges.append(
+                dmc.Badge(
+                    "Đã leo thang",
+                    color="warn",
+                    variant="light",
+                    size="xs",
+                    leftSection=DashIconify(icon="lucide:arrow-up-right", width=11),
+                )
+            )
+        if card_badges:
+            t_body.append(html.Div(card_badges, className="aflow-badge-row"))
+
         if t_status == "PENDING":
             waiters = task.get("pending_approvers") or task.get("eligible_approvers") or task.get("assigned_refs") or []
             waiters_txt = ", ".join(str(u) for u in waiters if str(u).strip())
@@ -1266,6 +1604,22 @@ def render_approval_history_modal_content(
                         className="aflow-meta-line",
                     )
                 )
+            del_chips = _render_delegation_pair_chips(task.get("delegation_pairs"))
+            if del_chips:
+                t_body.append(html.Div(del_chips, className="aflow-badge-row"))
+
+        acted_by = str(task.get("acted_by") or "").strip()
+        delegated_from = str(task.get("delegated_from_username") or "").strip()
+        if acted_by and delegated_from:
+            t_body.append(
+                html.Div(
+                    [
+                        DashIconify(icon="lucide:arrow-left-right", width=13),
+                        html.Span(f"Duyệt bởi {acted_by} (ủy quyền từ {delegated_from})"),
+                    ],
+                    className="aflow-meta-line aflow-delegation-note",
+                )
+            )
         time_parts: list[str] = []
         if progress_txt:
             time_parts.append(progress_txt)

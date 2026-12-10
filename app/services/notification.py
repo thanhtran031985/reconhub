@@ -63,6 +63,9 @@ EVENT_TYPES: dict[str, dict[str, Any]] = {
     "APPROVAL_SENT_BACK": {"label": "Chứng từ bị trả về sửa", "default": True, "scope": "owner"},
     "APPROVAL_COMPLETED": {"label": "Chứng từ đã duyệt hoàn tất", "default": True, "scope": "owner"},
     "APPROVAL_REJECTED": {"label": "Chứng từ bị từ chối duyệt", "default": True, "scope": "owner"},
+    "APPROVAL_SLA_REMINDER": {"label": "Nhắc nhở sắp quá hạn SLA phê duyệt", "default": True, "scope": "owner"},
+    "APPROVAL_SLA_ESCALATED": {"label": "Cảnh báo quá hạn / chuyển cấp phê duyệt", "default": True, "scope": "owner"},
+    "APPROVAL_REASSIGNED": {"label": "Chuyển giao nhiệm vụ phê duyệt", "default": True, "scope": "owner"},
 }
 
 # Chống spam thông báo hệ thống: tối đa 1 lần mỗi loại trong 60 phút.
@@ -76,7 +79,15 @@ EVENT_GROUPS: list[dict[str, Any]] = [
     {"label": "Chạy bộ", "types": ["BATCH_FAILED", "BATCH_DONE"]},
     {
         "label": "Phê duyệt nhiều cấp",
-        "types": ["APPROVAL_REQUESTED", "APPROVAL_SENT_BACK", "APPROVAL_COMPLETED", "APPROVAL_REJECTED"],
+        "types": [
+            "APPROVAL_REQUESTED",
+            "APPROVAL_SENT_BACK",
+            "APPROVAL_COMPLETED",
+            "APPROVAL_REJECTED",
+            "APPROVAL_SLA_REMINDER",
+            "APPROVAL_SLA_ESCALATED",
+            "APPROVAL_REASSIGNED",
+        ],
     },
     {"label": "Hệ thống (chỉ ADMIN)", "types": ["WORKER_DOWN", "QUEUE_STUCK", "MIGRATION_DONE", "MIGRATION_FAILED"]},
 ]
