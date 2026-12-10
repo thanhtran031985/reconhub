@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import xlsxwriter
-from sqlalchemy import Engine
+from sqlalchemy import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 
 from app.core.audit import write_audit_log
@@ -165,6 +165,58 @@ def _header_json_safe(header: dict[str, Any]) -> dict[str, Any]:
         else:
             safe[k] = v
     return safe
+
+
+def _assert_ocr_doc_not_approval_locked(doc: dict[str, Any], *, action_label: str) -> None:
+    """Chặn chỉnh sửa / quét lại / xóa tệp khi chứng từ đang chờ duyệt hoặc đã hoàn tất duyệt nhiều cấp."""
+    state = str(doc.get("approval_state") or "NONE").upper()
+    if state == "IN_PROGRESS":
+        raise ServiceError(
+            ErrorCode.APPROVAL_DOC_LOCKED,
+            f"Chứng từ đang trong quy trình phê duyệt, không thể {action_label}. Hãy thu hồi trình hoặc chờ trả về sửa.",
+        )
+    if state == "APPROVED":
+        raise ServiceError(
+            ErrorCode.APPROVAL_DOC_LOCKED,
+            f"Chứng từ đã hoàn tất phê duyệt nhiều cấp, không thể {action_label}.",
+        )
+
+
+def emit_ocr_doc_approved_webhook(
+    conn: Connection,
+    doc: dict[str, Any],
+    lines: list[dict[str, Any]],
+    *,
+    actor: str,
+    now: datetime,
+) -> int:
+    """Phát sự kiện Outbound Webhook ``OCR_DOC_APPROVED`` vào Outbox trong cùng transaction."""
+    from app.services.webhook_outbound import emit_outbound_event
+
+    doc_id = int(doc["id"])
+    return emit_outbound_event(
+        "OCR_DOC_APPROVED",
+        f"ocr-doc-{doc_id}-approved",
+        {
+            "doc_id": doc_id,
+            "batch_id": doc["batch_id"],
+            "doc_type_code": doc["doc_type_code"],
+            "source_channel": doc.get("source_channel") or "WEB_UI",
+            "channel_code": doc.get("channel_code") or None,
+            "external_ref_id": doc.get("external_ref_id") or None,
+            "file_name": doc["file_name"],
+            "download_url": build_public_url(f"/download/ocr-doc/{doc_id}"),
+            "review_status": "APPROVED",
+            "approved_by": actor,
+            "approved_at": to_iso(now),
+            "confidence_score": doc.get("confidence_score"),
+            "review_note": doc.get("review_note") or "",
+            "header": doc.get("header") or {},
+            "lines": lines,
+        },
+        actor=actor,
+        conn=conn,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1522,7 +1574,34 @@ def _run_doc_extraction_pipeline(
                     actor=actor,
                     conn=conn,
                 )
-            return updated_doc
+            # Tự động trình phê duyệt nếu chứng từ đạt AUTO_OK sạch lỗi & khớp quy trình AUTO_ON_CLEAN_OCR
+            from app.services.approval_workflow import maybe_auto_submit_clean_ocr_in_tx
+
+            auto_inst_id, auto_notifs, auto_push_ds_id = maybe_auto_submit_clean_ocr_in_tx(
+                conn, doc_id, actor=actor
+            )
+            if auto_inst_id is not None:
+                refreshed_after_auto = ocr_repo.get_doc_by_id(conn, doc_id)
+                if refreshed_after_auto is not None:
+                    refreshed_after_auto["lines"] = updated_doc["lines"]
+                    updated_doc = refreshed_after_auto
+
+        if auto_notifs:
+            from app.services.approval_workflow import _fire_notifications
+
+            _fire_notifications(eng, auto_notifs)
+        if auto_push_ds_id is not None:
+            system_ctx = Ctx(user_id=0, username=actor, full_name=actor, roles=["ADMIN"])
+            push_res = push_ocr_doc_to_dataset(system_ctx, doc_id, auto_push_ds_id, engine=eng)
+            if not push_res.ok:
+                logger.warn(
+                    "Tự động đẩy chứng từ OCR sang Dataset sau AUTO_ON_CLEAN_OCR thất bại",
+                    doc_id=doc_id,
+                    dataset_id=auto_push_ds_id,
+                    code=push_res.code,
+                    error=push_res.message,
+                )
+        return updated_doc
 
     except Exception as exc:  # noqa: BLE001
         err_msg = str(exc)
@@ -1771,6 +1850,7 @@ def list_ocr_docs(
     batch_id: int | None = None,
     doc_type_code: str | None = None,
     review_status: str | None = None,
+    approval_filter: str | None = None,
     source_channel: str | None = None,
     channel_id: int | None = None,
     date_from: str | None = None,
@@ -1779,16 +1859,30 @@ def list_ocr_docs(
     limit: int = 200,
     engine: Engine | None = None,
 ) -> list[dict[str, Any]]:
-    _ = ctx
     eng = engine if engine is not None else get_recon_engine()
     created_from = _parse_vn_date_bound(date_from, end_of_day=False)
     created_to = _parse_vn_date_bound(date_to, end_of_day=True)
+    eff_filter = (approval_filter or "").strip().upper()
     with eng.connect() as conn:
+        doc_ids_filter: list[int] | None = None
+        approval_state_arg: str | None = None
+        if eff_filter == "PENDING_MY_APPROVAL":
+            from app.services.approval_workflow import list_pending_entity_ids_for_user_in_conn
+
+            pending_rows = list_pending_entity_ids_for_user_in_conn(conn, ctx, entity_type="OCR_DOC")
+            doc_ids_filter = [int(r["entity_id"]) for r in pending_rows]
+        elif eff_filter == "SENT_BACK":
+            approval_state_arg = "SENT_BACK"
+        elif eff_filter == "IN_PROGRESS":
+            approval_state_arg = "IN_PROGRESS"
+
         return ocr_repo.list_docs(
             conn,
             batch_id=batch_id,
             doc_type_code=doc_type_code,
             review_status=review_status,
+            approval_state=approval_state_arg,
+            doc_ids_filter=doc_ids_filter,
             source_channel=source_channel,
             channel_id=channel_id,
             created_from=created_from,
@@ -1806,7 +1900,6 @@ def get_ocr_doc_detail(
     *,
     engine: Engine | None = None,
 ) -> dict[str, Any]:
-    _ = ctx
     eng = engine if engine is not None else get_recon_engine()
     with eng.connect() as conn:
         doc = ocr_repo.get_doc_by_id(conn, doc_id)
@@ -1814,8 +1907,20 @@ def get_ocr_doc_detail(
             raise ServiceError(ErrorCode.OCR_DOC_NOT_FOUND, f"Không tìm thấy chứng từ id={doc_id}.")
         lines = ocr_repo.get_doc_lines(conn, doc_id)
         doc_type = ocr_repo.get_doc_type_by_code(conn, doc["doc_type_code"])
+        from app.services.approval_workflow import build_entity_approval_timeline_in_conn
+
+        approval_timeline = build_entity_approval_timeline_in_conn(
+            conn,
+            ctx,
+            "OCR_DOC",
+            doc_id,
+            preloaded_doc=doc,
+            preloaded_lines=lines,
+            preloaded_doc_type=doc_type,
+        )
     doc["lines"] = lines
     doc["doc_type_schema"] = doc_type
+    doc["approval_timeline"] = approval_timeline
     return doc
 
 
@@ -1835,6 +1940,7 @@ def update_ocr_doc_review(
         existing = ocr_repo.get_doc_by_id(conn, doc_id)
         if existing is None:
             raise ServiceError(ErrorCode.OCR_DOC_NOT_FOUND, f"Không tìm thấy chứng từ id={doc_id}.")
+        _assert_ocr_doc_not_approval_locked(existing, action_label="chỉnh sửa dữ liệu")
         target_type = (dto.doc_type_code or existing["doc_type_code"]).strip().upper()
         doc_type = ocr_repo.get_doc_type_by_code(conn, target_type)
         val_rules = doc_type["validation_rules"] if doc_type else None
@@ -1848,6 +1954,37 @@ def update_ocr_doc_review(
         )
         report = validate_ocr_extraction(extraction_for_val, val_rules)
         eff_status = dto.review_status or report.review_status
+
+        if existing.get("approval_state") == "SENT_BACK" and eff_status in ("APPROVED", "REJECTED"):
+            raise ServiceError(
+                ErrorCode.APPROVAL_INVALID_STATE,
+                "Chứng từ đang ở trạng thái Bị trả về sửa trong quy trình nhiều cấp, vui lòng lưu chỉnh sửa rồi bấm Trình lại vòng tiếp theo.",
+            )
+
+        # Chặn vượt rào duyệt trực tiếp 1 bước nếu chứng từ khớp quy trình nhiều cấp đang bật
+        if eff_status == "APPROVED" and existing["review_status"] != "APPROVED":
+            from app.engine.approval_rules import build_ocr_eval_context, match_active_policy
+            from app.repo import approval_repo
+
+            active_policies = approval_repo.list_active_policies_with_steps(conn, entity_type="OCR_DOC")
+            if active_policies:
+                cand_doc = {
+                    **existing,
+                    "doc_type_code": target_type,
+                    "header": _header_json_safe(dto.header),
+                    "validation": {
+                        "is_valid": report.is_valid,
+                        "errors": report.errors,
+                        "warnings": report.warnings,
+                    },
+                }
+                eval_ctx = build_ocr_eval_context(cand_doc, doc_type, len(dto.lines))
+                matched_policy = match_active_policy(active_policies, "OCR_DOC", eval_ctx)
+                if matched_policy is not None:
+                    raise ServiceError(
+                        ErrorCode.APPROVAL_INVALID_STATE,
+                        f"Chứng từ thuộc phạm vi quy trình '{matched_policy['name']}', vui lòng sử dụng nút Trình phê duyệt.",
+                    )
 
         validation_payload = {
             "is_valid": report.is_valid,
@@ -1901,30 +2038,12 @@ def update_ocr_doc_review(
         # Duyệt thủ công 100% -> phát sự kiện OCR_DOC_APPROVED vào Outbox trong cùng transaction
         webhook_enqueued = 0
         if eff_status == "APPROVED" and existing["review_status"] != "APPROVED":
-            from app.services.webhook_outbound import emit_outbound_event
-
-            webhook_enqueued = emit_outbound_event(
-                "OCR_DOC_APPROVED",
-                f"ocr-doc-{doc_id}-approved",
-                {
-                    "doc_id": updated["id"],
-                    "batch_id": updated["batch_id"],
-                    "doc_type_code": updated["doc_type_code"],
-                    "source_channel": updated.get("source_channel") or "WEB_UI",
-                    "channel_code": updated.get("channel_code") or None,
-                    "external_ref_id": updated.get("external_ref_id") or None,
-                    "file_name": updated["file_name"],
-                    "download_url": build_public_url(f"/download/ocr-doc/{doc_id}"),
-                    "review_status": "APPROVED",
-                    "approved_by": ctx.username,
-                    "approved_at": to_iso(now),
-                    "confidence_score": updated.get("confidence_score"),
-                    "review_note": updated.get("review_note") or "",
-                    "header": updated.get("header") or {},
-                    "lines": updated["lines"],
-                },
+            webhook_enqueued = emit_ocr_doc_approved_webhook(
+                conn,
+                updated,
+                updated["lines"],
                 actor=ctx.username,
-                conn=conn,
+                now=now,
             )
 
         updated["webhook_enqueued_count"] = webhook_enqueued
@@ -1943,6 +2062,10 @@ def reprocess_ocr_doc(
     engine: Engine | None = None,
 ) -> dict[str, Any]:
     eng = engine if engine is not None else get_recon_engine()
+    with eng.connect() as conn:
+        existing = ocr_repo.get_doc_by_id(conn, doc_id)
+        if existing is not None:
+            _assert_ocr_doc_not_approval_locked(existing, action_label="quét lại")
     return _run_doc_extraction_pipeline(
         eng,
         doc_id,
@@ -2145,6 +2268,7 @@ def purge_ocr_doc_file(
         doc = ocr_repo.get_doc_by_id(conn, doc_id)
         if doc is None:
             raise ServiceError(ErrorCode.OCR_DOC_NOT_FOUND, f"Không tìm thấy chứng từ id={doc_id}.")
+        _assert_ocr_doc_not_approval_locked(doc, action_label="xóa tệp gốc")
         if doc["is_purged"]:
             return {
                 "doc_id": doc_id,

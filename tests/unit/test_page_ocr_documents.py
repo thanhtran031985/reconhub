@@ -69,6 +69,7 @@ def test_ocr_page_menu_code_and_layout_renders(monkeypatch: Any) -> None:
         "ocr-upload-provider",
         "ocr-upload-bg-worker",
         "ocr-btn-refresh",
+        "ocr-btn-open-workflows",
         "ocr-processing-bar",
         "ocr-processing-label",
         "ocr-btn-expand-preview",
@@ -243,3 +244,180 @@ def test_ocr_js_security_and_shared_tabulator_usage() -> None:
     assert ".innerHTML" not in js_src, "ocr_documents.js không được dùng .innerHTML"
     assert "bindResizeAndSidebarRedraw" in js_src
     assert "ocr-lines-draft-store" in js_src
+
+
+def test_ocr_detail_lock_sync_for_approved_in_progress_and_legacy_none(monkeypatch: Any) -> None:
+    """Fix #3 UI sync: khóa chỉnh sửa & hiện banner đúng cho APPROVED và IN_PROGRESS, không khóa NONE."""
+    import app.ui.pages.ocr_documents as page
+
+    fake_ctx = Ctx(user_id=1, username="admin", full_name="Administrator", roles=("ADMIN",))
+    monkeypatch.setattr(page, "get_current_ctx", lambda: fake_ctx)
+
+    def _make_doc(approval_state: str, *, is_locked_for_edit: bool, review_status: str) -> dict[str, Any]:
+        return {
+            "id": 42,
+            "row_version": 2,
+            "file_name": "inv_042.pdf",
+            "doc_type_code": "INVOICE",
+            "source_channel": "WEB_UI",
+            "review_status": review_status,
+            "approval_state": approval_state,
+            "confidence_score": 0.97,
+            "header": {"invoice_no": "HD-042", "total_amount": "15000000"},
+            "lines": [],
+            "doc_type_schema": {
+                "header_schema": [
+                    {"name": "invoice_no", "label": "Số hóa đơn", "data_type": "string"},
+                    {"name": "total_amount", "label": "Tổng tiền", "data_type": "decimal"},
+                ],
+                "line_schema": [],
+            },
+            "approval_timeline": {
+                "is_locked_for_edit": is_locked_for_edit,
+                "has_matching_policy": approval_state != "NONE",
+                "direct_approve_allowed": approval_state == "NONE",
+                "can_submit": False,
+                "can_recall": False,
+                "can_act_current_step": False,
+            },
+        }
+
+    # 1. APPROVED qua quy trình nhiều cấp -> khóa toàn bộ form & nút, không sinh Alert khóa thừa
+    monkeypatch.setattr(
+        page,
+        "get_ocr_doc_detail",
+        lambda _ctx, _id: ServiceResult.success(
+            _make_doc("APPROVED", is_locked_for_edit=True, review_status="APPROVED")
+        ),
+    )
+    res_app = page.load_ocr_doc_detail_view(42, 1)
+    hdr_fields_app = res_app[7]
+    tracker_app = res_app[13]
+    assert tracker_app == []  # Không có instance -> không hiện dòng diễn giải thừa
+    assert "đã khóa chỉnh sửa dữ liệu" not in str(res_app)
+    assert all(getattr(inp, "disabled", False) is True and getattr(inp, "readOnly", False) is True for inp in hdr_fields_app)
+    # save, reprocess, purge, review_note, add_line, del_line (indices 27..32 sau khi bỏ alert thừa)
+    assert res_app[27:33] == (True, True, True, True, True, True)
+
+    # 2. IN_PROGRESS -> khóa toàn bộ form & nút, không sinh Alert khóa thừa
+    monkeypatch.setattr(
+        page,
+        "get_ocr_doc_detail",
+        lambda _ctx, _id: ServiceResult.success(
+            _make_doc("IN_PROGRESS", is_locked_for_edit=True, review_status="NEEDS_REVIEW")
+        ),
+    )
+    res_prog = page.load_ocr_doc_detail_view(42, 2)
+    assert "đã khóa chỉnh sửa dữ liệu" not in str(res_prog)
+    assert res_prog[27:33] == (True, True, True, True, True, True)
+
+    # 3. Chứng từ chưa trình nhưng khớp quy trình -> không hiện dòng 'Sẵn sàng trình theo quy trình' và đưa nút Trình vào nhóm inline cùng hàng Lưu nháp
+    doc_ready = _make_doc("NONE", is_locked_for_edit=False, review_status="NEEDS_REVIEW")
+    doc_ready["approval_timeline"].update(
+        {
+            "has_matching_policy": True,
+            "direct_approve_allowed": False,
+            "can_submit": True,
+            "matched_policy_name": "Quy trình duyệt Hóa đơn 2 cấp",
+        }
+    )
+    monkeypatch.setattr(
+        page,
+        "get_ocr_doc_detail",
+        lambda _ctx, _id: ServiceResult.success(doc_ready),
+    )
+    res_ready = page.load_ocr_doc_detail_view(42, 3)
+    assert res_ready[13] == []  # Bỏ diễn giải thừa "Sẵn sàng trình theo quy trình: ..."
+    assert res_ready[14] == "ocr-approval-inline-group"
+    assert res_ready[15] == ""  # ocr-btn-approval-submit hiện cùng hàng Lưu nháp
+
+    # 4. Chứng từ duyệt 1 bước cũ (approval_state == NONE) -> KHÔNG bị khóa
+    monkeypatch.setattr(
+        page,
+        "get_ocr_doc_detail",
+        lambda _ctx, _id: ServiceResult.success(
+            _make_doc("NONE", is_locked_for_edit=False, review_status="APPROVED")
+        ),
+    )
+    res_none = page.load_ocr_doc_detail_view(42, 4)
+    hdr_fields_none = res_none[7]
+    assert res_none[13] == []
+    assert all(getattr(inp, "disabled", False) is False for inp in hdr_fields_none)
+    assert res_none[27:33] == (False, False, False, False, False, False)
+
+
+def test_open_approval_history_modal_from_toolbar_and_remount_guard(monkeypatch: Any) -> None:
+    """Nút Quy trình duyệt tách callback riêng (đạt CAND-UI-005), mở Modal sơ đồ + Track Log và không tự bật khi remount."""
+    from dash import no_update
+
+    import app.ui.pages.ocr_documents as page
+
+    op_ctx = Ctx(user_id=2, username="op_01", full_name="Operator", roles=("OPERATOR",))
+    monkeypatch.setattr(page, "get_current_ctx", lambda: op_ctx)
+    monkeypatch.setattr(page, "effective_menus", lambda _ctx: {"ocr_documents"})
+
+    # 1. Chưa chọn chứng từ -> hiện Alert hướng dẫn
+    opened_empty, title_empty, content_empty = page.open_approval_history_modal_from_toolbar(1, None)
+    assert opened_empty is True
+    assert "Quy trình phê duyệt chứng từ" in str(title_empty)
+    assert "Vui lòng chọn một chứng từ" in str(content_empty)
+    assert "Mở trang cấu hình quy trình" not in str(content_empty)
+
+    # 2. Đã chọn chứng từ -> gọi get_entity_approval_timeline và dựng sơ đồ + Track Log
+    monkeypatch.setattr(
+        page,
+        "get_entity_approval_timeline",
+        lambda _ctx, _et, _eid: ServiceResult.success(
+            {
+                "instance": {
+                    "policy_code": "WF_TEST",
+                    "policy_name": "Quy trình test",
+                    "policy_version": 1,
+                    "round_no": 1,
+                    "status": "IN_PROGRESS",
+                    "submitted_by": "op_01",
+                    "submitted_at": "2026-12-10T03:00:00+00:00",
+                },
+                "current_round_tasks": [
+                    {
+                        "round_no": 1,
+                        "step_no": 1,
+                        "step_name": "Kiểm soát",
+                        "status": "PENDING",
+                        "pending_approvers": ["rev_01"],
+                        "created_at": "2026-12-10T03:00:00+00:00",
+                    }
+                ],
+                "track_log": [
+                    {
+                        "round_no": 1,
+                        "step_no": None,
+                        "step_name": "Trình phê duyệt",
+                        "event_type": "SUBMITTED",
+                        "actor": "op_01",
+                        "timestamp": "2026-12-10T03:00:00+00:00",
+                        "detail": "Áp dụng quy trình WF_TEST (v1)",
+                    }
+                ],
+            }
+        ),
+    )
+    opened_doc, title_doc, content_doc = page.open_approval_history_modal_from_toolbar(
+        1, {"id": 99, "file_name": "hoa_don_99.pdf"}
+    )
+    assert opened_doc is True
+    assert "hoa_don_99.pdf" in str(title_doc)
+    assert "Đang chờ phê duyệt (PENDING) tại Cấp 1: Kiểm soát" in str(content_doc)
+    assert "Nhật ký tiến trình từng bước (Track Log)" in str(content_doc)
+
+    # 3. Khi ocr-approval-open-modal vừa remount (n_clicks=None) -> không tự bật Modal
+    assert page.open_approval_history_modal(None, {"id": 99, "file_name": "hoa_don_99.pdf"}) == (
+        no_update,
+        no_update,
+        no_update,
+    )
+    assert page.open_approval_history_modal_from_toolbar(None, {"id": 99, "file_name": "hoa_don_99.pdf"}) == (
+        no_update,
+        no_update,
+        no_update,
+    )

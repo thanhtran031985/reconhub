@@ -13,7 +13,7 @@ from typing import Any
 from sqlalchemy import Connection, case, delete, func, or_, select
 
 from app.core.time import to_iso, utc_now_naive
-from app.db.helpers import pk_from_insert
+from app.db.helpers import chunked_ints, pk_from_insert
 from app.db.metadata import (
     recon_ocr_batch,
     recon_ocr_doc,
@@ -200,6 +200,10 @@ def serialize_doc(row: Any, *, line_count: int | None = None) -> dict[str, Any]:
         "review_note": row["REVIEW_NOTE"] or "",
         "error_message": row["ERROR_MESSAGE"] or "",
         "exported_dataset_id": int(row["EXPORTED_DATASET_ID"]) if row["EXPORTED_DATASET_ID"] is not None else None,
+        "approval_instance_id": (
+            int(row_get("APPROVAL_INSTANCE_ID")) if row_get("APPROVAL_INSTANCE_ID") is not None else None
+        ),
+        "approval_state": str(row_get("APPROVAL_STATE") or "NONE"),
         "locked_by": row["LOCKED_BY"] or "",
         "locked_at": to_iso(row["LOCKED_AT"]),
         "is_processing": str(row["REVIEW_STATUS"]).upper() == "PENDING" and bool(row["LOCKED_BY"]),
@@ -772,6 +776,8 @@ def list_docs(
     batch_id: int | None = None,
     doc_type_code: str | None = None,
     review_status: str | None = None,
+    approval_state: str | None = None,
+    doc_ids_filter: list[int] | None = None,
     source_channel: str | None = None,
     channel_id: int | None = None,
     created_from: datetime | None = None,
@@ -780,6 +786,8 @@ def list_docs(
     limit: int = 200,
 ) -> list[dict[str, Any]]:
     """Liệt kê chứng từ OCR kèm kênh nguồn và line_count bằng 2 query (chống N+1)."""
+    if doc_ids_filter is not None and len(doc_ids_filter) == 0:
+        return []
     stmt = _doc_select_with_channel().order_by(recon_ocr_doc.c.ID.desc())
     if batch_id is not None:
         stmt = stmt.where(recon_ocr_doc.c.BATCH_ID == int(batch_id))
@@ -787,6 +795,16 @@ def list_docs(
         stmt = stmt.where(recon_ocr_doc.c.DOC_TYPE_CODE == doc_type_code.strip().upper())
     if review_status and review_status.upper() != "ALL":
         stmt = stmt.where(recon_ocr_doc.c.REVIEW_STATUS == review_status.strip().upper())
+    if approval_state and approval_state.upper() != "ALL":
+        stmt = stmt.where(recon_ocr_doc.c.APPROVAL_STATE == approval_state.strip().upper())
+    if doc_ids_filter is not None:
+        id_chunks = list(chunked_ints(doc_ids_filter))
+        if not id_chunks:
+            return []
+        if len(id_chunks) == 1:
+            stmt = stmt.where(recon_ocr_doc.c.ID.in_(id_chunks[0]))
+        else:
+            stmt = stmt.where(or_(*[recon_ocr_doc.c.ID.in_(chunk) for chunk in id_chunks]))
     if source_channel and source_channel.upper() != "ALL":
         stmt = stmt.where(recon_ocr_batch.c.SOURCE_CHANNEL == source_channel.strip().upper())
     if channel_id is not None:

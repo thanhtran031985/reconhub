@@ -1294,5 +1294,77 @@
     "migration_id": "0036_internal_chat_core",
     "task_id": null,
     "timestamp": "2026-12-10T02:54:08.484133+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_APPROVAL_INSTANCE",
+    "migration_id": "0037_approval_workflow_core",
+    "task_id": null,
+    "timestamp": "2026-12-10T09:13:47.947223+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_APPROVAL_POLICY",
+    "migration_id": "0037_approval_workflow_core",
+    "task_id": null,
+    "timestamp": "2026-12-10T09:13:47.947223+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_APPROVAL_POLICY_STEP",
+    "migration_id": "0037_approval_workflow_core",
+    "task_id": null,
+    "timestamp": "2026-12-10T09:13:47.947223+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_APPROVAL_STEP_TASK",
+    "migration_id": "0037_approval_workflow_core",
+    "task_id": null,
+    "timestamp": "2026-12-10T09:13:47.947223+00:00"
+  },
+  {
+    "after": "INTEGER, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_OCR_DOC.APPROVAL_INSTANCE_ID",
+    "migration_id": "0037_approval_workflow_core",
+    "task_id": null,
+    "timestamp": "2026-12-10T09:13:47.947223+00:00"
+  },
+  {
+    "after": "VARCHAR(20), nullable=False",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_OCR_DOC.APPROVAL_STATE",
+    "migration_id": "0037_approval_workflow_core",
+    "task_id": null,
+    "timestamp": "2026-12-10T09:13:47.947223+00:00"
+  },
+  {
+    "after": "APPROVAL_INSTANCE_ID->RECON_APPROVAL_INSTANCE.ID; BATCH_ID->RECON_OCR_BATCH.ID; EXPORTED_DATASET_ID->RECON_DATASET.ID",
+    "before": "BATCH_ID->RECON_OCR_BATCH.ID; EXPORTED_DATASET_ID->RECON_DATASET.ID",
+    "change_type": "FK_CHANGED",
+    "entity": "RECON_OCR_DOC",
+    "migration_id": "0037_approval_workflow_core",
+    "task_id": null,
+    "timestamp": "2026-12-10T09:13:47.947223+00:00"
+  },
+  {
+    "after": "ix_recon_ocr_doc_approval_state(APPROVAL_STATE); ix_recon_ocr_doc_batch(BATCH_ID); ix_recon_ocr_doc_ext_ref(EXTERNAL_REF_ID); ix_recon_ocr_doc_sha256(FILE_SHA256); ix_recon_ocr_doc_status_created(REVIEW_STATUS,CREATED_AT); ix_recon_ocr_doc_type(DOC_TYPE_CODE)",
+    "before": "ix_recon_ocr_doc_batch(BATCH_ID); ix_recon_ocr_doc_ext_ref(EXTERNAL_REF_ID); ix_recon_ocr_doc_sha256(FILE_SHA256); ix_recon_ocr_doc_status_created(REVIEW_STATUS,CREATED_AT); ix_recon_ocr_doc_type(DOC_TYPE_CODE)",
+    "change_type": "INDEX_CHANGED",
+    "entity": "RECON_OCR_DOC",
+    "migration_id": "0037_approval_workflow_core",
+    "task_id": null,
+    "timestamp": "2026-12-10T09:13:47.947223+00:00"
   }
 ]

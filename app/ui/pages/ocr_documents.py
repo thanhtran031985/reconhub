@@ -16,6 +16,7 @@ import json
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
+from urllib.parse import parse_qs
 
 import dash
 import dash_mantine_components as dmc
@@ -38,6 +39,7 @@ from pydantic import ValidationError
 from app.core.config import build_public_url, get_settings
 from app.core.session import get_current_ctx
 from app.engine.ollama_client import DEFAULT_OLLAMA_BASE_URL
+from app.schemas.approval import ApprovalActionDTO
 from app.schemas.ocr import (
     ALLOWED_OCR_EXTENSIONS,
     OcrDocReviewUpdateDTO,
@@ -52,6 +54,13 @@ from app.schemas.ocr import (
     OcrProviderUpdateDTO,
     OcrValidationRules,
     OllamaExtensionConfig,
+)
+from app.services.approval_workflow import (
+    act_on_approval_step,
+    get_entity_approval_timeline,
+    list_pending_for_user,
+    recall_submission,
+    submit_for_approval,
 )
 from app.services.dataset import list_active_dataset_options
 from app.services.ocr_ingest import (
@@ -89,7 +98,11 @@ from app.services.ocr_studio import (
     update_ocr_partner_hint,
     update_ocr_provider,
 )
-from app.services.perm import has_role, page_gate
+from app.services.perm import effective_menus, has_role, page_gate
+from app.ui.components.approval_flow_diagram import (
+    render_approval_flow_tracker,
+    render_approval_history_modal_content,
+)
 from app.ui.components.empty_state import empty_state
 from app.ui.components.notification import toast_error, toast_success, toast_warning
 from app.ui.components.page_header import page_header
@@ -116,6 +129,48 @@ REVIEW_STATUS_OPTIONS: list[dict[str, str]] = [
     {"label": "Từ chối", "value": "REJECTED"},
     {"label": "Lỗi quét", "value": "FAILED"},
 ]
+
+_APPROVAL_FILTER_VALUES: frozenset[str] = frozenset({"PENDING_MY_APPROVAL", "IN_PROGRESS", "SENT_BACK"})
+
+_APPROVAL_STATE_BADGE_MAP: dict[str, tuple[str, str, str]] = {
+    "IN_PROGRESS": ("Đang trình duyệt", "blue", "lucide:clock"),
+    "SENT_BACK": ("Bị trả về sửa", "orange", "lucide:corner-up-left"),
+    "APPROVED": ("Đã phê duyệt", "teal", "lucide:check-circle-2"),
+    "REJECTED": ("Từ chối duyệt", "red", "lucide:x-circle"),
+}
+
+
+def _build_status_filter_options(pending_count: int = 0) -> list[dict[str, str]]:
+    pending_label = f"Chờ tôi duyệt ({pending_count})" if pending_count > 0 else "Chờ tôi duyệt"
+    return [
+        {"label": pending_label, "value": "PENDING_MY_APPROVAL"},
+        {"label": "Đang trình phê duyệt", "value": "IN_PROGRESS"},
+        {"label": "Bị trả về sửa", "value": "SENT_BACK"},
+        *REVIEW_STATUS_OPTIONS,
+    ]
+
+
+def _parse_doc_id_param(raw: str | int | None) -> int | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        val = int(text)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _parse_doc_id_from_search(search: str | None) -> int | None:
+    if not search:
+        return None
+    qs = parse_qs(search.lstrip("?"))
+    raw_vals = qs.get("doc_id")
+    if not raw_vals:
+        return None
+    return _parse_doc_id_param(raw_vals[0])
 
 SOURCE_CHANNEL_OPTIONS: list[dict[str, str]] = [
     {"label": "Web UI", "value": "WEB_UI"},
@@ -253,6 +308,14 @@ def _format_vn_datetime(iso_val: str | None) -> str:
 
 def _normalize_doc_row(doc: dict[str, Any]) -> dict[str, Any]:
     header = doc.get("header") or {}
+    approval_state = str(doc.get("approval_state") or "NONE").upper()
+    created_vn = _format_vn_datetime(doc.get("created_at"))
+    approval_label = ""
+    if approval_state == "IN_PROGRESS":
+        approval_label = "Đang trình duyệt"
+    elif approval_state == "SENT_BACK":
+        approval_label = "Bị trả về sửa"
+    created_display = f"{created_vn} · {approval_label}" if approval_label else created_vn
     return {
         "id": doc["id"],
         "file_name": doc.get("file_name") or "",
@@ -262,9 +325,11 @@ def _normalize_doc_row(doc: dict[str, Any]) -> dict[str, Any]:
         "channel_code": doc.get("channel_code") or "",
         "external_ref_id": doc.get("external_ref_id") or "",
         "review_status": doc.get("review_status") or "PENDING",
+        "approval_state": approval_state,
+        "approval_state_label": approval_label,
         "is_processing": bool(doc.get("is_processing")),
         "created_at": doc.get("created_at") or "",
-        "created_at_vn": _format_vn_datetime(doc.get("created_at")),
+        "created_at_vn": created_display,
         "confidence_score": doc.get("confidence_score"),
         "doc_no": str(header.get("doc_no") or ""),
         "is_purged": bool(doc.get("is_purged")),
@@ -355,7 +420,7 @@ def _render_validation_alert(doc: dict[str, Any]) -> Any:
     )
 
 
-def _render_header_form_fields(doc: dict[str, Any]) -> list[Any]:
+def _render_header_form_fields(doc: dict[str, Any], *, locked: bool = False) -> list[Any]:
     header: dict[str, Any] = doc.get("header") or {}
     dt_schema = doc.get("doc_type_schema") or {}
     schema_fields: list[dict[str, Any]] = list(dt_schema.get("header_schema") or [])
@@ -378,6 +443,8 @@ def _render_header_form_fields(doc: dict[str, Any]) -> list[Any]:
                 value=val_str,
                 size="xs",
                 withAsterisk=bool(f.get("required")),
+                disabled=locked,
+                readOnly=locked,
                 className="ocr-mono-input" if is_mono else None,
             )
         )
@@ -391,6 +458,8 @@ def _render_header_form_fields(doc: dict[str, Any]) -> list[Any]:
                 label=str(k),
                 value="" if v is None else str(v),
                 size="xs",
+                disabled=locked,
+                readOnly=locked,
             )
         )
 
@@ -469,60 +538,73 @@ def _build_scan_tab(
     doctype_options: list[dict[str, str]],
     provider_options: list[dict[str, str]],
     dataset_options: list[dict[str, str]],
+    *,
+    can_open_workflows: bool = False,
 ) -> html.Div:
     upload_dt_options = [{"label": "AUTO — Tự nhận diện", "value": "AUTO"}, *doctype_options]
     upload_pv_options = [{"label": "OFFLINE — Offline Rule + RapidOCR", "value": "OFFLINE"}, *provider_options]
 
+    toolbar_children: list[Any] = [
+        dcc.Upload(
+            id="ocr-upload-files",
+            multiple=True,
+            accept=OCR_ACCEPT_EXTENSIONS,
+            children=dmc.Button(
+                "Tải tệp chứng từ",
+                leftSection=DashIconify(icon="lucide:upload", width=15),
+                size="xs",
+            ),
+        ),
+        dmc.Select(
+            id="ocr-upload-doctype",
+            data=upload_dt_options,
+            value="AUTO",
+            size="xs",
+            w=210,
+            allowDeselect=False,
+            **{"aria-label": "Loại chứng từ khi tải lên"},
+        ),
+        dmc.Select(
+            id="ocr-upload-provider",
+            data=upload_pv_options,
+            value="OFFLINE",
+            size="xs",
+            w=240,
+            allowDeselect=False,
+            **{"aria-label": "Provider xử lý OCR"},
+        ),
+        html.Div(
+            className="ocr-toolbar-switch",
+            children=[
+                dmc.Switch(
+                    id="ocr-upload-bg-worker",
+                    label="Chạy nền qua Worker",
+                    size="xs",
+                    checked=False,
+                )
+            ],
+        ),
+        dmc.Button(
+            "Làm mới",
+            id="ocr-btn-refresh",
+            variant="default",
+            size="xs",
+            leftSection=DashIconify(icon="lucide:refresh-cw", width=14),
+        ),
+        dmc.Button(
+            "Quy trình duyệt",
+            id="ocr-btn-open-workflows",
+            variant="light",
+            color="indigo",
+            size="xs",
+            leftSection=DashIconify(icon="lucide:git-pull-request-arrow", width=14),
+        ),
+    ]
+    _ = can_open_workflows
+
     toolbar = html.Div(
         className="ocr-toolbar-card",
-        children=[
-            dcc.Upload(
-                id="ocr-upload-files",
-                multiple=True,
-                accept=OCR_ACCEPT_EXTENSIONS,
-                children=dmc.Button(
-                    "Tải tệp chứng từ",
-                    leftSection=DashIconify(icon="lucide:upload", width=15),
-                    size="xs",
-                ),
-            ),
-            dmc.Select(
-                id="ocr-upload-doctype",
-                data=upload_dt_options,
-                value="AUTO",
-                size="xs",
-                w=210,
-                allowDeselect=False,
-                **{"aria-label": "Loại chứng từ khi tải lên"},
-            ),
-            dmc.Select(
-                id="ocr-upload-provider",
-                data=upload_pv_options,
-                value="OFFLINE",
-                size="xs",
-                w=240,
-                allowDeselect=False,
-                **{"aria-label": "Provider xử lý OCR"},
-            ),
-            html.Div(
-                className="ocr-toolbar-switch",
-                children=[
-                    dmc.Switch(
-                        id="ocr-upload-bg-worker",
-                        label="Chạy nền qua Worker",
-                        size="xs",
-                        checked=False,
-                    )
-                ],
-            ),
-            dmc.Button(
-                "Làm mới",
-                id="ocr-btn-refresh",
-                variant="default",
-                size="xs",
-                leftSection=DashIconify(icon="lucide:refresh-cw", width=14),
-            ),
-        ],
+        children=toolbar_children,
     )
 
     queue_bar = html.Div(
@@ -550,11 +632,20 @@ def _build_scan_tab(
             ),
             dmc.Select(
                 id="ocr-filter-status",
-                data=REVIEW_STATUS_OPTIONS,
+                data=_build_status_filter_options(0),
                 placeholder="Trạng thái duyệt",
                 clearable=True,
                 size="xs",
-                w=145,
+                w=175,
+            ),
+            dmc.Button(
+                "Chờ tôi duyệt (0)",
+                id="ocr-pending-my-approval-badge",
+                size="compact-xs",
+                variant="light",
+                color="gray",
+                radius="xl",
+                leftSection=DashIconify(icon="lucide:user-check", width=13),
             ),
             dmc.Select(
                 id="ocr-filter-source-channel",
@@ -676,6 +767,63 @@ def _build_scan_tab(
                                 variant="light",
                                 leftSection=DashIconify(icon="lucide:x", width=14),
                             ),
+                            html.Div(
+                                id="ocr-approval-action-bar",
+                                className="ocr-hidden",
+                                children=[
+                                    dmc.Group(
+                                        [
+                                            html.Span("|", className="ocr-toolbar-sep", role="separator"),
+                                            dmc.Button(
+                                                "Trình phê duyệt",
+                                                id="ocr-btn-approval-submit",
+                                                size="xs",
+                                                leftSection=DashIconify(icon="lucide:send", width=14),
+                                                className="ocr-hidden",
+                                            ),
+                                            dmc.Button(
+                                                "Thu hồi trình",
+                                                id="ocr-btn-approval-recall",
+                                                size="xs",
+                                                variant="default",
+                                                leftSection=DashIconify(icon="lucide:undo-2", width=14),
+                                                className="ocr-hidden",
+                                            ),
+                                            dmc.Button(
+                                                "Phê duyệt",
+                                                id="ocr-btn-approval-approve",
+                                                size="xs",
+                                                color="teal",
+                                                leftSection=DashIconify(icon="lucide:check-circle-2", width=14),
+                                                className="ocr-hidden",
+                                            ),
+                                            dmc.Button(
+                                                "Trả về sửa",
+                                                id="ocr-btn-approval-sendback",
+                                                size="xs",
+                                                color="orange",
+                                                variant="light",
+                                                leftSection=DashIconify(icon="lucide:corner-up-left", width=14),
+                                                className="ocr-hidden",
+                                            ),
+                                            dmc.Button(
+                                                "Từ chối",
+                                                id="ocr-btn-approval-reject",
+                                                size="xs",
+                                                color="red",
+                                                variant="light",
+                                                leftSection=DashIconify(icon="lucide:x-circle", width=14),
+                                                className="ocr-hidden",
+                                            ),
+                                            html.Div(id="ocr-approval-mc-notice"),
+                                        ],
+                                        gap="xs",
+                                        wrap="wrap",
+                                        align="center",
+                                    )
+                                ],
+                            ),
+                            html.Span("|", className="ocr-toolbar-sep", role="separator"),
                             dmc.Button(
                                 "Quét lại",
                                 id="ocr-btn-reprocess-doc",
@@ -723,7 +871,15 @@ def _build_scan_tab(
                         ],
                         gap="xs",
                         wrap="wrap",
+                        align="center",
                     ),
+                ],
+            ),
+            html.Div(
+                id="ocr-approval-strip",
+                className="ocr-approval-strip",
+                children=[
+                    html.Div(id="ocr-approval-tracker-wrap"),
                 ],
             ),
             html.Div(
@@ -908,6 +1064,60 @@ def _build_scan_tab(
         ],
     )
 
+    approval_history_modal = dmc.Modal(
+        id="ocr-approval-history-modal",
+        title="Sơ đồ luồng phê duyệt và lịch sử vòng duyệt",
+        opened=False,
+        size="min(1120px, 92vw)",
+        centered=True,
+        children=[
+            html.Div(id="ocr-approval-history-content"),
+        ],
+    )
+
+    approval_action_modal = dmc.Modal(
+        id="ocr-approval-action-modal",
+        title="Xác nhận thao tác phê duyệt",
+        opened=False,
+        size="md",
+        centered=True,
+        children=[
+            dmc.Stack(
+                [
+                    html.Div(id="ocr-approval-action-content"),
+                    dmc.Textarea(
+                        id="ocr-approval-action-comment",
+                        label="Ghi chú / Lý do",
+                        placeholder="Nhập ghi chú hoặc lý do xử lý...",
+                        minRows=3,
+                        autosize=True,
+                        size="xs",
+                    ),
+                    dmc.Group(
+                        [
+                            dmc.Button(
+                                "Hủy",
+                                id="ocr-approval-action-cancel",
+                                variant="default",
+                                size="xs",
+                            ),
+                            dmc.Button(
+                                "Xác nhận",
+                                id="ocr-approval-action-confirm",
+                                size="xs",
+                                color="teal",
+                                leftSection=DashIconify(icon="lucide:check", width=14),
+                            ),
+                        ],
+                        justify="flex-end",
+                        gap="xs",
+                    ),
+                ],
+                gap="sm",
+            )
+        ],
+    )
+
     return html.Div(
         className="ocr-tab-inner",
         children=[
@@ -918,6 +1128,8 @@ def _build_scan_tab(
             purge_modal,
             preview_modal,
             trace_modal,
+            approval_history_modal,
+            approval_action_modal,
         ],
     )
 
@@ -2121,7 +2333,7 @@ def _build_channels_tab(
 # ---------------------------------------------------------------------------
 
 
-def layout() -> Any:
+def layout(doc_id: str | int | None = None, **_kwargs: Any) -> Any:
     """Layout chính của màn hình OCR Chứng từ (/ocr-documents)."""
     ctx = get_current_ctx()
     gate = page_gate(ctx, MENU_CODE)
@@ -2133,7 +2345,14 @@ def layout() -> Any:
             ]
         )
 
+    initial_doc_id = _parse_doc_id_param(doc_id)
     is_admin_user = bool(ctx is not None and has_role(ctx, "ADMIN", "AD"))
+    can_open_workflows = False
+    if ctx is not None:
+        try:
+            can_open_workflows = "approval_workflows" in effective_menus(ctx)
+        except Exception:
+            can_open_workflows = False
 
     doctype_options: list[dict[str, str]] = []
     provider_options: list[dict[str, str]] = []
@@ -2165,8 +2384,9 @@ def layout() -> Any:
             dmc.NotificationContainer(id="ocr-toast-slot", position="top-right", zIndex=9999),
             dcc.Store(id="ocr-refresh-seq", data=0),
             dcc.Store(id="ocr-docs-store", data=[]),
-            dcc.Store(id="ocr-selected-doc-id", data=None),
+            dcc.Store(id="ocr-selected-doc-id", data=initial_doc_id),
             dcc.Store(id="ocr-active-doc-meta", data=None),
+            dcc.Store(id="ocr-approval-pending-action", data=None),
             dcc.Store(id="ocr-lines-initial-store", data=[]),
             dcc.Store(id="ocr-lines-schema-store", data=[]),
             dcc.Store(id="ocr-lines-draft-store", data=[]),
@@ -2240,7 +2460,12 @@ def layout() -> Any:
                     dmc.TabsPanel(
                         value="scan",
                         className="ocr-tab-panel",
-                        children=_build_scan_tab(doctype_options, provider_options, dataset_options),
+                        children=_build_scan_tab(
+                            doctype_options,
+                            provider_options,
+                            dataset_options,
+                            can_open_workflows=can_open_workflows,
+                        ),
                     ),
                     dmc.TabsPanel(
                         value="doctypes",
@@ -2314,7 +2539,7 @@ clientside_callback(
 @callback(
     Output("ocr-filter-search", "value"),
     Output("ocr-filter-doctype", "value"),
-    Output("ocr-filter-status", "value"),
+    Output("ocr-filter-status", "value", allow_duplicate=True),
     Output("ocr-filter-source-channel", "value"),
     Output("ocr-filter-date-from", "value"),
     Output("ocr-filter-date-to", "value"),
@@ -2323,6 +2548,43 @@ clientside_callback(
 )
 def clear_doc_filters(_n_clicks: int | None) -> tuple[str, None, None, None, str, str]:
     return "", None, None, None, "", ""
+
+
+@callback(
+    Output("ocr-filter-status", "value", allow_duplicate=True),
+    Input("ocr-pending-my-approval-badge", "n_clicks"),
+    State("ocr-filter-status", "value"),
+    prevent_initial_call=True,
+)
+def toggle_pending_my_approval_filter(
+    n_clicks: int | None,
+    current_status: str | None,
+) -> Any:
+    if not n_clicks:
+        return no_update
+    if current_status == "PENDING_MY_APPROVAL":
+        return None
+    return "PENDING_MY_APPROVAL"
+
+
+@callback(
+    Output("ocr-selected-doc-id", "data", allow_duplicate=True),
+    Input("app-location", "search"),
+    State("app-location", "pathname"),
+    State("ocr-selected-doc-id", "data"),
+    prevent_initial_call=True,
+)
+def sync_selected_doc_from_url(
+    search: str | None,
+    pathname: str | None,
+    current_doc_id: int | None,
+) -> Any:
+    if pathname and pathname.rstrip("/") != "/ocr-documents":
+        return no_update
+    parsed = _parse_doc_id_from_search(search)
+    if parsed is None or parsed == current_doc_id:
+        return no_update
+    return parsed
 
 
 @callback(
@@ -2420,6 +2682,9 @@ def refresh_ocr_queue_monitor(
 @callback(
     Output("ocr-docs-store", "data"),
     Output("ocr-doc-count-badge", "children"),
+    Output("ocr-pending-my-approval-badge", "children"),
+    Output("ocr-pending-my-approval-badge", "color"),
+    Output("ocr-filter-status", "data"),
     Input("ocr-refresh-seq", "data"),
     Input("ocr-btn-refresh", "n_clicks"),
     Input("ocr-queue-poll-interval", "n_intervals"),
@@ -2440,23 +2705,43 @@ def load_ocr_docs_list(
     source_channel: str | None,
     date_from: str | None,
     date_to: str | None,
-) -> tuple[list[dict[str, Any]], str]:
+) -> tuple[list[dict[str, Any]], str, str, str, list[dict[str, str]]]:
     ctx = get_current_ctx()
     if ctx is None:
-        return [], "0"
-    res = list_ocr_docs(
-        ctx,
-        doc_type_code=doctype or None,
-        review_status=status or None,
-        source_channel=source_channel or None,
-        date_from=date_from or None,
-        date_to=date_to or None,
-        search=(search or "").strip() or None,
-    )
+        return [], "0", "Chờ tôi duyệt (0)", "gray", _build_status_filter_options(0)
+
+    pend_res = list_pending_for_user(ctx, entity_type="OCR_DOC")
+    pending_count = len(pend_res.data) if (pend_res.ok and isinstance(pend_res.data, list)) else 0
+    badge_label = f"Chờ tôi duyệt ({pending_count})"
+    badge_color = "orange" if pending_count > 0 else "gray"
+    status_options = _build_status_filter_options(pending_count)
+
+    eff_status = (status or "").strip().upper()
+    if eff_status in _APPROVAL_FILTER_VALUES:
+        res = list_ocr_docs(
+            ctx,
+            doc_type_code=doctype or None,
+            review_status="ALL",
+            approval_filter=eff_status,
+            source_channel=source_channel or None,
+            date_from=date_from or None,
+            date_to=date_to or None,
+            search=(search or "").strip() or None,
+        )
+    else:
+        res = list_ocr_docs(
+            ctx,
+            doc_type_code=doctype or None,
+            review_status=eff_status or None,
+            source_channel=source_channel or None,
+            date_from=date_from or None,
+            date_to=date_to or None,
+            search=(search or "").strip() or None,
+        )
     if not res.ok or not isinstance(res.data, list):
-        return [], "0"
+        return [], "0", badge_label, badge_color, status_options
     rows = [_normalize_doc_row(d) for d in res.data]
-    return rows, str(len(rows))
+    return rows, str(len(rows)), badge_label, badge_color, status_options
 
 
 @callback(
@@ -2541,6 +2826,26 @@ def _format_duration_sec(ms: int | float | None) -> str:
     Output("ocr-lines-schema-store", "data"),
     Output("ocr-export-excel-link", "href"),
     Output("ocr-download-orig-link", "href"),
+    Output("ocr-approval-tracker-wrap", "children"),
+    Output("ocr-approval-action-bar", "className"),
+    Output("ocr-btn-approval-submit", "className"),
+    Output("ocr-btn-approval-submit", "children"),
+    Output("ocr-btn-approval-recall", "className"),
+    Output("ocr-btn-approval-approve", "className"),
+    Output("ocr-btn-approval-approve", "children"),
+    Output("ocr-btn-approval-sendback", "className"),
+    Output("ocr-btn-approval-reject", "className"),
+    Output("ocr-approval-mc-notice", "children"),
+    Output("ocr-btn-approve-doc", "className"),
+    Output("ocr-btn-approve-doc", "disabled"),
+    Output("ocr-btn-reject-doc", "className"),
+    Output("ocr-btn-reject-doc", "disabled"),
+    Output("ocr-btn-save-doc", "disabled"),
+    Output("ocr-btn-reprocess-doc", "disabled"),
+    Output("ocr-btn-open-purge", "disabled"),
+    Output("ocr-review-note", "disabled"),
+    Output("ocr-btn-add-line", "disabled"),
+    Output("ocr-btn-del-line", "disabled"),
     Input("ocr-selected-doc-id", "data"),
     Input("ocr-refresh-seq", "data"),
 )
@@ -2562,6 +2867,26 @@ def load_ocr_doc_detail_view(
         [],
         "#",
         "#",
+        [],
+        "ocr-hidden",
+        "ocr-hidden",
+        "Trình phê duyệt",
+        "ocr-hidden",
+        "ocr-hidden",
+        "Phê duyệt",
+        "ocr-hidden",
+        "ocr-hidden",
+        [],
+        "",
+        False,
+        "",
+        False,
+        False,
+        False,
+        False,
+        False,
+        False,
+        False,
     )
     if not selected_doc_id:
         return empty_ret
@@ -2600,21 +2925,37 @@ def load_ocr_doc_detail_view(
         dmc.Text(str(doc.get("file_name") or ""), size="xs", fw=600, lineClamp=1),
         dmc.Badge(str(doc.get("doc_type_code") or "INVOICE"), size="sm", variant="light", color="blue"),
         status_badge_el,
-        dmc.Badge(
-            sc_label,
-            size="sm",
-            variant="light",
-            color=sc_color,
-            leftSection=DashIconify(icon=sc_icon, width=12),
-        ),
-        dmc.Badge(
-            f"Tin cậy: {conf_label}",
-            size="sm",
-            variant="outline",
-            color="gray",
-            leftSection=DashIconify(icon="lucide:gauge", width=12),
-        ),
     ]
+    approval_state = str(doc.get("approval_state") or "NONE").upper()
+    if approval_state in ("IN_PROGRESS", "SENT_BACK"):
+        ap_label, ap_color, ap_icon = _APPROVAL_STATE_BADGE_MAP[approval_state]
+        badge_items.append(
+            dmc.Badge(
+                ap_label,
+                size="sm",
+                variant="light",
+                color=ap_color,
+                leftSection=DashIconify(icon=ap_icon, width=12),
+            )
+        )
+    badge_items.extend(
+        [
+            dmc.Badge(
+                sc_label,
+                size="sm",
+                variant="light",
+                color=sc_color,
+                leftSection=DashIconify(icon=sc_icon, width=12),
+            ),
+            dmc.Badge(
+                f"Tin cậy: {conf_label}",
+                size="sm",
+                variant="outline",
+                color="gray",
+                leftSection=DashIconify(icon="lucide:gauge", width=12),
+            ),
+        ]
+    )
     if str(doc.get("review_status") or "").upper() == "APPROVED":
         badge_items.append(
             dmc.Anchor(
@@ -2659,6 +3000,43 @@ def load_ocr_doc_detail_view(
         total_ms = int(ollama_metrics["duration_ms"])
     trace_chip_label = f"Tổng: {_format_duration_sec(total_ms)}"
 
+    raw_tl = doc.get("approval_timeline")
+    timeline: dict[str, Any] = raw_tl if isinstance(raw_tl, dict) else {}
+    is_locked = bool(timeline.get("is_locked_for_edit")) or approval_state in ("IN_PROGRESS", "APPROVED")
+    has_policy = bool(timeline.get("has_matching_policy"))
+    direct_allowed = bool(timeline.get("direct_approve_allowed"))
+    can_submit = bool(timeline.get("can_submit"))
+    submit_label = str(timeline.get("submit_label") or "Trình phê duyệt")
+    can_recall = bool(timeline.get("can_recall"))
+    can_act = bool(timeline.get("can_act_current_step"))
+    curr_step_no = timeline.get("current_step_no")
+    approve_step_label = f"Phê duyệt Cấp {curr_step_no}" if curr_step_no is not None else "Phê duyệt"
+    mc_reason = str(timeline.get("maker_checker_blocked_reason") or "").strip()
+
+    has_instance = isinstance(timeline.get("instance"), dict) and bool(timeline.get("instance"))
+    tracker_ui: Any = (
+        render_approval_flow_tracker(
+            timeline,
+            open_modal_btn_id="ocr-approval-open-modal",
+        )
+        if has_instance
+        else []
+    )
+    mc_notice_ui: Any = (
+        dmc.Badge(
+            mc_reason,
+            color="orange",
+            variant="light",
+            size="sm",
+            leftSection=DashIconify(icon="lucide:shield-alert", width=13),
+        )
+        if mc_reason
+        else []
+    )
+
+    hide_direct_approve = has_policy and not direct_allowed
+    show_approval_bar = can_submit or can_recall or can_act or bool(mc_reason)
+
     meta = {
         "id": int(doc["id"]),
         "row_version": int(doc.get("row_version") or 1),
@@ -2669,6 +3047,7 @@ def load_ocr_doc_detail_view(
         "extraction_method": str(doc.get("extraction_method") or ""),
         "processing_trace": trace if isinstance(trace, dict) else None,
         "ollama_metrics": ollama_metrics if isinstance(ollama_metrics, dict) else None,
+        "approval_timeline": timeline,
     }
     doc_id = int(doc["id"])
     dt_schema = doc.get("doc_type_schema") or {}
@@ -2681,13 +3060,394 @@ def load_ocr_doc_detail_view(
         trace_chip_label,
         _render_doc_preview(doc),
         _render_validation_alert(doc),
-        _render_header_form_fields(doc),
+        _render_header_form_fields(doc, locked=is_locked),
         str(doc.get("review_note") or ""),
         list(doc.get("lines") or []),
         line_schema,
         f"/download/ocr-export/{doc_id}",
         f"/download/ocr-doc/{doc_id}",
+        tracker_ui,
+        "ocr-approval-inline-group" if show_approval_bar else "ocr-hidden",
+        "" if can_submit else "ocr-hidden",
+        submit_label,
+        "" if can_recall else "ocr-hidden",
+        "" if can_act else "ocr-hidden",
+        approve_step_label,
+        "" if can_act else "ocr-hidden",
+        "" if can_act else "ocr-hidden",
+        mc_notice_ui,
+        "ocr-hidden" if hide_direct_approve else "",
+        hide_direct_approve or is_locked,
+        "ocr-hidden" if hide_direct_approve else "",
+        hide_direct_approve or is_locked,
+        is_locked,
+        is_locked,
+        is_locked,
+        is_locked,
+        is_locked,
+        is_locked,
     )
+
+
+def _build_approval_history_modal_response(
+    meta: dict[str, Any] | None,
+) -> tuple[Any, Any, Any]:
+    ctx = get_current_ctx()
+    if ctx is None:
+        return False, "Sơ đồ luồng phê duyệt và nhật ký tiến trình", []
+    if not isinstance(meta, dict) or not meta.get("id"):
+        return (
+            True,
+            "Quy trình phê duyệt chứng từ",
+            dmc.Alert(
+                "Vui lòng chọn một chứng từ trong danh sách bên trái để xem sơ đồ luồng phê duyệt và nhật ký tiến trình từng bước.",
+                color="blue",
+                icon=DashIconify(icon="lucide:info", width=16),
+                p="xs",
+            ),
+        )
+    doc_id = int(meta["id"])
+    res = get_entity_approval_timeline(ctx, "OCR_DOC", doc_id)
+    timeline = res.data if (res.ok and isinstance(res.data, dict)) else (meta.get("approval_timeline") or {})
+    fname = str(meta.get("file_name") or f"Chứng từ #{doc_id}")
+    return (
+        True,
+        f"Quy trình phê duyệt & Track Log — {fname}",
+        render_approval_history_modal_content(timeline),
+    )
+
+
+@callback(
+    Output("ocr-approval-history-modal", "opened"),
+    Output("ocr-approval-history-modal", "title"),
+    Output("ocr-approval-history-content", "children"),
+    Input("ocr-approval-open-modal", "n_clicks"),
+    State("ocr-active-doc-meta", "data"),
+    prevent_initial_call=True,
+)
+def open_approval_history_modal(
+    n_clicks: int | None,
+    meta: dict[str, Any] | None,
+) -> tuple[Any, Any, Any]:
+    if not n_clicks:
+        return no_update, no_update, no_update
+    return _build_approval_history_modal_response(meta)
+
+
+@callback(
+    Output("ocr-approval-history-modal", "opened", allow_duplicate=True),
+    Output("ocr-approval-history-modal", "title", allow_duplicate=True),
+    Output("ocr-approval-history-content", "children", allow_duplicate=True),
+    Input("ocr-btn-open-workflows", "n_clicks"),
+    State("ocr-active-doc-meta", "data"),
+    prevent_initial_call=True,
+)
+def open_approval_history_modal_from_toolbar(
+    n_clicks: int | None,
+    meta: dict[str, Any] | None,
+) -> tuple[Any, Any, Any]:
+    if not n_clicks:
+        return no_update, no_update, no_update
+    return _build_approval_history_modal_response(meta)
+
+
+@callback(
+    Output("ocr-refresh-seq", "data", allow_duplicate=True),
+    Output("ocr-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("ocr-btn-approval-submit", "n_clicks"),
+    State("ocr-active-doc-meta", "data"),
+    State("ocr-review-note", "value"),
+    State("ocr-refresh-seq", "data"),
+    running=[(Output("ocr-btn-approval-submit", "loading"), True, False)],
+    prevent_initial_call=True,
+)
+def handle_approval_submit(
+    n_clicks: int | None,
+    meta: dict[str, Any] | None,
+    review_note: str | None,
+    seq: int | None,
+) -> tuple[Any, Any]:
+    if not n_clicks:
+        return no_update, no_update
+    ctx = get_current_ctx()
+    if ctx is None:
+        return no_update, [toast_error("Phiên đăng nhập đã hết hạn.")]
+    if not isinstance(meta, dict) or not meta.get("id"):
+        return no_update, [toast_warning("Vui lòng chọn chứng từ trước khi trình phê duyệt.")]
+
+    doc_id = int(meta["id"])
+    res = submit_for_approval(
+        ctx,
+        "OCR_DOC",
+        doc_id,
+        note=(review_note or "").strip() or None,
+    )
+    if not res.ok or not isinstance(res.data, dict):
+        return no_update, [toast_error(_clean_msg(res.message or "Không thể trình phê duyệt chứng từ."))]
+
+    inst = res.data.get("instance") or {}
+    if str(inst.get("status") or "").upper() == "APPROVED":
+        msg = "Đã trình và hoàn tất phê duyệt tự động (toàn bộ cấp duyệt thỏa điều kiện bỏ qua)."
+    else:
+        round_no = inst.get("round_no", 1)
+        step_no = inst.get("current_step_no", 1)
+        msg = f"Đã trình phê duyệt thành công (Vòng {round_no}, chờ duyệt Cấp {step_no})."
+    return int(seq or 0) + 1, [toast_success(msg)]
+
+
+@callback(
+    Output("ocr-approval-action-modal", "opened", allow_duplicate=True),
+    Output("ocr-approval-action-modal", "title"),
+    Output("ocr-approval-action-content", "children", allow_duplicate=True),
+    Output("ocr-approval-action-comment", "value"),
+    Output("ocr-approval-action-comment", "label"),
+    Output("ocr-approval-action-comment", "withAsterisk"),
+    Output("ocr-approval-action-comment", "placeholder"),
+    Output("ocr-approval-action-confirm", "children"),
+    Output("ocr-approval-action-confirm", "color"),
+    Output("ocr-approval-pending-action", "data"),
+    Input("ocr-btn-approval-approve", "n_clicks"),
+    Input("ocr-btn-approval-sendback", "n_clicks"),
+    Input("ocr-btn-approval-reject", "n_clicks"),
+    Input("ocr-btn-approval-recall", "n_clicks"),
+    Input("ocr-approval-action-cancel", "n_clicks"),
+    State("ocr-active-doc-meta", "data"),
+    prevent_initial_call=True,
+)
+def open_or_cancel_approval_action_modal(
+    _approve_clicks: int | None,
+    _sendback_clicks: int | None,
+    _reject_clicks: int | None,
+    _recall_clicks: int | None,
+    _cancel_clicks: int | None,
+    meta: dict[str, Any] | None,
+) -> tuple[Any, ...]:
+    if not dash_ctx.triggered or not dash_ctx.triggered[0].get("value"):
+        return (no_update,) * 10
+    trig = str(dash_ctx.triggered_id or "")
+    if trig == "ocr-approval-action-cancel":
+        return (False, no_update, [], "", no_update, no_update, no_update, no_update, no_update, None)
+
+    if not isinstance(meta, dict) or not meta.get("id"):
+        return (False, no_update, [], "", no_update, no_update, no_update, no_update, no_update, None)
+
+    raw_tl = meta.get("approval_timeline")
+    timeline: dict[str, Any] = raw_tl if isinstance(raw_tl, dict) else {}
+    raw_inst = timeline.get("instance")
+    inst: dict[str, Any] | None = raw_inst if isinstance(raw_inst, dict) else None
+    if not inst or not inst.get("id"):
+        return (False, no_update, [], "", no_update, no_update, no_update, no_update, no_update, None)
+
+    fname = str(meta.get("file_name") or f"Chứng từ #{meta['id']}")
+    step_no = timeline.get("current_step_no")
+    step_name = str(timeline.get("current_step_name") or "")
+    req_override = bool(timeline.get("require_comment_on_approve"))
+    step_suffix = f"Cấp {step_no}" if step_no is not None else "cấp hiện tại"
+    step_full = f"{step_suffix}: {step_name}" if step_name else step_suffix
+
+    action_code = ""
+    title = "Xác nhận thao tác phê duyệt"
+    content: Any = []
+    label = "Ghi chú / Lý do"
+    required = False
+    placeholder = "Nhập ghi chú xử lý..."
+    confirm_label = "Xác nhận"
+    confirm_color = "teal"
+
+    if trig == "ocr-btn-approval-approve":
+        action_code = "APPROVE"
+        title = f"Xác nhận phê duyệt — {step_suffix}"
+        required = req_override
+        label = "Ghi chú phê duyệt"
+        if req_override:
+            content = dmc.Alert(
+                "Chứng từ đang có cảnh báo hoặc lỗi hậu kiểm Decimal. Bắt buộc nhập ghi chú xác nhận trước khi phê duyệt.",
+                color="orange",
+                icon=DashIconify(icon="lucide:alert-triangle", width=16),
+                p="xs",
+            )
+            placeholder = "Nhập ghi chú xác nhận chấp nhận sai lệch hậu kiểm..."
+        else:
+            content = dmc.Alert(
+                f"Xác nhận phê duyệt chứng từ {fname} tại {step_full}.",
+                color="teal",
+                icon=DashIconify(icon="lucide:check-circle-2", width=16),
+                p="xs",
+            )
+            placeholder = "Nhập ghi chú phê duyệt (tùy chọn)..."
+        confirm_label = f"Phê duyệt {step_suffix}"
+        confirm_color = "teal"
+    elif trig == "ocr-btn-approval-sendback":
+        action_code = "SEND_BACK"
+        title = f"Trả về sửa — {step_suffix}"
+        required = True
+        label = "Lý do trả về sửa"
+        content = dmc.Alert(
+            f"Trả chứng từ {fname} về để kiểm tra và chỉnh sửa lại trước khi trình duyệt tiếp.",
+            color="orange",
+            icon=DashIconify(icon="lucide:corner-up-left", width=16),
+            p="xs",
+        )
+        placeholder = "Nhập rõ nội dung cần chỉnh sửa hoặc bổ sung..."
+        confirm_label = "Xác nhận trả về sửa"
+        confirm_color = "orange"
+    elif trig == "ocr-btn-approval-reject":
+        action_code = "REJECT"
+        title = f"Từ chối phê duyệt — {step_suffix}"
+        required = True
+        label = "Lý do từ chối"
+        content = dmc.Alert(
+            f"Từ chối chứng từ {fname} sẽ kết thúc phiên phê duyệt hiện tại và chuyển trạng thái chứng từ sang Từ chối.",
+            color="red",
+            icon=DashIconify(icon="lucide:x-circle", width=16),
+            p="xs",
+        )
+        placeholder = "Nhập lý do từ chối chứng từ..."
+        confirm_label = "Xác nhận từ chối"
+        confirm_color = "red"
+    elif trig == "ocr-btn-approval-recall":
+        action_code = "RECALL"
+        title = "Thu hồi phiên trình phê duyệt"
+        required = False
+        label = "Lý do thu hồi"
+        content = dmc.Alert(
+            f"Thu hồi phiên trình phê duyệt hiện tại của chứng từ {fname}. Sau khi thu hồi, chứng từ sẽ được mở khóa chỉnh sửa.",
+            color="blue",
+            icon=DashIconify(icon="lucide:undo-2", width=16),
+            p="xs",
+        )
+        placeholder = "Nhập lý do thu hồi (tùy chọn)..."
+        confirm_label = "Xác nhận thu hồi"
+        confirm_color = "blue"
+    else:
+        return (no_update,) * 10
+
+    pending_payload = {
+        "action": action_code,
+        "instance_id": int(inst["id"]),
+        "row_version": int(inst.get("row_version") or 1),
+        "step_no": step_no,
+        "require_comment": required,
+    }
+    return (
+        True,
+        title,
+        content,
+        "",
+        label,
+        required,
+        placeholder,
+        confirm_label,
+        confirm_color,
+        pending_payload,
+    )
+
+
+@callback(
+    Output("ocr-approval-action-modal", "opened", allow_duplicate=True),
+    Output("ocr-approval-action-content", "children", allow_duplicate=True),
+    Output("ocr-refresh-seq", "data", allow_duplicate=True),
+    Output("ocr-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input("ocr-approval-action-confirm", "n_clicks"),
+    State("ocr-approval-pending-action", "data"),
+    State("ocr-approval-action-comment", "value"),
+    State("ocr-refresh-seq", "data"),
+    running=[(Output("ocr-approval-action-confirm", "loading"), True, False)],
+    prevent_initial_call=True,
+)
+def confirm_approval_action_modal(
+    n_clicks: int | None,
+    pending: dict[str, Any] | None,
+    comment: str | None,
+    seq: int | None,
+) -> tuple[Any, Any, Any, Any]:
+    if not n_clicks:
+        return no_update, no_update, no_update, no_update
+    ctx = get_current_ctx()
+    if ctx is None:
+        return False, [], no_update, [toast_error("Phiên đăng nhập đã hết hạn.")]
+    if not isinstance(pending, dict) or not pending.get("instance_id") or not pending.get("action"):
+        return False, [], no_update, [toast_warning("Không xác định được thao tác phê duyệt cần thực hiện.")]
+
+    action_code = str(pending["action"]).upper()
+    instance_id = int(pending["instance_id"])
+    comment_clean = (comment or "").strip() or None
+    require_comment = bool(pending.get("require_comment"))
+
+    if require_comment and not comment_clean:
+        warn_alert = dmc.Alert(
+            "Vui lòng nhập lý do hoặc ghi chú bắt buộc trước khi xác nhận.",
+            color="red",
+            icon=DashIconify(icon="lucide:alert-circle", width=16),
+            p="xs",
+        )
+        return True, warn_alert, no_update, [toast_warning("Vui lòng nhập lý do hoặc ghi chú bắt buộc.")]
+
+    if action_code == "RECALL":
+        res = recall_submission(ctx, instance_id, note=comment_clean)
+        if not res.ok:
+            err_msg = _clean_msg(res.message or "Không thể thu hồi phiên trình phê duyệt.")
+            err_alert = dmc.Alert(err_msg, color="red", icon=DashIconify(icon="lucide:alert-circle", width=16), p="xs")
+            return True, err_alert, no_update, [toast_error(err_msg)]
+        return (
+            False,
+            [],
+            int(seq or 0) + 1,
+            [toast_success("Đã thu hồi phiên trình phê duyệt và mở khóa chỉnh sửa chứng từ.")],
+        )
+
+    eff_action: Literal["APPROVE", "SEND_BACK", "REJECT"]
+    if action_code == "APPROVE":
+        eff_action = "APPROVE"
+    elif action_code == "SEND_BACK":
+        eff_action = "SEND_BACK"
+    elif action_code == "REJECT":
+        eff_action = "REJECT"
+    else:
+        return False, [], no_update, [toast_error("Hành động phê duyệt không hợp lệ.")]
+
+    try:
+        dto = ApprovalActionDTO(
+            action=eff_action,
+            comment=comment_clean,
+            row_version=int(pending["row_version"]) if pending.get("row_version") is not None else None,
+        )
+    except ValidationError as exc:
+        err_msg = _format_validation_error(exc)
+        err_alert = dmc.Alert(err_msg, color="red", icon=DashIconify(icon="lucide:alert-circle", width=16), p="xs")
+        return True, err_alert, no_update, [toast_error(err_msg)]
+
+    res = act_on_approval_step(ctx, instance_id, dto)
+    if not res.ok or not isinstance(res.data, dict):
+        err_msg = _clean_msg(res.message or "Không thể thực hiện thao tác phê duyệt.")
+        err_alert = dmc.Alert(err_msg, color="red", icon=DashIconify(icon="lucide:alert-circle", width=16), p="xs")
+        return True, err_alert, no_update, [toast_error(err_msg)]
+
+    inst = res.data.get("instance") or {}
+    inst_status = str(inst.get("status") or "").upper()
+    step_no = pending.get("step_no")
+    next_step_no = inst.get("current_step_no")
+
+    if eff_action == "APPROVE":
+        if inst_status == "APPROVED":
+            enq = int(res.data.get("webhook_enqueued_count") or 0)
+            if enq > 0:
+                ok_msg = f"Đã hoàn tất phê duyệt chứng từ và đẩy sự kiện OCR_DOC_APPROVED vào {enq} hàng đợi Outbound Webhook."
+            else:
+                ok_msg = "Đã hoàn tất phê duyệt chứng từ ở cấp cuối cùng."
+        elif step_no is not None and next_step_no == step_no:
+            ok_msg = f"Đã ghi nhận xác nhận Cấp {step_no}, đang chờ người duyệt đồng thuận còn lại."
+        else:
+            ok_msg = f"Đã phê duyệt Cấp {step_no}, hồ sơ đã chuyển sang Cấp {next_step_no}."
+    elif eff_action == "SEND_BACK":
+        if inst_status == "SENT_BACK":
+            ok_msg = "Đã trả chứng từ về cho người trình để chỉnh sửa."
+        else:
+            ok_msg = f"Đã trả chứng từ về Cấp {next_step_no} để kiểm tra lại."
+    else:
+        ok_msg = "Đã từ chối phê duyệt chứng từ."
+
+    return False, [], int(seq or 0) + 1, [toast_success(ok_msg)]
 
 
 @callback(

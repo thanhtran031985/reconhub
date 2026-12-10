@@ -109,6 +109,7 @@ class TestEffectiveMenus:
             "batch_def",
             "datasets",
             "integrations",
+            "approval_workflows",
             "report_center",
             "report_history",
             "report_model",

@@ -43,6 +43,21 @@ data/ storage/ backup/   SQLite, file upload/cache/export, bản sao lưu (gitig
 `docs/tasks/README.md` là bảng tổng (cột #, Task, Trạng thái, Phụ thuộc, Nhánh git). Mỗi task `docs/tasks/NN-slug/` có `task.md` (yêu cầu, KHÔNG tự sửa), `progress.md` (agent cập nhật sau mỗi bước), `plan.md` (kế hoạch đã duyệt), `decisions.md`, `checklist.md` (ghi và cập nhật test case), `_archive/`. Nhánh `feat/NN-slug`. `docs/tasks/dashboard.html` sinh bởi `uv run poe tasks-dashboard`, không sửa tay.
 Trạng thái: ⬜ chưa làm · 🔄 đang làm · ❓ có code chưa rà soát · ⚠️ khác task.md · ❌ thiếu · ✅ xong.
 
+## Quy tắc phản biện kỹ thuật trước khi sửa (Challenge-before-Edit)
+Không tự động đồng ý hoặc sửa theo mọi yêu cầu một cách dễ dãi. Trước khi sửa code theo yêu cầu thay đổi chức năng/UX của người dùng, đọc code liên quan + `docs/ai-memory/` và áp dụng **phản biện có chọn lọc**:
+- **Sửa nhỏ, rõ ràng, không chạm tín hiệu đỏ** (sửa bug rõ nguyên nhân, đổi nhãn/token, bỏ phần tử thừa đúng chuẩn UI): thực hiện thẳng, không hỏi dài dòng.
+- **Tự soi 5 nhóm tín hiệu đỏ (Red Flags)** — nếu yêu cầu chạm ít nhất 1 nhóm hoặc có cách làm gọn/bền hơn đạt cùng mục tiêu, **bắt buộc dừng lại phản biện trước khi viết code**:
+  1. **Biên dữ liệu & mở rộng**: chỉ đẹp với mẫu nhỏ (2 cấp, ít dòng, tên ngắn) nhưng dễ vỡ/tràn khi lên 5–10 cấp, dữ liệu lớn, chuỗi dài hoặc giá trị rỗng.
+  2. **Toàn vẹn nghiệp vụ & tương thích ngược**: làm mất vết audit (`RECON_AUDIT_LOG`), phá luồng cũ, mất tương thích SQLite/Oracle, hoặc phải hardcode theo 1 trường hợp riêng thay vì cấu hình hóa.
+  3. **Bảo mật & phân quyền**: nới lỏng RBAC/Maker–Checker, cho sửa/xóa bản ghi đang khóa/đã chốt, hoặc chỉ chặn ở UI mà thiếu chặn server-side ở `app/services`.
+  4. **UX & mật độ màn hình (`1440×900` / `1366×768`)**: lặp thông tin đã thể hiện bằng badge/disabled (`UI-014`), phá nhất quán với các màn Master–Detail khác, hoặc gây tràn ngang / mất chiều cao vùng làm việc chính.
+  5. **Kiến trúc, hiệu năng & phạm vi ảnh hưởng**: tác động ngoài dự kiến lên component/service dùng chung, phát sinh vòng lặp callback Dash, phình DOM (`UI-012`), trộn Input tĩnh–động (`CAND-UI-005`), hoặc truy vấn N+1.
+- **Cách trình bày phản biện (ngắn gọn ~8–12 dòng, có bằng chứng)**:
+  1. **Điểm hợp lý**: phần nào giải quyết đúng mục tiêu gốc.
+  2. **Rủi ro / điểm chưa tối ưu**: chỉ rõ **kịch bản gãy cụ thể** dựa trên code/spec thật (cấm nói chung chung cho có).
+  3. **Phương án tối ưu hơn**: đề xuất 1–2 hướng thay thế kèm so sánh ưu/nhược điểm ngắn.
+  4. **Chốt hướng**: hỏi người dùng xác nhận trong 1 lượt; khi người dùng đã cân nhắc và chốt giữ phương án gốc thì tôn trọng và triển khai trọn vẹn (ghi `decisions.md` nếu đáng lưu vết).
+
 ## Quy trình khi làm một task (chi tiết: skill `lam-task`)
 - Mở phiên mới hoặc sau khi ngữ cảnh bị nén: đọc `docs/tasks/README.md` → `task.md` → `progress.md` → `decisions.md`, tiếp tục từ bước dở, không làm lại bước ✅.
 - Trước khi tạo task mới (`tao-task`) hoặc lập **Implementation Plan** (`lam-task`): bắt buộc **tra cứu 2 chiều** rồi mới đề xuất giải pháp:
