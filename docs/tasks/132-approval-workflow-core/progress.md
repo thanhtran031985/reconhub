@@ -1,14 +1,14 @@
 # Tiến độ — 132-approval-workflow-core
 
-Trạng thái: 🔄 (Hoàn tất đủ 5/5 bước, Ponytail Review đạt `Verdict: Ship.`, chờ người dùng xác nhận commit & đóng task)
+Trạng thái: ✅ (Đóng task 2026-12-10 — Đạt 100% tiêu chí Chấp nhận khi, Ponytail Review `Verdict: Ship.`, full-action E2E xanh, đã ghi nhận 4 bài học `UI-014`, `UI-015`, `SEC-001`, `DB-002` và merge vào `main`)
 
 | Bước | Nội dung | Trạng thái | Ngày | Commit |
 |---|---|---|---|---|
-| 1 | Schema DB 4 bảng `RECON_APPROVAL_*`, Migration, Menu & Data Model Explorer | ✅ | 2026-12-10 | |
-| 2 | Engine Điều kiện động `Decimal`, Linter & Mô phỏng luồng (`app/engine/approval_rules.py`) | ✅ | 2026-12-10 | |
-| 3 | Repository & Service Quản trị + Vòng đời Phê duyệt nối OCR Studio | ✅ | 2026-12-10 | |
-| 4 | Component Sơ đồ luồng trực quan (`approval_flow_diagram.py`) & Trang `/approval-workflows` | ✅ | 2026-12-10 | |
-| 5 | Tích hợp Luồng Trình/Duyệt & Tracker vào `/ocr-documents` + Kiểm thử E2E 100% Action | ✅ | 2026-12-10 | |
+| 1 | Schema DB 4 bảng `RECON_APPROVAL_*`, Migration, Menu & Data Model Explorer | ✅ | 2026-12-10 | `3f1ca93` |
+| 2 | Engine Điều kiện động `Decimal`, Linter & Mô phỏng luồng (`app/engine/approval_rules.py`) | ✅ | 2026-12-10 | `3f1ca93` |
+| 3 | Repository & Service Quản trị + Vòng đời Phê duyệt nối OCR Studio | ✅ | 2026-12-10 | `3f1ca93` |
+| 4 | Component Sơ đồ luồng trực quan (`approval_flow_diagram.py`) & Trang `/approval-workflows` | ✅ | 2026-12-10 | `3f1ca93` |
+| 5 | Tích hợp Luồng Trình/Duyệt & Tracker vào `/ocr-documents` + Kiểm thử E2E 100% Action | ✅ | 2026-12-10 | `3f1ca93` |
 
 ## Nhật ký
 - **2026-12-10 — Bước 1**: Thêm 4 bảng `RECON_APPROVAL_POLICY`, `RECON_APPROVAL_POLICY_STEP`, `RECON_APPROVAL_INSTANCE`, `RECON_APPROVAL_STEP_TASK` + 2 cột `APPROVAL_INSTANCE_ID`, `APPROVAL_STATE` trên `RECON_OCR_DOC`; migration `0037_approval_workflow_core.py` (SQLite batch mode & Oracle + seed quy trình mẫu Nháp `WF_OCR_INVOICE_2STEP`); DTOs `app/schemas/approval.py`, `ErrorCode.APPROVAL_*`, menu `approval_workflows` (31 menu); tái sinh `schema-manifest.json` (`90 tables`, `114 relationships`, `1245 columns`, `152 events`, 0 drift).
