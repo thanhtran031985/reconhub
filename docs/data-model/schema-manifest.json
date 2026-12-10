@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-10T13:40:18.944778+00:00",
+  "generated_at": "2026-12-10T15:05:05.263719+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -5806,6 +5806,459 @@
         "model": "app/db/metadata.py"
       },
       "unique_constraints": []
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(80)",
+          "unique": false
+        },
+        {
+          "default": "GLOBAL",
+          "foreign_key": "RECON_KB_PROJECT.CODE",
+          "name": "PROJECT_CODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "TITLE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(240)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CATEGORY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(40)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SCOPE_TIER",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(30)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "STACK_PACK_CODE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ARCHETYPE_CODE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SUMMARY",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CONTENT_MD",
+          "nullable": false,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "PROMPT_CORE_MD",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "BUSINESS_PITFALLS_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "TECH_PITFALLS_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "META_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SOURCE_REF",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(300)",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "ITEM_VERSION",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "Y",
+          "foreign_key": null,
+          "name": "IS_ACTIVE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_BY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_BY",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "ROW_VERSION",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        }
+      ],
+      "description": "Mục tri thức kỹ thuật, khuôn Prompt đa-stack, cảnh báo lỗi và Hồ sơ Màn hình theo 3 tầng kế thừa",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [
+        {
+          "column": "PROJECT_CODE",
+          "constraint_name": "fk_kb_item_project",
+          "on_delete": null,
+          "references_column": "CODE",
+          "references_table": "RECON_KB_PROJECT"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "CATEGORY",
+            "SCOPE_TIER"
+          ],
+          "name": "ix_kb_item_cat_tier",
+          "unique": false
+        },
+        {
+          "columns": [
+            "PROJECT_CODE",
+            "IS_ACTIVE"
+          ],
+          "name": "ix_kb_item_proj_active",
+          "unique": false
+        }
+      ],
+      "name": "RECON_KB_ITEM",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0039_ai_engineering_playbook",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": [
+        {
+          "columns": [
+            "PROJECT_CODE",
+            "CODE"
+          ],
+          "name": "uq_kb_item_proj_code"
+        }
+      ]
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_KB_ITEM.ID",
+          "name": "ITEM_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ITEM_VERSION",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SNAPSHOT_JSON",
+          "nullable": false,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CHANGE_NOTE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_BY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Lịch sử phiên bản chỉnh sửa và bản chụp nội dung của từng mục trong Kho tri thức AI",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [
+        {
+          "column": "ITEM_ID",
+          "constraint_name": "fk_kb_rev_item",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_KB_ITEM"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "ITEM_ID",
+            "ITEM_VERSION"
+          ],
+          "name": "ix_kb_rev_item_ver",
+          "unique": false
+        }
+      ],
+      "name": "RECON_KB_ITEM_REVISION",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0039_ai_engineering_playbook",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": []
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": true
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "NAME",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(200)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "TECH_STACK_SUMMARY",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(300)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "DESCRIPTION",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(1000)",
+          "unique": false
+        },
+        {
+          "default": "N",
+          "foreign_key": null,
+          "name": "IS_SYSTEM",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_BY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Danh mục dự án nguồn trong Kho tri thức AI & Màn hình (AI Engineering Playbook)",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [],
+      "indexes": [],
+      "name": "RECON_KB_PROJECT",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0039_ai_engineering_playbook",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": [
+        {
+          "columns": [
+            "CODE"
+          ],
+          "name": "uq_recon_kb_proj_code"
+        }
+      ]
     },
     {
       "columns": [
@@ -14972,6 +15425,6 @@
       ]
     }
   ],
-  "version": "0038_approval_sla_delegation",
+  "version": "0039_ai_engineering_playbook",
   "warnings": []
 }

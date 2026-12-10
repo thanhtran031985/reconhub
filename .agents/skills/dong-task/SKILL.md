@@ -28,6 +28,7 @@ description: Rà soát và đóng một task: kiểm từng mục "Chấp nhận
    - `Existing lesson updated: <lesson-id>.`
    - `New lesson created: <lesson-id>.`
    - `Lesson kept as draft pending verification: <lesson-id>.`
+   - **AI Engineering Playbook (`/ai-playbook`)**: nếu task tạo mới hoặc sửa đáng kể trang UI trong `app/ui/pages/`, cập nhật `SCREEN_BLUEPRINT` cùng cảnh báo lỗi nghiệp vụ/kỹ thuật tương ứng (hoặc chạy **Đồng bộ Repo** trên `/ai-playbook`) để tránh phát sinh Screen Drift.
 5. Báo bảng: Mục | Đạt/Chưa đạt | Bằng chứng (gồm dòng kết luận `ponytail-review` ở mục 3 và kết luận bài học ở mục 4).
 6. Tất cả đạt và người dùng đồng ý: đổi ✅ trong README và progress, chạy `uv run poe tasks-dashboard`, đề xuất commit `NN-slug: done`, nhắc merge nhánh.
 7. Chưa đạt: liệt kê việc còn thiếu, không đổi trạng thái.

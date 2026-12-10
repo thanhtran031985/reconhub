@@ -1564,5 +1564,32 @@
     "migration_id": "0038_approval_sla_delegation",
     "task_id": null,
     "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_KB_ITEM",
+    "migration_id": "0039_ai_engineering_playbook",
+    "task_id": null,
+    "timestamp": "2026-12-10T15:05:05.475120+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_KB_ITEM_REVISION",
+    "migration_id": "0039_ai_engineering_playbook",
+    "task_id": null,
+    "timestamp": "2026-12-10T15:05:05.475120+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_KB_PROJECT",
+    "migration_id": "0039_ai_engineering_playbook",
+    "task_id": null,
+    "timestamp": "2026-12-10T15:05:05.475120+00:00"
   }
 ]

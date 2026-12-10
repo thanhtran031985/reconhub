@@ -2749,3 +2749,89 @@ recon_approval_delegation = Table(
     Index("ix_app_del_from_active", "FROM_USER_ID", "IS_ACTIVE", "VALID_FROM", "VALID_TO"),
     Index("ix_app_del_to_active", "TO_USER_ID", "IS_ACTIVE"),
 )
+
+
+# ---------------------------------------------------------------------------
+# Task 999: AI Engineering Playbook & Screen Knowledge Base (RECON_KB_*)
+# ---------------------------------------------------------------------------
+
+recon_kb_project = Table(
+    "RECON_KB_PROJECT",
+    metadata,
+    pk_id_column(),
+    Column("CODE", String(60), nullable=False),
+    Column("NAME", String(200), nullable=False),
+    Column("TECH_STACK_SUMMARY", String(300), nullable=True),
+    Column("DESCRIPTION", String(1000), nullable=True),
+    Column("IS_SYSTEM", String(1), nullable=False, default="N", server_default="N"),
+    Column("CREATED_BY", String(60), nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Column("UPDATED_AT", DateTime, nullable=True),
+    UniqueConstraint("CODE", name="uq_recon_kb_proj_code"),
+    CheckConstraint("IS_SYSTEM IN ('Y', 'N')", name="ck_kb_proj_sys"),
+)
+
+recon_kb_item = Table(
+    "RECON_KB_ITEM",
+    metadata,
+    pk_id_column(),
+    Column("CODE", String(80), nullable=False),
+    Column(
+        "PROJECT_CODE",
+        String(60),
+        ForeignKey("RECON_KB_PROJECT.CODE", name="fk_kb_item_project"),
+        nullable=False,
+        default="GLOBAL",
+        server_default="GLOBAL",
+    ),
+    Column("TITLE", String(240), nullable=False),
+    Column("CATEGORY", String(40), nullable=False),
+    Column("SCOPE_TIER", String(30), nullable=False),
+    Column("STACK_PACK_CODE", String(60), nullable=True),
+    Column("ARCHETYPE_CODE", String(60), nullable=True),
+    Column("SUMMARY", String(500), nullable=True),
+    Column("CONTENT_MD", Text, nullable=False),
+    Column("PROMPT_CORE_MD", Text, nullable=True),
+    Column("BUSINESS_PITFALLS_JSON", Text, nullable=True),
+    Column("TECH_PITFALLS_JSON", Text, nullable=True),
+    Column("META_JSON", Text, nullable=True),
+    Column("SOURCE_REF", String(300), nullable=True),
+    Column("ITEM_VERSION", Integer, nullable=False, default=1, server_default="1"),
+    Column("IS_ACTIVE", String(1), nullable=False, default="Y", server_default="Y"),
+    Column("CREATED_BY", String(60), nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Column("UPDATED_BY", String(60), nullable=True),
+    Column("UPDATED_AT", DateTime, nullable=True),
+    Column("ROW_VERSION", Integer, nullable=False, default=1, server_default="1"),
+    UniqueConstraint("PROJECT_CODE", "CODE", name="uq_kb_item_proj_code"),
+    CheckConstraint(
+        "CATEGORY IN ('ARCHITECTURE', 'PRD_SPEC_ADR', 'DESIGN_SYSTEM', 'PROMPT_TEMPLATE', "
+        "'AGENT_RULE', 'AGENT_SKILL', 'LESSON_LEARNED', 'QUALITY_GATE', 'SCREEN_BLUEPRINT')",
+        name="ck_kb_item_cat",
+    ),
+    CheckConstraint(
+        "SCOPE_TIER IN ('UNIVERSAL', 'STACK_PACK', 'PROJECT_LOCAL')",
+        name="ck_kb_item_tier",
+    ),
+    CheckConstraint("IS_ACTIVE IN ('Y', 'N')", name="ck_kb_item_active"),
+    Index("ix_kb_item_cat_tier", "CATEGORY", "SCOPE_TIER"),
+    Index("ix_kb_item_proj_active", "PROJECT_CODE", "IS_ACTIVE"),
+)
+
+recon_kb_item_revision = Table(
+    "RECON_KB_ITEM_REVISION",
+    metadata,
+    pk_id_column(),
+    Column(
+        "ITEM_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_KB_ITEM.ID", name="fk_kb_rev_item", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column("ITEM_VERSION", Integer, nullable=False),
+    Column("SNAPSHOT_JSON", Text, nullable=False),
+    Column("CHANGE_NOTE", String(500), nullable=True),
+    Column("CREATED_BY", String(60), nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Index("ix_kb_rev_item_ver", "ITEM_ID", "ITEM_VERSION"),
+)
