@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<HDon>
+  <DLHDon>
+    <TTChung>
+      <PBan>2.0.1</PBan>
+      <THDon>HÓA ĐƠN GIÁ TRỊ GIA TĂNG</THDon>
+      <KHMSHDon>1</KHMSHDon>
+      <KHHDon>1K26TFP</KHHDon>
+      <SHDon>00045892</SHDon>
+      <NLap>2026-12-02</NLap>
+      <DVTTe>VND</DVTTe>
+      <TGia>1</TGia>
+      <HTTToan>TM/CK</HTTToan>
+      <TTKhac>
+        <TTin>
+          <TTruong>SoPO</TTruong>
+          <KDLieu>string</KDLieu>
+          <DLieu>PO-2026-1118</DLieu>
+        </TTin>
+      </TTKhac>
+    </TTChung>
+    <NDHDon>
+      <NBan>
+        <Ten>Công ty TNHH Giải Pháp Công Nghệ Sao Việt - Chi nhánh TP.HCM</Ten>
+        <MST>0101234567-002</MST>
+        <DChi>Tầng 12, 240 Điện Biên Phủ, Quận 3, TP. Hồ Chí Minh</DChi>
+      </NBan>
+      <NMua>
+        <Ten>Công ty Cổ phần ReconHub Logistics</Ten>
+        <MST>0309998888</MST>
+        <DChi>88 Đồng Khởi, Quận 1, TP. Hồ Chí Minh</DChi>
+      </NMua>
+      <DSHHDVu>
+        <HHDVu>
+          <STT>1</STT>
+          <MHHDVu>LT-TP14</MHHDVu>
+          <THHDVu>Máy tính xách tay ThinkPad T14 Gen 5 Core Ultra 7</THHDVu>
+          <DVTinh>Chiếc</DVTinh>
+          <SLuong>2</SLuong>
+          <DGia>32500000</DGia>
+          <STCKhau>1000000</STCKhau>
+          <ThTien>64000000</ThTien>
+          <TSuat>10%</TSuat>
+        </HHDVu>
+        <HHDVu>
+          <STT>2</STT>
+          <MHHDVu>MN-DELL27</MHHDVu>
+          <THHDVu>Màn hình Dell UltraSharp 27 inch 4K USB-C</THHDVu>
+          <DVTinh>Chiếc</DVTinh>
+          <SLuong>4</SLuong>
+          <DGia>11500000</DGia>
+          <ThTien>46000000</ThTien>
+          <TSuat>10%</TSuat>
+        </HHDVu>
+        <HHDVu>
+          <STT>3</STT>
+          <MHHDVu>SW-O365</MHHDVu>
+          <THHDVu>Bản quyền phần mềm quản trị văn phòng gói Enterprise (1 năm)</THHDVu>
+          <DVTinh>Gói</DVTinh>
+          <SLuong>10</SLuong>
+          <DGia>2400000</DGia>
+          <ThTien>24000000</ThTien>
+          <TSuat>0%</TSuat>
+        </HHDVu>
+        <HHDVu>
+          <STT>4</STT>
+          <MHHDVu>NW-SW24</MHHDVu>
+          <THHDVu>Thiết bị chuyển mạch Switch 24 cổng PoE+ Managed</THHDVu>
+          <DVTinh>Bộ</DVTinh>
+          <SLuong>1</SLuong>
+          <DGia>9800000</DGia>
+          <STCKhau>300000</STCKhau>
+          <ThTien>9500000</ThTien>
+          <TSuat>10%</TSuat>
+        </HHDVu>
+        <HHDVu>
+          <STT>5</STT>
+          <MHHDVu>DV-SETUP</MHHDVu>
+          <THHDVu>Phí lắp đặt cấu hình hệ thống mạng nội bộ</THHDVu>
+          <DVTinh>Lần</DVTinh>
+          <SLuong>1</SLuong>
+          <DGia>3500000</DGia>
+          <ThTien>3500000</ThTien>
+          <TSuat>10%</TSuat>
+        </HHDVu>
+      </DSHHDVu>
+      <TToan>
+        <TgTCThue>147000000</TgTCThue>
+        <TgTThue>12300000</TgTThue>
+        <TgTTTBSo>159300000</TgTTTBSo>
+      </TToan>
+    </NDHDon>
+  </DLHDon>
+</HDon>

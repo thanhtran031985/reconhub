@@ -10,7 +10,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import Connection, delete, func, or_, select
+from sqlalchemy import Connection, case, delete, func, or_, select
 
 from app.core.time import to_iso, utc_now_naive
 from app.db.helpers import pk_from_insert
@@ -200,6 +200,9 @@ def serialize_doc(row: Any, *, line_count: int | None = None) -> dict[str, Any]:
         "review_note": row["REVIEW_NOTE"] or "",
         "error_message": row["ERROR_MESSAGE"] or "",
         "exported_dataset_id": int(row["EXPORTED_DATASET_ID"]) if row["EXPORTED_DATASET_ID"] is not None else None,
+        "locked_by": row["LOCKED_BY"] or "",
+        "locked_at": to_iso(row["LOCKED_AT"]),
+        "is_processing": str(row["REVIEW_STATUS"]).upper() == "PENDING" and bool(row["LOCKED_BY"]),
         "purged_at": to_iso(row["PURGED_AT"]),
         "purged_by": row["PURGED_BY"] or "",
         "is_purged": row["PURGED_AT"] is not None,
@@ -737,6 +740,32 @@ def get_doc_lines(conn: Connection, doc_id: int) -> list[dict[str, Any]]:
     return [serialize_line(r) for r in rows]
 
 
+def get_ocr_queue_stats(conn: Connection) -> dict[str, int]:
+    """Đếm số chứng từ theo từng trạng thái hàng đợi OCR trong 1 query duy nhất (0 N+1)."""
+    is_locked = recon_ocr_doc.c.LOCKED_BY.is_not(None)
+    stmt = select(
+        func.sum(case((recon_ocr_doc.c.REVIEW_STATUS == "PENDING", case((is_locked, 1), else_=0)), else_=0)).label("processing"),
+        func.sum(case((recon_ocr_doc.c.REVIEW_STATUS == "PENDING", case((is_locked, 0), else_=1)), else_=0)).label("pending"),
+        func.sum(case((recon_ocr_doc.c.REVIEW_STATUS == "AUTO_OK", 1), else_=0)).label("auto_ok"),
+        func.sum(case((recon_ocr_doc.c.REVIEW_STATUS == "NEEDS_REVIEW", 1), else_=0)).label("needs_review"),
+        func.sum(case((recon_ocr_doc.c.REVIEW_STATUS == "APPROVED", 1), else_=0)).label("approved"),
+        func.sum(case((recon_ocr_doc.c.REVIEW_STATUS == "REJECTED", 1), else_=0)).label("rejected"),
+        func.sum(case((recon_ocr_doc.c.REVIEW_STATUS == "FAILED", 1), else_=0)).label("failed"),
+    )
+    row = conn.execute(stmt).mappings().first()
+    if row is None:
+        return {"processing": 0, "pending": 0, "auto_ok": 0, "needs_review": 0, "approved": 0, "rejected": 0, "failed": 0}
+    return {
+        "processing": int(row["processing"] or 0),
+        "pending": int(row["pending"] or 0),
+        "auto_ok": int(row["auto_ok"] or 0),
+        "needs_review": int(row["needs_review"] or 0),
+        "approved": int(row["approved"] or 0),
+        "rejected": int(row["rejected"] or 0),
+        "failed": int(row["failed"] or 0),
+    }
+
+
 def list_docs(
     conn: Connection,
     *,
@@ -745,6 +774,8 @@ def list_docs(
     review_status: str | None = None,
     source_channel: str | None = None,
     channel_id: int | None = None,
+    created_from: datetime | None = None,
+    created_to: datetime | None = None,
     search: str | None = None,
     limit: int = 200,
 ) -> list[dict[str, Any]]:
@@ -760,6 +791,10 @@ def list_docs(
         stmt = stmt.where(recon_ocr_batch.c.SOURCE_CHANNEL == source_channel.strip().upper())
     if channel_id is not None:
         stmt = stmt.where(recon_ocr_batch.c.CHANNEL_ID == int(channel_id))
+    if created_from is not None:
+        stmt = stmt.where(recon_ocr_doc.c.CREATED_AT >= created_from)
+    if created_to is not None:
+        stmt = stmt.where(recon_ocr_doc.c.CREATED_AT <= created_to)
     if search and search.strip():
         pat = f"%{search.strip().lower()}%"
         stmt = stmt.where(

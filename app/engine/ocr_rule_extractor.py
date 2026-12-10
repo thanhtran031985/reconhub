@@ -312,8 +312,9 @@ def _build_header_alias_index(header_schema: list[dict[str, Any]]) -> list[tuple
 
 
 def _split_kv_segments(line: str) -> list[tuple[str, str]]:
-    """Tách một dòng có thể chứa 1 hoặc nhiều cặp 'Nhãn: Giá trị'."""
-    if "|" in line:
+    """Tách một dòng có thể chứa 1 hoặc nhiều cặp 'Nhãn: Giá trị' hoặc 'Nhãn | Giá trị' (Excel)."""
+    has_pipe = "|" in line
+    if has_pipe:
         chunks = [c.strip() for c in line.split("|") if c.strip()]
     elif "\t" in line:
         chunks = [c.strip() for c in line.split("\t") if c.strip()]
@@ -332,6 +333,16 @@ def _split_kv_segments(line: str) -> list[tuple[str, str]]:
             lbl_s, val_s = lbl.strip(), val.strip()
             if lbl_s and val_s:
                 segments.append((lbl_s, val_s))
+
+    # Hỗ trợ dòng key-value dạng bảng tính (Excel/DOCX) đặt nhãn ở cột trái, giá trị ở cột phải:
+    # VD: "Số hóa đơn | 00077410" hoặc "Ký hiệu | 1C26TBX | Số hóa đơn | 00077410"
+    if not segments and has_pipe and len(chunks) in (2, 4):
+        first_is_stt = bool(_SMALL_INT_RE.match(chunks[0]))
+        if not first_is_stt:
+            for i in range(0, len(chunks), 2):
+                lbl_s, val_s = chunks[i].strip(), chunks[i + 1].strip()
+                if lbl_s and val_s and not _NUMERIC_TOKEN_RE.match(lbl_s) and len(lbl_s) <= 80:
+                    segments.append((lbl_s, val_s))
     return segments
 
 

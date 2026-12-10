@@ -989,12 +989,39 @@ def test_ocr_documents_full_e2e(
         finally:
             chk_eng.dispose()
 
-        # Kiểm tra Switch Chạy nền qua Worker & Xóa bộ lọc reset Kênh nguồn
+        # Kiểm tra Switch Chạy nền qua Worker canh giữa thẳng hàng với Select (UI-008), Live Queue bar & bộ lọc ngày
+        page.locator("#ocr-queue-status-bar").wait_for(state="visible", timeout=8000)
+        align_delta = page.evaluate(
+            """() => {
+                const sel = document.getElementById('ocr-upload-doctype');
+                const sw = document.querySelector('#ocr-upload-bg-worker')?.closest('.mantine-Switch-root');
+                if (!sel || !sw) return 999;
+                const r1 = sel.getBoundingClientRect();
+                const r2 = sw.getBoundingClientRect();
+                return Math.abs((r1.top + r1.height / 2) - (r2.top + r2.height / 2));
+            }"""
+        )
+        assert align_delta <= 4.5, f"Switch Chạy nền qua Worker bị lệch tâm dọc so với Select: {align_delta:.1f}px"
+
+        # Kiểm tra bộ lọc ngày Từ ngày / Đến ngày & ngày giờ chạy trên Danh sách chứng từ
+        page.locator("#ocr-filter-date-from").fill("2020-01-01")
+        page.locator("#ocr-filter-date-to").fill("2020-01-02")
+        page.locator("#ocr-filter-date-to").press("Enter")
+        page.wait_for_function(
+            "() => document.querySelectorAll('#ocr-doc-list-grid .tabulator-row').length === 0",
+            timeout=8000,
+        )
+        _assert_ui_responsive(page, "tab1:filter-date-range-empty")
+
         bg_switch = page.locator("#ocr-upload-bg-worker")
         bg_switch.click(force=True)
         page.wait_for_timeout(120)
         bg_switch.click(force=True)
         page.locator("#ocr-btn-clear-filter").click()
+        page.wait_for_function(
+            "() => document.querySelectorAll('#ocr-doc-list-grid .tabulator-row').length >= 1",
+            timeout=8000,
+        )
         _assert_ui_responsive(page, "tab1:bg-switch-and-clear-source-filter")
 
         # 3. Quay sang Tab 4 -> Tạo kênh HTTP_API: API_E2E_ERP -> Modal khóa 1 lần -> Xoay khóa -> Gọi API thật -> F5 -> Xóa

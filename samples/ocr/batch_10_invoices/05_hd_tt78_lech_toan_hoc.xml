@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<HDon>
+  <DLHDon>
+    <TTChung>
+      <PBan>2.0.1</PBan>
+      <THDon>HÓA ĐƠN GIÁ TRỊ GIA TĂNG</THDon>
+      <KHMSHDon>1</KHMSHDon>
+      <KHHDon>1C26TAA</KHHDon>
+      <SHDon>00099905</SHDon>
+      <NLap>2026-12-05</NLap>
+      <DVTTe>VND</DVTTe>
+      <TGia>1</TGia>
+      <HTTToan>TM/CK</HTTToan>
+      <TTKhac>
+        <TTin>
+          <TTruong>SoPO</TTruong>
+          <KDLieu>string</KDLieu>
+          <DLieu>PO-2026-1199</DLieu>
+        </TTin>
+      </TTKhac>
+    </TTChung>
+    <NDHDon>
+      <NBan>
+        <Ten>Công ty TNHH Dịch Vụ Kỹ Thuật Kiểm Tra Sai Lệch</Ten>
+        <MST>0314445556</MST>
+        <DChi>19 Phan Xích Long, Phú Nhuận, TP. Hồ Chí Minh</DChi>
+      </NBan>
+      <NMua>
+        <Ten>Công ty Cổ phần ReconHub Logistics</Ten>
+        <MST>0309998888</MST>
+        <DChi>88 Đồng Khởi, Quận 1, TP. Hồ Chí Minh</DChi>
+      </NMua>
+      <DSHHDVu>
+        <HHDVu>
+          <STT>1</STT>
+          <MHHDVu>KT-BAOTRI</MHHDVu>
+          <THHDVu>Kiểm định định kỳ xe nâng điện 2.5 tấn</THHDVu>
+          <DVTinh>Xe</DVTinh>
+          <SLuong>2</SLuong>
+          <DGia>1800000</DGia>
+          <ThTien>3600000</ThTien>
+          <TSuat>10%</TSuat>
+        </HHDVu>
+        <HHDVu>
+          <STT>2</STT>
+          <MHHDVu>KT-PHUTUNG</MHHDVu>
+          <THHDVu>Thay bộ má phanh thủy lực xe nâng</THHDVu>
+          <DVTinh>Bộ</DVTinh>
+          <SLuong>1</SLuong>
+          <DGia>1400000</DGia>
+          <ThTien>1400000</ThTien>
+          <TSuat>10%</TSuat>
+        </HHDVu>
+      </DSHHDVu>
+      <TToan>
+        <TgTCThue>5000000</TgTCThue>
+        <TgTThue>500000</TgTThue>
+        <TgTTTBSo>5550000</TgTTTBSo>
+      </TToan>
+    </NDHDon>
+  </DLHDon>
+</HDon>

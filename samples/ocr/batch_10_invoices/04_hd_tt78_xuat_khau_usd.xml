@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<HDon>
+  <DLHDon>
+    <TTChung>
+      <PBan>2.0.1</PBan>
+      <THDon>HÓA ĐƠN GIÁ TRỊ GIA TĂNG</THDon>
+      <KHMSHDon>1</KHMSHDon>
+      <KHHDon>1C26TGL</KHHDon>
+      <SHDon>00000419</SHDon>
+      <NLap>2026-12-04</NLap>
+      <DVTTe>USD</DVTTe>
+      <TGia>25450</TGia>
+      <HTTToan>TM/CK</HTTToan>
+      <TTKhac>
+        <TTin>
+          <TTruong>SoPO</TTruong>
+          <KDLieu>string</KDLieu>
+          <DLieu>PO-INTL-2026-88</DLieu>
+        </TTin>
+      </TTKhac>
+    </TTChung>
+    <NDHDon>
+      <NBan>
+        <Ten>Công ty TNHH Đại Lý Hàng Hải Quốc Tế Thái Bình Dương</Ten>
+        <MST>0315987654</MST>
+        <DChi>45 Lê Thánh Tôn, Quận 1, TP. Hồ Chí Minh</DChi>
+      </NBan>
+      <NMua>
+        <Ten>Công ty Cổ phần ReconHub Logistics</Ten>
+        <MST>0309998888</MST>
+        <DChi>88 Đồng Khởi, Quận 1, TP. Hồ Chí Minh</DChi>
+      </NMua>
+      <DSHHDVu>
+        <HHDVu>
+          <STT>1</STT>
+          <MHHDVu>FRT-SIN</MHHDVu>
+          <THHDVu>Cước vận tải biển tuyến TP.HCM - Singapore (FCL 40HC)</THHDVu>
+          <DVTinh>Cont</DVTinh>
+          <SLuong>2</SLuong>
+          <DGia>1450.50</DGia>
+          <ThTien>2901.00</ThTien>
+          <TSuat>0%</TSuat>
+        </HHDVu>
+        <HHDVu>
+          <STT>2</STT>
+          <MHHDVu>DOC-BL</MHHDVu>
+          <THHDVu>Phí phát hành vận đơn đường biển (Bill of Lading Fee)</THHDVu>
+          <DVTinh>Bộ</DVTinh>
+          <SLuong>2</SLuong>
+          <DGia>45.00</DGia>
+          <ThTien>90.00</ThTien>
+          <TSuat>0%</TSuat>
+        </HHDVu>
+      </DSHHDVu>
+      <TToan>
+        <TgTCThue>2991.00</TgTCThue>
+        <TgTThue>0.00</TgTThue>
+        <TgTTTBSo>2991.00</TgTTTBSo>
+      </TToan>
+    </NDHDon>
+  </DLHDon>
+</HDon>

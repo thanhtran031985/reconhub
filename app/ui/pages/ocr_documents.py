@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import json
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -71,6 +72,7 @@ from app.services.ocr_studio import (
     delete_ocr_partner_hint,
     delete_ocr_provider,
     get_ocr_doc_detail,
+    get_ocr_queue_monitor,
     inspect_ollama_runtime,
     list_ocr_doc_types,
     list_ocr_docs,
@@ -231,6 +233,24 @@ def _decode_upload_contents(
     return out
 
 
+def _format_vn_datetime(iso_val: str | None) -> str:
+    """Chuyển chuỗi thời gian UTC naive ISO sang giờ Việt Nam (DD/MM/YYYY HH:mm)."""
+    if not iso_val:
+        return "—"
+    raw = str(iso_val).strip()
+    if not raw:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt_vn = dt + timedelta(hours=7)
+        else:
+            dt_vn = dt.astimezone().replace(tzinfo=None)
+        return dt_vn.strftime("%d/%m/%Y %H:%M")
+    except ValueError:
+        return raw[:16]
+
+
 def _normalize_doc_row(doc: dict[str, Any]) -> dict[str, Any]:
     header = doc.get("header") or {}
     return {
@@ -242,6 +262,9 @@ def _normalize_doc_row(doc: dict[str, Any]) -> dict[str, Any]:
         "channel_code": doc.get("channel_code") or "",
         "external_ref_id": doc.get("external_ref_id") or "",
         "review_status": doc.get("review_status") or "PENDING",
+        "is_processing": bool(doc.get("is_processing")),
+        "created_at": doc.get("created_at") or "",
+        "created_at_vn": _format_vn_datetime(doc.get("created_at")),
         "confidence_score": doc.get("confidence_score"),
         "doc_no": str(header.get("doc_no") or ""),
         "is_purged": bool(doc.get("is_purged")),
@@ -481,13 +504,16 @@ def _build_scan_tab(
                 allowDeselect=False,
                 **{"aria-label": "Provider xử lý OCR"},
             ),
-            _inline_switch(
-                dmc.Switch(
-                    id="ocr-upload-bg-worker",
-                    label="Chạy nền qua Worker",
-                    size="xs",
-                    checked=False,
-                )
+            html.Div(
+                className="ocr-toolbar-switch",
+                children=[
+                    dmc.Switch(
+                        id="ocr-upload-bg-worker",
+                        label="Chạy nền qua Worker",
+                        size="xs",
+                        checked=False,
+                    )
+                ],
             ),
             dmc.Button(
                 "Làm mới",
@@ -499,6 +525,11 @@ def _build_scan_tab(
         ],
     )
 
+    queue_bar = html.Div(
+        id="ocr-queue-status-bar",
+        className="ocr-queue-bar",
+    )
+
     filter_bar = html.Div(
         className="ocr-filter-bar",
         children=[
@@ -506,7 +537,7 @@ def _build_scan_tab(
                 id="ocr-filter-search",
                 placeholder="Tìm theo tên tệp hoặc số chứng từ...",
                 size="xs",
-                w=260,
+                w=220,
                 leftSection=DashIconify(icon="lucide:search", width=14),
             ),
             dmc.Select(
@@ -515,7 +546,7 @@ def _build_scan_tab(
                 placeholder="Loại chứng từ",
                 clearable=True,
                 size="xs",
-                w=190,
+                w=165,
             ),
             dmc.Select(
                 id="ocr-filter-status",
@@ -523,7 +554,7 @@ def _build_scan_tab(
                 placeholder="Trạng thái duyệt",
                 clearable=True,
                 size="xs",
-                w=160,
+                w=145,
             ),
             dmc.Select(
                 id="ocr-filter-source-channel",
@@ -531,7 +562,25 @@ def _build_scan_tab(
                 placeholder="Kênh nguồn",
                 clearable=True,
                 size="xs",
-                w=155,
+                w=135,
+            ),
+            dmc.DateInput(
+                id="ocr-filter-date-from",
+                placeholder="Từ ngày",
+                value="",
+                valueFormat="YYYY-MM-DD",
+                clearable=True,
+                size="xs",
+                w=130,
+            ),
+            dmc.DateInput(
+                id="ocr-filter-date-to",
+                placeholder="Đến ngày",
+                value="",
+                valueFormat="YYYY-MM-DD",
+                clearable=True,
+                size="xs",
+                w=130,
             ),
             dmc.Button(
                 "Xóa bộ lọc",
@@ -863,6 +912,7 @@ def _build_scan_tab(
         className="ocr-tab-inner",
         children=[
             toolbar,
+            queue_bar,
             filter_bar,
             html.Div(className="ocr-workspace-grid", children=[master_card, detail_card]),
             purge_modal,
@@ -2129,6 +2179,7 @@ def layout() -> Any:
             dcc.Store(id="ocr-selected-provider-id", data=None),
             dcc.Store(id="ocr-channels-store", data=[]),
             dcc.Store(id="ocr-selected-channel-id", data=None),
+            dcc.Interval(id="ocr-queue-poll-interval", interval=3000, disabled=True),
             html.Div(id="ocr-js-sink-docs", className="ocr-hidden"),
             html.Div(id="ocr-js-sink-lines", className="ocr-hidden"),
             html.Div(id="ocr-js-sink-line-act", className="ocr-hidden"),
@@ -2265,11 +2316,105 @@ clientside_callback(
     Output("ocr-filter-doctype", "value"),
     Output("ocr-filter-status", "value"),
     Output("ocr-filter-source-channel", "value"),
+    Output("ocr-filter-date-from", "value"),
+    Output("ocr-filter-date-to", "value"),
     Input("ocr-btn-clear-filter", "n_clicks"),
     prevent_initial_call=True,
 )
-def clear_doc_filters(_n_clicks: int | None) -> tuple[str, None, None, None]:
-    return "", None, None, None
+def clear_doc_filters(_n_clicks: int | None) -> tuple[str, None, None, None, str, str]:
+    return "", None, None, None, "", ""
+
+
+@callback(
+    Output("ocr-queue-status-bar", "children"),
+    Output("ocr-queue-poll-interval", "disabled"),
+    Input("ocr-refresh-seq", "data"),
+    Input("ocr-btn-refresh", "n_clicks"),
+    Input("ocr-queue-poll-interval", "n_intervals"),
+    Input("ocr-main-tabs", "value"),
+)
+def refresh_ocr_queue_monitor(
+    _seq: int | None,
+    _refresh_clicks: int | None,
+    _poll_ticks: int | None,
+    _active_tab: str | None,
+) -> tuple[Any, bool]:
+    ctx = get_current_ctx()
+    if ctx is None:
+        return [], True
+    res = get_ocr_queue_monitor(ctx)
+    if not res.ok or not isinstance(res.data, dict):
+        return [], True
+
+    st = res.data
+    worker_alive = bool(st.get("worker_alive"))
+    processing = int(st.get("processing") or 0)
+    pending = int(st.get("pending") or 0)
+    needs_review = int(st.get("needs_review") or 0)
+    auto_ok = int(st.get("auto_ok") or 0)
+    approved = int(st.get("approved") or 0)
+    failed = int(st.get("failed") or 0)
+    has_active = bool(st.get("has_active_work"))
+
+    left_items: list[Any] = [
+        dmc.Badge(
+            "Worker đang chạy" if worker_alive else "Worker ngoại tuyến",
+            color="teal" if worker_alive else "orange",
+            variant="light",
+            size="sm",
+            leftSection=DashIconify(
+                icon="lucide:activity" if worker_alive else "lucide:pause-circle",
+                width=12,
+            ),
+        ),
+    ]
+    if processing > 0:
+        left_items.append(
+            dmc.Badge(
+                f"Đang quét OCR: {processing}",
+                color="blue",
+                variant="filled",
+                size="sm",
+                leftSection=dmc.Loader(size=10, color="white", type="oval"),
+            )
+        )
+    if pending > 0:
+        left_items.append(
+            dmc.Badge(
+                f"Chờ quét: {pending}",
+                color="indigo",
+                variant="light",
+                size="sm",
+                leftSection=DashIconify(icon="lucide:clock", width=12),
+            )
+        )
+    left_items.extend(
+        [
+            dmc.Badge(f"Cần duyệt: {needs_review}", color="orange" if needs_review > 0 else "gray", variant="light", size="sm"),
+            dmc.Badge(f"Tự động khớp: {auto_ok}", color="teal" if auto_ok > 0 else "gray", variant="light", size="sm"),
+            dmc.Badge(f"Đã duyệt: {approved}", color="green" if approved > 0 else "gray", variant="outline", size="sm"),
+        ]
+    )
+    if failed > 0:
+        left_items.append(dmc.Badge(f"Lỗi quét: {failed}", color="red", variant="light", size="sm"))
+
+    right_note: Any = (
+        dmc.Group(
+            [
+                dmc.Loader(size=11, type="oval"),
+                dmc.Text("Đang tự cập nhật mỗi 3 giây...", size="xs", c="dimmed"),
+            ],
+            gap=6,
+        )
+        if has_active
+        else dmc.Text("Hàng đợi OCR đã xử lý xong.", size="xs", c="dimmed")
+    )
+
+    content = [
+        dmc.Group(left_items, gap="xs", wrap="wrap", align="center"),
+        right_note,
+    ]
+    return content, (not has_active)
 
 
 @callback(
@@ -2277,18 +2422,24 @@ def clear_doc_filters(_n_clicks: int | None) -> tuple[str, None, None, None]:
     Output("ocr-doc-count-badge", "children"),
     Input("ocr-refresh-seq", "data"),
     Input("ocr-btn-refresh", "n_clicks"),
+    Input("ocr-queue-poll-interval", "n_intervals"),
     Input("ocr-filter-search", "value"),
     Input("ocr-filter-doctype", "value"),
     Input("ocr-filter-status", "value"),
     Input("ocr-filter-source-channel", "value"),
+    Input("ocr-filter-date-from", "value"),
+    Input("ocr-filter-date-to", "value"),
 )
 def load_ocr_docs_list(
     _seq: int | None,
     _refresh_clicks: int | None,
+    _poll_ticks: int | None,
     search: str | None,
     doctype: str | None,
     status: str | None,
     source_channel: str | None,
+    date_from: str | None,
+    date_to: str | None,
 ) -> tuple[list[dict[str, Any]], str]:
     ctx = get_current_ctx()
     if ctx is None:
@@ -2298,6 +2449,8 @@ def load_ocr_docs_list(
         doc_type_code=doctype or None,
         review_status=status or None,
         source_channel=source_channel or None,
+        date_from=date_from or None,
+        date_to=date_to or None,
         search=(search or "").strip() or None,
     )
     if not res.ok or not isinstance(res.data, list):
@@ -2431,10 +2584,22 @@ def load_ocr_doc_detail_view(
     if ch_code:
         sc_label = f"{sc_label} · {ch_code}"
 
+    status_badge_el = (
+        dmc.Badge(
+            "Đang quét OCR",
+            color="blue",
+            variant="filled",
+            size="sm",
+            leftSection=dmc.Loader(size=10, color="white", type="oval"),
+        )
+        if doc.get("is_processing")
+        else _status_badge(str(doc.get("review_status") or "PENDING"))
+    )
+
     badge_items: list[Any] = [
         dmc.Text(str(doc.get("file_name") or ""), size="xs", fw=600, lineClamp=1),
         dmc.Badge(str(doc.get("doc_type_code") or "INVOICE"), size="sm", variant="light", color="blue"),
-        _status_badge(str(doc.get("review_status") or "PENDING")),
+        status_badge_el,
         dmc.Badge(
             sc_label,
             size="sm",

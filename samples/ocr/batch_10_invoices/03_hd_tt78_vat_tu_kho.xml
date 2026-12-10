@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<HDon>
+  <DLHDon>
+    <TTChung>
+      <PBan>2.0.1</PBan>
+      <THDon>HÓA ĐƠN GIÁ TRỊ GIA TĂNG</THDon>
+      <KHMSHDon>1</KHMSHDon>
+      <KHHDon>1C26TBT</KHHDon>
+      <SHDon>00008314</SHDon>
+      <NLap>2026-12-03</NLap>
+      <DVTTe>VND</DVTTe>
+      <TGia>1</TGia>
+      <HTTToan>TM/CK</HTTToan>
+      <TTKhac>
+        <TTin>
+          <TTruong>SoPO</TTruong>
+          <KDLieu>string</KDLieu>
+          <DLieu>PO-2026-1125</DLieu>
+        </TTin>
+      </TTKhac>
+    </TTChung>
+    <NDHDon>
+      <NBan>
+        <Ten>Công ty TNHH Bao Bì và Vật Tư Công Nghiệp Bình Minh</Ten>
+        <MST>3702567891</MST>
+        <DChi>Lô C4, KCN VSIP 1, Thuận An, Bình Dương</DChi>
+      </NBan>
+      <NMua>
+        <Ten>Chi nhánh Kho Vận ReconHub Bình Dương</Ten>
+        <MST>0309998888-001</MST>
+        <DChi>KCN Sóng Thần 2, Dĩ An, Bình Dương</DChi>
+      </NMua>
+      <DSHHDVu>
+        <HHDVu>
+          <STT>1</STT>
+          <MHHDVu>VT-PE50</MHHDVu>
+          <THHDVu>Màng quấn pallet PE công nghiệp khổ 50cm loại dày</THHDVu>
+          <DVTinh>Kg</DVTinh>
+          <SLuong>12.5</SLuong>
+          <DGia>68000</DGia>
+          <ThTien>850000</ThTien>
+          <TSuat>10%</TSuat>
+        </HHDVu>
+        <HHDVu>
+          <STT>2</STT>
+          <MHHDVu>VT-PL120</MHHDVu>
+          <THHDVu>Pallet nhựa nguyên sinh tải trọng 2000kg (1200x1000)</THHDVu>
+          <DVTinh>Cái</DVTinh>
+          <SLuong>25</SLuong>
+          <DGia>420000</DGia>
+          <ThTien>10500000</ThTien>
+          <TSuat>10%</TSuat>
+        </HHDVu>
+        <HHDVu>
+          <STT>3</STT>
+          <MHHDVu>VT-DAYDAI</MHHDVu>
+          <THHDVu>Dây đai nhựa PP buộc kiện hàng chống trượt</THHDVu>
+          <DVTinh>Cuộn</DVTinh>
+          <SLuong>4.5</SLuong>
+          <DGia>320000</DGia>
+          <ThTien>1440000</ThTien>
+          <TSuat>10%</TSuat>
+        </HHDVu>
+        <HHDVu>
+          <STT>4</STT>
+          <MHHDVu>VT-TEMBAR</MHHDVu>
+          <THHDVu>Giấy in tem nhãn mã vạch nhiệt 100x150mm</THHDVu>
+          <DVTinh>Cuộn</DVTinh>
+          <SLuong>40</SLuong>
+          <DGia>55000</DGia>
+          <ThTien>2200000</ThTien>
+          <TSuat>10%</TSuat>
+        </HHDVu>
+      </DSHHDVu>
+      <TToan>
+        <TgTCThue>14990000</TgTCThue>
+        <TgTThue>1499000</TgTThue>
+        <TgTTTBSo>16489000</TgTTTBSo>
+      </TToan>
+    </NDHDon>
+  </DLHDon>
+</HDon>

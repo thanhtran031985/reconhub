@@ -388,3 +388,78 @@ def test_delete_provider_referenced_by_channel_and_web_ui_bg_queue(ingest_env: d
     assert len(only_ui.data) == 1
     only_api = list_ocr_docs(admin_ctx, source_channel="HTTP_API", engine=eng)
     assert only_api.ok and only_api.data == []
+
+
+def test_excel_invoice_header_extraction_both_two_col_and_colon_formats_and_queue_monitor(
+    ingest_env: dict[str, Any],
+    tmp_path: Path,
+) -> None:
+    """Xác minh file Excel trích xuất đủ Invoice Header (cả dạng 2 cột A|B lẫn Nhãn: Giá trị) + Queue Monitor + lọc ngày."""
+    import xlsxwriter
+
+    from app.services.ocr_studio import get_ocr_queue_monitor
+
+    eng = ingest_env["engine"]
+    admin_ctx = ingest_env["admin_ctx"]
+
+    # Tạo file Excel đặt Nhãn ở cột A và Giá trị ở cột B (KHÔNG có dấu ':') — tình huống thực tế phổ biến nhất
+    xlsx_path = tmp_path / "hd_two_col.xlsx"
+    wb = xlsxwriter.Workbook(str(xlsx_path))
+    ws = wb.add_worksheet("HoaDon")
+    ws.write(0, 0, "HÓA ĐƠN GIÁ TRỊ GIA TĂNG")
+    meta = [
+        ("Ký hiệu hóa đơn", "1C26TXX"),
+        ("Số hóa đơn", "00088123"),
+        ("Ngày hóa đơn", "2026-12-10"),
+        ("Đơn vị bán hàng", "Công ty TNHH Dịch Vụ Miền Đông"),
+        ("MST người bán", "3603456789"),
+        ("Đơn vị mua hàng", "Công ty Cổ phần ReconHub"),
+        ("MST người mua", "0309998888"),
+        ("Loại tiền", "VND"),
+    ]
+    for idx, (k, v) in enumerate(meta, start=2):
+        ws.write(idx, 0, k)
+        ws.write(idx, 1, v)
+    headers = ["STT", "Mã hàng", "Tên hàng hóa", "ĐVT", "Số lượng", "Đơn giá", "Thuế suất", "Thành tiền"]
+    for c, h in enumerate(headers):
+        ws.write(11, c, h)
+    ws.write_row(12, 0, [1, "BX01", "Dịch vụ bốc xếp container", "Cont", 2, 2000000, 10, 4000000])
+    ws.write_row(13, 0, [2, "LB02", "Phí lưu bãi pallet", "Pallet", 10, 100000, 10, 1000000])
+    ws.write(15, 0, "Cộng tiền hàng")
+    ws.write(15, 1, 5000000)
+    ws.write(16, 0, "Tiền thuế GTGT")
+    ws.write(16, 1, 500000)
+    ws.write(17, 0, "Tổng cộng tiền thanh toán")
+    ws.write(17, 1, 5500000)
+    wb.close()
+
+    res_up = create_ocr_upload_batch(
+        admin_ctx,
+        files=[(xlsx_path.name, xlsx_path.read_bytes())],
+        doc_type_code="AUTO",
+        process_immediately=True,
+        engine=eng,
+    )
+    assert res_up.ok and res_up.data is not None
+    doc = res_up.data["docs"][0]
+    assert doc["review_status"] == "AUTO_OK", doc.get("validation")
+    hdr = doc["header"]
+    assert hdr["doc_no"] == "00088123"
+    assert hdr["doc_series"] == "1C26TXX"
+    assert hdr["doc_date"] == "2026-12-10"
+    assert hdr["seller_tax_code"] == "3603456789"
+    assert str(hdr["total_amount"]) == "5500000"
+    assert len(doc["lines"]) == 2
+
+    # Queue monitor báo đúng số lượng AUTO_OK và has_active_work=False
+    mon = get_ocr_queue_monitor(admin_ctx, engine=eng)
+    assert mon.ok and mon.data is not None
+    assert mon.data["auto_ok"] >= 1
+    assert mon.data["has_active_work"] is False
+
+    # Lọc theo ngày quá khứ -> rỗng; lọc theo khoảng rộng chứa hôm nay -> có bản ghi
+    past = list_ocr_docs(admin_ctx, date_from="2020-01-01", date_to="2020-01-02", engine=eng)
+    assert past.ok and past.data == []
+    wide = list_ocr_docs(admin_ctx, date_from="2020-01-01", date_to="2030-12-31", engine=eng)
+    assert wide.ok and wide.data is not None and len(wide.data) >= 1
+

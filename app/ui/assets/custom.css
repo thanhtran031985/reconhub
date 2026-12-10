@@ -3548,6 +3548,33 @@ tr.menus-drop-into > td {
   gap: 8px;
 }
 
+.ocr-toolbar-switch {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--mantine-input-height-xs, 1.875rem);
+  padding: 0 4px;
+}
+
+.ocr-toolbar-switch .mantine-Switch-root,
+.ocr-toolbar-switch .mantine-Switch-body {
+  display: inline-flex;
+  align-items: center;
+  margin: 0;
+}
+
+.ocr-queue-bar {
+  flex-shrink: 0;
+  padding: 5px 10px;
+  background-color: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--mantine-radius-sm);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
 .ocr-filter-bar {
   flex-shrink: 0;
   padding: 6px 10px;
@@ -3565,7 +3592,7 @@ tr.menus-drop-into > td {
   min-height: 0;
   min-width: 0;
   display: grid;
-  grid-template-columns: minmax(300px, 360px) minmax(0, 1fr);
+  grid-template-columns: minmax(340px, 410px) minmax(0, 1fr);
   gap: 10px;
   overflow: hidden;
 }

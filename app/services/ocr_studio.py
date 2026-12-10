@@ -21,6 +21,7 @@ import threading
 import time
 import uuid
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -1375,8 +1376,24 @@ def _run_doc_extraction_pipeline(
                 )
         else:
             t_rule = time.perf_counter()
-            if structured_result is not None:
+            if structured_result is not None and structured_result.header:
                 result = structured_result
+            elif structured_result is not None:
+                # EXCEL_DIRECT có sẵn lines chuẩn từ bảng tính nhưng header rỗng -> trích xuất header bằng rule rồi gộp
+                rule_res = extract_by_rules(
+                    raw_text,
+                    doc_type_code=None if target_type == "AUTO" else target_type,
+                    doc_type_specs=doc_types_by_code,
+                )
+                merged_type = rule_res.doc_type_code if target_type == "AUTO" else structured_result.doc_type_code
+                result = OcrExtractionResult(
+                    doc_type_code=merged_type,
+                    header=dict(rule_res.header),
+                    lines=structured_result.lines or rule_res.lines,
+                    confidence_score=max(structured_result.confidence_score, rule_res.confidence_score),
+                    extraction_method=structured_result.extraction_method,
+                    warnings=[*structured_result.warnings, *rule_res.warnings],
+                )
             else:
                 result = extract_by_rules(
                     raw_text,
@@ -1689,6 +1706,63 @@ def list_ocr_batches(
         return ocr_repo.list_batches(conn, limit=limit)
 
 
+_VN_UTC_OFFSET = timedelta(hours=7)
+
+
+def _parse_vn_date_bound(raw: str | None, *, end_of_day: bool) -> datetime | None:
+    """Chuyển chuỗi ngày giờ VN (YYYY-MM-DD hoặc ISO) sang UTC naive để lọc CREATED_AT."""
+    if not raw or not str(raw).strip():
+        return None
+    text = str(raw).strip()
+    try:
+        if len(text) == 10:
+            dt_local = datetime.fromisoformat(text)
+            if end_of_day:
+                dt_local = dt_local.replace(hour=23, minute=59, second=59, microsecond=999999)
+        else:
+            dt_local = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt_local.tzinfo is not None:
+                return dt_local.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt_local - _VN_UTC_OFFSET
+    except ValueError:
+        return None
+
+
+@service
+@requires_menu("ocr_documents")
+def get_ocr_queue_monitor(
+    ctx: Ctx,
+    *,
+    engine: Engine | None = None,
+) -> dict[str, Any]:
+    """Trả thống kê hàng đợi OCR & trạng thái Worker (phục vụ Live Queue Monitor)."""
+    _ = ctx
+    eng = engine if engine is not None else get_recon_engine()
+    with eng.connect() as conn:
+        counts = ocr_repo.get_ocr_queue_stats(conn)
+
+    worker_alive = False
+    worker_status = "down"
+    try:
+        from app.services.worker_health import get_worker_health
+
+        wh = get_worker_health(eng)
+        recon_w = (wh.get("workers") or {}).get("recon") or {}
+        worker_alive = bool(recon_w.get("alive"))
+        worker_status = str(wh.get("status") or "down")
+    except Exception:  # noqa: BLE001
+        worker_alive = False
+        worker_status = "down"
+
+    has_active_work = (counts["processing"] + counts["pending"]) > 0
+    return {
+        "worker_alive": worker_alive,
+        "worker_status": worker_status,
+        **counts,
+        "has_active_work": has_active_work,
+    }
+
+
 @service
 @requires_menu("ocr_documents")
 def list_ocr_docs(
@@ -1699,12 +1773,16 @@ def list_ocr_docs(
     review_status: str | None = None,
     source_channel: str | None = None,
     channel_id: int | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
     search: str | None = None,
     limit: int = 200,
     engine: Engine | None = None,
 ) -> list[dict[str, Any]]:
     _ = ctx
     eng = engine if engine is not None else get_recon_engine()
+    created_from = _parse_vn_date_bound(date_from, end_of_day=False)
+    created_to = _parse_vn_date_bound(date_to, end_of_day=True)
     with eng.connect() as conn:
         return ocr_repo.list_docs(
             conn,
@@ -1713,6 +1791,8 @@ def list_ocr_docs(
             review_status=review_status,
             source_channel=source_channel,
             channel_id=channel_id,
+            created_from=created_from,
+            created_to=created_to,
             search=search,
             limit=limit,
         )

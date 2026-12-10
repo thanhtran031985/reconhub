@@ -13,6 +13,7 @@
         AUTO_OK: { label: "Tự động khớp", cls: "ocr-badge-ok" },
         APPROVED: { label: "Đã duyệt", cls: "ocr-badge-ok" },
         NEEDS_REVIEW: { label: "Cần duyệt", cls: "ocr-badge-warn" },
+        PROCESSING: { label: "Đang quét", cls: "ocr-badge-warn" },
         PENDING: { label: "Chờ quét", cls: "ocr-badge-info" },
         REJECTED: { label: "Từ chối", cls: "ocr-badge-crit" },
         FAILED: { label: "Lỗi quét", cls: "ocr-badge-crit" }
@@ -239,55 +240,63 @@
             index: "id",
             columns: [
                 {
-                    title: "Tệp chứng từ",
+                    title: "Chứng từ · Thời gian chạy",
                     field: "file_name",
-                    minWidth: 130,
+                    minWidth: 160,
                     widthGrow: 3,
                     formatter: function (cell) {
                         var d = cell.getRow().getData() || {};
                         var wrap = document.createElement("div");
                         wrap.style.display = "flex";
                         wrap.style.flexDirection = "column";
+                        wrap.style.gap = "2px";
                         wrap.style.minWidth = "0";
                         var fname = String(d.file_name || "");
                         wrap.appendChild(createTextEl(fname, "ocr-cell-bold ocr-cell-ellipsis", fname));
-                        var sub = d.doc_no ? ("Số: " + d.doc_no) : ("#" + d.id + " · " + (d.source_kind || ""));
+                        var metaParts = [];
+                        metaParts.push(d.doc_no ? ("Số: " + d.doc_no) : ("#" + d.id + " · " + (d.source_kind || "")));
+                        if (d.created_at_vn) {
+                            metaParts.push(String(d.created_at_vn));
+                        }
+                        var sub = metaParts.join(" · ");
                         wrap.appendChild(createTextEl(sub, "ocr-cell-mono ocr-cell-ellipsis", sub));
                         return wrap;
                     }
                 },
                 {
-                    title: "Loại",
-                    field: "doc_type_code",
-                    width: 78,
-                    hozAlign: "center",
-                    formatter: function (cell) {
-                        return createPillEl(String(cell.getValue() || "—"), "ocr-badge-info");
-                    }
-                },
-                {
-                    title: "Kênh nguồn",
+                    title: "Loại / Nguồn",
                     field: "source_channel",
                     width: 96,
                     hozAlign: "center",
                     formatter: function (cell) {
                         var d = cell.getRow().getData() || {};
-                        var sc = String(cell.getValue() || "WEB_UI").toUpperCase();
+                        var wrap = document.createElement("div");
+                        wrap.style.display = "flex";
+                        wrap.style.flexDirection = "column";
+                        wrap.style.alignItems = "center";
+                        wrap.style.gap = "3px";
+                        wrap.appendChild(createPillEl(String(d.doc_type_code || "—"), "ocr-badge-info"));
+                        var sc = String(d.source_channel || "WEB_UI").toUpperCase();
                         var meta = SOURCE_CHANNEL_META[sc] || { label: sc, cls: "ocr-badge-off" };
                         var pill = createPillEl(meta.label, meta.cls);
                         if (d.channel_code) {
                             pill.title = meta.label + " · " + String(d.channel_code);
                         }
-                        return pill;
+                        wrap.appendChild(pill);
+                        return wrap;
                     }
                 },
                 {
                     title: "Trạng thái",
                     field: "review_status",
-                    width: 108,
+                    width: 102,
                     hozAlign: "center",
                     formatter: function (cell) {
+                        var d = cell.getRow().getData() || {};
                         var st = String(cell.getValue() || "PENDING").toUpperCase();
+                        if (st === "PENDING" && d.is_processing) {
+                            st = "PROCESSING";
+                        }
                         var meta = STATUS_META[st] || { label: st, cls: "ocr-badge-off" };
                         return createPillEl("● " + meta.label, meta.cls);
                     }

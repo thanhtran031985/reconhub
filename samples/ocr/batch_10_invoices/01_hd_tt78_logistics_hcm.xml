@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<HDon>
+  <DLHDon>
+    <TTChung>
+      <PBan>2.0.1</PBan>
+      <THDon>HÓA ĐƠN GIÁ TRỊ GIA TĂNG</THDon>
+      <KHMSHDon>1</KHMSHDon>
+      <KHHDon>1C26TGL</KHHDon>
+      <SHDon>00010201</SHDon>
+      <NLap>2026-12-01</NLap>
+      <DVTTe>VND</DVTTe>
+      <TGia>1</TGia>
+      <HTTToan>TM/CK</HTTToan>
+      <TTKhac>
+        <TTin>
+          <TTruong>SoPO</TTruong>
+          <KDLieu>string</KDLieu>
+          <DLieu>PO-2026-1101</DLieu>
+        </TTin>
+      </TTKhac>
+    </TTChung>
+    <NDHDon>
+      <NBan>
+        <Ten>Công ty Cổ phần Giao Nhận Vận Tải Biển Đông</Ten>
+        <MST>0312456789</MST>
+        <DChi>125 Nguyễn Tất Thành, Quận 4, TP. Hồ Chí Minh</DChi>
+      </NBan>
+      <NMua>
+        <Ten>Công ty Cổ phần ReconHub Logistics</Ten>
+        <MST>0309998888</MST>
+        <DChi>88 Đồng Khởi, Quận 1, TP. Hồ Chí Minh</DChi>
+      </NMua>
+      <DSHHDVu>
+        <HHDVu>
+          <STT>1</STT>
+          <MHHDVu>VC-CONT40</MHHDVu>
+          <THHDVu>Cước vận chuyển container 40HC tuyến Cát Lái - Bình Dương</THHDVu>
+          <DVTinh>Chuyến</DVTinh>
+          <SLuong>3</SLuong>
+          <DGia>4200000</DGia>
+          <ThTien>12600000</ThTien>
+          <TSuat>8%</TSuat>
+        </HHDVu>
+        <HHDVu>
+          <STT>2</STT>
+          <MHHDVu>PH-NANGHA</MHHDVu>
+          <THHDVu>Phí nâng hạ container rỗng tại depot</THHDVu>
+          <DVTinh>Cont</DVTinh>
+          <SLuong>3</SLuong>
+          <DGia>650000</DGia>
+          <ThTien>1950000</ThTien>
+          <TSuat>8%</TSuat>
+        </HHDVu>
+        <HHDVu>
+          <STT>3</STT>
+          <MHHDVu>PH-HAIQUAN</MHHDVu>
+          <THHDVu>Dịch vụ khai báo hải quan điện tử lô hàng nhập</THHDVu>
+          <DVTinh>Tờ khai</DVTinh>
+          <SLuong>2</SLuong>
+          <DGia>1200000</DGia>
+          <ThTien>2400000</ThTien>
+          <TSuat>8%</TSuat>
+        </HHDVu>
+      </DSHHDVu>
+      <TToan>
+        <TgTCThue>16950000</TgTCThue>
+        <TgTThue>1356000</TgTThue>
+        <TgTTTBSo>18306000</TgTTTBSo>
+      </TToan>
+    </NDHDon>
+  </DLHDon>
+</HDon>
