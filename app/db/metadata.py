@@ -2403,3 +2403,119 @@ recon_ocr_line = Table(
     CheckConstraint("NEEDS_REVIEW_YN IN ('Y', 'N')", name="ck_recon_ocr_line_review_yn"),
     Index("ix_recon_ocr_line_doc_no", "DOC_ID", "LINE_NO"),
 )
+
+# ---------------------------------------------------------------------------
+# Chat nội bộ GĐ1 (Task 131 — Phương án C)
+# ---------------------------------------------------------------------------
+
+recon_chat_room = Table(
+    "RECON_CHAT_ROOM",
+    metadata,
+    pk_id_column(),
+    Column("ROOM_TYPE", String(20), nullable=False, default="DIRECT"),
+    Column("DIRECT_KEY", String(60), nullable=True),
+    Column("NAME", String(200), nullable=True),
+    Column("DESCRIPTION", String(500), nullable=True),
+    Column("CONTEXT_ENTITY", String(40), nullable=True),
+    Column("CONTEXT_ID", String(80), nullable=True),
+    Column("LAST_MESSAGE_ID", BigInteger().with_variant(Integer, "sqlite"), nullable=True),
+    Column("LAST_MESSAGE_AT", DateTime, nullable=True),
+    Column("IS_ARCHIVED", String(1), nullable=False, default="N"),
+    Column("CREATED_BY", String(60), nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Column("UPDATED_BY", String(60), nullable=False),
+    Column("UPDATED_AT", DateTime, nullable=False),
+    Column("ROW_VERSION", Integer, nullable=False, default=1),
+    UniqueConstraint("DIRECT_KEY", name="uq_recon_chat_room_direct_key"),
+    CheckConstraint("ROOM_TYPE IN ('DIRECT', 'GROUP', 'CONTEXT')", name="ck_recon_chat_room_type"),
+    CheckConstraint("IS_ARCHIVED IN ('Y', 'N')", name="ck_recon_chat_room_archived"),
+    Index("ix_recon_chat_room_last_msg", "IS_ARCHIVED", "LAST_MESSAGE_AT"),
+    Index("ix_recon_chat_room_context", "CONTEXT_ENTITY", "CONTEXT_ID"),
+)
+
+recon_chat_member = Table(
+    "RECON_CHAT_MEMBER",
+    metadata,
+    pk_id_column(),
+    Column(
+        "ROOM_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_CHAT_ROOM.ID", ondelete="CASCADE", name="fk_recon_chat_member_room"),
+        nullable=False,
+    ),
+    Column(
+        "USER_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_USER.ID", name="fk_recon_chat_member_user"),
+        nullable=False,
+    ),
+    Column("MEMBER_ROLE", String(20), nullable=False, default="MEMBER"),
+    Column("LAST_READ_MSG_ID", BigInteger().with_variant(Integer, "sqlite"), nullable=True),
+    Column("MUTED_YN", String(1), nullable=False, default="N"),
+    Column("JOINED_AT", DateTime, nullable=False),
+    Column("LEFT_AT", DateTime, nullable=True),
+    UniqueConstraint("ROOM_ID", "USER_ID", name="uq_recon_chat_member_room_user"),
+    CheckConstraint("MEMBER_ROLE IN ('OWNER', 'MEMBER')", name="ck_recon_chat_member_role"),
+    CheckConstraint("MUTED_YN IN ('Y', 'N')", name="ck_recon_chat_member_muted"),
+    Index("ix_recon_chat_member_user_active", "USER_ID", "LEFT_AT"),
+)
+
+recon_chat_message = Table(
+    "RECON_CHAT_MESSAGE",
+    metadata,
+    pk_id_column(),
+    Column(
+        "ROOM_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_CHAT_ROOM.ID", ondelete="CASCADE", name="fk_recon_chat_msg_room"),
+        nullable=False,
+    ),
+    Column(
+        "SENDER_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_USER.ID", name="fk_recon_chat_msg_sender"),
+        nullable=False,
+    ),
+    Column("BODY_TEXT", Text, nullable=False),
+    Column(
+        "REPLY_TO_MSG_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_CHAT_MESSAGE.ID", name="fk_recon_chat_msg_reply"),
+        nullable=True,
+    ),
+    Column("MENTIONS_JSON", JsonText, nullable=True),
+    Column("CONTEXT_REFS_JSON", JsonText, nullable=True),
+    Column("EDITED_AT", DateTime, nullable=True),
+    Column("DELETED_AT", DateTime, nullable=True),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Index("ix_recon_chat_msg_room_id", "ROOM_ID", "ID"),
+)
+
+recon_chat_attachment = Table(
+    "RECON_CHAT_ATTACHMENT",
+    metadata,
+    pk_id_column(),
+    Column(
+        "MESSAGE_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_CHAT_MESSAGE.ID", ondelete="CASCADE", name="fk_recon_chat_att_msg"),
+        nullable=False,
+    ),
+    Column(
+        "ROOM_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_CHAT_ROOM.ID", ondelete="CASCADE", name="fk_recon_chat_att_room"),
+        nullable=False,
+    ),
+    Column("FILE_NAME", String(260), nullable=False),
+    Column("FILE_EXT", String(20), nullable=False),
+    Column("FILE_SIZE_BYTES", BigInteger().with_variant(Integer, "sqlite"), nullable=False, default=0),
+    Column("FILE_SHA256", String(64), nullable=True),
+    Column("STORAGE_PATH", String(500), nullable=True),
+    Column("PURGED_AT", DateTime, nullable=True),
+    Column("PURGED_BY", String(60), nullable=True),
+    Column("CREATED_BY", String(60), nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Index("ix_recon_chat_att_msg", "MESSAGE_ID"),
+    Index("ix_recon_chat_att_room", "ROOM_ID"),
+)

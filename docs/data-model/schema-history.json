@@ -1258,5 +1258,41 @@
     "migration_id": "0035_ocr_auto_ingest_hub",
     "task_id": null,
     "timestamp": "2026-12-09T15:07:17.191035+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_CHAT_ATTACHMENT",
+    "migration_id": "0036_internal_chat_core",
+    "task_id": null,
+    "timestamp": "2026-12-10T02:54:08.484133+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_CHAT_MEMBER",
+    "migration_id": "0036_internal_chat_core",
+    "task_id": null,
+    "timestamp": "2026-12-10T02:54:08.484133+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_CHAT_MESSAGE",
+    "migration_id": "0036_internal_chat_core",
+    "task_id": null,
+    "timestamp": "2026-12-10T02:54:08.484133+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_CHAT_ROOM",
+    "migration_id": "0036_internal_chat_core",
+    "task_id": null,
+    "timestamp": "2026-12-10T02:54:08.484133+00:00"
   }
 ]

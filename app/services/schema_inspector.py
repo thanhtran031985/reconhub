@@ -129,6 +129,10 @@ TABLE_DESCRIPTIONS: dict[str, str] = {
     "RECON_OCR_BATCH": "Lô upload nhiều file chứng từ chờ OCR xử lý",
     "RECON_OCR_DOC": "Hồ sơ chứng từ đã trích xuất, trạng thái duyệt và liên kết Dataset",
     "RECON_OCR_LINE": "Chi tiết dòng hàng hóa của chứng từ OCR (lưu Decimal)",
+    "RECON_CHAT_ROOM": "Phòng trò chuyện nội bộ (1-1, nhóm và phòng theo ngữ cảnh nghiệp vụ)",
+    "RECON_CHAT_MEMBER": "Thành viên phòng chat, vai trò và mốc tin nhắn đã đọc tính badge chưa đọc",
+    "RECON_CHAT_MESSAGE": "Tin nhắn trò chuyện nội bộ, hỗ trợ trả lời, chỉnh sửa và xóa mềm",
+    "RECON_CHAT_ATTACHMENT": "Tệp đính kèm của tin nhắn chat nội bộ lưu cục bộ trong storage/chat",
 }
 
 _SQLITE_DIALECT = sqlite_dialect.dialect()

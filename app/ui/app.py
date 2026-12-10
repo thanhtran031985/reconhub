@@ -14,6 +14,7 @@ from app.core.session import get_user_session_state
 from app.db.engine import get_recon_engine
 from app.dynamic_form import callbacks as _df_callbacks  # noqa: F401
 from app.routes.auth_routes import auth_bp
+from app.routes.chat_routes import chat_bp
 from app.routes.file_routes import file_bp
 from app.routes.health import health_bp
 from app.routes.ocr_ingest_routes import ocr_ingest_bp
@@ -64,6 +65,7 @@ def create_app() -> Dash:
     flask_server.register_blueprint(file_bp)
     flask_server.register_blueprint(webhook_bp)
     flask_server.register_blueprint(ocr_ingest_bp)
+    flask_server.register_blueprint(chat_bp)
 
     try:
         sync_current_metadata_source()
@@ -84,8 +86,10 @@ def create_app() -> Dash:
     def auth_and_security_guard() -> Any:
         path = request.path
 
-        # 1. Kiểm tra Origin đối với AJAX / Dash component update
-        if path == "/_dash-update-component":
+        # 1. Kiểm tra Origin đối với AJAX / Dash component update & API Chat ghi dữ liệu
+        if path == "/_dash-update-component" or (
+            path.startswith("/api/v1/chat/") and request.method in ("POST", "PATCH", "PUT", "DELETE")
+        ):
             origin = request.headers.get("Origin")
             if origin:
                 parsed_origin = urlparse(origin)
@@ -143,6 +147,8 @@ def create_app() -> Dash:
                 except Exception:
                     pass
                 return {"error": "UNAUTHENTICATED"}, 401
+            if path.startswith("/api/v1/chat/"):
+                return {"ok": False, "code": "UNAUTHENTICATED", "message": "Chưa đăng nhập."}, 401
             return redirect("/login")
 
         # 4. Người dùng đã đăng nhập: xác thực trạng thái phiên qua DB
@@ -153,11 +159,15 @@ def create_app() -> Dash:
         # Mismatch session_version hoặc user bị vô hiệu hóa
         if state is None:
             session.clear()
+            if path.startswith("/api/v1/chat/"):
+                return {"ok": False, "code": "UNAUTHENTICATED", "message": "Phiên đăng nhập đã hết hạn."}, 401
             return redirect("/login")
 
         session_ver, is_active, must_change = state
         if is_active != "Y" or session_ver != int(session.get("session_version", -1)):
             session.clear()
+            if path.startswith("/api/v1/chat/"):
+                return {"ok": False, "code": "UNAUTHENTICATED", "message": "Phiên đăng nhập không còn hợp lệ."}, 401
             return redirect("/login")
 
         # Cập nhật cờ bắt buộc đổi mật khẩu

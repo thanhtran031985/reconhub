@@ -200,6 +200,8 @@ class TestSidebarDisplayValues:
             "/",
             "/history",
             "/batch-runs",
+            "/ocr-documents",
+            "/chat",
             "/issues",
             "/reports",
             "/report-runs",

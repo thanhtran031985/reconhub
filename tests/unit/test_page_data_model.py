@@ -128,14 +128,14 @@ def test_get_data_model_returns_manifest_and_drift(dm_env):
     assert res.ok, res.message
     assert res.data is not None
     tables = res.data["manifest"]["tables"]
-    assert len(tables) == 82
+    assert len(tables) == 86
     names = {t["name"] for t in tables}
     assert "RECON_RUN" in names
     assert "RECON_RPT_PARAM" in names
     assert res.data["drift"]["status"] == "SYNCED"
     assert res.data["drift"]["drifts"] == []
     assert isinstance(res.data["history"], list)
-    assert len(res.data["history"]) == 140  # task 120–123, 128, 130 + 0031..0035
+    assert len(res.data["history"]) == 144  # task 120–123, 128, 130, 131 + 0031..0036
 
 
 def test_get_data_model_forbidden_without_menu(dm_env):
@@ -253,7 +253,7 @@ def test_filter_tables_by_domain(dm_manifest):
     tables = _manifest_tables(dm_manifest)
     assert len(page.filter_tables(tables, "", "report")) == 21
     assert len(page.filter_tables(tables, "", "core")) == 13
-    assert len(page.filter_tables(tables, "", "recon")) == 38
+    assert len(page.filter_tables(tables, "", "recon")) == 42
     assert len(page.filter_tables(tables, "", "admin")) == 10
     assert len(page.filter_tables(tables, "", "other")) == 0
     # Domain + query kết hợp.
@@ -269,7 +269,7 @@ def test_group_tables_order_and_counts(dm_manifest):
 
     groups = page.group_tables(_manifest_tables(dm_manifest))
     assert [code for code, _label, _t in groups] == ["core", "recon", "report", "admin"]
-    assert [len(t) for _c, _l, t in groups] == [13, 38, 21, 10]
+    assert [len(t) for _c, _l, t in groups] == [13, 42, 21, 10]
     assert groups[0][1] == "Core"
     assert groups[1][1] == "Đối soát"
 
@@ -302,13 +302,13 @@ def test_render_explorer_groups_and_selection(dm_manifest):
     node = page.render_explorer(tables, {"kind": "table", "table": "RECON_RUN"}, {"expanded": {}}, "")
     text = str(node)
     assert "Core (13)" in text
-    assert "Đối soát (38)" in text
+    assert "Đối soát (42)" in text
     assert "Báo cáo (21)" in text
     assert "Quản trị (10)" in text
     assert "RECON_RUN" in text
     nodes = list(_walk(node))
     rows = [n for n in nodes if _has_class(n, "dm-table-item")]
-    assert len(rows) == 82
+    assert len(rows) == 86
     selected = [n for n in rows if _data_prop(n, "data-table") == "RECON_RUN"]
     assert len(selected) == 1
     assert "active" in (selected[0].className or "")
@@ -512,7 +512,7 @@ def test_update_workspace_filters_and_counts(dm_manifest):
     explorer, _canvas, _detail, count_text, _status, _zoom = page.update_workspace(
         dm_manifest, "", "all", "relations", {"kind": None, "table": None}, {"expanded": {}}, 1.0
     )
-    assert "82 tables" in count_text
+    assert "86 tables" in count_text
     assert "RECON_RUN" in str(explorer)
     # Nhãn zoom theo zoom-store (fit đổi zoom thì nhãn cũng đổi theo).
     assert _zoom == "100%"
@@ -561,7 +561,7 @@ def test_layout_entities_deterministic(dm_manifest):
     first = page.layout_entities(tables, "relations")
     second = page.layout_entities(tables, "relations")
     assert first == second
-    assert len(first) == 82
+    assert len(first) == 86
     # Cột theo domain, thứ tự Core, Đối soát, Báo cáo, Quản trị.
     ew = page.ENTITY_W
     assert first["RECON_USER"]["x"] == 0
@@ -587,7 +587,7 @@ def test_layout_entities_compact_fixed_height(dm_manifest):
 
     layout = page.layout_entities(_manifest_tables(dm_manifest), "compact")
     assert {v["h"] for v in layout.values()} == {40}
-    assert len(layout) == 82
+    assert len(layout) == 86
 
 
 def test_relationship_lines_match_manifest_fk(dm_manifest):
@@ -597,7 +597,7 @@ def test_relationship_lines_match_manifest_fk(dm_manifest):
     layout = page.layout_entities(tables, "relations")
     lines = page.relationship_lines(tables, layout)
     total_fk = sum(len(t.get("foreign_keys", [])) for t in tables)
-    assert len(lines) == total_fk == 103
+    assert len(lines) == total_fk == 110
     assert all(line["length"] > 0 for line in lines)
     assert all(isinstance(line["angle_deg"], float) for line in lines)
     user_role_line = next(line for line in lines if line["source"] == "RECON_USER_ROLE" and line["column"] == "USER_ID")
@@ -615,9 +615,9 @@ def test_render_canvas_entities_and_markers(dm_manifest):
     assert "data-model-canvas-inner" in text
     nodes = list(_walk(node))
     entities = [n for n in nodes if _has_class(n, "dm-entity")]
-    assert len(entities) == 82
+    assert len(entities) == 86
     lines = [n for n in nodes if _has_class(n, "dm-rel-line")]
-    assert len(lines) == 103
+    assert len(lines) == 110
     # Marker PK/FK bằng ký tự, không chỉ bằng màu.
     assert "◆" in text
     assert "↗" in text
@@ -1376,7 +1376,7 @@ def test_update_workspace_selection_none_shows_empty_detail(dm_manifest):
     )
     assert "Chọn một table hoặc relationship để xem chi tiết." in str(detail)
     assert "RECON_RUN" in str(explorer)
-    assert "82 tables" in count_text
+    assert "86 tables" in count_text
     nodes = list(_walk(canvas))
     entities = {_data_prop(n, "data-table"): n for n in nodes if _has_class(n, "dm-entity")}
     assert entities
@@ -1624,7 +1624,7 @@ def test_render_canvas_rel_lines_carry_data_attributes(dm_manifest):
     tables = _manifest_tables(dm_manifest)
     node = page.render_canvas(tables, {"kind": None, "table": None}, {"mode": "relations"}, 1.0, "")
     lines = [n for n in _walk(node) if _has_class(n, "dm-rel-line")]
-    assert len(lines) == 103
+    assert len(lines) == 110
     for idx, line in enumerate(lines):
         props = line.to_plotly_json()["props"]
         assert props.get("data-source"), f"line {idx} thieu data-source"
@@ -1714,13 +1714,13 @@ def test_render_canvas_uses_lightweight_html_nodes(dm_manifest):
 
     entities = [n for n in nodes if _has_class(n, "dm-entity")]
     lines = [n for n in nodes if _has_class(n, "dm-rel-line")]
-    assert len(entities) == 82
-    assert len(lines) == 103
+    assert len(entities) == 86
+    assert len(lines) == 110
     dict_ids = [n for n in nodes if isinstance(getattr(n, "id", None), dict)]
     assert dict_ids == [], f"Canvas không được chứa dict ID: {len(dict_ids)}"
 
     payload_kb = len(json.dumps(node.to_plotly_json(), cls=PlotlyJSONEncoder, separators=(",", ":")).encode("utf-8")) / 1024
-    assert payload_kb < 620, f"Canvas JSON vẫn quá lớn: {payload_kb:.1f} KB"
+    assert payload_kb < 660, f"Canvas JSON vẫn quá lớn: {payload_kb:.1f} KB"
 
 
 def test_render_explorer_slims_tooltips_and_icons(dm_manifest):
@@ -1744,7 +1744,7 @@ def test_render_explorer_slims_tooltips_and_icons(dm_manifest):
     assert len(icons) <= 10, f"Explorer vẫn còn quá nhiều DashIconify: {len(icons)}"
 
     rows = [n for n in nodes if _has_class(n, "dm-table-item")]
-    assert len(rows) == 82
+    assert len(rows) == 86
     run_row = next(n for n in rows if _data_prop(n, "data-table") == "RECON_RUN")
     assert _data_prop(run_row, "title") == "Lần chạy đối soát"
 
@@ -1762,11 +1762,11 @@ def test_build_workspace_spec_compact_and_relations(dm_manifest):
     tables = _manifest_tables(dm_manifest)
     spec_rel = page.build_workspace_spec(tables, {"kind": "table", "table": "RECON_RUN"}, {"mode": "relations"}, 1.0, "")
     assert len(spec_rel["explorer"]["groups"]) == 4
-    assert len(spec_rel["canvas"]["entities"]) == 82
-    assert len(spec_rel["canvas"]["lines"]) == 103
-    assert sum(len(e["columns"]) for e in spec_rel["canvas"]["entities"]) == 1135
+    assert len(spec_rel["canvas"]["entities"]) == 86
+    assert len(spec_rel["canvas"]["lines"]) == 110
+    assert sum(len(e["columns"]) for e in spec_rel["canvas"]["entities"]) == 1180
     spec_kb = len(json.dumps(spec_rel, separators=(",", ":")).encode("utf-8")) / 1024
-    assert spec_kb < 180, f"Workspace spec JSON quá lớn: {spec_kb:.1f} KB"
+    assert spec_kb < 220, f"Workspace spec JSON quá lớn: {spec_kb:.1f} KB"
 
     spec_cmp = page.build_workspace_spec(
         tables, {"kind": None, "table": None}, {"mode": "compact"}, 1.0, "", update_explorer=False

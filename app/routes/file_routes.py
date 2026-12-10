@@ -178,3 +178,35 @@ def download_ocr_export(doc_id: int) -> Any:
         download_name=str(res.data.get("file_name") or f"OCR_Doc_{doc_id}.xlsx"),
         mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+
+
+@file_bp.route("/download/chat-attachment/<int:attachment_id>", methods=["GET"])
+def download_chat_attachment(attachment_id: int) -> Any:
+    """Tải tệp đính kèm Chat nội bộ an toàn (Task 131 — anti-IDOR, confined, as_attachment)."""
+    ctx = get_current_ctx()
+    if ctx is None:
+        abort(401)
+
+    from app.services.chat import get_chat_attachment_for_download
+
+    res = get_chat_attachment_for_download(ctx, attachment_id)
+    if not res.ok or not isinstance(res.data, dict):
+        if res.code == ErrorCode.CHAT_FILE_PURGED:
+            return "Tệp đính kèm đã được xóa theo yêu cầu người dùng.", 410
+        if res.code == ErrorCode.CHAT_ATTACHMENT_NOT_FOUND:
+            abort(404)
+        abort(403)
+
+    storage_path = _resolve_confined_storage_path(str(res.data.get("storage_path") or ""))
+    if storage_path is None:
+        abort(403)
+    if not storage_path.exists():
+        return "Tệp đính kèm không còn trên máy chủ.", 410
+
+    resp = send_file(
+        storage_path,
+        as_attachment=True,
+        download_name=str(res.data.get("file_name") or storage_path.name),
+    )
+    resp.headers["Cache-Control"] = "no-store"
+    return resp

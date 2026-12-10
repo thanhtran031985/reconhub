@@ -22,6 +22,8 @@ _COMPRESSIBLE_MIMETYPES: Final[frozenset[str]] = frozenset(
 
 def _is_compressible_mimetype(mimetype: str | None) -> bool:
     mt = (mimetype or "").lower()
+    if mt == "text/event-stream":
+        return False
     return mt.startswith("text/") or mt in _COMPRESSIBLE_MIMETYPES
 
 
@@ -56,6 +58,8 @@ def _maybe_gzip_response(response: Response) -> None:
     if disposition.lower().startswith("attachment"):
         return
     if "gzip" not in request.headers.get("Accept-Encoding", "").lower():
+        return
+    if response.is_streamed or response.direct_passthrough:
         return
     if not _is_compressible_mimetype(response.mimetype):
         return

@@ -45,6 +45,7 @@ class Settings(BaseSettings):
     RECON_OCR_WATCH_ROOT: str = ""
     BACKUP_DIR: str = "./backup"
     MAX_UPLOAD_SIZE_MB: int = 100
+    CHAT_MAX_ATTACHMENT_MB: int = 20
 
     # Ngưỡng cảnh báo dữ liệu tạm
     TEMP_WARN_GB: int = 5

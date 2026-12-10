@@ -15,6 +15,7 @@ from app.core.context import Ctx, Role
 from app.core.session import get_current_ctx
 from app.db.engine import get_recon_engine
 from app.db.metadata import recon_app_setting, recon_notification
+from app.services.chat import count_chat_unread_for_topbar
 from app.services.data_source import get_active_environment
 from app.services.notification import (
     count_unread,
@@ -90,6 +91,13 @@ def build_breadcrumbs(pathname: str | None) -> list[dict[str, str]]:
             [
                 {"label": "Đối soát"},
                 {"label": "Lịch sử run"},
+            ]
+        )
+    elif pathname == "/chat":
+        items.extend(
+            [
+                {"label": "Đối soát"},
+                {"label": "Chat nội bộ"},
             ]
         )
     elif pathname == "/issues":
@@ -647,6 +655,43 @@ def create_header(
         visibleFrom="md",
     )
 
+    # Task 131: lối tắt Chat nội bộ + badge số tin chưa đọc (CAND-UI-005 giữ placeholder ẩn)
+    chat_shortcut: Any = html.Div(
+        [
+            dcc.Link(html.Span(), id="app-chat-shortcut", href="/chat"),
+            dmc.Indicator(html.Span(), id="app-chat-indicator", disabled=True),
+        ],
+        style={"display": "none"},
+    )
+    if ctx is not None and "chat" in effective_menus(ctx):
+        chat_unread = count_chat_unread_for_topbar(get_recon_engine(), ctx.user_id)
+        chat_shortcut = dcc.Link(
+            dmc.Tooltip(
+                dmc.Indicator(
+                    dmc.ActionIcon(
+                        DashIconify(icon="lucide:message-square", width=18),
+                        id="app-chat-bell-btn",
+                        variant="subtle",
+                        color="gray",
+                        size="md",
+                        **{"aria-label": "Chat nội bộ"},
+                    ),
+                    id="app-chat-indicator",
+                    label=str(chat_unread) if chat_unread > 0 else "",
+                    disabled=chat_unread == 0,
+                    color="blue",
+                    size=16,
+                    position="top-end",
+                ),
+                label="Chat nội bộ",
+                withArrow=True,
+                openDelay=300,
+            ),
+            id="app-chat-shortcut",
+            href="/chat",
+            className="rh-header-icon-link",
+        )
+
     # Task 78: chuông thông báo — badge số chưa đọc, bấm mở panel 5 mục mới nhất.
     # Khi ctx=None vẫn giữ placeholder ẩn đủ ID để CAND-UI-005 an toàn với app-notif-poll.
     bell: Any = html.Div(
@@ -750,6 +795,7 @@ def create_header(
                         variant="light",
                         size="sm",
                     ),
+                    chat_shortcut,
                     bell,
                     dmc.ColorSchemeToggle(
                         id="app-color-scheme-toggle",
@@ -1075,6 +1121,8 @@ def render_app_shell(pathname: str | None, is_collapsed_data: Any) -> Any:
                         html.Div(id="app-sidebar-toggle-tooltip"),
                         html.Button(id="app-notif-bell"),
                         dmc.Indicator(html.Span(), id="app-notif-indicator", disabled=True),
+                        dcc.Link(html.Span(), id="app-chat-shortcut", href="/chat"),
+                        dmc.Indicator(html.Span(), id="app-chat-indicator", disabled=True),
                         dmc.Tabs(id="app-notif-tabs", value="all", children=[]),
                         html.Div(id="app-notif-panel"),
                     ],
@@ -1352,6 +1400,32 @@ def handle_menu_search(
 
 
 # --- Task 78: chuông thông báo ------------------------------------------------
+
+
+def _chat_badge(ctx: Ctx) -> tuple[str, bool]:
+    """(label, disabled) của badge Chat nội bộ trên Topbar."""
+    try:
+        if "chat" not in effective_menus(ctx):
+            return "", True
+        unread = count_chat_unread_for_topbar(get_recon_engine(), ctx.user_id)
+    except Exception:  # noqa: BLE001 — badge lỗi không được vỡ header
+        return "", True
+    return (str(unread) if unread > 0 else ""), unread == 0
+
+
+@callback(
+    Output("app-chat-indicator", "label"),
+    Output("app-chat-indicator", "disabled"),
+    Input("app-notif-poll", "n_intervals"),
+    Input("app-location", "pathname"),
+    prevent_initial_call=True,
+)
+def handle_chat_badge_poll(_n_intervals: int, pathname: str | None) -> tuple[str, bool]:
+    """Đếm badge Chat nội bộ khi chuyển trang hoặc theo chu kỳ 60s."""
+    ctx = get_current_ctx()
+    if ctx is None or pathname in _SHELLLESS_PATHS:
+        raise dash.exceptions.PreventUpdate
+    return _chat_badge(ctx)
 
 
 def _notif_badge(ctx: Ctx) -> tuple[str, bool]:

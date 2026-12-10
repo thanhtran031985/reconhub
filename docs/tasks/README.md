@@ -75,6 +75,7 @@ Bảng tổng các task, chia theo giai đoạn GĐ0–GĐ3 (docs/PRD.md Phần 
 | 128 | [128-ocr-document-studio](128-ocr-document-studio/task.md) — OCR Document Studio đa chứng từ (Hóa đơn, PO, SO, Phiếu kho & Chứng từ tùy chỉnh · Offline-First + Multi-LLM + Mở rộng Ollama) | ✅ | 120, 121, 127 | feat/128-ocr-document-studio |
 | 129 | [129-ollama-local-llm-provider](129-ollama-local-llm-provider/task.md) — Tích hợp Runtime Ollama Local cho OCR Document Studio (Structured JSON, Vision Fallback, Quản lý Model & Local Privacy) | 🔄 | 128 | feat/129-ollama-local-llm-provider |
 | 130 | [130-ocr-auto-ingest-hub](130-ocr-auto-ingest-hub/task.md) — Kênh nạp chứng từ tự động đa nguồn (Watch Folder Server · Web API · Web UI Queue) → OCR tự động → Duyệt thủ công & Outbound Webhook | ✅ | 123, 125, 126, 128, 129 | feat/130-ocr-auto-ingest-hub |
+| 131 | [131-internal-chat-core](131-internal-chat-core/task.md) — Ứng dụng Chat nội bộ GĐ1 nhúng trực tiếp trong ReconHub (Phương án C: Chat 1–1 · Nhóm · Đính kèm · Realtime SSE · Badge Topbar) | ✅ | 19, 31, 118 | feat/131-internal-chat-core |
 
 Thiết kế: 11 màn (designs/components/Screen01–Screen11), 13 thành phần, Gallery. Giao diện dựng bằng Dash Mantine Components.
 
