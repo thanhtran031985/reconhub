@@ -25,6 +25,8 @@ Kho tri thức kỹ thuật có kiểm soát của dự án ReconHub (Git-native
 | ID | Area | Scope/Trigger | Summary | Severity | Last verified |
 |---|---|---|---|---|---|
 | [API-001](lessons/API-001-passthrough-user-configured-payload-without-hardcode.md) | Python | `app/services/api_connector.py`, `app/services/integration_flow.py` | Giữ nguyên vẹn payload và query REST API theo cấu hình người dùng, không tự chèn hoặc ghi đè page_size | High | 2026-12-07 |
+| [DB-002](lessons/DB-002-oracle-sqlite-migration-chunked-in-and-post-commit-notify.md) | Python | `migrations/versions/**`, `app/repo/**` | Tương thích Oracle/SQLite trong Alembic migration, chia lô IN với chunked_ints và tách notify_user ra sau commit | High | 2026-12-10 |
+| [SEC-001](lessons/SEC-001-lock-active-config-mutations-and-safe-integrity-checks.md) | Python | `app/services/**`, `app/ui/pages/**` | Khóa sửa/xóa cấu hình đang bật ở cả Service lẫn UI và tránh khóa chết khi kiểm tra SHA-256 | High | 2026-12-10 |
 | [UI-001](lessons/UI-001-avoid-duplicate-dash-page-registration.md) | Python | `app/ui/pages/**` | Không import trực tiếp giữa các module trang Dash trong app/ui/pages | High | 2026-12-05 |
 | [UI-006](lessons/UI-006-dff-table-standalone-column-and-runtime-picker.md) | Python | `app/dynamic_form/**`, `app/ui/components/dff_*.py` | Cột Mở rộng độc lập, nút Ẩn/hiện cột toàn diện (cột bảng trước, cột mở rộng sau) và Modal đủ 100% trường EXT | Medium | 2026-12-05 |
 | [UI-007](lessons/UI-007-clean-field-labels-without-sample-values.md) | Python | `app/ui/pages/**`, `app/ui/components/**` | Tiêu đề nhãn ô nhập (label) chỉ ghi ý nghĩa nội dung, không ghi tên biến hay giá trị mẫu | Medium | 2026-12-06 |
@@ -34,6 +36,8 @@ Kho tri thức kỹ thuật có kiểm soát của dự án ReconHub (Git-native
 | [UI-011](lessons/UI-011-modal-substructure-crud-db-persistence-and-sync-store.md) | Python | `app/ui/pages/**`, `app/ui/components/**` | Đảm bảo vòng đời INSERT/UPDATE/DELETE xuống DB và đồng bộ State 0ms cho Modal thiết kế cấu trúc con | High | 2026-12-09 |
 | [UI-012](lessons/UI-012-avoid-large-dash-component-trees-layout-hashes.md) | Python | `app/ui/pages/**`, `app/ui/components/**` | Tránh đưa hàng nghìn Dash component hoặc hàng trăm dmc.Menu vào layoutHashes gây treo Page Unresponsive | High | 2026-12-09 |
 | [UI-013](lessons/UI-013-long-running-action-progress-indicator.md) | Python | `app/ui/pages/**`, `app/ui/components/**` | Mọi tác vụ xử lý lâu (upload, OCR, xử lý ảnh, export, đồng bộ) phải có Progress bar hoặc Spinner phản hồi tức thì | High | 2026-12-09 |
+| [UI-014](lessons/UI-014-avoid-redundant-status-alerts-and-unify-toolbar-row.md) | Python | `app/ui/pages/**`, `app/ui/components/**` | Không hiển thị banner/Alert diễn giải trạng thái thừa và giữ các nút thao tác chính cùng một hàng toolbar | Medium | 2026-12-10 |
+| [UI-015](lessons/UI-015-prevent-pattern-matching-loop-and-preserve-store-flags.md) | Python | `app/ui/pages/**`, `app/ui/components/**` | Chống vòng lặp vô hạn với Pattern-Matching ALL Inputs, giữ cờ quyền trên dcc.Store và tránh re-render thừa trên Canvas Dash | High | 2026-12-10 |
 <!-- LESSON_INDEX_END -->
 
 ## 5. Candidate & draft lessons (chờ thêm bằng chứng hoặc duyệt kích hoạt)

@@ -133,6 +133,10 @@ TABLE_DESCRIPTIONS: dict[str, str] = {
     "RECON_CHAT_MEMBER": "Thành viên phòng chat, vai trò và mốc tin nhắn đã đọc tính badge chưa đọc",
     "RECON_CHAT_MESSAGE": "Tin nhắn trò chuyện nội bộ, hỗ trợ trả lời, chỉnh sửa và xóa mềm",
     "RECON_CHAT_ATTACHMENT": "Tệp đính kèm của tin nhắn chat nội bộ lưu cục bộ trong storage/chat",
+    "RECON_APPROVAL_POLICY": "Định nghĩa quy trình phê duyệt nhiều cấp đa phân hệ (phạm vi, điều kiện động, Maker-Checker, phiên bản)",
+    "RECON_APPROVAL_POLICY_STEP": "Cấu hình từng cấp duyệt trong quy trình (người duyệt theo vai trò/user, đồng thuận, điều kiện skip, trả về)",
+    "RECON_APPROVAL_INSTANCE": "Phiên trình phê duyệt đang chạy hoặc đã hoàn tất kèm bản chụp cấu hình và SHA-256 dữ liệu",
+    "RECON_APPROVAL_STEP_TASK": "Nhiệm vụ duyệt từng cấp theo vòng duyệt (ROUND_NO), lưu chữ ký đồng thuận và lý do trả về/từ chối",
 }
 
 _SQLITE_DIALECT = sqlite_dialect.dialect()

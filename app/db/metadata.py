@@ -2356,6 +2356,13 @@ recon_ocr_doc = Table(
     Column("LOCKED_AT", DateTime, nullable=True),
     Column("EXTERNAL_REF_ID", String(160), nullable=True),
     Column("SOURCE_ORIGINAL_PATH", String(500), nullable=True),
+    Column(
+        "APPROVAL_INSTANCE_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_APPROVAL_INSTANCE.ID", name="fk_recon_ocr_doc_approval_inst"),
+        nullable=True,
+    ),
+    Column("APPROVAL_STATE", String(20), nullable=False, default="NONE"),
     Column("PURGED_AT", DateTime, nullable=True),
     Column("PURGED_BY", String(60), nullable=True),
     Column("CREATED_BY", String(60), nullable=False),
@@ -2371,11 +2378,16 @@ recon_ocr_doc = Table(
         "REVIEW_STATUS IN ('PENDING', 'AUTO_OK', 'NEEDS_REVIEW', 'APPROVED', 'REJECTED', 'FAILED')",
         name="ck_recon_ocr_doc_review_status",
     ),
+    CheckConstraint(
+        "APPROVAL_STATE IN ('NONE', 'IN_PROGRESS', 'SENT_BACK', 'APPROVED', 'REJECTED')",
+        name="ck_recon_ocr_doc_approval_state",
+    ),
     Index("ix_recon_ocr_doc_batch", "BATCH_ID"),
     Index("ix_recon_ocr_doc_status_created", "REVIEW_STATUS", "CREATED_AT"),
     Index("ix_recon_ocr_doc_type", "DOC_TYPE_CODE"),
     Index("ix_recon_ocr_doc_sha256", "FILE_SHA256"),
     Index("ix_recon_ocr_doc_ext_ref", "EXTERNAL_REF_ID"),
+    Index("ix_recon_ocr_doc_approval_state", "APPROVAL_STATE"),
 )
 
 recon_ocr_line = Table(
@@ -2518,4 +2530,146 @@ recon_chat_attachment = Table(
     Column("CREATED_AT", DateTime, nullable=False),
     Index("ix_recon_chat_att_msg", "MESSAGE_ID"),
     Index("ix_recon_chat_att_room", "ROOM_ID"),
+)
+
+# ---------------------------------------------------------------------------
+# Hệ thống Quy trình phê duyệt nhiều cấp GĐ1 (Task 132)
+# ---------------------------------------------------------------------------
+
+recon_approval_policy = Table(
+    "RECON_APPROVAL_POLICY",
+    metadata,
+    pk_id_column(),
+    Column("CODE", String(60), nullable=False),
+    Column("NAME", String(200), nullable=False),
+    Column("DESCRIPTION", String(1000), nullable=True),
+    Column("ENTITY_TYPE", String(40), nullable=False, default="OCR_DOC"),
+    Column("SCOPE_FILTER_JSON", JsonText, nullable=True),
+    Column("TRIGGER_MODE", String(30), nullable=False, default="MANUAL_SUBMIT"),
+    Column("CONDITION_RULES_JSON", JsonText, nullable=True),
+    Column("PRIORITY", Integer, nullable=False, default=100),
+    Column("MAKER_CHECKER_MODE", String(30), nullable=False, default="NO_SELF_APPROVE"),
+    Column("REQUIRE_COMMENT_ON_OVERRIDE", String(1), nullable=False, default="Y"),
+    Column("POST_ACTION_JSON", JsonText, nullable=True),
+    Column("POLICY_VERSION", Integer, nullable=False, default=1),
+    Column("IS_ACTIVE", String(1), nullable=False, default="N"),
+    Column("CREATED_BY", String(60), nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Column("UPDATED_BY", String(60), nullable=False),
+    Column("UPDATED_AT", DateTime, nullable=False),
+    Column("ROW_VERSION", Integer, nullable=False, default=1),
+    UniqueConstraint("CODE", name="uq_recon_approval_policy_code"),
+    CheckConstraint(
+        "ENTITY_TYPE IN ('OCR_DOC', 'ISSUE', 'TEMPLATE', 'DATASET_BATCH')",
+        name="ck_recon_approval_policy_entity",
+    ),
+    CheckConstraint(
+        "TRIGGER_MODE IN ('MANUAL_SUBMIT', 'AUTO_ON_CLEAN_OCR')",
+        name="ck_recon_approval_policy_trigger",
+    ),
+    CheckConstraint(
+        "MAKER_CHECKER_MODE IN ('NONE', 'NO_SELF_APPROVE', 'STRICT_FOUR_EYES')",
+        name="ck_recon_approval_policy_mc",
+    ),
+    CheckConstraint(
+        "REQUIRE_COMMENT_ON_OVERRIDE IN ('Y', 'N')",
+        name="ck_recon_approval_policy_comment_yn",
+    ),
+    CheckConstraint("IS_ACTIVE IN ('Y', 'N')", name="ck_recon_approval_policy_active"),
+    Index("ix_recon_approval_policy_entity_prio", "ENTITY_TYPE", "IS_ACTIVE", "PRIORITY"),
+)
+
+recon_approval_policy_step = Table(
+    "RECON_APPROVAL_POLICY_STEP",
+    metadata,
+    pk_id_column(),
+    Column(
+        "POLICY_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_APPROVAL_POLICY.ID", ondelete="CASCADE", name="fk_recon_approval_step_policy"),
+        nullable=False,
+    ),
+    Column("STEP_NO", Integer, nullable=False),
+    Column("STEP_NAME", String(160), nullable=False),
+    Column("APPROVER_TYPE", String(20), nullable=False, default="ROLE"),
+    Column("APPROVER_REFS_JSON", JsonText, nullable=True),
+    Column("APPROVAL_MODE", String(20), nullable=False, default="ANY_ONE"),
+    Column("QUORUM_COUNT", Integer, nullable=True),
+    Column("SKIP_CONDITION_JSON", JsonText, nullable=True),
+    Column("SEND_BACK_TARGET", String(20), nullable=False, default="SUBMITTER"),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Column("UPDATED_AT", DateTime, nullable=False),
+    UniqueConstraint("POLICY_ID", "STEP_NO", name="uq_recon_approval_step_policy_no"),
+    CheckConstraint("APPROVER_TYPE IN ('ROLE', 'USERS')", name="ck_recon_approval_step_type"),
+    CheckConstraint("APPROVAL_MODE IN ('ANY_ONE', 'ALL', 'QUORUM')", name="ck_recon_approval_step_mode"),
+    CheckConstraint(
+        "SEND_BACK_TARGET IN ('SUBMITTER', 'PREVIOUS_STEP')",
+        name="ck_recon_approval_step_sendback",
+    ),
+    Index("ix_recon_approval_step_policy", "POLICY_ID", "STEP_NO"),
+)
+
+recon_approval_instance = Table(
+    "RECON_APPROVAL_INSTANCE",
+    metadata,
+    pk_id_column(),
+    Column("ENTITY_TYPE", String(40), nullable=False),
+    Column("ENTITY_ID", BigInteger().with_variant(Integer, "sqlite"), nullable=False),
+    Column(
+        "POLICY_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_APPROVAL_POLICY.ID", name="fk_recon_approval_inst_policy"),
+        nullable=False,
+    ),
+    Column("POLICY_CODE", String(60), nullable=False),
+    Column("POLICY_VERSION", Integer, nullable=False, default=1),
+    Column("POLICY_SNAPSHOT_JSON", JsonText, nullable=True),
+    Column("ROUND_NO", Integer, nullable=False, default=1),
+    Column("CURRENT_STEP_NO", Integer, nullable=True),
+    Column("STATUS", String(20), nullable=False, default="IN_PROGRESS"),
+    Column("SNAPSHOT_SHA256", String(64), nullable=False),
+    Column("SUBMITTED_BY", String(60), nullable=False),
+    Column("SUBMITTED_AT", DateTime, nullable=False),
+    Column("COMPLETED_BY", String(60), nullable=True),
+    Column("COMPLETED_AT", DateTime, nullable=True),
+    Column("FINAL_NOTE", String(1000), nullable=True),
+    Column("ROW_VERSION", Integer, nullable=False, default=1),
+    CheckConstraint(
+        "STATUS IN ('IN_PROGRESS', 'SENT_BACK', 'APPROVED', 'REJECTED', 'CANCELLED')",
+        name="ck_recon_approval_inst_status",
+    ),
+    Index("ix_recon_approval_inst_entity", "ENTITY_TYPE", "ENTITY_ID"),
+    Index("ix_recon_approval_inst_policy", "POLICY_ID"),
+    Index("ix_recon_approval_inst_status", "STATUS", "SUBMITTED_AT"),
+)
+
+recon_approval_step_task = Table(
+    "RECON_APPROVAL_STEP_TASK",
+    metadata,
+    pk_id_column(),
+    Column(
+        "INSTANCE_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_APPROVAL_INSTANCE.ID", ondelete="CASCADE", name="fk_recon_approval_task_inst"),
+        nullable=False,
+    ),
+    Column("ROUND_NO", Integer, nullable=False, default=1),
+    Column("STEP_NO", Integer, nullable=False),
+    Column("STEP_NAME", String(160), nullable=False),
+    Column("ASSIGNED_TYPE", String(20), nullable=False, default="ROLE"),
+    Column("ASSIGNED_REFS_JSON", JsonText, nullable=True),
+    Column("APPROVAL_MODE", String(20), nullable=False, default="ANY_ONE"),
+    Column("STATUS", String(20), nullable=False, default="WAITING"),
+    Column("SKIP_REASON", String(500), nullable=True),
+    Column("APPROVALS_JSON", JsonText, nullable=True),
+    Column("ACTED_BY", String(60), nullable=True),
+    Column("ACTED_AT", DateTime, nullable=True),
+    Column("COMMENT_TEXT", String(1000), nullable=True),
+    Column("CREATED_AT", DateTime, nullable=False),
+    CheckConstraint(
+        "STATUS IN ('WAITING', 'PENDING', 'APPROVED', 'SKIPPED', 'SENT_BACK', 'REJECTED', 'CANCELLED')",
+        name="ck_recon_approval_task_status",
+    ),
+    Index("ix_recon_approval_task_inst_round", "INSTANCE_ID", "ROUND_NO", "STEP_NO"),
+    Index("ix_recon_approval_task_status", "STATUS"),
 )

@@ -238,7 +238,7 @@ def test_data_model_perf_and_interactions_e2e(live_dm_server: dict[str, Any]) ->
         t0 = time.perf_counter()
         page.goto(f"{base_url}/data-model", wait_until="domcontentloaded")
         page.wait_for_function(
-            "() => document.querySelectorAll('.dm-entity').length === 86",
+            "() => document.querySelectorAll('.dm-entity').length === 90",
             timeout=15000,
         )
         cold_ms = (time.perf_counter() - t0) * 1000
@@ -255,7 +255,7 @@ def test_data_model_perf_and_interactions_e2e(live_dm_server: dict[str, Any]) ->
         t1 = time.perf_counter()
         page.reload(wait_until="domcontentloaded")
         page.wait_for_function(
-            "() => document.querySelectorAll('.dm-entity').length === 86",
+            "() => document.querySelectorAll('.dm-entity').length === 90",
             timeout=15000,
         )
         warm_ms = (time.perf_counter() - t1) * 1000
@@ -329,7 +329,7 @@ def test_data_model_perf_and_interactions_e2e(live_dm_server: dict[str, Any]) ->
             timeout=10000,
         )
         ping_ms = _assert_ui_responsive(page, "header:Đồng bộ schema (SYNCED)")
-        assert page.evaluate("() => document.querySelectorAll('.dm-entity').length") == 86
+        assert page.evaluate("() => document.querySelectorAll('.dm-entity').length") == 90
         sync_ms = (time.perf_counter() - t_sync) * 1000
         print(f"[E2E /data-model] sync_schema_75_tables_ms={sync_ms:.0f}ms main_thread_ping_ms={ping_ms:.0f}ms")
         assert sync_ms < 8000, f"Đồng bộ schema quá chậm: {sync_ms:.0f}ms"
@@ -347,7 +347,7 @@ def test_data_model_perf_and_interactions_e2e(live_dm_server: dict[str, Any]) ->
         page.wait_for_function("() => document.querySelectorAll('.dm-entity').length === 21", timeout=8000)
         _assert_ui_responsive(page, "filter:domain=Báo cáo")
         _select_dmc_option(page, "#data-model-domain-filter", "Tất cả phân hệ")
-        page.wait_for_function("() => document.querySelectorAll('.dm-entity').length === 86", timeout=8000)
+        page.wait_for_function("() => document.querySelectorAll('.dm-entity').length === 90", timeout=8000)
         _assert_ui_responsive(page, "filter:domain=Tất cả")
 
         _select_dmc_option(page, "#data-model-mode-select", "Chỉ tên table")
@@ -360,7 +360,7 @@ def test_data_model_perf_and_interactions_e2e(live_dm_server: dict[str, Any]) ->
         page.locator("button[aria-label='Thao tác RECON_APP_SETTING']").click()
         page.get_by_text("Xem columns", exact=True).click()
         page.wait_for_function(
-            "() => document.querySelectorAll('#data-model-canvas-inner .dm-col-row').length === 1180",
+            "() => document.querySelectorAll('#data-model-canvas-inner .dm-col-row').length === 1245",
             timeout=8000,
         )
         _assert_ui_responsive(page, "menu:Xem columns từ compact->relations")
@@ -379,7 +379,7 @@ def test_data_model_perf_and_interactions_e2e(live_dm_server: dict[str, Any]) ->
         t_clr = time.perf_counter()
         page.locator("[data-dm-empty-action='clear-filter']").click()
         page.wait_for_function(
-            "() => document.querySelectorAll('.dm-entity').length === 86",
+            "() => document.querySelectorAll('.dm-entity').length === 90",
             timeout=10000,
         )
         clr_ms = (time.perf_counter() - t_clr) * 1000
@@ -397,8 +397,8 @@ def test_data_model_perf_and_interactions_e2e(live_dm_server: dict[str, Any]) ->
                 return { paths: paths.length, dots: dots.length, hasCurve: sampleD.includes(' C ') };
             }"""
         )
-        assert svg_info["paths"] == 110, f"Thiếu đường SVG FK: {svg_info}"
-        assert svg_info["dots"] == 220, f"Thiếu chấm kết nối đầu/cuối SVG: {svg_info}"
+        assert svg_info["paths"] == 114, f"Thiếu đường SVG FK: {svg_info}"
+        assert svg_info["dots"] == 228, f"Thiếu chấm kết nối đầu/cuối SVG: {svg_info}"
         assert svg_info["hasCurve"], f"Đường nối không phải Cubic Bezier: {svg_info}"
 
         before_left = page.evaluate(
@@ -493,7 +493,7 @@ def test_data_model_perf_and_interactions_e2e(live_dm_server: dict[str, Any]) ->
                     detailRightGap: Math.round(hr.right - br.right),
                     explorerRightGap: Math.round(ehr.right - ebr.right),
                     hasPkBadge: document.querySelectorAll('.dm-badge-pk').length > 0,
-                    hasDomainPill: document.querySelectorAll('.dm-domain-pill').length === 86,
+                    hasDomainPill: document.querySelectorAll('.dm-domain-pill').length === 90,
                 };
             }"""
         )

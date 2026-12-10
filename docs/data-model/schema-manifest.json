@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-10T02:54:08.293617+00:00",
+  "generated_at": "2026-12-10T09:13:47.815337+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -191,6 +191,744 @@
           "name": "uq_recon_api_conn_code"
         }
       ]
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ENTITY_TYPE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(40)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ENTITY_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_APPROVAL_POLICY.ID",
+          "name": "POLICY_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "POLICY_CODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "POLICY_VERSION",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "POLICY_SNAPSHOT_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "ROUND_NO",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CURRENT_STEP_NO",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "IN_PROGRESS",
+          "foreign_key": null,
+          "name": "STATUS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SNAPSHOT_SHA256",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(64)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SUBMITTED_BY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SUBMITTED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "COMPLETED_BY",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "COMPLETED_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "FINAL_NOTE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(1000)",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "ROW_VERSION",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        }
+      ],
+      "description": "Phiên trình phê duyệt đang chạy hoặc đã hoàn tất kèm bản chụp cấu hình và SHA-256 dữ liệu",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [
+        {
+          "column": "POLICY_ID",
+          "constraint_name": "fk_recon_approval_inst_policy",
+          "on_delete": null,
+          "references_column": "ID",
+          "references_table": "RECON_APPROVAL_POLICY"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "ENTITY_TYPE",
+            "ENTITY_ID"
+          ],
+          "name": "ix_recon_approval_inst_entity",
+          "unique": false
+        },
+        {
+          "columns": [
+            "POLICY_ID"
+          ],
+          "name": "ix_recon_approval_inst_policy",
+          "unique": false
+        },
+        {
+          "columns": [
+            "STATUS",
+            "SUBMITTED_AT"
+          ],
+          "name": "ix_recon_approval_inst_status",
+          "unique": false
+        }
+      ],
+      "name": "RECON_APPROVAL_INSTANCE",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0037_approval_workflow_core",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": []
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": true
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "NAME",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(200)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "DESCRIPTION",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(1000)",
+          "unique": false
+        },
+        {
+          "default": "OCR_DOC",
+          "foreign_key": null,
+          "name": "ENTITY_TYPE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(40)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SCOPE_FILTER_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "MANUAL_SUBMIT",
+          "foreign_key": null,
+          "name": "TRIGGER_MODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(30)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CONDITION_RULES_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "100",
+          "foreign_key": null,
+          "name": "PRIORITY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "NO_SELF_APPROVE",
+          "foreign_key": null,
+          "name": "MAKER_CHECKER_MODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(30)",
+          "unique": false
+        },
+        {
+          "default": "Y",
+          "foreign_key": null,
+          "name": "REQUIRE_COMMENT_ON_OVERRIDE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "POST_ACTION_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "POLICY_VERSION",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "N",
+          "foreign_key": null,
+          "name": "IS_ACTIVE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_BY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_BY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "ROW_VERSION",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        }
+      ],
+      "description": "Định nghĩa quy trình phê duyệt nhiều cấp đa phân hệ (phạm vi, điều kiện động, Maker-Checker, phiên bản)",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [],
+      "indexes": [
+        {
+          "columns": [
+            "ENTITY_TYPE",
+            "IS_ACTIVE",
+            "PRIORITY"
+          ],
+          "name": "ix_recon_approval_policy_entity_prio",
+          "unique": false
+        }
+      ],
+      "name": "RECON_APPROVAL_POLICY",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0037_approval_workflow_core",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": [
+        {
+          "columns": [
+            "CODE"
+          ],
+          "name": "uq_recon_approval_policy_code"
+        }
+      ]
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_APPROVAL_POLICY.ID",
+          "name": "POLICY_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "STEP_NO",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "STEP_NAME",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(160)",
+          "unique": false
+        },
+        {
+          "default": "ROLE",
+          "foreign_key": null,
+          "name": "APPROVER_TYPE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "APPROVER_REFS_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "ANY_ONE",
+          "foreign_key": null,
+          "name": "APPROVAL_MODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "QUORUM_COUNT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SKIP_CONDITION_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "SUBMITTER",
+          "foreign_key": null,
+          "name": "SEND_BACK_TARGET",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Cấu hình từng cấp duyệt trong quy trình (người duyệt theo vai trò/user, đồng thuận, điều kiện skip, trả về)",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [
+        {
+          "column": "POLICY_ID",
+          "constraint_name": "fk_recon_approval_step_policy",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_APPROVAL_POLICY"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "POLICY_ID",
+            "STEP_NO"
+          ],
+          "name": "ix_recon_approval_step_policy",
+          "unique": false
+        }
+      ],
+      "name": "RECON_APPROVAL_POLICY_STEP",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0037_approval_workflow_core",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": [
+        {
+          "columns": [
+            "POLICY_ID",
+            "STEP_NO"
+          ],
+          "name": "uq_recon_approval_step_policy_no"
+        }
+      ]
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_APPROVAL_INSTANCE.ID",
+          "name": "INSTANCE_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "ROUND_NO",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "STEP_NO",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "STEP_NAME",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(160)",
+          "unique": false
+        },
+        {
+          "default": "ROLE",
+          "foreign_key": null,
+          "name": "ASSIGNED_TYPE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ASSIGNED_REFS_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "ANY_ONE",
+          "foreign_key": null,
+          "name": "APPROVAL_MODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": "WAITING",
+          "foreign_key": null,
+          "name": "STATUS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SKIP_REASON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "APPROVALS_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ACTED_BY",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ACTED_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "COMMENT_TEXT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(1000)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Nhiệm vụ duyệt từng cấp theo vòng duyệt (ROUND_NO), lưu chữ ký đồng thuận và lý do trả về/từ chối",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [
+        {
+          "column": "INSTANCE_ID",
+          "constraint_name": "fk_recon_approval_task_inst",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_APPROVAL_INSTANCE"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "INSTANCE_ID",
+            "ROUND_NO",
+            "STEP_NO"
+          ],
+          "name": "ix_recon_approval_task_inst_round",
+          "unique": false
+        },
+        {
+          "columns": [
+            "STATUS"
+          ],
+          "name": "ix_recon_approval_task_status",
+          "unique": false
+        }
+      ],
+      "name": "RECON_APPROVAL_STEP_TASK",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0037_approval_workflow_core",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": []
     },
     {
       "columns": [
@@ -6474,6 +7212,24 @@
         },
         {
           "default": null,
+          "foreign_key": "RECON_APPROVAL_INSTANCE.ID",
+          "name": "APPROVAL_INSTANCE_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "NONE",
+          "foreign_key": null,
+          "name": "APPROVAL_STATE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
           "foreign_key": null,
           "name": "PURGED_AT",
           "nullable": true,
@@ -6541,6 +7297,13 @@
       "domain_label": "Đối soát",
       "foreign_keys": [
         {
+          "column": "APPROVAL_INSTANCE_ID",
+          "constraint_name": "fk_recon_ocr_doc_approval_inst",
+          "on_delete": null,
+          "references_column": "ID",
+          "references_table": "RECON_APPROVAL_INSTANCE"
+        },
+        {
           "column": "BATCH_ID",
           "constraint_name": "fk_recon_ocr_doc_batch",
           "on_delete": "CASCADE",
@@ -6556,6 +7319,13 @@
         }
       ],
       "indexes": [
+        {
+          "columns": [
+            "APPROVAL_STATE"
+          ],
+          "name": "ix_recon_ocr_doc_approval_state",
+          "unique": false
+        },
         {
           "columns": [
             "BATCH_ID"
@@ -13834,6 +14604,6 @@
       ]
     }
   ],
-  "version": "0036_internal_chat_core",
+  "version": "0037_approval_workflow_core",
   "warnings": []
 }

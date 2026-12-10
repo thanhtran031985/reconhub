@@ -3791,6 +3791,31 @@ tr.menus-drop-into > td {
   display: none !important;
 }
 
+.ocr-toolbar-sep {
+  color: var(--border-strong);
+  user-select: none;
+  padding: 0 2px;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.ocr-approval-inline-group {
+  display: inline-flex;
+  align-items: center;
+}
+
+.ocr-approval-strip {
+  flex-shrink: 0;
+}
+
+.ocr-approval-strip > div:empty {
+  display: none;
+}
+
+.ocr-approval-strip:has(> div:not(:empty)) {
+  padding: var(--space-8) var(--space-8) 0 var(--space-8);
+}
+
 .tabulator .tabulator-row.ocr-row-selected {
   background-color: var(--primary-soft) !important;
 }
@@ -5572,4 +5597,729 @@ tr.menus-drop-into > td {
 
 .chat-hidden {
   display: none !important;
+}
+
+/* =========================================================================
+   Task 132: Visual Approval Flow Diagram (.aflow-*) — 100% Design Tokens
+   ========================================================================= */
+
+.aflow-canvas {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  padding: var(--space-12) var(--space-8) var(--space-20);
+  box-sizing: border-box;
+}
+
+.aflow-canvas-readonly {
+  padding: var(--space-8) var(--space-4) var(--space-12);
+}
+
+.aflow-node {
+  width: 100%;
+  max-width: 560px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background-color: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-card);
+  padding: var(--space-10) var(--space-12);
+  box-sizing: border-box;
+  transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
+}
+
+.aflow-node-trigger {
+  border-left: 3px solid var(--primary);
+  background-color: var(--surface);
+}
+
+.aflow-node-end {
+  border-left: 3px solid var(--ok);
+  background-color: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.aflow-node-empty {
+  border-style: dashed;
+  border-color: var(--line-strong);
+  background-color: var(--surface-2);
+  color: var(--ink-soft);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: var(--space-4);
+  padding: var(--space-16) var(--space-12);
+}
+
+.aflow-empty-title {
+  font-size: var(--type-body-size);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.aflow-empty-desc {
+  font-size: var(--type-body-sm-size);
+  color: var(--ink-soft);
+}
+
+.aflow-node-step {
+  border-left: 3px solid var(--line-strong);
+  padding: 0;
+  overflow: hidden;
+}
+
+.aflow-node-step:hover {
+  border-color: var(--primary);
+}
+
+.aflow-node-step.is-selected {
+  border-color: var(--primary);
+  border-left-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-soft), var(--shadow-card);
+}
+
+/* Trạng thái mô phỏng Dry-run (builder mode) */
+.aflow-node.sim-active {
+  border-color: var(--ok);
+  border-left-color: var(--ok);
+  background-color: var(--ok-soft);
+}
+
+.aflow-node.sim-skipped {
+  border-style: dashed;
+  border-color: var(--off);
+  border-left-color: var(--off);
+  background-color: var(--surface-2);
+  opacity: 0.85;
+}
+
+.aflow-node.sim-conflict {
+  border-color: var(--warn);
+  border-left-color: var(--warn);
+  background-color: var(--warn-soft);
+}
+
+/* Trạng thái thật từng cấp trong Modal sơ đồ dọc */
+.aflow-task-node.is-approved {
+  border-left-color: var(--ok);
+}
+
+.aflow-task-node.is-pending {
+  border-color: var(--info);
+  border-left-color: var(--info);
+  background-color: var(--info-soft);
+}
+
+.aflow-task-node.is-skipped {
+  border-style: dashed;
+  border-left-color: var(--off);
+  background-color: var(--surface-2);
+}
+
+.aflow-task-node.is-sent-back {
+  border-color: var(--warn);
+  border-left-color: var(--warn);
+  background-color: var(--warn-soft);
+}
+
+.aflow-task-node.is-rejected {
+  border-color: var(--crit);
+  border-left-color: var(--crit);
+  background-color: var(--crit-soft);
+}
+
+.aflow-task-node.is-waiting,
+.aflow-task-node.is-cancelled {
+  border-left-color: var(--off);
+}
+
+.aflow-node-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  flex-wrap: wrap;
+}
+
+.aflow-node-title-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  min-width: 0;
+  color: var(--ink);
+}
+
+.aflow-node-kicker {
+  font-size: var(--type-caption-size);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--primary);
+}
+
+.aflow-end-title {
+  font-size: var(--type-body-size);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.aflow-end-note {
+  font-size: var(--type-body-sm-size);
+  color: var(--ink-soft);
+}
+
+.aflow-badge-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+}
+
+.aflow-step-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-6);
+  padding: var(--space-6) var(--space-10);
+  border-bottom: 1px solid var(--line);
+  background-color: var(--surface-2);
+}
+
+.aflow-node-step.is-selected .aflow-step-head {
+  background-color: var(--primary-soft);
+}
+
+.aflow-step-select-btn {
+  flex: 1 1 0%;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  padding: var(--space-2) var(--space-4);
+  margin: 0;
+  border: none;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  font-family: var(--font-ui);
+}
+
+.aflow-step-select-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.aflow-step-num {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--space-2) var(--space-6);
+  border-radius: var(--radius-chip);
+  background-color: var(--primary-soft);
+  color: var(--primary);
+  font-size: var(--type-chip-size);
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.aflow-step-name {
+  font-size: var(--type-body-size);
+  font-weight: 600;
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aflow-step-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.aflow-node-content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  padding: var(--space-8) var(--space-10);
+}
+
+.aflow-node-trigger .aflow-node-content {
+  padding: var(--space-8) 0 0;
+}
+
+.aflow-task-node .aflow-node-head {
+  padding: var(--space-6) var(--space-10);
+  border-bottom: 1px solid var(--line);
+  background-color: var(--surface-2);
+}
+
+.aflow-meta-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  font-size: var(--type-body-sm-size);
+  color: var(--ink);
+  line-height: 1.4;
+}
+
+.aflow-meta-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-6);
+}
+
+.aflow-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-2) var(--space-6);
+  border-radius: var(--radius-chip);
+  border: 1px solid var(--line);
+  background-color: var(--surface-2);
+  color: var(--ink-soft);
+  font-size: var(--type-chip-size);
+}
+
+.aflow-cond-box {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-6);
+  padding: var(--space-6) var(--space-8);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--line);
+  background-color: var(--surface-2);
+  color: var(--ink-soft);
+  font-size: var(--type-body-sm-size);
+  line-height: 1.4;
+}
+
+.aflow-skip-branch {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-6);
+  padding: var(--space-6) var(--space-8);
+  border-radius: var(--radius-control);
+  border: 1px dashed var(--line-strong);
+  border-left: 3px dashed var(--purple);
+  background-color: var(--purple-soft);
+  color: var(--ink);
+  font-size: var(--type-body-sm-size);
+  line-height: 1.4;
+}
+
+.aflow-lint-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.aflow-lint-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-6);
+  padding: var(--space-4) var(--space-8);
+  border-radius: var(--radius-control);
+  font-size: var(--type-body-sm-size);
+  line-height: 1.35;
+}
+
+.aflow-lint-row.is-error {
+  border: 1px solid var(--crit);
+  background-color: var(--crit-soft);
+  color: var(--ink);
+}
+
+.aflow-lint-row.is-warn {
+  border: 1px solid var(--warn);
+  background-color: var(--warn-soft);
+  color: var(--ink);
+}
+
+.aflow-lint-msg {
+  flex: 1 1 0%;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.aflow-sim-pill {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-6);
+  padding: var(--space-4) var(--space-8);
+  border-radius: var(--radius-control);
+  font-size: var(--type-body-sm-size);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.aflow-sim-pill.is-run {
+  border: 1px solid var(--ok);
+  background-color: var(--ok-soft);
+  color: var(--ok);
+}
+
+.aflow-sim-pill.is-skip {
+  border: 1px dashed var(--off);
+  background-color: var(--off-soft);
+  color: var(--off);
+}
+
+.aflow-sim-pill.is-conflict {
+  border: 1px solid var(--warn);
+  background-color: var(--warn-soft);
+  color: var(--warn);
+}
+
+/* Đường nối dọc + nút [+] chèn cấp */
+.aflow-connector {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  color: var(--line-strong);
+  padding: var(--space-2) 0;
+}
+
+.aflow-conn-stem {
+  width: 2px;
+  height: 12px;
+  background-color: var(--line-strong);
+}
+
+.aflow-conn-arrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: -4px;
+  color: var(--line-strong);
+}
+
+.aflow-connector.is-sim-active .aflow-conn-stem {
+  background-color: var(--ok);
+}
+
+.aflow-connector.is-sim-active .aflow-conn-arrow {
+  color: var(--ok);
+}
+
+.aflow-connector.is-sim-skipped .aflow-conn-stem {
+  width: 0;
+  border-left: 2px dashed var(--off);
+  background-color: transparent;
+}
+
+.aflow-connector.is-sim-skipped .aflow-conn-arrow {
+  color: var(--off);
+}
+
+.aflow-connector.is-sim-conflict .aflow-conn-stem {
+  background-color: var(--warn);
+}
+
+.aflow-connector.is-sim-conflict .aflow-conn-arrow {
+  color: var(--warn);
+}
+
+.aflow-insert-btn {
+  background-color: var(--surface);
+  margin: var(--space-2) 0;
+}
+
+/* Mode Tracker — Thanh ngang gọn trên /ocr-documents */
+.aflow-tracker-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-6) var(--space-10);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background-color: var(--surface-2);
+}
+
+.aflow-tracker-idle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  font-size: var(--type-body-sm-size);
+  color: var(--ink-soft);
+  font-weight: 500;
+}
+
+.aflow-tracker-idle-label.is-ready {
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.aflow-tracker-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  padding: var(--space-6) var(--space-8);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background-color: var(--surface);
+}
+
+.aflow-tracker-nodes {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  flex: 1 1 0%;
+  min-width: 0;
+  overflow-x: auto;
+  padding-bottom: var(--space-2);
+}
+
+.aflow-tracker-arrow {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ink-soft);
+  flex-shrink: 0;
+}
+
+.aflow-tracker-action {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+}
+
+.aflow-tracker-pill {
+  display: inline-flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-4) var(--space-8);
+  border-radius: var(--radius-step);
+  border: 1px solid var(--line);
+  background-color: var(--surface-2);
+  color: var(--ink);
+  flex-shrink: 0;
+  font-size: var(--type-chip-size);
+}
+
+.aflow-tracker-pill.is-start,
+.aflow-tracker-pill.aflow-tracker-end {
+  flex-direction: row;
+  align-items: center;
+  gap: var(--space-4);
+  font-weight: 600;
+}
+
+.aflow-tracker-pill.is-start {
+  border-color: var(--primary);
+  background-color: var(--primary-soft);
+  color: var(--primary);
+}
+
+.aflow-tracker-pill.is-approved {
+  border-color: var(--ok);
+  background-color: var(--ok-soft);
+  color: var(--ok);
+}
+
+.aflow-tracker-pill.is-pending {
+  border-color: var(--info);
+  background-color: var(--info-soft);
+  color: var(--info);
+}
+
+.aflow-tracker-pill.is-skipped {
+  border-style: dashed;
+  border-color: var(--off);
+  background-color: var(--off-soft);
+  color: var(--off);
+}
+
+.aflow-tracker-pill.is-sent-back {
+  border-color: var(--warn);
+  background-color: var(--warn-soft);
+  color: var(--warn);
+}
+
+.aflow-tracker-pill.is-rejected {
+  border-color: var(--crit);
+  background-color: var(--crit-soft);
+  color: var(--crit);
+}
+
+.aflow-tracker-pill.is-waiting,
+.aflow-tracker-pill.is-cancelled {
+  border-color: var(--line);
+  background-color: var(--surface-2);
+  color: var(--ink-soft);
+}
+
+.aflow-tracker-pill-top {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.aflow-tracker-step-title {
+  color: var(--ink);
+}
+
+.aflow-tracker-pill-sub {
+  font-size: var(--type-caption-size);
+  color: var(--ink-soft);
+  white-space: nowrap;
+}
+
+/* Modal Sơ đồ đầy đủ & Lịch sử vòng duyệt (2 tab, sơ đồ ngang không scroll) */
+.aflow-modal-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-10);
+}
+
+.aflow-modal-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: var(--space-8);
+  padding: var(--space-8) var(--space-10);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background-color: var(--surface-2);
+}
+
+.aflow-modal-summary-6col {
+  grid-template-columns: 1.8fr repeat(5, minmax(0, 1fr));
+  align-items: center;
+}
+
+.aflow-kv-wide {
+  min-width: 0;
+}
+
+.aflow-canvas-horizontal {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: stretch;
+  justify-content: center;
+  gap: var(--space-8);
+  padding: var(--space-10);
+}
+
+.aflow-canvas-horizontal .aflow-h-node {
+  width: auto;
+  max-width: 260px;
+  min-width: 190px;
+  flex: 1 1 200px;
+  padding: var(--space-8) var(--space-10);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.aflow-canvas-horizontal .aflow-h-node-edge {
+  min-width: 155px;
+  max-width: 205px;
+  flex: 0 1 180px;
+  justify-content: center;
+}
+
+.aflow-canvas-horizontal .aflow-node-head {
+  padding: 0;
+  gap: var(--space-6);
+}
+
+.aflow-canvas-horizontal .aflow-node-content {
+  padding: 0;
+  gap: var(--space-4);
+}
+
+.aflow-h-connector {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--ink-soft);
+  flex-shrink: 0;
+  padding: 0 var(--space-2);
+}
+
+.aflow-history-table-scroll {
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.aflow-kv {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.aflow-kv-label {
+  font-size: var(--type-caption-size);
+  color: var(--ink-soft);
+  font-weight: 600;
+}
+
+.aflow-kv-val {
+  font-size: var(--type-body-sm-size);
+  color: var(--ink);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.aflow-mono {
+  font-family: var(--font-mono);
+  font-size: var(--type-code-size);
+}
+
+.aflow-modal-section-title {
+  font-size: var(--type-section-title-size);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.aflow-history-table {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  overflow: hidden;
+  background-color: var(--surface);
+}
+
+.aflow-history-head,
+.aflow-history-row {
+  display: grid;
+  grid-template-columns: 72px 1.2fr 124px 110px 136px 1.4fr;
+  gap: var(--space-8);
+  align-items: center;
+  padding: var(--space-6) var(--space-10);
+  font-size: var(--type-body-sm-size);
+}
+
+.aflow-history-head {
+  background-color: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+  font-weight: 600;
+  color: var(--ink-soft);
+}
+
+.aflow-history-row {
+  border-bottom: 1px solid var(--line);
+  color: var(--ink);
+}
+
+.aflow-history-row:last-child {
+  border-bottom: none;
+}
+
+.aflow-history-note {
+  color: var(--ink-soft);
+  word-break: break-word;
 }

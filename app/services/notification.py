@@ -59,6 +59,10 @@ EVENT_TYPES: dict[str, dict[str, Any]] = {
     "QUEUE_STUCK": {"label": "Hàng đợi có mục kẹt", "default": True, "scope": "admin"},
     "MIGRATION_DONE": {"label": "Chuyển Oracle xong", "default": True, "scope": "admin"},
     "MIGRATION_FAILED": {"label": "Chuyển Oracle lỗi", "default": True, "scope": "admin"},
+    "APPROVAL_REQUESTED": {"label": "Chứng từ chờ phê duyệt", "default": True, "scope": "owner"},
+    "APPROVAL_SENT_BACK": {"label": "Chứng từ bị trả về sửa", "default": True, "scope": "owner"},
+    "APPROVAL_COMPLETED": {"label": "Chứng từ đã duyệt hoàn tất", "default": True, "scope": "owner"},
+    "APPROVAL_REJECTED": {"label": "Chứng từ bị từ chối duyệt", "default": True, "scope": "owner"},
 }
 
 # Chống spam thông báo hệ thống: tối đa 1 lần mỗi loại trong 60 phút.
@@ -70,6 +74,10 @@ EVENT_GROUPS: list[dict[str, Any]] = [
     {"label": "Báo cáo", "types": ["REPORT_RUN_FAILED", "REPORT_RUN_DONE"]},
     {"label": "Xuất Excel", "types": ["EXPORT_FAILED", "EXPORT_DONE"]},
     {"label": "Chạy bộ", "types": ["BATCH_FAILED", "BATCH_DONE"]},
+    {
+        "label": "Phê duyệt nhiều cấp",
+        "types": ["APPROVAL_REQUESTED", "APPROVAL_SENT_BACK", "APPROVAL_COMPLETED", "APPROVAL_REJECTED"],
+    },
     {"label": "Hệ thống (chỉ ADMIN)", "types": ["WORKER_DOWN", "QUEUE_STUCK", "MIGRATION_DONE", "MIGRATION_FAILED"]},
 ]
 

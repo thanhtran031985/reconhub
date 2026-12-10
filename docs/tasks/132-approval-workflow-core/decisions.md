@@ -1,0 +1,12 @@
+# Quyết định — 132-approval-workflow-core
+
+| Ngày | Quyết định | Lý do | Ảnh hưởng spec/thiết kế |
+|---|---|---|---|
+| 2026-12-10 | Đặt trang đăng ký quy trình tại `/approval-workflows` (nhóm `CAU_HINH`) kèm nút liên kết nhanh trên `/ocr-documents` và tách component sơ đồ dùng chung `approval_flow_diagram.py` (`builder` dọc + `tracker` ngang) | Giữ màn `/ocr-documents` gọn cho tác nghiệp rà soát chứng từ, tuân thủ `UI-001` (không import chéo page), đồng thời tái sử dụng trực tiếp cho các phân hệ khác ở GĐ2 (Task 133) | Thêm menu `approval_workflows` và 4 bảng `RECON_APPROVAL_*` |
+| 2026-12-10 | Chốt seed mặc định 1 quy trình mẫu Nháp (`IS_ACTIVE = 'N'`) `WF_OCR_INVOICE_2STEP` trong migration `0037` và lazy-seed khi mở trang | Giúp Admin mở `/approval-workflows` có ngay sơ đồ 2 cấp tham khảo, không làm thay đổi luồng duyệt 1 bước hiện tại cho đến khi chủ động bật | Migration `0037_approval_workflow_core.py` & `approval_repo.seed_default_draft_policy_if_empty` |
+| 2026-12-10 | Chỉ kiểm tra `SNAPSHOT_SHA256` ở nhánh `APPROVE`, vẫn cho phép `SEND_BACK`/`REJECT` khi lệch hash; đồng thời khóa sửa OCR cho cả `IN_PROGRESS` và `APPROVED` nhiều cấp (giữ nguyên `NONE` 1 bước) | Chống khóa chết chứng từ nếu lệch hash ngoài luồng, đồng thời bảo vệ dữ liệu đã ký duyệt nhiều cấp không bị sửa sau khi hoàn tất | `app/services/approval_workflow.py`, `app/services/ocr_studio.py`, `app/ui/pages/ocr_documents.py` |
+| 2026-12-10 | Khóa toàn bộ thao tác chỉnh sửa và xóa đối với quy trình đang ở trạng thái `Đang bật` (cả tầng Service lẫn UI); muốn sửa hoặc xóa bắt buộc bấm `Tạm ngưng` trước (hoặc bấm `Nhân bản`) | Đảm bảo an toàn vận hành theo phản hồi thực tế của người dùng, tránh sửa/xóa nhầm quy trình đang chạy | `app/services/approval_workflow.py`, `app/ui/pages/approval_workflows.py` |
+| 2026-12-10 | Nút `Quy trình duyệt` trên `/ocr-documents` mở Modal vẽ trực tiếp sơ đồ luồng áp dụng cho chứng từ đang chọn kèm vị trí đang `PENDING`, người chờ xử lý và `Nhật ký tiến trình từng bước (Track Log)` theo giờ VN (thay vì nhảy sang trang cấu hình); chỉ gắn link phụ `Mở trang cấu hình quy trình` ở chân Modal cho user có quyền | Giúp người trình và người duyệt xem ngay toàn bộ tiến trình + trạng thái pending của chứng từ tại chỗ mà không rời màn hình xử lý | `app/services/approval_workflow.py`, `app/ui/components/approval_flow_diagram.py`, `app/ui/pages/ocr_documents.py` |
+
+## Câu hỏi còn mở
+- _Không còn câu hỏi mở (đã chốt mặc định seed quy trình mẫu Nháp `WF_OCR_INVOICE_2STEP`)._
