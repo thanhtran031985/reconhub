@@ -137,6 +137,7 @@ TABLE_DESCRIPTIONS: dict[str, str] = {
     "RECON_APPROVAL_POLICY_STEP": "Cấu hình từng cấp duyệt trong quy trình (người duyệt theo vai trò/user, đồng thuận, điều kiện skip, trả về)",
     "RECON_APPROVAL_INSTANCE": "Phiên trình phê duyệt đang chạy hoặc đã hoàn tất kèm bản chụp cấu hình và SHA-256 dữ liệu",
     "RECON_APPROVAL_STEP_TASK": "Nhiệm vụ duyệt từng cấp theo vòng duyệt (ROUND_NO), lưu chữ ký đồng thuận và lý do trả về/từ chối",
+    "RECON_APPROVAL_DELEGATION": "Ủy quyền phê duyệt tạm thời theo phạm vi và khoảng thời gian hiệu lực",
 }
 
 _SQLITE_DIALECT = sqlite_dialect.dialect()

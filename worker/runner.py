@@ -14,6 +14,7 @@ from app.core.time import utc_now_naive
 from app.db.dialect import get_dialect
 from app.db.engine import get_db_engine
 from app.db.metadata import recon_run, recon_run_queue
+from app.services.approval_workflow import process_due_approval_slas
 from app.services.integration_flow import claim_and_run_due_flows
 from app.services.notification import notify_for_run
 from app.services.ocr_ingest import poll_due_watch_folders
@@ -149,6 +150,7 @@ class ReconWorker:
         ocr_watch_queued = 0
         ocr_processed = 0
         outbox_stats: dict[str, int] = {"claimed": 0, "delivered": 0, "retried": 0, "dead_letter": 0}
+        approval_sla_stats: dict[str, int] = {"scanned": 0, "reminded": 0, "escalated": 0, "auto_skipped": 0}
 
         try:
             flows_run = int(
@@ -205,6 +207,16 @@ class ReconWorker:
         except Exception as exc:  # noqa: BLE001
             logger.warn("Lỗi chu kỳ xử lý hàng đợi OCR Document Studio", error=str(exc))
 
+        try:
+            res_sla = process_due_approval_slas(
+                self.worker_id,
+                engine=self.engine,
+            )
+            if isinstance(res_sla, dict):
+                approval_sla_stats.update({k: int(v) for k, v in res_sla.items()})
+        except Exception as exc:  # noqa: BLE001
+            logger.warn("Lỗi chu kỳ quét SLA và leo thang quy trình phê duyệt", error=str(exc))
+
         return {
             "flows_run": flows_run,
             "inbox_processed": inbox_processed,
@@ -214,6 +226,8 @@ class ReconWorker:
             "outbox_delivered": outbox_stats["delivered"],
             "outbox_retried": outbox_stats["retried"],
             "outbox_dead_letter": outbox_stats["dead_letter"],
+            "approval_sla_reminded": approval_sla_stats["reminded"],
+            "approval_sla_escalated": approval_sla_stats["escalated"],
         }
 
     def run(self, stop_event: threading.Event | None = None) -> None:

@@ -1366,5 +1366,203 @@
     "migration_id": "0037_approval_workflow_core",
     "task_id": null,
     "timestamp": "2026-12-10T09:13:47.947223+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_APPROVAL_DELEGATION",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "VARCHAR(1), nullable=False",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_APPROVAL_POLICY_STEP.ALLOW_BULK",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "TEXT, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_APPROVAL_POLICY_STEP.ESCALATE_TO_REFS_JSON",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "VARCHAR(20), nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_APPROVAL_POLICY_STEP.ESCALATE_TO_TYPE",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "VARCHAR(30), nullable=False",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_APPROVAL_POLICY_STEP.ESCALATION_ACTION",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "TEXT, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_APPROVAL_POLICY_STEP.NOTIFY_CHANNELS_JSON",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "INTEGER, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_APPROVAL_POLICY_STEP.REMIND_BEFORE_MINUTES",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "VARCHAR(20), nullable=False",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_APPROVAL_POLICY_STEP.SLA_CALENDAR_MODE",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "INTEGER, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_APPROVAL_POLICY_STEP.SLA_HOURS",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "VARCHAR(1), nullable=False",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_APPROVAL_STEP_TASK.ALLOW_BULK",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "INTEGER, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_APPROVAL_STEP_TASK.DELEGATED_FROM_USER_ID",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "DATETIME, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_APPROVAL_STEP_TASK.DUE_AT",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "DATETIME, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_APPROVAL_STEP_TASK.ESCALATED_AT",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "TEXT, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_APPROVAL_STEP_TASK.ESCALATED_TO_JSON",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "INTEGER, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_APPROVAL_STEP_TASK.QUORUM_REQUIRED",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "DATETIME, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_APPROVAL_STEP_TASK.REMINDED_AT",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "DELEGATED_FROM_USER_ID->RECON_USER.ID; INSTANCE_ID->RECON_APPROVAL_INSTANCE.ID",
+    "before": "INSTANCE_ID->RECON_APPROVAL_INSTANCE.ID",
+    "change_type": "FK_CHANGED",
+    "entity": "RECON_APPROVAL_STEP_TASK",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "ix_app_task_status_due(STATUS,DUE_AT); ix_recon_approval_task_inst_round(INSTANCE_ID,ROUND_NO,STEP_NO); ix_recon_approval_task_status(STATUS)",
+    "before": "ix_recon_approval_task_inst_round(INSTANCE_ID,ROUND_NO,STEP_NO); ix_recon_approval_task_status(STATUS)",
+    "change_type": "INDEX_CHANGED",
+    "entity": "RECON_APPROVAL_STEP_TASK",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "INTEGER, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_ISSUE.APPROVAL_INSTANCE_ID",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "VARCHAR(20), nullable=False",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_ISSUE.APPROVAL_STATE",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "APPROVAL_INSTANCE_ID->RECON_APPROVAL_INSTANCE.ID; ASSIGNEE_ID->RECON_USER.ID; REASON_CODE->RECON_ISSUE_REASON.CODE",
+    "before": "ASSIGNEE_ID->RECON_USER.ID; REASON_CODE->RECON_ISSUE_REASON.CODE",
+    "change_type": "FK_CHANGED",
+    "entity": "RECON_ISSUE",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
+  },
+  {
+    "after": "ix_recon_issue_app_state(APPROVAL_STATE)",
+    "before": null,
+    "change_type": "INDEX_CHANGED",
+    "entity": "RECON_ISSUE",
+    "migration_id": "0038_approval_sla_delegation",
+    "task_id": null,
+    "timestamp": "2026-12-10T13:40:19.048438+00:00"
   }
 ]

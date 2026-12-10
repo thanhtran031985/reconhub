@@ -187,6 +187,17 @@ def test_approval_workflows_page_registration_and_permissions(
     dryrun_btn = _find_by_id(owner_ui, "aw-btn-open-dryrun")
     assert dryrun_btn is not None and not getattr(dryrun_btn, "disabled", False)
 
+    # Cả TEMPLATE_OWNER và ADMIN đều thấy nút Ủy quyền vắng mặt và Drawer dùng chung
+    del_btn_owner = _find_by_id(owner_ui, "aw-btn-open-delegation")
+    assert del_btn_owner is not None and not getattr(del_btn_owner, "disabled", False)
+    assert _find_by_id(owner_ui, "aw-delegation-drawer") is not None
+
+    # Bộ lọc & select phân hệ chứa cả OCR_DOC và ISSUE ("Chênh lệch đối soát (ISSUE)")
+    flt_ent_opts = getattr(_find_by_id(owner_ui, "aw-filter-entity"), "data", [])
+    inp_ent_opts = getattr(_find_by_id(owner_ui, "aw-input-entity"), "data", [])
+    assert {"value": "ISSUE", "label": "Chênh lệch đối soát (ISSUE)"} in flt_ent_opts
+    assert {"value": "ISSUE", "label": "Chênh lệch đối soát (ISSUE)"} in inp_ent_opts
+
     # Sơ đồ không có nút [+] chèn cấp khi can_edit=False
     canvas = _find_by_id(owner_ui, "aw-flow-canvas")
     assert canvas is not None
@@ -515,12 +526,21 @@ def test_callbacks_full_crud_and_canvas_and_dryrun(
 
     # 7. Đổi approver_type cấp 2 sang USERS qua Step Inspector -> options tự chuyển sang danh sách user
     _set_trig("aw-step-approver-type", "USERS")
-    draft_2steps, title_s2, refs_opts, refs_val, _ = aw_page.cb_step_inspector_sync(
+    sync_out = aw_page.cb_step_inspector_sync(
         "Kế toán trưởng",
         "USERS",
         ["TEMPLATE_OWNER"],  # vai trò cũ phải bị lọc bỏ khi chuyển sang USERS
         "ANY_ONE",
         "PREVIOUS_STEP",
+        None,
+        False,
+        None,
+        "WALL_CLOCK",
+        None,
+        ["IN_APP"],
+        "NONE",
+        None,
+        [],
         "ALL",
         0,
         [],
@@ -531,6 +551,7 @@ def test_callbacks_full_crud_and_canvas_and_dryrun(
         2,
         catalog,
     )
+    draft_2steps, title_s2, refs_opts, refs_val = sync_out[0], sync_out[1], sync_out[2], sync_out[3]
     assert "Cấp 2" in title_s2
     assert any(o["value"] == "ktt_aw" for o in refs_opts)
     assert refs_val == []
@@ -803,7 +824,7 @@ def test_step_inspector_skip_op_mount_does_not_loop_and_reselect_is_noop(
         },
     }
 
-    # 1. Mô phỏng Dash bắn cb_step_inspector_sync khi aw-skip-op mới mount với giá trị KHÔNG đổi -> phải trả (no_update,) * 5
+    # 1. Mô phỏng Dash bắn cb_step_inspector_sync khi aw-skip-op mới mount với giá trị KHÔNG đổi -> phải trả (no_update,) * 10
     monkeypatch.setattr(
         aw_page,
         "dash_ctx",
@@ -818,6 +839,15 @@ def test_step_inspector_skip_op_mount_does_not_loop_and_reselect_is_noop(
         ["TEMPLATE_OWNER"],
         "ANY_ONE",
         "SUBMITTER",
+        None,
+        False,
+        None,
+        "WALL_CLOCK",
+        None,
+        ["IN_APP"],
+        "NONE",
+        None,
+        [],
         "ALL",
         0,
         [],
@@ -828,7 +858,7 @@ def test_step_inspector_skip_op_mount_does_not_loop_and_reselect_is_noop(
         2,
         catalog,
     )
-    assert res_mount == (no_update, no_update, no_update, no_update, no_update)
+    assert res_mount == (no_update,) * 10
 
     # 2. Khi user thực sự đổi toán tử sang 1 ngôi (IS_EMPTY) -> re-render aw-skip-rows đúng 1 lần
     monkeypatch.setattr(
@@ -845,6 +875,15 @@ def test_step_inspector_skip_op_mount_does_not_loop_and_reselect_is_noop(
         ["TEMPLATE_OWNER"],
         "ANY_ONE",
         "SUBMITTER",
+        None,
+        False,
+        None,
+        "WALL_CLOCK",
+        None,
+        ["IN_APP"],
+        "NONE",
+        None,
+        [],
         "ALL",
         0,
         [],
@@ -858,7 +897,7 @@ def test_step_inspector_skip_op_mount_does_not_loop_and_reselect_is_noop(
     assert res_unary[0] is not no_update
     assert res_unary[4] is not no_update
 
-    # 3. Bấm lại đúng cấp đang chọn (step_no=2 khi selected_step_no=2) -> trả (no_update,) * 13
+    # 3. Bấm lại đúng cấp đang chọn (step_no=2 khi selected_step_no=2) -> trả (no_update,) * 25
     monkeypatch.setattr(
         aw_page,
         "dash_ctx",
@@ -868,7 +907,7 @@ def test_step_inspector_skip_op_mount_does_not_loop_and_reselect_is_noop(
         ),
     )
     res_same = aw_page.cb_canvas_step_actions([], [0, 1], [], [], [], draft, 2, catalog)
-    assert res_same == (no_update,) * 13
+    assert res_same == (no_update,) * 25
 
 
 def test_active_policy_locks_edit_and_delete_controls(
@@ -918,11 +957,459 @@ def test_active_policy_locks_edit_and_delete_controls(
     sel_out = aw_page.cb_canvas_step_actions([], [0, 1], [], [], [], active_draft, 1, catalog)
     assert sel_out[1] == 2
 
-    # Khi Tạm ngưng (persisted_is_active=False) -> mở khóa toàn bộ
+    # Khi Tạm ngưng (persisted_is_active=False) -> mở khóa toàn bộ (gồm 9 control GĐ2)
     paused_draft = dict(active_draft)
     paused_draft["is_active"] = False
     paused_draft["persisted_is_active"] = False
     assert aw_page._is_policy_editable(paused_draft, can_edit=True) is True
     unlock_out = aw_page.cb_sync_active_lock_controls(paused_draft, catalog)
+    assert len(unlock_out) == 33
     assert unlock_out[0] is None
     assert all(flag is False for flag in unlock_out[1:])
+    # Short-circuit khi prev_locked == locked
+    assert aw_page.cb_sync_active_lock_controls(paused_draft, catalog, prev_locked=False) == (no_update,) * 33
+
+
+# ---------------------------------------------------------------------------
+# 4. Task 133 Bước 4B: GĐ2 Step Inspector Fields, ISSUE Entity & Delegation Drawer
+# ---------------------------------------------------------------------------
+
+
+def test_gd2_step_inspector_fields_save_reload_and_sync(
+    aw_ui_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Lưu & nạp lại đủ trường GĐ2 (Quorum K, Allow Bulk, SLA, Calendar, Remind, Channels, Escalation)
+    và kiểm tra đồng bộ Step Inspector không lặp vô hạn.
+    """
+    import app.ui.pages.approval_workflows as aw_page
+    from app.services.approval_workflow import get_rule_builder_catalog
+
+    admin_ctx = aw_ui_env["admin"]
+    monkeypatch.setattr(aw_page, "get_current_ctx", lambda: admin_ctx)
+    cat_res = get_rule_builder_catalog(admin_ctx, entity_type="OCR_DOC")
+    assert cat_res.ok and cat_res.data is not None
+    catalog = dict(cat_res.data)
+
+    draft = aw_page.make_blank_policy_draft("OCR_DOC")
+    draft["code"] = "WF_GD2_FULL_STEP"
+    draft["name"] = "Quy trình GĐ2 đầy đủ SLA và Quorum"
+
+    # 1. Chọn chế độ QUORUM qua cb_step_inspector_sync -> hiện ô Quorum
+    monkeypatch.setattr(
+        aw_page,
+        "dash_ctx",
+        SimpleNamespace(
+            triggered_id="aw-step-mode",
+            triggered=[{"prop_id": "aw-step-mode.value", "value": "QUORUM"}],
+        ),
+    )
+    out_q = aw_page.cb_step_inspector_sync(
+        "Ban kiểm soát",
+        "ROLE",
+        ["TEMPLATE_OWNER"],
+        "QUORUM",
+        "SUBMITTER",
+        2,
+        True,
+        16,
+        "BUSINESS_HOURS",
+        60,
+        ["IN_APP", "EMAIL", "CHAT"],
+        "NONE",
+        None,
+        [],
+        "ALL",
+        0,
+        [],
+        [],
+        [],
+        [],
+        draft,
+        1,
+        catalog,
+    )
+    assert out_q[5] == {"display": "block"}
+    draft = out_q[0]
+    assert draft["steps"][0]["approval_mode"] == "QUORUM"
+    assert draft["steps"][0]["quorum_count"] == 2
+    assert draft["steps"][0]["allow_bulk"] is True
+    assert draft["steps"][0]["sla_hours"] == 16
+    assert draft["steps"][0]["sla_calendar_mode"] == "BUSINESS_HOURS"
+    assert draft["steps"][0]["remind_before_minutes"] == 60
+    assert draft["steps"][0]["notify_channels"] == ["IN_APP", "EMAIL", "CHAT"]
+
+    # 2. Chọn ESCALATE_TO -> hiện khối chọn đối tượng leo thang & tự mặc định ROLE
+    monkeypatch.setattr(
+        aw_page,
+        "dash_ctx",
+        SimpleNamespace(
+            triggered_id="aw-step-esc-action",
+            triggered=[{"prop_id": "aw-step-esc-action.value", "value": "ESCALATE_TO"}],
+        ),
+    )
+    out_esc = aw_page.cb_step_inspector_sync(
+        "Ban kiểm soát",
+        "ROLE",
+        ["TEMPLATE_OWNER"],
+        "QUORUM",
+        "SUBMITTER",
+        2,
+        True,
+        16,
+        "BUSINESS_HOURS",
+        60,
+        ["IN_APP", "EMAIL", "CHAT"],
+        "ESCALATE_TO",
+        None,
+        [],
+        "ALL",
+        0,
+        [],
+        [],
+        [],
+        [],
+        draft,
+        1,
+        catalog,
+    )
+    assert out_esc[6] == {"display": "block"}
+    assert out_esc[7] == "ROLE"
+    assert any(opt["value"] == "ADMIN" for opt in out_esc[8])
+    draft = out_esc[0]
+
+    # 3. Gán escalate_to_refs = ["ADMIN"] và kiểm tra gọi lại với giá trị không đổi -> noop (chống lặp)
+    draft = aw_page.update_step_in_draft(draft, 1, {"escalate_to_type": "ROLE", "escalate_to_refs": ["ADMIN"]})
+    monkeypatch.setattr(
+        aw_page,
+        "dash_ctx",
+        SimpleNamespace(
+            triggered_id="aw-step-esc-type",
+            triggered=[{"prop_id": "aw-step-esc-type.value", "value": "ROLE"}],
+        ),
+    )
+    noop_out = aw_page.cb_step_inspector_sync(
+        "Ban kiểm soát",
+        "ROLE",
+        ["TEMPLATE_OWNER"],
+        "QUORUM",
+        "SUBMITTER",
+        2,
+        True,
+        16,
+        "BUSINESS_HOURS",
+        60,
+        ["IN_APP", "EMAIL", "CHAT"],
+        "ESCALATE_TO",
+        "ROLE",
+        ["ADMIN"],
+        "ALL",
+        0,
+        [],
+        [],
+        [],
+        [],
+        draft,
+        1,
+        catalog,
+    )
+    assert noop_out == (no_update,) * 10
+
+    # 4. Lưu xuống DB qua cb_policy_lifecycle (aw-btn-save) -> đọc lại từ DB (mô phỏng F5)
+    monkeypatch.setattr(
+        aw_page,
+        "dash_ctx",
+        SimpleNamespace(
+            triggered_id="aw-btn-save",
+            triggered=[{"prop_id": "aw-btn-save.n_clicks", "value": 1}],
+        ),
+    )
+    save_res = aw_page.cb_policy_lifecycle(
+        [],
+        0,
+        1,
+        0,
+        0,
+        0,
+        draft,
+        None,
+        1,
+        0,
+        catalog,
+        "ALL",
+        draft["code"],
+        draft["name"],
+        "OCR_DOC",
+        10,
+        "MANUAL_SUBMIT",
+        [],
+        [],
+        "Mô tả quy trình GĐ2",
+        "ALL",
+        [],
+        [],
+        [],
+        "NO_SELF_APPROVE",
+        True,
+        True,
+        False,
+        False,
+        "Ban kiểm soát",
+        "ROLE",
+        ["TEMPLATE_OWNER"],
+        "QUORUM",
+        "SUBMITTER",
+        "ALL",
+        [],
+        [],
+        [],
+        2,
+        True,
+        16,
+        "BUSINESS_HOURS",
+        60,
+        ["IN_APP", "EMAIL", "CHAT"],
+        "ESCALATE_TO",
+        "ROLE",
+        ["ADMIN"],
+    )
+    saved = save_res[0]
+    assert saved is not no_update and saved["id"] is not None
+
+    reloaded, err = aw_page.load_policy_detail_action(admin_ctx, int(saved["id"]))
+    assert err is None and reloaded is not None
+    st = reloaded["steps"][0]
+    assert st["approval_mode"] == "QUORUM"
+    assert st["quorum_count"] == 2
+    assert st["allow_bulk"] is True
+    assert st["sla_hours"] == 16
+    assert st["sla_calendar_mode"] == "BUSINESS_HOURS"
+    assert st["remind_before_minutes"] == 60
+    assert st["notify_channels"] == ["IN_APP", "EMAIL", "CHAT"]
+    assert st["escalation_action"] == "ESCALATE_TO"
+    assert st["escalate_to_type"] == "ROLE"
+    assert st["escalate_to_refs"] == ["ADMIN"]
+
+    # 5. Canvas hiển thị đủ badge Quorum 2, Duyệt hàng loạt và nhánh SLA 16 giờ
+    canvas_ui, _ = aw_page.cb_render_flow_canvas(reloaded, 1, None, catalog)
+    canvas_txt = _collect_text(canvas_ui)
+    assert "Quorum 2" in canvas_txt
+    assert "Duyệt hàng loạt" in canvas_txt
+    assert "SLA 16 giờ" in canvas_txt
+
+
+def test_issue_entity_policy_catalog_and_dryrun(
+    aw_ui_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tạo quy trình phân hệ ISSUE, kiểm tra cb_refresh_rule_catalog('ISSUE', ...) giữ can_edit=True
+    và chạy Dry-run Simulator cho ISSUE.
+    """
+    import app.ui.pages.approval_workflows as aw_page
+
+    admin_ctx = aw_ui_env["admin"]
+    monkeypatch.setattr(aw_page, "get_current_ctx", lambda: admin_ctx)
+
+    # 1. cb_refresh_rule_catalog cho ISSUE trả đủ trường ISSUE và giữ can_edit=True
+    issue_draft = aw_page.make_blank_policy_draft("ISSUE")
+    new_cat, cond_ui, skip_ui = aw_page.cb_refresh_rule_catalog("ISSUE", [], issue_draft, 1)
+    assert isinstance(new_cat, dict)
+    assert new_cat.get("entity_type") == "ISSUE"
+    assert new_cat.get("can_edit") is True
+    field_keys = {f["key"] for f in new_cat.get("fields") or []}
+    assert {"abs_diff_amount", "status", "reason_code", "template_code"}.issubset(field_keys)
+    assert cond_ui is not None and skip_ui is not None
+
+    # 2. Tạo & lưu quy trình ISSUE có điều kiện abs_diff_amount >= 10000000
+    issue_draft["code"] = "WF_ISSUE_HIGH_DIFF"
+    issue_draft["name"] = "Phê duyệt chênh lệch giá trị lớn"
+    issue_draft["condition_rules"] = {
+        "logic": "ALL",
+        "rules": [{"field": "abs_diff_amount", "op": "GTE", "value": "10000000"}],
+    }
+    issue_draft["steps"][0]["step_name"] = "Trưởng bộ phận đối soát"
+    issue_draft["steps"][0]["approver_type"] = "ROLE"
+    issue_draft["steps"][0]["approver_refs"] = ["TEMPLATE_OWNER"]
+    issue_draft["steps"][0]["sla_hours"] = 8
+    issue_draft["steps"][0]["allow_bulk"] = True
+
+    saved, err = aw_page.save_policy_action(admin_ctx, issue_draft)
+    assert err is None and saved is not None
+    assert saved["entity_type"] == "ISSUE"
+
+    reloaded, reload_err = aw_page.load_policy_detail_action(admin_ctx, int(saved["id"]))
+    assert reload_err is None and reloaded is not None
+    assert reloaded["entity_type"] == "ISSUE"
+    assert reloaded["steps"][0]["sla_hours"] == 8
+    assert reloaded["steps"][0]["allow_bulk"] is True
+
+    # 3. Dry-run cho ISSUE với diff_amount = 25000000 -> khớp quy trình và WILL_RUN
+    monkeypatch.setattr(
+        aw_page,
+        "dash_ctx",
+        SimpleNamespace(
+            triggered_id="aw-dryrun-run",
+            triggered=[{"prop_id": "aw-dryrun-run.n_clicks", "value": 1}],
+        ),
+    )
+    sim_data, sim_panel = aw_page.cb_run_dryrun(
+        1,
+        0,
+        reloaded,
+        "SAMPLE",
+        None,
+        "DTP_HD",
+        "25000000",
+        "",
+        False,
+        "operator_aw",
+        '{"reason_code": "MISSING_IN_DB"}',
+    )
+    assert sim_data is not None
+    assert sim_data["matched"] is True
+    assert sim_data["steps"][0]["status"] == "WILL_RUN"
+    assert sim_data["steps"][0].get("predicted_due_at") is not None
+    panel_txt = _collect_text(sim_panel)
+    assert "Sẽ chạy" in panel_txt
+    assert "Hạn SLA dự kiến" in panel_txt
+
+
+def test_delegation_drawer_callbacks_end_to_end(
+    aw_ui_env: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Drawer Ủy quyền vắng mặt: Mở -> Tạo -> Tải lại layout (F5) -> Làm mới form -> Thu hồi."""
+    import app.ui.pages.approval_workflows as aw_page
+    from app.services.approval_workflow import get_rule_builder_catalog
+
+    admin_ctx = aw_ui_env["admin"]
+    owner_ctx = aw_ui_env["owner"]
+    ktt_ctx = aw_ui_env["ktt"]
+
+    monkeypatch.setattr(aw_page, "get_current_ctx", lambda: admin_ctx)
+    cat_res = get_rule_builder_catalog(admin_ctx, entity_type="OCR_DOC")
+    assert cat_res.ok and cat_res.data is not None
+    catalog = dict(cat_res.data)
+
+    # 1. Mở Drawer Ủy quyền
+    open_out = aw_page.cb_open_delegation_drawer(1, catalog, [])
+    assert open_out[0] is True
+    assert open_out[3] == str(admin_ctx.user_id)
+    assert any(o["value"] == str(owner_ctx.user_id) for o in open_out[2])
+    assert open_out[6] and open_out[7]  # default VN datetime-local window
+
+    # 2. Tạo lịch ủy quyền owner_aw -> ktt_aw bằng giờ VN (+07)
+    save_out = aw_page.cb_save_delegation(
+        1,
+        str(owner_ctx.user_id),
+        str(ktt_ctx.user_id),
+        "ISSUE",
+        None,
+        "2030-05-01T08:00",
+        "2030-05-05T17:30",
+        "Nghỉ phép năm",
+    )
+    list_ui, feedback_ui, toast_ui, cleared_to, cleared_pol, cleared_reason = save_out
+    assert cleared_to is None and cleared_pol is None and cleared_reason == ""
+    assert "owner_aw" in _collect_text(feedback_ui)
+    assert "ktt_aw" in _collect_text(feedback_ui)
+    assert isinstance(toast_ui, list) and len(toast_ui) == 1
+    list_txt = _collect_text(list_ui)
+    assert "owner_aw" in list_txt and "ktt_aw" in list_txt and "Nghỉ phép năm" in list_txt
+
+    # Tìm ID nút Thu hồi pattern-matching
+    revoke_ids = [
+        i for i in _all_ids(list_ui) if isinstance(i, dict) and i.get("type") == "aw-del-revoke"
+    ]
+    assert len(revoke_ids) == 1
+    del_id = int(revoke_ids[0]["id"])
+
+    # 3. Mô phỏng F5 reload layout() -> dữ liệu ủy quyền bền vững trong DB (UI-011)
+    reloaded_layout = aw_page.layout()
+    drawer_list = _find_by_id(reloaded_layout, "aw-del-list-wrap")
+    assert drawer_list is not None
+    assert "Nghỉ phép năm" in _collect_text(drawer_list)
+
+    # 4. Nút Làm mới biểu mẫu trả giá trị mặc định sạch
+    reset_out = aw_page.cb_reset_delegation_form(1)
+    assert reset_out[0] == str(admin_ctx.user_id)
+    assert reset_out[1] is None
+    assert reset_out[2] == "*"
+    assert reset_out[6] == ""
+
+    # 5. Thu hồi lịch ủy quyền qua callback pattern-matching riêng biệt
+    monkeypatch.setattr(
+        aw_page,
+        "dash_ctx",
+        SimpleNamespace(
+            triggered_id={"type": "aw-del-revoke", "id": del_id},
+            triggered=[{"prop_id": f'{{"id":{del_id},"type":"aw-del-revoke"}}.n_clicks', "value": 1}],
+        ),
+    )
+    rev_list, rev_fb, rev_toast = aw_page.cb_revoke_delegation([1])
+    assert "Đã thu hồi" in _collect_text(rev_fb)
+    assert "Đã thu hồi" in _collect_text(rev_list)
+    assert isinstance(rev_toast, list) and len(rev_toast) == 1
+
+    # 6. TEMPLATE_OWNER cũng mở Drawer và tự tạo ủy quyền cho chính mình được
+    monkeypatch.setattr(aw_page, "get_current_ctx", lambda: owner_ctx)
+    owner_open = aw_page.cb_open_delegation_drawer(1, catalog, [])
+    assert owner_open[0] is True
+    assert owner_open[3] == str(owner_ctx.user_id)
+    owner_save = aw_page.cb_save_delegation(
+        1,
+        str(admin_ctx.user_id),  # non-admin cố truyền người khác -> server tự ép về chính mình
+        str(ktt_ctx.user_id),
+        "*",
+        None,
+        "2030-06-01T08:00",
+        "2030-06-02T17:00",
+        "Công tác ngắn ngày",
+    )
+    assert "owner_aw" in _collect_text(owner_save[1])
+    assert "ktt_aw" in _collect_text(owner_save[1])
+
+
+def test_open_dryrun_modal_issue_uses_recon_templates_and_never_invoice() -> None:
+    """Finding #11 & #13: Dry-run modal phân hệ ISSUE nạp danh sách templates thật, reset về None (không chọn INVOICE)."""
+    import app.ui.pages.approval_workflows as aw_page
+    from app.ui.components.approval_delegation_drawer import (
+        vn_datetime_local_to_utc_iso as shared_vn_to_utc,
+    )
+
+    assert aw_page.vn_datetime_local_to_utc_iso is shared_vn_to_utc
+
+    catalog = {
+        "doc_types": [{"value": "INVOICE", "label": "INVOICE — Hóa đơn GTGT"}],
+        "templates": [
+            {"code": "DTP_HD_TN", "name": "Hóa đơn tác nghiệp"},
+            {"code": "BANK_RECON", "name": "Đối soát ngân hàng"},
+        ],
+        "sample_docs": [{"id": 10, "label": "#10 · INVOICE · inv.pdf"}],
+        "sample_issues": [{"id": 20, "label": "#20 · DTP_HD_TN · KEY-001"}],
+    }
+
+    # 1. Phân hệ ISSUE không cấu hình scope_filter -> dt_opts lấy từ templates, preferred_dt = None (không phải INVOICE)
+    issue_draft = aw_page.make_blank_policy_draft("ISSUE")
+    res_issue = aw_page.cb_open_dryrun_modal(1, catalog, issue_draft)
+    assert res_issue[0] is True
+    assert res_issue[3] == [{"value": "20", "label": "#20 · DTP_HD_TN · KEY-001"}]
+    assert res_issue[4] == "Mã template đối soát"
+    assert res_issue[5] == [
+        {"value": "DTP_HD_TN", "label": "DTP_HD_TN — Hóa đơn tác nghiệp"},
+        {"value": "BANK_RECON", "label": "BANK_RECON — Đối soát ngân hàng"},
+    ]
+    assert res_issue[6] is None
+
+    # 2. Phân hệ ISSUE có cấu hình scope template cụ thể -> ưu tiên template đó
+    scoped_issue_draft = aw_page.make_blank_policy_draft("ISSUE")
+    scoped_issue_draft["scope_filter"] = {"doc_type_codes": ["BANK_RECON"], "source_channels": []}
+    res_scoped = aw_page.cb_open_dryrun_modal(1, catalog, scoped_issue_draft)
+    assert res_scoped[6] == "BANK_RECON"
+
+    # 3. Phân hệ OCR_DOC vẫn giữ nguyên danh sách doc_types và chọn INVOICE
+    ocr_draft = aw_page.make_blank_policy_draft("OCR_DOC")
+    res_ocr = aw_page.cb_open_dryrun_modal(1, catalog, ocr_draft)
+    assert res_ocr[4] == "Loại chứng từ"
+    assert res_ocr[5] == [{"value": "INVOICE", "label": "INVOICE — Hóa đơn GTGT"}]
+    assert res_ocr[6] == "INVOICE"

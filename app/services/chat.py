@@ -20,7 +20,7 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Connection, Engine
+from sqlalchemy import Connection, Engine, and_, select
 from sqlalchemy.exc import IntegrityError
 
 from app.core.audit import write_audit_log
@@ -28,6 +28,7 @@ from app.core.config import get_settings
 from app.core.context import Ctx
 from app.core.time import utc_now_naive
 from app.db.engine import get_recon_engine
+from app.db.metadata import recon_chat_room, recon_role, recon_user, recon_user_role
 from app.engine.chat_bus import get_chat_bus
 from app.engine.chat_rules import (
     ChatRuleError,
@@ -90,6 +91,143 @@ def count_chat_unread_for_topbar(engine: Engine | None, user_id: int) -> int:
             return chat_repo.count_unread_messages_for_user(conn, user_id, exclude_muted=True)
     except Exception:
         return 0
+
+
+def _resolve_system_chat_sender_id(
+    conn: Connection,
+    recipient_user_id: int,
+    sender_username: str,
+) -> int:
+    """Tìm người gửi hợp lệ (user theo ``sender_username`` hoặc ADMIN khác người nhận; fallback tự ghi chú)."""
+    cleaned = str(sender_username or "").strip()
+    if cleaned:
+        uid = conn.execute(
+            select(recon_user.c.ID).where(
+                recon_user.c.USERNAME == cleaned,
+                recon_user.c.IS_ACTIVE == "Y",
+            )
+        ).scalar_one_or_none()
+        if uid is not None and int(uid) != int(recipient_user_id):
+            return int(uid)
+
+    admin_uid = conn.execute(
+        select(recon_user.c.ID)
+        .join(recon_user_role, recon_user_role.c.USER_ID == recon_user.c.ID)
+        .join(recon_role, recon_role.c.ID == recon_user_role.c.ROLE_ID)
+        .where(
+            recon_role.c.CODE == "ADMIN",
+            recon_role.c.IS_ACTIVE == "Y",
+            recon_user.c.IS_ACTIVE == "Y",
+            recon_user.c.ID != int(recipient_user_id),
+        )
+        .order_by(recon_user.c.ID.asc())
+        .limit(1)
+    ).scalar_one_or_none()
+    if admin_uid is not None:
+        return int(admin_uid)
+
+    return int(recipient_user_id)
+
+
+def send_system_chat_notification(
+    engine: Engine,
+    recipient_user_id: int,
+    title: str,
+    body: str,
+    *,
+    link_url: str | None = None,
+    sender_username: str = "system",
+) -> bool:
+    """Gửi tin nhắn thông báo hệ thống qua Chat nội bộ trong transaction độc lập; không bao giờ raise."""
+    try:
+        target_uid = int(recipient_user_id)
+        parts: list[str] = []
+        if title and title.strip():
+            parts.append(f"[{title.strip()}]")
+        if body and body.strip():
+            parts.append(body.strip())
+        if link_url and link_url.strip():
+            parts.append(f"Liên kết: {link_url.strip()}")
+        msg_body = "\n".join(parts).strip()
+        if not msg_body:
+            return False
+
+        now = utc_now_naive()
+        room_id: int | None = None
+        detail: dict[str, Any] | None = None
+        member_ids: list[int] = []
+
+        with engine.begin() as conn:
+            active_users = chat_repo.get_active_users_by_ids(conn, [target_uid])
+            if target_uid not in active_users:
+                return False
+
+            sender_id = _resolve_system_chat_sender_id(conn, target_uid, sender_username)
+            if sender_id != target_uid:
+                direct_key = build_direct_key(sender_id, target_uid)
+                existing_room = chat_repo.get_room_by_direct_key(conn, direct_key)
+                if existing_room is not None:
+                    room_id = int(existing_room["ID"])
+                else:
+                    room_id = chat_repo.create_room(
+                        conn,
+                        room_type="DIRECT",
+                        direct_key=direct_key,
+                        created_by=sender_username[:60] if sender_username else "system",
+                        now=now,
+                    )
+                chat_repo.upsert_room_member(conn, room_id=room_id, user_id=sender_id, member_role="MEMBER", now=now)
+                chat_repo.upsert_room_member(conn, room_id=room_id, user_id=target_uid, member_role="MEMBER", now=now)
+            else:
+                ctx_row = (
+                    conn.execute(
+                        select(recon_chat_room).where(
+                            and_(
+                                recon_chat_room.c.ROOM_TYPE == "CONTEXT",
+                                recon_chat_room.c.CONTEXT_ENTITY == "SYSTEM_NOTIFY",
+                                recon_chat_room.c.CONTEXT_ID == str(target_uid),
+                            )
+                        )
+                    )
+                    .mappings()
+                    .first()
+                )
+                if ctx_row is not None:
+                    room_id = int(ctx_row["ID"])
+                else:
+                    room_id = chat_repo.create_room(
+                        conn,
+                        room_type="CONTEXT",
+                        name="Thông báo hệ thống",
+                        context_entity="SYSTEM_NOTIFY",
+                        context_id=str(target_uid),
+                        created_by=sender_username[:60] if sender_username else "system",
+                        now=now,
+                    )
+                chat_repo.upsert_room_member(conn, room_id=room_id, user_id=target_uid, member_role="OWNER", now=now)
+
+            msg_id = chat_repo.create_message(
+                conn,
+                room_id=room_id,
+                sender_id=sender_id,
+                body_text=msg_body,
+                now=now,
+            )
+            if sender_id != target_uid:
+                chat_repo.advance_member_read_watermark(conn, room_id, sender_id, msg_id)
+            detail = chat_repo.get_message_detail(conn, msg_id)
+            member_ids = chat_repo.list_active_member_user_ids(conn, room_id)
+
+        if room_id is not None and detail is not None:
+            _publish_safely(member_ids, "message.created", {"room_id": room_id, "message": detail})
+        return True
+    except Exception as exc:  # noqa: BLE001 — thông báo nền không bao giờ được làm hỏng luồng chính
+        logger.warning(
+            "system_chat_notification_failed",
+            recipient_user_id=recipient_user_id,
+            error=str(exc),
+        )
+        return False
 
 
 @service

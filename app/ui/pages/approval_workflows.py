@@ -1,16 +1,18 @@
-"""Trang Quản trị Quy trình phê duyệt nhiều cấp (/approval-workflows) — Task 132 Bước 4B.
+"""Trang Quản trị Quy trình phê duyệt nhiều cấp (/approval-workflows) — Task 132–133 Bước 4B.
 
 Giao diện Master–Detail Fluent Compact (không cuộn toàn trang ở 1440×900 & 1366×768):
-- Cột trái (Master ~320px): tìm kiếm, lọc Phân hệ (`?entity=...`), lọc Trạng thái,
+- Cột trái (Master ~320px): tìm kiếm, lọc Phân hệ (`?entity=OCR_DOC|ISSUE`), lọc Trạng thái,
   danh sách quy trình cuộn độc lập với đủ 4 trạng thái (đang tải, trống, lỗi giữ dữ liệu cũ + Thử lại, có dữ liệu).
 - Cột phải (Detail cuộn độc lập):
-  1. Khối 1 — Phạm vi & Trình dựng điều kiện kích hoạt động (Dynamic Rule Builder đọc từ `HEADER_SCHEMA_JSON`).
+  1. Khối 1 — Phạm vi & Trình dựng điều kiện kích hoạt động (Dynamic Rule Builder hỗ trợ cả `OCR_DOC` và `ISSUE`).
   2. Khối 2 — Sơ đồ luồng trực quan (`render_approval_flow_builder`) + Step Inspector (55% / 45%)
-     hỗ trợ chèn cấp giữa `[+]`, chọn cấp, di chuyển lên/xuống, xóa cấp và điều kiện bỏ qua cấp (`SKIP`).
+     hỗ trợ chèn cấp giữa `[+]`, chọn cấp, di chuyển lên/xuống, xóa cấp, điều kiện bỏ qua cấp (`SKIP`),
+     và các cấu hình GĐ2 (Quorum K, Duyệt hàng loạt, SLA giờ, Lịch SLA, Nhắc trước hạn, Kênh thông báo, Leo thang quá hạn).
   3. Khối 3 — Kiểm soát Maker–Checker & Hậu xử lý.
-- Modal Mô phỏng thử quy trình (Dry-run) tô sáng trực tiếp `sim-active` / `sim-skipped` / `sim-conflict` trên Canvas.
+- Drawer Ủy quyền phê duyệt khi vắng mặt dùng chung (`render_delegation_drawer`).
+- Modal Mô phỏng thử quy trình (Dry-run) cho `OCR_DOC` & `ISSUE`, tô sáng trực tiếp `sim-active` / `sim-skipped` / `sim-conflict`.
 - Modal Xác nhận xóa quy trình chưa phát sinh lịch sử.
-- Phân quyền: `ADMIN` toàn quyền cấu hình; `TEMPLATE_OWNER` chế độ chỉ xem + chạy Mô phỏng thử.
+- Phân quyền: `ADMIN` toàn quyền cấu hình; `TEMPLATE_OWNER` chế độ chỉ xem + chạy Mô phỏng thử + quản lý ủy quyền của bản thân.
 """
 
 from __future__ import annotations
@@ -38,6 +40,10 @@ from app.schemas.approval import (
     SEND_BACK_TARGET_LABELS,
     TRIGGER_MODE_LABELS,
     UNARY_OPERATORS,
+    VALID_ESCALATION_ACTIONS,
+    VALID_NOTIFY_CHANNELS,
+    VALID_SLA_CALENDAR_MODES,
+    ApprovalDelegationSaveDTO,
     ApprovalDryRunRequestDTO,
     ApprovalPolicySaveDTO,
 )
@@ -47,13 +53,23 @@ from app.services.approval_workflow import (
     dry_run_policy,
     get_policy_detail,
     get_rule_builder_catalog,
+    list_approval_delegations,
     list_policies,
+    revoke_approval_delegation,
+    save_approval_delegation,
     save_policy_with_steps,
     toggle_policy_active,
 )
 from app.services.perm import has_role, page_gate
 from app.ui.components.alert_box import alert_box
+from app.ui.components.approval_delegation_drawer import (
+    default_delegation_window_vn,
+    render_delegation_drawer,
+    render_delegation_list,
+    vn_datetime_local_to_utc_iso,
+)
 from app.ui.components.approval_flow_diagram import (
+    format_vn_datetime,
     render_approval_flow_builder,
     summarize_condition_group,
 )
@@ -80,13 +96,18 @@ MENU_CODE = "approval_workflows"
 # Hằng số lựa chọn UI (tái sử dụng schema từ app.schemas.approval)
 # ---------------------------------------------------------------------------
 
+_UI_ENTITY_LABELS: dict[str, str] = {
+    **ENTITY_TYPE_LABELS,
+    "ISSUE": "Chênh lệch đối soát (ISSUE)",
+}
+
 ENTITY_FILTER_OPTIONS: list[dict[str, str]] = [
     {"value": "ALL", "label": "Tất cả phân hệ"},
-    *[{"value": k, "label": v} for k, v in ENTITY_TYPE_LABELS.items()],
+    *[{"value": k, "label": v} for k, v in _UI_ENTITY_LABELS.items()],
 ]
 
 ENTITY_SELECT_OPTIONS: list[dict[str, str]] = [
-    {"value": k, "label": v} for k, v in ENTITY_TYPE_LABELS.items()
+    {"value": k, "label": v} for k, v in _UI_ENTITY_LABELS.items()
 ]
 
 STATUS_FILTER_OPTIONS: list[dict[str, str]] = [
@@ -111,10 +132,34 @@ APPROVER_TYPE_OPTIONS: list[dict[str, str]] = [
 STEP_APPROVAL_MODE_OPTIONS: list[dict[str, str]] = [
     {"value": "ANY_ONE", "label": APPROVAL_MODE_LABELS["ANY_ONE"]},
     {"value": "ALL", "label": APPROVAL_MODE_LABELS["ALL"]},
+    {"value": "QUORUM", "label": APPROVAL_MODE_LABELS["QUORUM"]},
 ]
 
 SEND_BACK_OPTIONS: list[dict[str, str]] = [
     {"value": k, "label": v} for k, v in SEND_BACK_TARGET_LABELS.items()
+]
+
+SLA_CALENDAR_OPTIONS: list[dict[str, str]] = [
+    {"value": "WALL_CLOCK", "label": "Giờ thực (24/7)"},
+    {"value": "BUSINESS_HOURS", "label": "Giờ làm việc (T2–T6)"},
+]
+
+NOTIFY_CHANNEL_OPTIONS: list[dict[str, str]] = [
+    {"value": "IN_APP", "label": "Chuông Topbar"},
+    {"value": "EMAIL", "label": "Email"},
+    {"value": "CHAT", "label": "Chat nội bộ"},
+]
+
+ESCALATION_ACTION_OPTIONS: list[dict[str, str]] = [
+    {"value": "NONE", "label": "Không xử lý tự động"},
+    {"value": "WARN_ONLY", "label": "Cảnh báo quá hạn"},
+    {"value": "ESCALATE_TO", "label": "Leo thang sang người/vai trò dự phòng"},
+    {"value": "AUTO_SKIP_IF_CLEAN", "label": "Tự bỏ qua nếu sạch lỗi"},
+]
+
+ESCALATE_TO_TYPE_OPTIONS: list[dict[str, str]] = [
+    {"value": "ROLE", "label": "Theo Vai trò"},
+    {"value": "USERS", "label": "Người dùng cụ thể"},
 ]
 
 COND_LOGIC_OPTIONS: list[dict[str, str]] = [
@@ -131,7 +176,18 @@ DRYRUN_MODE_OPTIONS: list[dict[str, str]] = [
     {"value": "SAMPLE", "label": "Dữ liệu giả lập"},
 ]
 
-_BOOL_RULE_FIELDS: frozenset[str] = frozenset({"has_validation_error", "has_validation_warning"})
+DRYRUN_ISSUE_MODE_OPTIONS: list[dict[str, str]] = [
+    {"value": "REAL_DOC", "label": "Hồ sơ chênh lệch thật"},
+    {"value": "SAMPLE", "label": "Dữ liệu giả lập"},
+]
+
+_BOOL_RULE_FIELDS: frozenset[str] = frozenset(
+    {"has_validation_error", "has_validation_warning", "has_assignee"}
+)
+_STEP_INSPECTOR_PROP_COUNT = 23
+_CANVAS_ACTION_OUT_COUNT = 2 + _STEP_INSPECTOR_PROP_COUNT
+_STEP_INSPECTOR_SYNC_OUT_COUNT = 10
+_LOCK_CONTROL_COUNT = 32  # 32 control bị khóa + 1 banner = 33 outputs
 
 
 # ---------------------------------------------------------------------------
@@ -243,8 +299,32 @@ def _operator_arity_changed(
     return False
 
 
+def _safe_opt_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool) or val == "":
+        return None
+    try:
+        parsed = int(val)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _normalize_notify_channels(raw: Any) -> list[str]:
+    if raw is None:
+        return ["IN_APP"]
+    allowed = set(VALID_NOTIFY_CHANNELS)
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw if isinstance(raw, (list, tuple, set)) else []:
+        ch = str(item or "").strip().upper()
+        if ch in allowed and ch not in seen:
+            seen.add(ch)
+            out.append(ch)
+    return out
+
+
 def renumber_steps(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Đánh số lại danh sách cấp duyệt liên tục `1..N`."""
+    """Đánh số lại danh sách cấp duyệt liên tục `1..N` và chuẩn hóa các thuộc tính GĐ2."""
     out: list[dict[str, Any]] = []
     for idx, raw in enumerate(steps or [], start=1):
         st = copy.deepcopy(raw)
@@ -257,16 +337,28 @@ def renumber_steps(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
         st["approval_mode"] = str(st.get("approval_mode") or "ANY_ONE").strip().upper()
         if st["approval_mode"] not in ("ANY_ONE", "ALL", "QUORUM"):
             st["approval_mode"] = "ANY_ONE"
+        st["quorum_count"] = _safe_opt_int(st.get("quorum_count")) if st["approval_mode"] == "QUORUM" else None
         st["send_back_target"] = str(st.get("send_back_target") or "SUBMITTER").strip().upper()
         if st["send_back_target"] not in ("SUBMITTER", "PREVIOUS_STEP"):
             st["send_back_target"] = "SUBMITTER"
         st["skip_condition"] = _normalize_condition_group(st.get("skip_condition"))
+        st["allow_bulk"] = bool(st.get("allow_bulk", False))
+        st["sla_hours"] = _safe_opt_int(st.get("sla_hours"))
+        sla_cal = str(st.get("sla_calendar_mode") or "WALL_CLOCK").strip().upper()
+        st["sla_calendar_mode"] = sla_cal if sla_cal in VALID_SLA_CALENDAR_MODES else "WALL_CLOCK"
+        st["remind_before_minutes"] = _safe_opt_int(st.get("remind_before_minutes"))
+        st["notify_channels"] = _normalize_notify_channels(st.get("notify_channels"))
+        esc_action = str(st.get("escalation_action") or "NONE").strip().upper()
+        st["escalation_action"] = esc_action if esc_action in VALID_ESCALATION_ACTIONS else "NONE"
+        raw_esc_type = str(st.get("escalate_to_type") or "").strip().upper()
+        st["escalate_to_type"] = raw_esc_type if raw_esc_type in ("ROLE", "USERS") else None
+        st["escalate_to_refs"] = [str(x).strip() for x in (st.get("escalate_to_refs") or []) if str(x).strip()]
         out.append(st)
     return out
 
 
 def make_default_step(step_no: int = 1) -> dict[str, Any]:
-    """Tạo một cấp duyệt mặc định mới."""
+    """Tạo một cấp duyệt mặc định mới (đủ cấu hình GĐ2)."""
     return {
         "step_no": int(step_no),
         "step_name": f"Cấp duyệt {int(step_no)}",
@@ -276,6 +368,14 @@ def make_default_step(step_no: int = 1) -> dict[str, Any]:
         "quorum_count": None,
         "send_back_target": "SUBMITTER",
         "skip_condition": None,
+        "allow_bulk": False,
+        "sla_hours": None,
+        "sla_calendar_mode": "WALL_CLOCK",
+        "remind_before_minutes": None,
+        "notify_channels": ["IN_APP"],
+        "escalation_action": "NONE",
+        "escalate_to_type": None,
+        "escalate_to_refs": [],
     }
 
 
@@ -514,6 +614,9 @@ def build_save_dto_from_draft(draft: dict[str, Any]) -> ApprovalPolicySaveDTO:
 
     steps_clean = []
     for st in renumber_steps(list(draft.get("steps") or [])):
+        esc_action = str(st.get("escalation_action") or "NONE").strip().upper()
+        esc_type = st.get("escalate_to_type") if esc_action == "ESCALATE_TO" else None
+        esc_refs = list(st.get("escalate_to_refs") or []) if esc_action == "ESCALATE_TO" else []
         steps_clean.append(
             {
                 "id": st.get("id"),
@@ -522,9 +625,19 @@ def build_save_dto_from_draft(draft: dict[str, Any]) -> ApprovalPolicySaveDTO:
                 "approver_type": st["approver_type"],
                 "approver_refs": list(st.get("approver_refs") or []),
                 "approval_mode": st["approval_mode"],
-                "quorum_count": st.get("quorum_count"),
+                "quorum_count": st.get("quorum_count") if st["approval_mode"] == "QUORUM" else None,
                 "skip_condition": _clean_condition_for_save(st.get("skip_condition")),
                 "send_back_target": st["send_back_target"],
+                "allow_bulk": bool(st.get("allow_bulk", False)),
+                "sla_hours": st.get("sla_hours"),
+                "sla_calendar_mode": str(st.get("sla_calendar_mode") or "WALL_CLOCK").strip().upper(),
+                "remind_before_minutes": st.get("remind_before_minutes"),
+                "notify_channels": list(st["notify_channels"])
+                if isinstance(st.get("notify_channels"), list)
+                else ["IN_APP"],
+                "escalation_action": esc_action,
+                "escalate_to_type": esc_type,
+                "escalate_to_refs": esc_refs,
             }
         )
 
@@ -605,6 +718,41 @@ def build_field_select_options(
             grouped.setdefault("Trường đã lưu", []).append({"value": ek, "label": ek})
 
     return [{"group": grp, "items": items} for grp, items in grouped.items() if items]
+
+
+def build_delegation_user_options(catalog: dict[str, Any] | None) -> list[dict[str, str]]:
+    """Tạo options người dùng `(value=str(id))` cho Drawer Ủy quyền."""
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for u in (catalog or {}).get("users") or []:
+        if not isinstance(u, dict) or u.get("id") is None:
+            continue
+        uid = str(int(u["id"]))
+        if uid in seen:
+            continue
+        seen.add(uid)
+        uname = str(u.get("username") or "").strip()
+        fname = str(u.get("full_name") or uname).strip()
+        out.append({"value": uid, "label": f"{uname} — {fname}" if uname else fname})
+    return out
+
+
+def build_delegation_policy_options(items: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    """Tạo options quy trình `(value=str(id))` cho Drawer Ủy quyền."""
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for p in items or []:
+        if not isinstance(p, dict) or p.get("id") is None:
+            continue
+        pid = str(int(p["id"]))
+        if pid in seen:
+            continue
+        seen.add(pid)
+        code = str(p.get("code") or "").strip()
+        name = str(p.get("name") or code).strip()
+        ent = str(p.get("entity_type") or "OCR_DOC").strip().upper()
+        out.append({"value": pid, "label": f"{code} — {name} ({ent})" if code else name})
+    return out
 
 
 def build_approver_ref_options(
@@ -980,6 +1128,29 @@ def render_dryrun_result_panel(
             meta_lines.append(dmc.Text(f"Người duyệt hợp lệ: {', '.join(eligible)}", size="xs"))
         if blocked:
             meta_lines.append(dmc.Text(f"Bị chặn bởi Maker-Checker: {', '.join(blocked)}", size="xs", c="warn"))
+        predicted_due = st.get("predicted_due_at")
+        if predicted_due:
+            meta_lines.append(
+                dmc.Text(f"Hạn SLA dự kiến: {format_vn_datetime(predicted_due)}", size="xs", c="dimmed")
+            )
+        for pair in st.get("delegation_pairs") or []:
+            if isinstance(pair, dict) and pair.get("from_username") and pair.get("to_username"):
+                meta_lines.append(
+                    dmc.Text(
+                        f"Ủy quyền hiệu lực: {pair['from_username']} -> {pair['to_username']}",
+                        size="xs",
+                        c="info",
+                    )
+                )
+        for b_del in st.get("blocked_delegations") or []:
+            if isinstance(b_del, dict) and b_del.get("from_username") and b_del.get("to_username"):
+                meta_lines.append(
+                    dmc.Text(
+                        f"Chặn ủy quyền (Maker-Checker): {b_del['from_username']} -> {b_del['to_username']}",
+                        size="xs",
+                        c="warn",
+                    )
+                )
 
         step_nodes.append(
             dmc.Paper(
@@ -1135,6 +1306,87 @@ def delete_policy_action(ctx: Ctx | None, policy_id: int | None) -> tuple[bool, 
     return True, f"Đã xóa quy trình {code}."
 
 
+def load_delegations_action(ctx: Ctx | None) -> tuple[list[dict[str, Any]], str | None]:
+    if ctx is None:
+        return [], "Phiên đăng nhập đã hết hạn."
+    res = list_approval_delegations(ctx)
+    if not res.ok:
+        return [], _clean_msg(res.message or "Không thể tải danh sách lịch ủy quyền.")
+    return list(res.data or []), None
+
+
+def save_delegation_action(
+    ctx: Ctx | None,
+    *,
+    from_user_id: str | int | None,
+    to_user_id: str | int | None,
+    entity_type: str | None,
+    policy_id: str | int | None,
+    valid_from_vn: str | None,
+    valid_to_vn: str | None,
+    reason: str | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    if ctx is None:
+        return None, "Phiên đăng nhập đã hết hạn."
+    if to_user_id in (None, ""):
+        return None, "Vui lòng chọn người nhận ủy quyền."
+    try:
+        parsed_to = int(str(to_user_id).strip())
+    except ValueError:
+        return None, "Người nhận ủy quyền không hợp lệ."
+
+    parsed_from: int | None = None
+    if from_user_id not in (None, ""):
+        try:
+            parsed_from = int(str(from_user_id).strip())
+        except ValueError:
+            return None, "Người ủy quyền không hợp lệ."
+
+    parsed_policy: int | None = None
+    if policy_id not in (None, ""):
+        try:
+            parsed_policy = int(str(policy_id).strip())
+        except ValueError:
+            return None, "Quy trình áp dụng không hợp lệ."
+
+    valid_from_utc = vn_datetime_local_to_utc_iso(valid_from_vn)
+    valid_to_utc = vn_datetime_local_to_utc_iso(valid_to_vn)
+    if not valid_from_utc or not valid_to_utc:
+        return None, "Vui lòng nhập đầy đủ thời điểm bắt đầu và kết thúc ủy quyền."
+
+    try:
+        dto = ApprovalDelegationSaveDTO(
+            from_user_id=parsed_from,
+            to_user_id=parsed_to,
+            entity_type=str(entity_type or "*").strip().upper(),
+            policy_id=parsed_policy,
+            valid_from=valid_from_utc,
+            valid_to=valid_to_utc,
+            reason=str(reason or "").strip() or None,
+        )
+    except ValidationError as exc:
+        return None, _format_validation_error(exc)
+
+    res = save_approval_delegation(ctx, dto)
+    if not res.ok or not res.data:
+        return None, _clean_msg(res.message or "Không thể lưu lịch ủy quyền.")
+    return dict(res.data), None
+
+
+def revoke_delegation_action(
+    ctx: Ctx | None,
+    delegation_id: int | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    if ctx is None:
+        return None, "Phiên đăng nhập đã hết hạn."
+    if not delegation_id:
+        return None, "Không xác định được lịch ủy quyền cần thu hồi."
+    res = revoke_approval_delegation(ctx, int(delegation_id))
+    if not res.ok or not res.data:
+        return None, _clean_msg(res.message or "Không thể thu hồi lịch ủy quyền.")
+    return dict(res.data), None
+
+
 def run_dryrun_action(
     ctx: Ctx | None,
     draft: dict[str, Any] | None,
@@ -1151,43 +1403,67 @@ def run_dryrun_action(
     if ctx is None:
         return None, "Phiên đăng nhập đã hết hạn."
     pol_draft = draft or make_blank_policy_draft()
+    eff_entity = str(pol_draft.get("entity_type") or "OCR_DOC").strip().upper()
+    is_issue = eff_entity == "ISSUE"
 
     eff_mode = str(mode or "SAMPLE").strip().upper()
     submitter = str(submitter_username or "").strip() or None
 
     if eff_mode == "REAL_DOC":
         if doc_id in (None, ""):
-            return None, "Vui lòng chọn một chứng từ OCR thật để chạy mô phỏng."
+            msg = (
+                "Vui lòng chọn một hồ sơ chênh lệch thật để chạy mô phỏng."
+                if is_issue
+                else "Vui lòng chọn một chứng từ OCR thật để chạy mô phỏng."
+            )
+            return None, msg
         try:
             parsed_doc_id = int(str(doc_id).strip())
         except ValueError:
-            return None, "Mã chứng từ OCR không hợp lệ."
+            return None, "Mã hồ sơ mô phỏng không hợp lệ."
         dto = ApprovalDryRunRequestDTO(
             doc_id=parsed_doc_id,
             submitter_username=submitter,
         )
     else:
-        sample_payload: dict[str, Any] = {
-            "has_validation_warning": bool(has_warning),
-            "has_validation_error": False,
-        }
-        if total_amount not in (None, ""):
-            sample_payload["total_amount"] = str(total_amount).strip()
-        if confidence_score not in (None, ""):
-            sample_payload["confidence_score"] = str(confidence_score).strip()
+        parsed_extra: dict[str, Any] = {}
         if extra_json and str(extra_json).strip():
             try:
-                parsed_extra = json.loads(str(extra_json))
+                raw_extra = json.loads(str(extra_json))
             except json.JSONDecodeError as exc:
                 return None, f"JSON trường bổ sung không hợp lệ: {exc.msg}."
-            if not isinstance(parsed_extra, dict):
+            if not isinstance(raw_extra, dict):
                 return None, "JSON trường bổ sung phải là đối tượng key-value dạng dict."
+            parsed_extra = raw_extra
+
+        if is_issue:
+            sample_payload: dict[str, Any] = {"status": "OPEN"}
+            if total_amount not in (None, ""):
+                sample_payload["diff_amount"] = str(total_amount).strip()
+            if doc_type_code and str(doc_type_code).strip():
+                sample_payload["template_code"] = str(doc_type_code).strip().upper()
             sample_payload.update(parsed_extra)
-        dto = ApprovalDryRunRequestDTO(
-            doc_type_code=(str(doc_type_code or "").strip().upper() or None),
-            submitter_username=submitter,
-            sample_payload=sample_payload,
-        )
+            if "abs_diff_amount" in parsed_extra and "diff_amount" not in parsed_extra:
+                sample_payload["diff_amount"] = parsed_extra["abs_diff_amount"]
+            dto = ApprovalDryRunRequestDTO(
+                submitter_username=submitter,
+                sample_payload=sample_payload,
+            )
+        else:
+            sample_payload = {
+                "has_validation_warning": bool(has_warning),
+                "has_validation_error": False,
+            }
+            if total_amount not in (None, ""):
+                sample_payload["total_amount"] = str(total_amount).strip()
+            if confidence_score not in (None, ""):
+                sample_payload["confidence_score"] = str(confidence_score).strip()
+            sample_payload.update(parsed_extra)
+            dto = ApprovalDryRunRequestDTO(
+                doc_type_code=(str(doc_type_code or "").strip().upper() or None),
+                submitter_username=submitter,
+                sample_payload=sample_payload,
+            )
 
     res = dry_run_policy(
         ctx,
@@ -1213,7 +1489,7 @@ def _step_inspector_props_for(
     *,
     can_edit: bool,
 ) -> tuple[Any, ...]:
-    """Trả tuple props để điền đồng bộ cho Step Inspector."""
+    """Trả tuple 23 props để điền đồng bộ cho Step Inspector (gồm đủ các trường GĐ2)."""
     step = find_step_in_draft(draft, selected_step_no)
     if step is None:
         return (
@@ -1228,6 +1504,18 @@ def _step_inspector_props_for(
             "SUBMITTER",
             "ALL",
             render_condition_rows("aw-skip", None, catalog, can_edit=can_edit),
+            {"display": "none"},
+            None,
+            False,
+            None,
+            "WALL_CLOCK",
+            None,
+            ["IN_APP"],
+            "NONE",
+            {"display": "none"},
+            None,
+            build_approver_ref_options(catalog, "ROLE"),
+            [],
         )
 
     approver_type = str(step.get("approver_type") or "ROLE").upper()
@@ -1235,8 +1523,25 @@ def _step_inspector_props_for(
     skip_cond = step.get("skip_condition")
     skip_logic = str((skip_cond or {}).get("logic") or "ALL").upper() if isinstance(skip_cond, dict) else "ALL"
     approval_mode = str(step.get("approval_mode") or "ANY_ONE").upper()
-    if approval_mode not in ("ANY_ONE", "ALL"):
+    if approval_mode not in ("ANY_ONE", "ALL", "QUORUM"):
         approval_mode = "ANY_ONE"
+    quorum_count = _safe_opt_int(step.get("quorum_count")) if approval_mode == "QUORUM" else None
+    quorum_style = {"display": "block"} if approval_mode == "QUORUM" else {"display": "none"}
+    allow_bulk = bool(step.get("allow_bulk", False))
+    sla_hours = _safe_opt_int(step.get("sla_hours"))
+    sla_cal = str(step.get("sla_calendar_mode") or "WALL_CLOCK").strip().upper()
+    if sla_cal not in VALID_SLA_CALENDAR_MODES:
+        sla_cal = "WALL_CLOCK"
+    remind_min = _safe_opt_int(step.get("remind_before_minutes"))
+    notify_channels = _normalize_notify_channels(step.get("notify_channels"))
+    esc_action = str(step.get("escalation_action") or "NONE").strip().upper()
+    if esc_action not in VALID_ESCALATION_ACTIONS:
+        esc_action = "NONE"
+    esc_target_style = {"display": "block"} if esc_action == "ESCALATE_TO" else {"display": "none"}
+    raw_esc_type = str(step.get("escalate_to_type") or "").strip().upper()
+    esc_type: str | None = raw_esc_type if raw_esc_type in ("ROLE", "USERS") else None
+    esc_refs = list(step.get("escalate_to_refs") or [])
+    esc_opts = build_approver_ref_options(catalog, esc_type or "ROLE", current_refs=esc_refs)
 
     return (
         f"Chi tiết Cấp {int(step['step_no'])}: {step.get('step_name') or ''}",
@@ -1250,6 +1555,18 @@ def _step_inspector_props_for(
         str(step.get("send_back_target") or "SUBMITTER").upper(),
         skip_logic,
         render_condition_rows("aw-skip", skip_cond, catalog, can_edit=can_edit),
+        quorum_style,
+        quorum_count,
+        allow_bulk,
+        sla_hours,
+        sla_cal,
+        remind_min,
+        notify_channels,
+        esc_action,
+        esc_target_style,
+        esc_type,
+        esc_opts,
+        esc_refs,
     )
 
 
@@ -1324,6 +1641,15 @@ def _merge_current_ui_into_draft(
     skip_fields: list[Any] | None,
     skip_ops: list[Any] | None,
     skip_vals: list[Any] | None,
+    step_quorum: int | float | str | None = None,
+    step_allow_bulk: bool | None = None,
+    step_sla_hours: int | float | str | None = None,
+    step_sla_calendar: str | None = None,
+    step_remind_min: int | float | str | None = None,
+    step_notify_channels: list[str] | None = None,
+    step_esc_action: str | None = None,
+    step_esc_type: str | None = None,
+    step_esc_refs: list[str] | None = None,
 ) -> dict[str, Any]:
     """Hợp nhất giá trị hiện tại trên giao diện vào bản nháp ngay trước khi Lưu hoặc Mô phỏng."""
     out = copy.deepcopy(draft or make_blank_policy_draft())
@@ -1349,7 +1675,14 @@ def _merge_current_ui_into_draft(
     }
     out["is_active"] = bool(is_active)
 
-    if selected_step_no is not None and find_step_in_draft(out, selected_step_no) is not None:
+    cur_step = find_step_in_draft(out, selected_step_no)
+    if selected_step_no is not None and cur_step is not None:
+        eff_mode = str(step_mode or "ANY_ONE").strip().upper()
+        if eff_mode not in ("ANY_ONE", "ALL", "QUORUM"):
+            eff_mode = "ANY_ONE"
+        eff_esc_action = str(step_esc_action or cur_step.get("escalation_action") or "NONE").strip().upper()
+        eff_esc_type_raw = str(step_esc_type or "").strip().upper()
+        eff_esc_type = eff_esc_type_raw if eff_esc_type_raw in ("ROLE", "USERS") else None
         out = update_step_in_draft(
             out,
             int(selected_step_no),
@@ -1357,9 +1690,20 @@ def _merge_current_ui_into_draft(
                 "step_name": str(step_name or "").strip() or f"Cấp duyệt {int(selected_step_no)}",
                 "approver_type": str(step_approver_type or "ROLE").strip().upper(),
                 "approver_refs": list(step_approver_refs or []),
-                "approval_mode": str(step_mode or "ANY_ONE").strip().upper(),
+                "approval_mode": eff_mode,
+                "quorum_count": _safe_opt_int(step_quorum) if eff_mode == "QUORUM" else None,
                 "send_back_target": str(step_sendback or "SUBMITTER").strip().upper(),
                 "skip_condition": build_condition_group_from_rows(skip_logic, skip_fields, skip_ops, skip_vals),
+                "allow_bulk": bool(cur_step.get("allow_bulk", False)) if step_allow_bulk is None else bool(step_allow_bulk),
+                "sla_hours": _safe_opt_int(step_sla_hours),
+                "sla_calendar_mode": str(step_sla_calendar or cur_step.get("sla_calendar_mode") or "WALL_CLOCK").strip().upper(),
+                "remind_before_minutes": _safe_opt_int(step_remind_min),
+                "notify_channels": _normalize_notify_channels(
+                    cur_step.get("notify_channels") if step_notify_channels is None else step_notify_channels
+                ),
+                "escalation_action": eff_esc_action,
+                "escalate_to_type": eff_esc_type if eff_esc_action == "ESCALATE_TO" else None,
+                "escalate_to_refs": list(step_esc_refs or []) if eff_esc_action == "ESCALATE_TO" else [],
             },
         )
     return out
@@ -1389,6 +1733,18 @@ def _build_step_inspector_panel(
         sendback_val,
         skip_logic,
         skip_rows_ui,
+        quorum_wrap_style,
+        quorum_val,
+        allow_bulk_val,
+        sla_hours_val,
+        sla_cal_val,
+        remind_min_val,
+        notify_channels_val,
+        esc_action_val,
+        esc_target_style,
+        esc_type_val,
+        esc_refs_opts,
+        esc_refs_val,
     ) = _step_inspector_props_for(draft, selected_step_no, catalog, can_edit=can_edit)
 
     return dmc.Paper(
@@ -1424,7 +1780,7 @@ def _build_step_inspector_panel(
                     dmc.TextInput(
                         id="aw-step-name",
                         label="Tên cấp duyệt",
-                        placeholder="Ví dụ: Kế toán trưởng",
+                        placeholder="Nhập tên cấp phê duyệt",
                         value=step_name,
                         size="xs",
                         disabled=not can_edit,
@@ -1475,6 +1831,136 @@ def _build_step_inspector_panel(
                                 allowDeselect=False,
                                 size="xs",
                                 disabled=not can_edit,
+                            ),
+                        ],
+                    ),
+                    html.Div(
+                        id="aw-step-quorum-wrap",
+                        style=quorum_wrap_style,
+                        children=[
+                            dmc.NumberInput(
+                                id="aw-step-quorum",
+                                label="Số người tối thiểu (Quorum)",
+                                placeholder="Nhập số người duyệt tối thiểu",
+                                value=quorum_val,
+                                min=1,
+                                max=50,
+                                step=1,
+                                size="xs",
+                                disabled=not can_edit,
+                            ),
+                        ],
+                    ),
+                    _inline_switch(
+                        dmc.Switch(
+                            id="aw-step-allow-bulk",
+                            label="Cho phép duyệt hàng loạt",
+                            checked=allow_bulk_val,
+                            size="xs",
+                            disabled=not can_edit,
+                        )
+                    ),
+                    dmc.Divider(my=2),
+                    dmc.Group(
+                        gap=4,
+                        align="center",
+                        children=[
+                            DashIconify(icon="lucide:timer", width=14),
+                            dmc.Text("SLA, thông báo và leo thang quá hạn", size="xs", fw=600),
+                        ],
+                    ),
+                    dmc.SimpleGrid(
+                        cols=2,
+                        spacing="xs",
+                        children=[
+                            dmc.NumberInput(
+                                id="aw-step-sla-hours",
+                                label="Thời hạn SLA (giờ)",
+                                placeholder="Không giới hạn",
+                                value=sla_hours_val,
+                                min=1,
+                                max=720,
+                                step=1,
+                                size="xs",
+                                disabled=not can_edit,
+                            ),
+                            dmc.Select(
+                                id="aw-step-sla-calendar",
+                                label="Chế độ lịch SLA",
+                                data=SLA_CALENDAR_OPTIONS,
+                                value=sla_cal_val,
+                                allowDeselect=False,
+                                size="xs",
+                                disabled=not can_edit,
+                            ),
+                        ],
+                    ),
+                    dmc.SimpleGrid(
+                        cols=2,
+                        spacing="xs",
+                        children=[
+                            dmc.NumberInput(
+                                id="aw-step-remind-min",
+                                label="Nhắc trước hạn (phút)",
+                                placeholder="Không nhắc trước",
+                                value=remind_min_val,
+                                min=5,
+                                max=10080,
+                                step=5,
+                                size="xs",
+                                disabled=not can_edit,
+                            ),
+                            dmc.MultiSelect(
+                                id="aw-step-notify-channels",
+                                label="Kênh thông báo",
+                                placeholder="Chọn kênh thông báo",
+                                data=NOTIFY_CHANNEL_OPTIONS,
+                                value=notify_channels_val,
+                                clearable=True,
+                                size="xs",
+                                disabled=not can_edit,
+                            ),
+                        ],
+                    ),
+                    dmc.Select(
+                        id="aw-step-esc-action",
+                        label="Hành động khi quá hạn",
+                        data=ESCALATION_ACTION_OPTIONS,
+                        value=esc_action_val,
+                        allowDeselect=False,
+                        size="xs",
+                        disabled=not can_edit,
+                    ),
+                    html.Div(
+                        id="aw-step-esc-target-wrap",
+                        style=esc_target_style,
+                        children=[
+                            dmc.SimpleGrid(
+                                cols=2,
+                                spacing="xs",
+                                children=[
+                                    dmc.Select(
+                                        id="aw-step-esc-type",
+                                        label="Đối tượng leo thang",
+                                        placeholder="Chọn kiểu đối tượng",
+                                        data=ESCALATE_TO_TYPE_OPTIONS,
+                                        value=esc_type_val,
+                                        clearable=True,
+                                        size="xs",
+                                        disabled=not can_edit,
+                                    ),
+                                    dmc.MultiSelect(
+                                        id="aw-step-esc-refs",
+                                        label="Vai trò / Người nhận leo thang",
+                                        placeholder="Chọn vai trò hoặc người nhận",
+                                        data=esc_refs_opts,
+                                        value=esc_refs_val,
+                                        searchable=True,
+                                        clearable=True,
+                                        size="xs",
+                                        disabled=not can_edit,
+                                    ),
+                                ],
                             ),
                         ],
                     ),
@@ -1586,19 +2072,20 @@ def _build_dryrun_modal(catalog: dict[str, Any]) -> dmc.Modal:
                                     data=doc_type_options,
                                     value=default_doc_type,
                                     searchable=True,
+                                    clearable=True,
                                     size="xs",
                                 ),
                                 dmc.TextInput(
                                     id="aw-dryrun-amount",
                                     label="Tổng tiền",
-                                    placeholder="Ví dụ: 50000000",
+                                    placeholder="Nhập giá trị số tiền",
                                     value="50000000",
                                     size="xs",
                                 ),
                                 dmc.TextInput(
                                     id="aw-dryrun-confidence",
                                     label="Độ tin cậy OCR",
-                                    placeholder="Ví dụ: 0.95",
+                                    placeholder="Nhập độ tin cậy trong khoảng 0 đến 1",
                                     value="0.95",
                                     size="xs",
                                 ),
@@ -1615,7 +2102,7 @@ def _build_dryrun_modal(catalog: dict[str, Any]) -> dmc.Modal:
                         dmc.Textarea(
                             id="aw-dryrun-extra-json",
                             label="Trường bổ sung dạng JSON",
-                            placeholder='Ví dụ: {"vendor_tax_code": "0101234567"}',
+                            placeholder="Nhập đối tượng JSON chứa các trường bổ sung nếu cần",
                             minRows=2,
                             size="xs",
                             className="aflow-mono",
@@ -1744,6 +2231,7 @@ def layout(entity: str | None = None, **_: Any) -> Any:
     initial_catalog: dict[str, Any] = dict(cat_res.data) if (cat_res.ok and cat_res.data) else {
         "entity_type": "OCR_DOC",
         "doc_types": [],
+        "templates": [],
         "source_channels": [],
         "fields": [],
         "field_labels": {},
@@ -1798,7 +2286,18 @@ def layout(entity: str | None = None, **_: Any) -> Any:
         for ch in (initial_catalog.get("source_channels") or [])
     ]
 
+    init_delegations, _del_err = load_delegations_action(ctx)
+    del_user_options = build_delegation_user_options(initial_catalog)
+    del_policy_options = build_delegation_policy_options(items)
+
     header_actions: list[Any] = [
+        dmc.Button(
+            "Ủy quyền vắng mặt",
+            id="aw-btn-open-delegation",
+            variant="default",
+            size="xs",
+            leftSection=DashIconify(icon="lucide:arrow-left-right", width=14),
+        ),
         button_subtle(
             "Làm mới",
             id="aw-btn-refresh",
@@ -2008,7 +2507,7 @@ def layout(entity: str | None = None, **_: Any) -> Any:
                                                         dmc.TextInput(
                                                             id="aw-input-code",
                                                             label="Mã quy trình",
-                                                            placeholder="Ví dụ: OCR_INVOICE_STD",
+                                                            placeholder="Nhập mã quy trình (chữ hoa, số, gạch dưới)",
                                                             value=init_code,
                                                             size="xs",
                                                             className="aflow-mono",
@@ -2017,7 +2516,7 @@ def layout(entity: str | None = None, **_: Any) -> Any:
                                                         dmc.TextInput(
                                                             id="aw-input-name",
                                                             label="Tên quy trình",
-                                                            placeholder="Ví dụ: Phê duyệt hóa đơn đầu vào",
+                                                            placeholder="Nhập tên quy trình phê duyệt",
                                                             value=init_name,
                                                             size="xs",
                                                             disabled=not init_editable,
@@ -2277,6 +2776,14 @@ def layout(entity: str | None = None, **_: Any) -> Any:
             ),
             _build_dryrun_modal(initial_catalog),
             _build_delete_modal(),
+            render_delegation_drawer(
+                "aw",
+                is_admin=can_edit,
+                user_options=del_user_options,
+                policy_options=del_policy_options,
+                initial_items=init_delegations,
+                current_user_id=ctx.user_id,
+            ),
         ]
     )
 
@@ -2429,6 +2936,15 @@ def cb_refresh_rule_catalog(
     Output("aw-step-approver-refs", "disabled"),
     Output("aw-step-mode", "disabled"),
     Output("aw-step-sendback", "disabled"),
+    Output("aw-step-quorum", "disabled"),
+    Output("aw-step-allow-bulk", "disabled"),
+    Output("aw-step-sla-hours", "disabled"),
+    Output("aw-step-sla-calendar", "disabled"),
+    Output("aw-step-remind-min", "disabled"),
+    Output("aw-step-notify-channels", "disabled"),
+    Output("aw-step-esc-action", "disabled"),
+    Output("aw-step-esc-type", "disabled"),
+    Output("aw-step-esc-refs", "disabled"),
     Output("aw-skip-logic", "disabled"),
     Output("aw-skip-add", "disabled"),
     Output("aw-input-mc", "disabled"),
@@ -2450,10 +2966,10 @@ def cb_sync_active_lock_controls(
     eff_can_edit = _is_policy_editable(draft, can_edit=can_edit)
     locked = not eff_can_edit
     if prev_locked is not None and bool(prev_locked) == locked:
-        return (no_update,) * 24
+        return (no_update,) * (_LOCK_CONTROL_COUNT + 1)
     return (
         _render_active_lock_banner(draft, can_edit=can_edit),
-        *((locked,) * 23),
+        *((locked,) * _LOCK_CONTROL_COUNT),
     )
 
 
@@ -2635,6 +3151,18 @@ def cb_policy_condition_builder(
     Output("aw-step-sendback", "value", allow_duplicate=True),
     Output("aw-skip-logic", "value", allow_duplicate=True),
     Output("aw-skip-rows", "children", allow_duplicate=True),
+    Output("aw-step-quorum-wrap", "style", allow_duplicate=True),
+    Output("aw-step-quorum", "value", allow_duplicate=True),
+    Output("aw-step-allow-bulk", "checked", allow_duplicate=True),
+    Output("aw-step-sla-hours", "value", allow_duplicate=True),
+    Output("aw-step-sla-calendar", "value", allow_duplicate=True),
+    Output("aw-step-remind-min", "value", allow_duplicate=True),
+    Output("aw-step-notify-channels", "value", allow_duplicate=True),
+    Output("aw-step-esc-action", "value", allow_duplicate=True),
+    Output("aw-step-esc-target-wrap", "style", allow_duplicate=True),
+    Output("aw-step-esc-type", "value", allow_duplicate=True),
+    Output("aw-step-esc-refs", "data", allow_duplicate=True),
+    Output("aw-step-esc-refs", "value", allow_duplicate=True),
     Input({"type": "aw-flow-insert", "after_step": ALL}, "n_clicks"),
     Input({"type": "aw-flow-select", "step_no": ALL}, "n_clicks"),
     Input({"type": "aw-flow-move-up", "step_no": ALL}, "n_clicks"),
@@ -2657,12 +3185,12 @@ def cb_canvas_step_actions(
 ) -> tuple[Any, ...]:
     trig = dash_ctx.triggered_id
     if not isinstance(trig, dict):
-        return (no_update,) * 13
+        return (no_update,) * _CANVAS_ACTION_OUT_COUNT
 
     # Bảo vệ khi component pattern-matching mới được render với n_clicks = None/0
     trig_val = dash_ctx.triggered[0].get("value") if dash_ctx.triggered else None
     if not trig_val:
-        return (no_update,) * 13
+        return (no_update,) * _CANVAS_ACTION_OUT_COUNT
 
     _ = (insert_clicks, select_clicks, up_clicks, down_clicks, delete_clicks)
     cur_draft = copy.deepcopy(draft or make_blank_policy_draft())
@@ -2675,27 +3203,27 @@ def cb_canvas_step_actions(
     if t_type == "aw-flow-select":
         target_step = int(trig["step_no"])
         if selected_step_no is not None and target_step == int(selected_step_no):
-            return (no_update,) * 13
+            return (no_update,) * _CANVAS_ACTION_OUT_COUNT
         new_sel = target_step
         new_draft = no_update
     elif t_type == "aw-flow-insert":
         if not can_edit:
-            return (no_update,) * 13
+            return (no_update,) * _CANVAS_ACTION_OUT_COUNT
         new_draft, new_sel = insert_step_in_draft(cur_draft, int(trig["after_step"]))
     elif t_type == "aw-flow-move-up":
         if not can_edit:
-            return (no_update,) * 13
+            return (no_update,) * _CANVAS_ACTION_OUT_COUNT
         new_draft, new_sel = move_step_in_draft(cur_draft, int(trig["step_no"]), "up")
     elif t_type == "aw-flow-move-down":
         if not can_edit:
-            return (no_update,) * 13
+            return (no_update,) * _CANVAS_ACTION_OUT_COUNT
         new_draft, new_sel = move_step_in_draft(cur_draft, int(trig["step_no"]), "down")
     elif t_type == "aw-flow-delete":
         if not can_edit:
-            return (no_update,) * 13
+            return (no_update,) * _CANVAS_ACTION_OUT_COUNT
         new_draft, new_sel = delete_step_in_draft(cur_draft, int(trig["step_no"]))
     else:
-        return (no_update,) * 13
+        return (no_update,) * _CANVAS_ACTION_OUT_COUNT
 
     eff_draft = cur_draft if new_draft is no_update else new_draft
     insp_props = _step_inspector_props_for(eff_draft, new_sel, catalog, can_edit=can_edit)
@@ -2704,8 +3232,8 @@ def cb_canvas_step_actions(
         and selected_step_no is not None
         and int(trig["step_no"]) == int(selected_step_no)
     ):
-        # Đang di chuyển chính cấp đang mở ở Inspector -> chỉ đổi tiêu đề cấp, không re-mount 10 input thừa
-        return (new_draft, new_sel, insp_props[0], *((no_update,) * 10))
+        # Đang di chuyển chính cấp đang mở ở Inspector -> chỉ đổi tiêu đề cấp, không re-mount các input thừa
+        return (new_draft, new_sel, insp_props[0], *((no_update,) * (_STEP_INSPECTOR_PROP_COUNT - 1)))
     return (new_draft, new_sel, *insp_props)
 
 
@@ -2715,11 +3243,25 @@ def cb_canvas_step_actions(
     Output("aw-step-approver-refs", "data", allow_duplicate=True),
     Output("aw-step-approver-refs", "value", allow_duplicate=True),
     Output("aw-skip-rows", "children", allow_duplicate=True),
+    Output("aw-step-quorum-wrap", "style", allow_duplicate=True),
+    Output("aw-step-esc-target-wrap", "style", allow_duplicate=True),
+    Output("aw-step-esc-type", "value", allow_duplicate=True),
+    Output("aw-step-esc-refs", "data", allow_duplicate=True),
+    Output("aw-step-esc-refs", "value", allow_duplicate=True),
     Input("aw-step-name", "value"),
     Input("aw-step-approver-type", "value"),
     Input("aw-step-approver-refs", "value"),
     Input("aw-step-mode", "value"),
     Input("aw-step-sendback", "value"),
+    Input("aw-step-quorum", "value"),
+    Input("aw-step-allow-bulk", "checked"),
+    Input("aw-step-sla-hours", "value"),
+    Input("aw-step-sla-calendar", "value"),
+    Input("aw-step-remind-min", "value"),
+    Input("aw-step-notify-channels", "value"),
+    Input("aw-step-esc-action", "value"),
+    Input("aw-step-esc-type", "value"),
+    Input("aw-step-esc-refs", "value"),
     Input("aw-skip-logic", "value"),
     Input("aw-skip-add", "n_clicks"),
     Input({"type": "aw-skip-del", "idx": ALL}, "n_clicks"),
@@ -2737,6 +3279,15 @@ def cb_step_inspector_sync(
     approver_refs: list[str] | None,
     approval_mode: str | None,
     sendback_target: str | None,
+    quorum_count: int | float | str | None,
+    allow_bulk: bool | None,
+    sla_hours: int | float | str | None,
+    sla_calendar_mode: str | None,
+    remind_before_minutes: int | float | str | None,
+    notify_channels: list[str] | None,
+    escalation_action: str | None,
+    escalate_to_type: str | None,
+    escalate_to_refs: list[str] | None,
     skip_logic: str | None,
     skip_add_clicks: int | None,
     skip_del_clicks: list[int | None] | None,
@@ -2746,39 +3297,85 @@ def cb_step_inspector_sync(
     draft: dict[str, Any] | None,
     selected_step_no: int | None,
     catalog: dict[str, Any] | None,
-) -> tuple[Any, Any, Any, Any, Any]:
+) -> tuple[Any, ...]:
+    noop = (no_update,) * _STEP_INSPECTOR_SYNC_OUT_COUNT
     trig = dash_ctx.triggered_id
     if trig is None or selected_step_no is None:
-        return no_update, no_update, no_update, no_update, no_update
+        return noop
 
     base = copy.deepcopy(draft or make_blank_policy_draft())
     can_edit = _is_policy_editable(base, can_edit=bool((catalog or {}).get("can_edit", False)))
     if not can_edit:
-        return no_update, no_update, no_update, no_update, no_update
+        return noop
     cur_step = find_step_in_draft(base, selected_step_no)
     if cur_step is None:
-        return no_update, no_update, no_update, no_update, no_update
+        return noop
 
     eff_type = str(approver_type or cur_step.get("approver_type") or "ROLE").strip().upper()
     if eff_type not in ("ROLE", "USERS"):
         eff_type = "ROLE"
+    eff_mode = str(approval_mode or cur_step.get("approval_mode") or "ANY_ONE").strip().upper()
+    if eff_mode not in ("ANY_ONE", "ALL", "QUORUM"):
+        eff_mode = "ANY_ONE"
+    prev_mode = str(cur_step.get("approval_mode") or "ANY_ONE").strip().upper()
+
+    eff_sla_cal = str(sla_calendar_mode or cur_step.get("sla_calendar_mode") or "WALL_CLOCK").strip().upper()
+    if eff_sla_cal not in VALID_SLA_CALENDAR_MODES:
+        eff_sla_cal = "WALL_CLOCK"
+
+    eff_esc_action = str(escalation_action or cur_step.get("escalation_action") or "NONE").strip().upper()
+    if eff_esc_action not in VALID_ESCALATION_ACTIONS:
+        eff_esc_action = "NONE"
+    prev_esc_action = str(cur_step.get("escalation_action") or "NONE").strip().upper()
+
+    raw_esc_type = str(escalate_to_type or "").strip().upper()
+    eff_esc_type: str | None = raw_esc_type if raw_esc_type in ("ROLE", "USERS") else None
+    prev_esc_type_raw = str(cur_step.get("escalate_to_type") or "").strip().upper()
+    prev_esc_type: str | None = prev_esc_type_raw if prev_esc_type_raw in ("ROLE", "USERS") else None
+
     eff_skip_logic = "ANY" if str(skip_logic or "ALL").upper() == "ANY" else "ALL"
 
     out_refs_data: Any = no_update
     out_refs_val: Any = no_update
     out_skip_rows: Any = no_update
+    out_quorum_style: Any = no_update
+    out_esc_wrap_style: Any = no_update
+    out_esc_type: Any = no_update
+    out_esc_refs_data: Any = no_update
+    out_esc_refs_val: Any = no_update
 
     next_refs = list(approver_refs or [])
-    type_changed = (trig == "aw-step-approver-type") and (eff_type != str(cur_step.get("approver_type") or "ROLE").upper())
+    type_changed = (trig == "aw-step-approver-type") and (
+        eff_type != str(cur_step.get("approver_type") or "ROLE").upper()
+    )
     if type_changed:
         out_refs_data = build_approver_ref_options(catalog, eff_type)
         valid_values = {opt["value"] for opt in out_refs_data}
         next_refs = [r for r in next_refs if r in valid_values]
         out_refs_val = next_refs
 
+    if trig == "aw-step-mode" and eff_mode != prev_mode:
+        out_quorum_style = {"display": "block"} if eff_mode == "QUORUM" else {"display": "none"}
+
+    next_esc_refs = list(escalate_to_refs or [])
+    if trig == "aw-step-esc-action" and eff_esc_action != prev_esc_action:
+        out_esc_wrap_style = {"display": "block"} if eff_esc_action == "ESCALATE_TO" else {"display": "none"}
+        if eff_esc_action == "ESCALATE_TO" and eff_esc_type is None:
+            eff_esc_type = "ROLE"
+            out_esc_type = "ROLE"
+            out_esc_refs_data = build_approver_ref_options(catalog, "ROLE")
+            valid_esc = {opt["value"] for opt in out_esc_refs_data}
+            next_esc_refs = [r for r in next_esc_refs if r in valid_esc]
+            out_esc_refs_val = next_esc_refs
+    elif trig == "aw-step-esc-type" and eff_esc_type != prev_esc_type:
+        out_esc_refs_data = build_approver_ref_options(catalog, eff_esc_type or "ROLE")
+        valid_esc = {opt["value"] for opt in out_esc_refs_data}
+        next_esc_refs = [r for r in next_esc_refs if r in valid_esc]
+        out_esc_refs_val = next_esc_refs
+
     if trig == "aw-skip-add":
         if not skip_add_clicks:
-            return no_update, no_update, no_update, no_update, no_update
+            return noop
         cur_skip = build_condition_group_from_rows(eff_skip_logic, skip_fields, skip_ops, skip_vals)
         rules = list((cur_skip or {}).get("rules") or [])
         cat_fields = (catalog or {}).get("fields") or []
@@ -2788,7 +3385,7 @@ def cb_step_inspector_sync(
         out_skip_rows = render_condition_rows("aw-skip", next_skip, catalog, can_edit=can_edit)
     elif isinstance(trig, dict) and trig.get("type") == "aw-skip-del":
         if not any(c for c in (skip_del_clicks or []) if c):
-            return no_update, no_update, no_update, no_update, no_update
+            return noop
         del_idx = int(trig.get("idx", -1))
         cur_skip = build_condition_group_from_rows(eff_skip_logic, skip_fields, skip_ops, skip_vals)
         rules = list((cur_skip or {}).get("rules") or [])
@@ -2808,24 +3405,54 @@ def cb_step_inspector_sync(
             out_skip_rows = render_condition_rows("aw-skip", next_skip, catalog, can_edit=can_edit)
 
     clean_name = str(step_name or "").strip() or f"Cấp duyệt {int(selected_step_no)}"
+    base_norm = copy.deepcopy(base)
+    base_norm["steps"] = renumber_steps(list(base.get("steps") or []))
     updated = update_step_in_draft(
-        base,
+        base_norm,
         int(selected_step_no),
         {
             "step_name": clean_name,
             "approver_type": eff_type,
             "approver_refs": next_refs,
-            "approval_mode": str(approval_mode or "ANY_ONE").strip().upper(),
+            "approval_mode": eff_mode,
+            "quorum_count": _safe_opt_int(quorum_count) if eff_mode == "QUORUM" else None,
             "send_back_target": str(sendback_target or "SUBMITTER").strip().upper(),
             "skip_condition": next_skip,
+            "allow_bulk": bool(allow_bulk),
+            "sla_hours": _safe_opt_int(sla_hours),
+            "sla_calendar_mode": eff_sla_cal,
+            "remind_before_minutes": _safe_opt_int(remind_before_minutes),
+            "notify_channels": _normalize_notify_channels(notify_channels),
+            "escalation_action": eff_esc_action,
+            "escalate_to_type": eff_esc_type,
+            "escalate_to_refs": next_esc_refs,
         },
     )
 
-    if updated == base and out_refs_data is no_update and out_skip_rows is no_update:
-        return no_update, no_update, no_update, no_update, no_update
+    if (
+        updated == base_norm
+        and out_refs_data is no_update
+        and out_skip_rows is no_update
+        and out_quorum_style is no_update
+        and out_esc_wrap_style is no_update
+        and out_esc_type is no_update
+        and out_esc_refs_data is no_update
+    ):
+        return noop
 
     title_txt = f"Chi tiết Cấp {int(selected_step_no)}: {clean_name}"
-    return updated, title_txt, out_refs_data, out_refs_val, out_skip_rows
+    return (
+        updated,
+        title_txt,
+        out_refs_data,
+        out_refs_val,
+        out_skip_rows,
+        out_quorum_style,
+        out_esc_wrap_style,
+        out_esc_type,
+        out_esc_refs_data,
+        out_esc_refs_val,
+    )
 
 
 @callback(
@@ -2835,7 +3462,7 @@ def cb_step_inspector_sync(
     Output("aw-sim-store", "data", allow_duplicate=True),
     Output("aw-refresh-seq", "data"),
     Output("aw-feedback", "children"),
-    Output("aw-toast-slot", "sendNotifications"),
+    Output("aw-toast-slot", "sendNotifications", allow_duplicate=True),
     Output("aw-delete-modal", "opened", allow_duplicate=True),
     Output("aw-detail-header-bar", "children"),
     Output("aw-btn-toggle-active", "children"),
@@ -2868,6 +3495,18 @@ def cb_step_inspector_sync(
     Output("aw-step-sendback", "value"),
     Output("aw-skip-logic", "value"),
     Output("aw-skip-rows", "children"),
+    Output("aw-step-quorum-wrap", "style"),
+    Output("aw-step-quorum", "value"),
+    Output("aw-step-allow-bulk", "checked"),
+    Output("aw-step-sla-hours", "value"),
+    Output("aw-step-sla-calendar", "value"),
+    Output("aw-step-remind-min", "value"),
+    Output("aw-step-notify-channels", "value"),
+    Output("aw-step-esc-action", "value"),
+    Output("aw-step-esc-target-wrap", "style"),
+    Output("aw-step-esc-type", "value"),
+    Output("aw-step-esc-refs", "data"),
+    Output("aw-step-esc-refs", "value"),
     Input({"type": "aw-policy-item", "policy_id": ALL}, "n_clicks"),
     Input("aw-btn-new", "n_clicks"),
     Input("aw-btn-save", "n_clicks"),
@@ -2906,6 +3545,15 @@ def cb_step_inspector_sync(
     State({"type": "aw-skip-field", "idx": ALL}, "value"),
     State({"type": "aw-skip-op", "idx": ALL}, "value"),
     State({"type": "aw-skip-val", "idx": ALL}, "value"),
+    State("aw-step-quorum", "value"),
+    State("aw-step-allow-bulk", "checked"),
+    State("aw-step-sla-hours", "value"),
+    State("aw-step-sla-calendar", "value"),
+    State("aw-step-remind-min", "value"),
+    State("aw-step-notify-channels", "value"),
+    State("aw-step-esc-action", "value"),
+    State("aw-step-esc-type", "value"),
+    State("aw-step-esc-refs", "value"),
     prevent_initial_call=True,
 )
 def cb_policy_lifecycle(
@@ -2947,8 +3595,17 @@ def cb_policy_lifecycle(
     in_skip_fields: list[Any] | None,
     in_skip_ops: list[Any] | None,
     in_skip_vals: list[Any] | None,
+    in_step_quorum: int | float | str | None = None,
+    in_step_allow_bulk: bool | None = None,
+    in_step_sla_hours: int | float | str | None = None,
+    in_step_sla_calendar: str | None = None,
+    in_step_remind_min: int | float | str | None = None,
+    in_step_notify_channels: list[str] | None = None,
+    in_step_esc_action: str | None = None,
+    in_step_esc_type: str | None = None,
+    in_step_esc_refs: list[str] | None = None,
 ) -> tuple[Any, ...]:
-    total_outputs = 39
+    total_outputs = 8 + 20 + _STEP_INSPECTOR_PROP_COUNT
     trig = dash_ctx.triggered_id
     trig_val = dash_ctx.triggered[0].get("value") if dash_ctx.triggered else None
     if trig is None or not trig_val:
@@ -3054,6 +3711,15 @@ def cb_policy_lifecycle(
             skip_fields=in_skip_fields,
             skip_ops=in_skip_ops,
             skip_vals=in_skip_vals,
+            step_quorum=in_step_quorum,
+            step_allow_bulk=in_step_allow_bulk,
+            step_sla_hours=in_step_sla_hours,
+            step_sla_calendar=in_step_sla_calendar,
+            step_remind_min=in_step_remind_min,
+            step_notify_channels=in_step_notify_channels,
+            step_esc_action=in_step_esc_action,
+            step_esc_type=in_step_esc_type,
+            step_esc_refs=in_step_esc_refs,
         )
         saved, err = save_policy_action(ctx, merged)
         if err or saved is None:
@@ -3167,9 +3833,13 @@ def cb_toggle_delete_modal(
 
 @callback(
     Output("aw-dryrun-modal", "opened"),
+    Output("aw-dryrun-mode", "data"),
+    Output("aw-dryrun-doc-id", "label"),
     Output("aw-dryrun-doc-id", "data"),
+    Output("aw-dryrun-doc-type", "label"),
     Output("aw-dryrun-doc-type", "data"),
     Output("aw-dryrun-doc-type", "value"),
+    Output("aw-dryrun-amount", "label"),
     Input("aw-btn-open-dryrun", "n_clicks"),
     State("aw-catalog-store", "data"),
     State("aw-draft-store", "data"),
@@ -3179,22 +3849,51 @@ def cb_open_dryrun_modal(
     open_clicks: int | None,
     catalog: dict[str, Any] | None,
     draft: dict[str, Any] | None,
-) -> tuple[Any, Any, Any, Any]:
+) -> tuple[Any, ...]:
     if not open_clicks:
-        return no_update, no_update, no_update, no_update
+        return (no_update,) * 8
     cat = catalog or {}
-    doc_opts = [{"value": str(d["id"]), "label": str(d["label"])} for d in (cat.get("sample_docs") or [])]
-    dt_opts = [{"value": str(dt["value"]), "label": str(dt["label"])} for dt in (cat.get("doc_types") or [])]
+    entity_type = str((draft or {}).get("entity_type") or "OCR_DOC").strip().upper()
+    is_issue = entity_type == "ISSUE"
+
+    raw_samples = (cat.get("sample_issues") if is_issue else cat.get("sample_docs")) or []
+    doc_opts = [{"value": str(d["id"]), "label": str(d["label"])} for d in raw_samples]
     scope_codes = ((draft or {}).get("scope_filter") or {}).get("doc_type_codes") or []
-    valid_vals = {o["value"] for o in dt_opts}
-    preferred_dt: Any = no_update
-    if scope_codes and str(scope_codes[0]) in valid_vals:
-        preferred_dt = str(scope_codes[0])
-    elif "INVOICE" in valid_vals:
-        preferred_dt = "INVOICE"
-    elif dt_opts:
-        preferred_dt = dt_opts[0]["value"]
-    return True, doc_opts, dt_opts, preferred_dt
+    preferred_dt: Any
+    if is_issue:
+        dt_opts = [
+            {
+                "value": str(t["code"]),
+                "label": f"{t['code']} — {t['name']}" if t.get("name") else str(t["code"]),
+            }
+            for t in (cat.get("templates") or [])
+            if isinstance(t, dict) and t.get("code")
+        ]
+        valid_vals = {o["value"] for o in dt_opts}
+        if scope_codes and str(scope_codes[0]) in valid_vals:
+            preferred_dt = str(scope_codes[0])
+        else:
+            preferred_dt = None
+    else:
+        dt_opts = [{"value": str(dt["value"]), "label": str(dt["label"])} for dt in (cat.get("doc_types") or [])]
+        valid_vals = {o["value"] for o in dt_opts}
+        preferred_dt = no_update
+        if scope_codes and str(scope_codes[0]) in valid_vals:
+            preferred_dt = str(scope_codes[0])
+        elif "INVOICE" in valid_vals:
+            preferred_dt = "INVOICE"
+        elif dt_opts:
+            preferred_dt = dt_opts[0]["value"]
+    return (
+        True,
+        DRYRUN_ISSUE_MODE_OPTIONS if is_issue else DRYRUN_MODE_OPTIONS,
+        "Hồ sơ chênh lệch thật" if is_issue else "Chứng từ OCR thật",
+        doc_opts,
+        "Mã template đối soát" if is_issue else "Loại chứng từ",
+        dt_opts,
+        preferred_dt,
+        "Giá trị chênh lệch" if is_issue else "Tổng tiền",
+    )
 
 
 @callback(
@@ -3265,3 +3964,176 @@ def cb_run_dryrun(
     if err is not None:
         return no_update, render_dryrun_result_panel(None, error=err)
     return sim, render_dryrun_result_panel(sim)
+
+
+@callback(
+    Output("aw-delegation-drawer", "opened"),
+    Output("aw-del-list-wrap", "children", allow_duplicate=True),
+    Output("aw-del-from-user", "data"),
+    Output("aw-del-from-user", "value", allow_duplicate=True),
+    Output("aw-del-to-user", "data"),
+    Output("aw-del-policy", "data"),
+    Output("aw-del-valid-from", "value", allow_duplicate=True),
+    Output("aw-del-valid-to", "value", allow_duplicate=True),
+    Output("aw-del-feedback", "children", allow_duplicate=True),
+    Input("aw-btn-open-delegation", "n_clicks"),
+    State("aw-catalog-store", "data"),
+    State("aw-list-store", "data"),
+    prevent_initial_call=True,
+)
+def cb_open_delegation_drawer(
+    open_clicks: int | None,
+    catalog: dict[str, Any] | None,
+    policy_items: list[dict[str, Any]] | None,
+) -> tuple[Any, ...]:
+    if not open_clicks:
+        return (no_update,) * 9
+    ctx = get_current_ctx()
+    if ctx is None:
+        return (no_update,) * 9
+
+    can_edit = _can_edit_policies(ctx)
+    items, err = load_delegations_action(ctx)
+    all_policies, _ = load_policies_action(ctx, entity_type="ALL", status_filter="ALL", search=None)
+    user_opts = build_delegation_user_options(catalog)
+    policy_opts = build_delegation_policy_options(all_policies if all_policies is not None else policy_items)
+    vf_default, vt_default = default_delegation_window_vn()
+    feedback = alert_box(message=err, tone="crit") if err else None
+    list_ui = render_delegation_list(
+        items,
+        prefix="aw",
+        current_user_id=ctx.user_id,
+        is_admin=can_edit,
+        can_revoke_all=can_edit,
+    )
+    return (
+        True,
+        list_ui,
+        user_opts,
+        str(ctx.user_id),
+        user_opts,
+        policy_opts,
+        vf_default,
+        vt_default,
+        feedback,
+    )
+
+
+@callback(
+    Output("aw-del-list-wrap", "children", allow_duplicate=True),
+    Output("aw-del-feedback", "children", allow_duplicate=True),
+    Output("aw-toast-slot", "sendNotifications", allow_duplicate=True),
+    Output("aw-del-to-user", "value", allow_duplicate=True),
+    Output("aw-del-policy", "value", allow_duplicate=True),
+    Output("aw-del-reason", "value", allow_duplicate=True),
+    Input("aw-del-save-btn", "n_clicks"),
+    State("aw-del-from-user", "value"),
+    State("aw-del-to-user", "value"),
+    State("aw-del-entity", "value"),
+    State("aw-del-policy", "value"),
+    State("aw-del-valid-from", "value"),
+    State("aw-del-valid-to", "value"),
+    State("aw-del-reason", "value"),
+    prevent_initial_call=True,
+)
+def cb_save_delegation(
+    save_clicks: int | None,
+    from_user_id: str | int | None,
+    to_user_id: str | int | None,
+    entity_type: str | None,
+    policy_id: str | int | None,
+    valid_from_vn: str | None,
+    valid_to_vn: str | None,
+    reason: str | None,
+) -> tuple[Any, ...]:
+    if not save_clicks:
+        return (no_update,) * 6
+    ctx = get_current_ctx()
+    can_edit = _can_edit_policies(ctx)
+    saved, err = save_delegation_action(
+        ctx,
+        from_user_id=from_user_id if can_edit else None,
+        to_user_id=to_user_id,
+        entity_type=entity_type,
+        policy_id=policy_id,
+        valid_from_vn=valid_from_vn,
+        valid_to_vn=valid_to_vn,
+        reason=reason,
+    )
+    if err or saved is None:
+        msg = err or "Không thể lưu lịch ủy quyền."
+        return no_update, alert_box(message=msg, tone="crit"), [toast_error(msg)], no_update, no_update, no_update
+
+    items, _ = load_delegations_action(ctx)
+    list_ui = render_delegation_list(
+        items,
+        prefix="aw",
+        current_user_id=ctx.user_id if ctx else None,
+        is_admin=can_edit,
+        can_revoke_all=can_edit,
+    )
+    from_u = str(saved.get("from_username") or "")
+    to_u = str(saved.get("to_username") or "")
+    ok_msg = f"Đã lưu lịch ủy quyền phê duyệt từ {from_u} sang {to_u}."
+    return list_ui, alert_box(message=ok_msg, tone="ok"), [toast_success(ok_msg)], None, None, ""
+
+
+@callback(
+    Output("aw-del-from-user", "value", allow_duplicate=True),
+    Output("aw-del-to-user", "value", allow_duplicate=True),
+    Output("aw-del-entity", "value"),
+    Output("aw-del-policy", "value", allow_duplicate=True),
+    Output("aw-del-valid-from", "value", allow_duplicate=True),
+    Output("aw-del-valid-to", "value", allow_duplicate=True),
+    Output("aw-del-reason", "value", allow_duplicate=True),
+    Output("aw-del-feedback", "children", allow_duplicate=True),
+    Input("aw-del-reset-btn", "n_clicks"),
+    prevent_initial_call=True,
+)
+def cb_reset_delegation_form(reset_clicks: int | None) -> tuple[Any, ...]:
+    if not reset_clicks:
+        return (no_update,) * 8
+    ctx = get_current_ctx()
+    vf_default, vt_default = default_delegation_window_vn()
+    return (
+        str(ctx.user_id) if ctx is not None else None,
+        None,
+        "*",
+        None,
+        vf_default,
+        vt_default,
+        "",
+        None,
+    )
+
+
+@callback(
+    Output("aw-del-list-wrap", "children", allow_duplicate=True),
+    Output("aw-del-feedback", "children", allow_duplicate=True),
+    Output("aw-toast-slot", "sendNotifications", allow_duplicate=True),
+    Input({"type": "aw-del-revoke", "id": ALL}, "n_clicks"),
+    prevent_initial_call=True,
+)
+def cb_revoke_delegation(revoke_clicks: list[int | None] | None) -> tuple[Any, Any, Any]:
+    trig = dash_ctx.triggered_id
+    trig_val = dash_ctx.triggered[0].get("value") if dash_ctx.triggered else None
+    if not isinstance(trig, dict) or trig.get("type") != "aw-del-revoke" or not trig_val:
+        return no_update, no_update, no_update
+    _ = revoke_clicks
+    ctx = get_current_ctx()
+    can_edit = _can_edit_policies(ctx)
+    revoked, err = revoke_delegation_action(ctx, int(trig["id"]))
+    if err or revoked is None:
+        msg = err or "Không thể thu hồi lịch ủy quyền."
+        return no_update, alert_box(message=msg, tone="crit"), [toast_error(msg)]
+
+    items, _ = load_delegations_action(ctx)
+    list_ui = render_delegation_list(
+        items,
+        prefix="aw",
+        current_user_id=ctx.user_id if ctx else None,
+        is_admin=can_edit,
+        can_revoke_all=can_edit,
+    )
+    ok_msg = f"Đã thu hồi lịch ủy quyền từ {revoked.get('from_username', '')} sang {revoked.get('to_username', '')}."
+    return list_ui, alert_box(message=ok_msg, tone="ok"), [toast_success(ok_msg)]

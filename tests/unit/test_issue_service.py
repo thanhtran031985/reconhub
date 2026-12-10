@@ -555,3 +555,94 @@ class TestIssueStatusValidationLookup87:
         res = update_issue_by_id(operator_ctx, issue_id=id_a, status="BOGUS")
         assert res.ok is False
         assert res.code == ErrorCode.VALIDATION_ERROR
+
+
+def test_issue_approval_lock_guards_approved_and_run_result_upserts(issue_env):
+    """Finding #4: chặn sửa ISSUE đã APPROVED hoặc đang IN_PROGRESS qua cả update_by_id, upsert_issue_for_row và bulk_upsert_issues."""
+    from app.db.metadata import recon_approval_policy, recon_approval_policy_step
+
+    engine, operator_ctx, _, _, tmpl_id, run_id = issue_env
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    # Tạo issue cho dòng kết quả #1 của run_id
+    created = upsert_issue_for_row(
+        operator_ctx,
+        run_id=run_id,
+        row_no=1,
+        reason_code="ROUNDING",
+        status="OPEN",
+        note="Khởi tạo issue",
+    )
+    assert created.ok and created.data
+    issue_id = created.data["issue_id"]
+
+    # 1. Khi APPROVAL_STATE == "IN_PROGRESS" -> chặn cả 4 đường ghi với APPROVAL_DOC_LOCKED
+    with engine.begin() as conn:
+        conn.execute(
+            recon_issue.update().where(recon_issue.c.ID == issue_id).values(APPROVAL_STATE="IN_PROGRESS")
+        )
+    for res in (
+        update_issue_by_id(operator_ctx, issue_id=issue_id, note="Sửa trực tiếp"),
+        bulk_update_issues_by_ids(operator_ctx, issue_ids=[issue_id], note="Bulk sửa"),
+        upsert_issue_for_row(operator_ctx, run_id=run_id, row_no=1, status="OPEN", note="Upsert từ kết quả run"),
+        bulk_upsert_issues(operator_ctx, run_id=run_id, row_nos=[1], status="OPEN", note="Bulk upsert từ kết quả run"),
+    ):
+        assert not res.ok and res.code == ErrorCode.APPROVAL_DOC_LOCKED
+
+    # 2. Khi APPROVAL_STATE == "APPROVED" -> khóa hoàn toàn, chặn cả 4 đường ghi với APPROVAL_DOC_LOCKED
+    with engine.begin() as conn:
+        conn.execute(
+            recon_issue.update().where(recon_issue.c.ID == issue_id).values(APPROVAL_STATE="APPROVED", STATUS="RESOLVED")
+        )
+    for res in (
+        update_issue_by_id(operator_ctx, issue_id=issue_id, status="OPEN", note="Mở lại sau khi đã duyệt"),
+        bulk_update_issues_by_ids(operator_ctx, issue_ids=[issue_id], note="Bulk sửa sau khi đã duyệt"),
+        upsert_issue_for_row(operator_ctx, run_id=run_id, row_no=1, status="OPEN", note="Upsert đè issue đã duyệt"),
+        bulk_upsert_issues(operator_ctx, run_id=run_id, row_nos=[1], status="OPEN", note="Bulk upsert đè issue đã duyệt"),
+    ):
+        assert not res.ok and res.code == ErrorCode.APPROVAL_DOC_LOCKED
+
+    # 3. Khi APPROVAL_STATE == "NONE" nhưng có quy trình ISSUE đang bật khớp -> chặn vượt rào RESOLVED qua upsert & bulk_upsert
+    with engine.begin() as conn:
+        conn.execute(
+            recon_issue.update().where(recon_issue.c.ID == issue_id).values(APPROVAL_STATE="NONE", STATUS="OPEN")
+        )
+        pol_id = conn.execute(
+            recon_approval_policy.insert().values(
+                CODE="WF_ISSUE_LOCK4",
+                NAME="Quy trình bắt buộc duyệt ISSUE",
+                ENTITY_TYPE="ISSUE",
+                SCOPE_FILTER_JSON={},
+                TRIGGER_MODE="MANUAL_SUBMIT",
+                CONDITION_RULES_JSON=None,
+                PRIORITY=1,
+                MAKER_CHECKER_MODE="NO_SELF_APPROVE",
+                REQUIRE_COMMENT_ON_OVERRIDE="Y",
+                POST_ACTION_JSON={},
+                POLICY_VERSION=1,
+                IS_ACTIVE="Y",
+                CREATED_BY="admin",
+                CREATED_AT=now,
+                UPDATED_BY="admin",
+                UPDATED_AT=now,
+                ROW_VERSION=1,
+            )
+        ).inserted_primary_key[0]
+        conn.execute(
+            recon_approval_policy_step.insert().values(
+                POLICY_ID=pol_id,
+                STEP_NO=1,
+                STEP_NAME="Kiểm soát",
+                APPROVER_TYPE="ROLE",
+                APPROVER_REFS_JSON=["ADMIN"],
+                APPROVAL_MODE="ANY_ONE",
+                SEND_BACK_TARGET="SUBMITTER",
+                CREATED_AT=now,
+                UPDATED_AT=now,
+            )
+        )
+
+    bypass_single = upsert_issue_for_row(operator_ctx, run_id=run_id, row_no=1, status="RESOLVED")
+    assert not bypass_single.ok and bypass_single.code == ErrorCode.APPROVAL_INVALID_STATE
+    bypass_bulk = bulk_upsert_issues(operator_ctx, run_id=run_id, row_nos=[1], status="ACCEPTED")
+    assert not bypass_bulk.ok and bypass_bulk.code == ErrorCode.APPROVAL_INVALID_STATE

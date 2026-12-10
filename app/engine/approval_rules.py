@@ -11,11 +11,18 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
 from pydantic import BaseModel
 
+from app.core.time import utc_now_naive
+from app.engine.approval_sla import (
+    BusinessHoursConfig,
+    compute_sla_due_at,
+    resolve_delegated_approvers,
+)
 from app.schemas.approval import (
     ALLOWED_CONDITION_OPERATORS,
     OCR_SYSTEM_RULE_FIELDS,
@@ -29,13 +36,27 @@ from app.schemas.ocr import parse_decimal_opt
 _NUMERIC_SCHEMA_TYPES: frozenset[str] = frozenset({"decimal", "number", "currency", "int", "integer"})
 _BOOL_SCHEMA_TYPES: frozenset[str] = frozenset({"bool", "boolean"})
 _NUMERIC_ONLY_OPS: frozenset[str] = frozenset({"GT", "GTE", "LT", "LTE"})
-_KNOWN_BOOL_FIELDS: frozenset[str] = frozenset({"has_validation_error", "has_validation_warning"})
+_KNOWN_BOOL_FIELDS: frozenset[str] = frozenset(
+    {"has_validation_error", "has_validation_warning", "has_assignee"}
+)
+
+ISSUE_DYNAMIC_FIELDS: list[dict[str, Any]] = [
+    {"key": "status", "label": "Trạng thái chênh lệch", "type": "str", "group": "Xử lý chênh lệch"},
+    {"key": "reason_code", "label": "Mã nguyên nhân", "type": "str", "group": "Xử lý chênh lệch"},
+    {"key": "template_code", "label": "Mã Template đối soát", "type": "str", "group": "Xử lý chênh lệch"},
+    {"key": "profile_code", "label": "Mã Profile", "type": "str", "group": "Xử lý chênh lệch"},
+    {"key": "abs_diff_amount", "label": "Giá trị chênh lệch tuyệt đối", "type": "decimal", "group": "Xử lý chênh lệch"},
+    {"key": "diff_amount", "label": "Giá trị chênh lệch", "type": "decimal", "group": "Xử lý chênh lệch"},
+    {"key": "has_assignee", "label": "Đã phân công xử lý", "type": "bool", "group": "Xử lý chênh lệch"},
+    {"key": "key_text", "label": "Khóa đối soát", "type": "str", "group": "Xử lý chênh lệch"},
+]
 
 _LINE_SNAPSHOT_TEXT_FIELDS: tuple[str, ...] = ("item_code", "item_name", "unit")
 _LINE_SNAPSHOT_DEC_FIELDS: tuple[str, ...] = ("qty", "unit_price", "discount", "tax_rate", "line_amount")
 
 _SYSTEM_FIELD_LABELS: dict[str, str] = {
-    str(item["key"]): str(item["label"]) for item in OCR_SYSTEM_RULE_FIELDS
+    **{str(item["key"]): str(item["label"]) for item in OCR_SYSTEM_RULE_FIELDS},
+    **{str(item["key"]): str(item["label"]) for item in ISSUE_DYNAMIC_FIELDS},
 }
 
 _OP_DISPLAY_VI: dict[str, str] = {
@@ -303,6 +324,20 @@ def extract_dynamic_fields_from_doc_types(
     return fields
 
 
+def extract_dynamic_fields_for_entity(
+    entity_type: str,
+    doc_types: Sequence[Mapping[str, Any]] | None = None,
+    doc_type_codes: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Trả danh sách trường điều kiện động theo phân hệ ``entity_type`` (``OCR_DOC`` | ``ISSUE``)."""
+    norm_entity = str(entity_type or "OCR_DOC").strip().upper()
+    if norm_entity == "OCR_DOC":
+        return extract_dynamic_fields_from_doc_types(doc_types or (), doc_type_codes=doc_type_codes)
+    if norm_entity == "ISSUE":
+        return [dict(item) for item in ISSUE_DYNAMIC_FIELDS]
+    return []
+
+
 # ---------------------------------------------------------------------------
 # 2. Build OCR Evaluation Context
 # ---------------------------------------------------------------------------
@@ -382,6 +417,44 @@ def build_ocr_eval_context(
     return ctx
 
 
+def build_issue_eval_context(
+    issue: Mapping[str, Any],
+    *,
+    template_code: str = "",
+    diff_amount: Decimal | str | int | float | None = None,
+) -> dict[str, Any]:
+    """Dựng ngữ cảnh đánh giá điều kiện cho phân hệ ``ISSUE`` (dùng ``Decimal`` thuần)."""
+    issue_dict = _to_dict(issue)
+    status = str(_get_ci(issue_dict, "status", "STATUS", "") or "").strip().upper()
+    reason_code = str(_get_ci(issue_dict, "reason_code", "REASON_CODE", "") or "").strip().upper()
+
+    raw_template = template_code or _get_ci(issue_dict, "template_code", "TEMPLATE_CODE", "")
+    norm_template = str(raw_template or "").strip().upper()
+    profile_code = str(_get_ci(issue_dict, "profile_code", "PROFILE_CODE", "") or "").strip().upper()
+    key_text = str(_get_ci(issue_dict, "key_text", "KEY_TEXT", "") or "").strip()
+
+    raw_diff: Any = diff_amount
+    if raw_diff is None:
+        raw_diff = _get_ci(issue_dict, "diff_amount", "DIFF_AMOUNT")
+    diff_dec = _try_decimal(raw_diff)
+    abs_diff_dec = abs(diff_dec) if diff_dec is not None else None
+
+    assignee_id = _get_ci(issue_dict, "assignee_id", "ASSIGNEE_ID")
+    assignee_username = _get_ci(issue_dict, "assignee_username", "ASSIGNEE_USERNAME")
+    has_assignee = (not _is_empty(assignee_id)) or (not _is_empty(assignee_username))
+
+    return {
+        "status": status,
+        "reason_code": reason_code,
+        "template_code": norm_template,
+        "profile_code": profile_code,
+        "diff_amount": diff_dec,
+        "abs_diff_amount": abs_diff_dec,
+        "has_assignee": has_assignee,
+        "key_text": key_text,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 3. Canonical Snapshot Hash (Integrity Lock)
 # ---------------------------------------------------------------------------
@@ -430,6 +503,22 @@ def compute_ocr_snapshot_sha256(
         "doc_type_code": doc_type_code,
         "header": _canonicalize_json_value(header),
         "lines": canonical_lines,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def compute_issue_snapshot_sha256(issue: Mapping[str, Any]) -> str:
+    """Tính SHA-256 (64 hex) canonical trên các trường nghiệp vụ chính của ``RECON_ISSUE``."""
+    issue_dict = _to_dict(issue)
+    payload = {
+        "id": _safe_int(_get_ci(issue_dict, "id", "ID")),
+        "status": str(_get_ci(issue_dict, "status", "STATUS", "") or "").strip().upper(),
+        "reason_code": str(_get_ci(issue_dict, "reason_code", "REASON_CODE", "") or "").strip().upper(),
+        "assignee_id": _safe_int(_get_ci(issue_dict, "assignee_id", "ASSIGNEE_ID")),
+        "note": str(_get_ci(issue_dict, "note", "NOTE", "") or "").strip(),
+        "profile_code": str(_get_ci(issue_dict, "profile_code", "PROFILE_CODE", "") or "").strip().upper(),
+        "key_hash": str(_get_ci(issue_dict, "key_hash", "KEY_HASH", "") or "").strip(),
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -665,7 +754,23 @@ def describe_condition_group(
 # ---------------------------------------------------------------------------
 
 
-def resolve_step_eligible_approvers(
+def _append_candidate_user(
+    uname: str,
+    *,
+    seen: set[str],
+    candidates: list[str],
+    active_users: set[str] | None,
+) -> None:
+    cleaned = str(uname or "").strip()
+    if not cleaned or cleaned in seen:
+        return
+    if active_users is not None and cleaned not in active_users:
+        return
+    seen.add(cleaned)
+    candidates.append(cleaned)
+
+
+def resolve_step_approver_details(
     step: Mapping[str, Any] | ApprovalPolicyStepDTO,
     role_members_map: Mapping[str, Sequence[str]],
     active_users: set[str] | None = None,
@@ -673,13 +778,19 @@ def resolve_step_eligible_approvers(
     maker_checker_mode: str = "NO_SELF_APPROVE",
     submitter_username: str | None = None,
     prior_approvers: set[str] | None = None,
-) -> tuple[list[str], list[str]]:
-    """Tính ``(eligible_usernames, blocked_usernames)`` theo Vai trò/User và Maker–Checker."""
+    active_delegations: Sequence[Mapping[str, Any]] | None = None,
+    now_utc: datetime | None = None,
+    entity_type: str | None = None,
+    policy_id: int | None = None,
+    escalated_refs: Sequence[str] | None = None,
+    escalated_type: str | None = None,
+) -> dict[str, Any]:
+    """Giải quyết đầy đủ người duyệt hợp lệ (Vai trò/User + Leo thang + Ủy quyền 1 tầng + Maker–Checker)."""
     step_dict = _to_dict(step)
     approver_type = str(_get_ci(step_dict, "approver_type", "APPROVER_TYPE", "ROLE") or "ROLE").strip().upper()
     raw_refs = _get_ci(step_dict, "approver_refs", "APPROVER_REFS_JSON", []) or []
 
-    candidates: list[str] = []
+    base_approvers: list[str] = []
     seen: set[str] = set()
 
     if approver_type == "ROLE":
@@ -688,22 +799,42 @@ def resolve_step_eligible_approvers(
             if not role_code:
                 continue
             for member in _lookup_role_members(role_members_map, role_code):
-                uname = str(member or "").strip()
-                if not uname or uname in seen:
-                    continue
-                if active_users is not None and uname not in active_users:
-                    continue
-                seen.add(uname)
-                candidates.append(uname)
+                _append_candidate_user(
+                    member, seen=seen, candidates=base_approvers, active_users=active_users
+                )
     else:
         for user_ref in raw_refs:
-            uname = str(user_ref or "").strip()
-            if not uname or uname in seen:
+            _append_candidate_user(
+                str(user_ref or ""), seen=seen, candidates=base_approvers, active_users=active_users
+            )
+
+    # Bổ sung người/vai trò được leo thang (ESCALATE_TO) nếu có
+    if escalated_refs:
+        eff_esc_type = str(escalated_type or "").strip().upper()
+        for esc_ref in escalated_refs:
+            ref = str(esc_ref or "").strip()
+            if not ref:
                 continue
-            if active_users is not None and uname not in active_users:
-                continue
-            seen.add(uname)
-            candidates.append(uname)
+            if eff_esc_type == "ROLE":
+                for member in _lookup_role_members(role_members_map, ref):
+                    _append_candidate_user(
+                        member, seen=seen, candidates=base_approvers, active_users=active_users
+                    )
+            elif eff_esc_type == "USERS":
+                _append_candidate_user(
+                    ref, seen=seen, candidates=base_approvers, active_users=active_users
+                )
+            else:
+                role_members = _lookup_role_members(role_members_map, ref)
+                if role_members:
+                    for member in role_members:
+                        _append_candidate_user(
+                            member, seen=seen, candidates=base_approvers, active_users=active_users
+                        )
+                else:
+                    _append_candidate_user(
+                        ref, seen=seen, candidates=base_approvers, active_users=active_users
+                    )
 
     mode = str(maker_checker_mode or "NO_SELF_APPROVE").strip().upper()
     blocked_folded: set[str] = set()
@@ -717,15 +848,100 @@ def resolve_step_eligible_approvers(
             if p:
                 blocked_folded.add(p.casefold())
 
-    eligible: list[str] = []
+    base_eligible: list[str] = []
     blocked: list[str] = []
-    for uname in candidates:
+    for uname in base_approvers:
         if uname.casefold() in blocked_folded:
             blocked.append(uname)
         else:
-            eligible.append(uname)
+            base_eligible.append(uname)
 
-    return eligible, blocked
+    delegated_from_map: dict[str, str] = {}
+    delegation_pairs: list[dict[str, str]] = []
+    blocked_delegations: list[dict[str, str]] = []
+    eligible = list(base_eligible)
+
+    if active_delegations:
+        eff_now = now_utc if now_utc is not None else utc_now_naive()
+        if active_users is not None:
+            eff_active_users = active_users
+        else:
+            inferred_active = set(base_approvers)
+            for item in active_delegations:
+                to_u = str(_get_ci(item, "to_username", "TO_USERNAME", "") or "").strip()
+                if to_u:
+                    inferred_active.add(to_u)
+            eff_active_users = inferred_active
+
+        del_res = resolve_delegated_approvers(
+            base_approvers,
+            active_delegations,
+            active_users=eff_active_users,
+            now_utc=eff_now,
+            entity_type=entity_type,
+            policy_id=policy_id,
+            blocked_users=blocked_folded,
+        )
+        delegated_from_map = dict(del_res["delegated_from_map"])
+        delegation_pairs = list(del_res["delegation_pairs"])
+        blocked_delegations = list(del_res["blocked_delegations"])
+
+        eligible_seen = set(eligible)
+        for uname in del_res["effective_approvers"]:
+            if uname not in eligible_seen:
+                eligible_seen.add(uname)
+                eligible.append(uname)
+
+    reason_parts: list[str] = []
+    if blocked:
+        reason_parts.append(f"Đã chặn theo Maker–Checker ({mode}): {', '.join(blocked)}.")
+    if blocked_delegations:
+        blk_names = ", ".join(item["to_username"] for item in blocked_delegations)
+        reason_parts.append(f"Đã chặn ủy quyền vi phạm Maker–Checker: {blk_names}.")
+    maker_checker_reason = " ".join(reason_parts)
+
+    return {
+        "eligible_approvers": eligible,
+        "blocked_approvers": blocked,
+        "base_approvers": base_approvers,
+        "delegated_from_map": delegated_from_map,
+        "delegation_pairs": delegation_pairs,
+        "blocked_delegations": blocked_delegations,
+        "maker_checker_reason": maker_checker_reason,
+    }
+
+
+def resolve_step_eligible_approvers(
+    step: Mapping[str, Any] | ApprovalPolicyStepDTO,
+    role_members_map: Mapping[str, Sequence[str]],
+    active_users: set[str] | None = None,
+    *,
+    maker_checker_mode: str = "NO_SELF_APPROVE",
+    submitter_username: str | None = None,
+    prior_approvers: set[str] | None = None,
+    active_delegations: Sequence[Mapping[str, Any]] | None = None,
+    now_utc: datetime | None = None,
+    entity_type: str | None = None,
+    policy_id: int | None = None,
+    escalated_refs: Sequence[str] | None = None,
+    escalated_type: str | None = None,
+) -> tuple[list[str], list[str]]:
+    """Tính ``(eligible_usernames, blocked_usernames)`` theo Vai trò/User, Leo thang, Ủy quyền và Maker–Checker."""
+    details = resolve_step_approver_details(
+        step,
+        role_members_map,
+        active_users,
+        maker_checker_mode=maker_checker_mode,
+        submitter_username=submitter_username,
+        prior_approvers=prior_approvers,
+        active_delegations=active_delegations,
+        now_utc=now_utc,
+        entity_type=entity_type,
+        policy_id=policy_id,
+        escalated_refs=escalated_refs,
+        escalated_type=escalated_type,
+    )
+    return list(details["eligible_approvers"]), list(details["blocked_approvers"])
 
 
 # ---------------------------------------------------------------------------
@@ -951,6 +1167,132 @@ def lint_policy_definition(
                         }
                     )
 
+        # Chế độ QUORUM: kiểm tra quorum_count >= 1 và <= số người duyệt hợp lệ
+        if approval_mode == "QUORUM":
+            quorum_count = _safe_int(_get_ci(s, "quorum_count", "QUORUM_COUNT"))
+            if quorum_count is None or quorum_count < 1:
+                issues.append(
+                    {
+                        "level": "error",
+                        "step_no": step_no,
+                        "code": "INVALID_QUORUM",
+                        "message": f"Cấp {step_no} chọn chế độ Quorum nhưng số người duyệt tối thiểu phải từ 1 trở lên.",
+                    }
+                )
+            elif refs:
+                can_count = approver_type != "ROLE" or role_members_map is not None
+                if can_count:
+                    eligible_active, _ = resolve_step_eligible_approvers(
+                        s,
+                        role_members_map or {},
+                        active_users,
+                        maker_checker_mode="NONE",
+                    )
+                    if quorum_count > len(eligible_active):
+                        issues.append(
+                            {
+                                "level": "error",
+                                "step_no": step_no,
+                                "code": "QUORUM_EXCEEDS_APPROVERS",
+                                "message": (
+                                    f"Cấp {step_no} yêu cầu tối thiểu {quorum_count} người duyệt (Quorum) "
+                                    f"nhưng chỉ có {len(eligible_active)} người duyệt hợp lệ."
+                                ),
+                            }
+                        )
+
+        # Kiểm tra SLA & Leo thang quá hạn (Task 133)
+        sla_hours = _safe_int(_get_ci(s, "sla_hours", "SLA_HOURS"))
+        remind_before_minutes = _safe_int(_get_ci(s, "remind_before_minutes", "REMIND_BEFORE_MINUTES"))
+        escalation_action = str(
+            _get_ci(s, "escalation_action", "ESCALATION_ACTION", "NONE") or "NONE"
+        ).strip().upper()
+        raw_esc_type = _get_ci(s, "escalate_to_type", "ESCALATE_TO_TYPE")
+        escalate_to_type = str(raw_esc_type or "").strip().upper()
+        raw_esc_refs = _get_ci(s, "escalate_to_refs", "ESCALATE_TO_REFS_JSON", []) or []
+        esc_refs = [str(ref).strip() for ref in raw_esc_refs if str(ref or "").strip()]
+
+        if escalation_action != "NONE" and (sla_hours is None or sla_hours <= 0):
+            issues.append(
+                {
+                    "level": "error",
+                    "step_no": step_no,
+                    "code": "ESCALATION_WITHOUT_SLA",
+                    "message": (
+                        f"Cấp {step_no} cấu hình hành động quá hạn ({escalation_action}) "
+                        f"nhưng chưa thiết lập thời hạn SLA (giờ)."
+                    ),
+                }
+            )
+
+        if escalation_action == "ESCALATE_TO":
+            if not esc_refs:
+                issues.append(
+                    {
+                        "level": "error",
+                        "step_no": step_no,
+                        "code": "ESCALATE_TARGET_EMPTY",
+                        "message": f"Cấp {step_no} chọn leo thang (ESCALATE_TO) nhưng chưa chọn người hoặc vai trò nhận.",
+                    }
+                )
+            else:
+                has_active_target = False
+                if escalate_to_type == "ROLE":
+                    for role_code in esc_refs:
+                        if role_code.upper() not in active_roles_upper:
+                            continue
+                        if role_members_map is None:
+                            has_active_target = True
+                            break
+                        if any(u in active_users for u in _lookup_role_members(role_members_map, role_code)):
+                            has_active_target = True
+                            break
+                elif escalate_to_type == "USERS":
+                    has_active_target = any(u in active_users for u in esc_refs)
+                else:
+                    for ref in esc_refs:
+                        if ref in active_users:
+                            has_active_target = True
+                            break
+                        if ref.upper() in active_roles_upper:
+                            if role_members_map is None or any(
+                                u in active_users for u in _lookup_role_members(role_members_map, ref)
+                            ):
+                                has_active_target = True
+                                break
+
+                if not has_active_target:
+                    issues.append(
+                        {
+                            "level": "error",
+                            "step_no": step_no,
+                            "code": "ESCALATE_TARGET_EMPTY",
+                            "message": (
+                                f"Cấp {step_no} chọn leo thang (ESCALATE_TO) nhưng không có người dùng "
+                                f"đang hoạt động nào trong danh sách nhận leo thang."
+                            ),
+                        }
+                    )
+
+        if (
+            remind_before_minutes is not None
+            and remind_before_minutes > 0
+            and sla_hours is not None
+            and sla_hours > 0
+            and remind_before_minutes >= sla_hours * 60
+        ):
+            issues.append(
+                {
+                    "level": "warning",
+                    "step_no": step_no,
+                    "code": "SLA_REMIND_EXCEEDS_SLA",
+                    "message": (
+                        f"Cấp {step_no} có mốc nhắc trước hạn ({remind_before_minutes} phút) "
+                        f"lớn hơn hoặc bằng thời hạn SLA ({sla_hours} giờ)."
+                    ),
+                }
+            )
+
         # Cấp 1 có send_back_target == PREVIOUS_STEP
         if step_no == 1 and send_back_target == "PREVIOUS_STEP":
             issues.append(
@@ -979,13 +1321,18 @@ def simulate_policy_flow(
     role_members_map: Mapping[str, Sequence[str]],
     active_users: set[str] | None = None,
     field_labels: Mapping[str, str] | None = None,
+    active_delegations: Sequence[Mapping[str, Any]] | None = None,
+    now_utc: datetime | None = None,
+    business_cfg: BusinessHoursConfig | None = None,
 ) -> dict[str, Any]:
     """Mô phỏng luồng duyệt dự kiến (``WILL_RUN`` / ``WILL_SKIP`` / ``MAKER_CHECKER_CONFLICT``)."""
     pol = _to_dict(policy)
+    policy_id = _safe_int(_get_ci(pol, "id", "ID"))
     entity_type = str(_get_ci(pol, "entity_type", "ENTITY_TYPE", "OCR_DOC") or "OCR_DOC").strip().upper()
     maker_checker_mode = str(
         _get_ci(pol, "maker_checker_mode", "MAKER_CHECKER_MODE", "NO_SELF_APPROVE") or "NO_SELF_APPROVE"
     ).strip().upper()
+    sim_now = now_utc if now_utc is not None else utc_now_naive()
 
     matched_scope = matches_policy_scope(pol, entity_type, context)
     matched_condition = evaluate_condition_group(
@@ -1012,14 +1359,40 @@ def simulate_policy_flow(
         quorum_count = _safe_int(_get_ci(step, "quorum_count", "QUORUM_COUNT"))
         skip_cond = _get_ci(step, "skip_condition", "SKIP_CONDITION_JSON")
 
-        eligible, blocked = resolve_step_eligible_approvers(
+        sla_hours = _safe_int(_get_ci(step, "sla_hours", "SLA_HOURS"))
+        sla_calendar_mode = str(
+            _get_ci(step, "sla_calendar_mode", "SLA_CALENDAR_MODE", "WALL_CLOCK") or "WALL_CLOCK"
+        ).strip().upper()
+        escalation_action = str(
+            _get_ci(step, "escalation_action", "ESCALATION_ACTION", "NONE") or "NONE"
+        ).strip().upper()
+        raw_esc_refs = _get_ci(step, "escalate_to_refs", "ESCALATE_TO_REFS_JSON", []) or []
+        escalate_to_refs = [str(ref).strip() for ref in raw_esc_refs if str(ref or "").strip()]
+        allow_bulk = _is_truthy_active(_get_ci(step, "allow_bulk", "ALLOW_BULK", False))
+
+        predicted_due_dt = (
+            compute_sla_due_at(sim_now, sla_hours, sla_calendar_mode, business_cfg=business_cfg)
+            if sla_hours is not None and sla_hours > 0
+            else None
+        )
+        predicted_due_at = predicted_due_dt.isoformat() if predicted_due_dt is not None else None
+
+        details = resolve_step_approver_details(
             step,
             role_members_map,
             active_users,
             maker_checker_mode=maker_checker_mode,
             submitter_username=submitter_username,
             prior_approvers=prior_approvers,
+            active_delegations=active_delegations,
+            now_utc=sim_now,
+            entity_type=entity_type,
+            policy_id=policy_id,
         )
+        eligible: list[str] = list(details["eligible_approvers"])
+        blocked: list[str] = list(details["blocked_approvers"])
+        delegation_pairs: list[dict[str, str]] = list(details["delegation_pairs"])
+        blocked_delegations: list[dict[str, str]] = list(details["blocked_delegations"])
 
         if has_condition_rules(skip_cond) and evaluate_condition_group(skip_cond, context):
             skip_summary = describe_condition_group(skip_cond, field_labels)
@@ -1063,6 +1436,8 @@ def simulate_policy_flow(
                     prior_approvers.add(eligible[0])
                 elif approval_mode == "ALL":
                     prior_approvers.update(eligible)
+                elif approval_mode == "QUORUM" and quorum_count is not None and len(eligible) == int(quorum_count):
+                    prior_approvers.update(eligible)
 
         step_results.append(
             {
@@ -1073,6 +1448,15 @@ def simulate_policy_flow(
                 "blocked_approvers": blocked,
                 "reason": reason,
                 "skip_summary": skip_summary,
+                "sla_hours": sla_hours,
+                "sla_calendar_mode": sla_calendar_mode,
+                "predicted_due_at": predicted_due_at,
+                "escalation_action": escalation_action,
+                "escalate_to_refs": escalate_to_refs,
+                "allow_bulk": allow_bulk,
+                "quorum_count": quorum_count,
+                "delegation_pairs": delegation_pairs,
+                "blocked_delegations": blocked_delegations,
             }
         )
 

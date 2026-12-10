@@ -814,7 +814,19 @@ recon_issue = Table(
     Column("UPDATED_BY", String(60), nullable=True),
     Column("UPDATED_AT", DateTime, nullable=True),
     Column("ROW_VERSION", Integer, nullable=False, default=1),
+    Column(
+        "APPROVAL_INSTANCE_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_APPROVAL_INSTANCE.ID", name="fk_recon_issue_app_inst", ondelete="SET NULL"),
+        nullable=True,
+    ),
+    Column("APPROVAL_STATE", String(20), nullable=False, default="NONE", server_default="NONE"),
     UniqueConstraint("TEMPLATE_ID", "PROFILE_CODE", "KEY_HASH", name="uq_recon_issue_tmpl_profile_key"),
+    CheckConstraint(
+        "APPROVAL_STATE IN ('NONE', 'IN_PROGRESS', 'SENT_BACK', 'APPROVED', 'REJECTED')",
+        name="ck_recon_issue_app_state",
+    ),
+    Index("ix_recon_issue_app_state", "APPROVAL_STATE"),
 )
 
 # 7. Lookup Code — Danh mục dùng chung [GĐ3]
@@ -2597,6 +2609,14 @@ recon_approval_policy_step = Table(
     Column("QUORUM_COUNT", Integer, nullable=True),
     Column("SKIP_CONDITION_JSON", JsonText, nullable=True),
     Column("SEND_BACK_TARGET", String(20), nullable=False, default="SUBMITTER"),
+    Column("ALLOW_BULK", String(1), nullable=False, default="N", server_default="N"),
+    Column("SLA_HOURS", Integer, nullable=True),
+    Column("SLA_CALENDAR_MODE", String(20), nullable=False, default="WALL_CLOCK", server_default="WALL_CLOCK"),
+    Column("REMIND_BEFORE_MINUTES", Integer, nullable=True),
+    Column("NOTIFY_CHANNELS_JSON", Text, nullable=True),
+    Column("ESCALATION_ACTION", String(30), nullable=False, default="NONE", server_default="NONE"),
+    Column("ESCALATE_TO_TYPE", String(20), nullable=True),
+    Column("ESCALATE_TO_REFS_JSON", Text, nullable=True),
     Column("CREATED_AT", DateTime, nullable=False),
     Column("UPDATED_AT", DateTime, nullable=False),
     UniqueConstraint("POLICY_ID", "STEP_NO", name="uq_recon_approval_step_policy_no"),
@@ -2605,6 +2625,12 @@ recon_approval_policy_step = Table(
     CheckConstraint(
         "SEND_BACK_TARGET IN ('SUBMITTER', 'PREVIOUS_STEP')",
         name="ck_recon_approval_step_sendback",
+    ),
+    CheckConstraint("ALLOW_BULK IN ('Y', 'N')", name="ck_app_step_bulk"),
+    CheckConstraint("SLA_CALENDAR_MODE IN ('WALL_CLOCK', 'BUSINESS_HOURS')", name="ck_app_step_sla_cal"),
+    CheckConstraint(
+        "ESCALATION_ACTION IN ('NONE', 'WARN_ONLY', 'ESCALATE_TO', 'AUTO_SKIP_IF_CLEAN')",
+        name="ck_app_step_esc_act",
     ),
     Index("ix_recon_approval_step_policy", "POLICY_ID", "STEP_NO"),
 )
@@ -2666,10 +2692,60 @@ recon_approval_step_task = Table(
     Column("ACTED_AT", DateTime, nullable=True),
     Column("COMMENT_TEXT", String(1000), nullable=True),
     Column("CREATED_AT", DateTime, nullable=False),
+    Column("QUORUM_REQUIRED", Integer, nullable=True),
+    Column("ALLOW_BULK", String(1), nullable=False, default="N", server_default="N"),
+    Column("DUE_AT", DateTime, nullable=True),
+    Column("REMINDED_AT", DateTime, nullable=True),
+    Column("ESCALATED_AT", DateTime, nullable=True),
+    Column("ESCALATED_TO_JSON", Text, nullable=True),
+    Column(
+        "DELEGATED_FROM_USER_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_USER.ID", name="fk_app_task_del_from"),
+        nullable=True,
+    ),
     CheckConstraint(
         "STATUS IN ('WAITING', 'PENDING', 'APPROVED', 'SKIPPED', 'SENT_BACK', 'REJECTED', 'CANCELLED')",
         name="ck_recon_approval_task_status",
     ),
     Index("ix_recon_approval_task_inst_round", "INSTANCE_ID", "ROUND_NO", "STEP_NO"),
     Index("ix_recon_approval_task_status", "STATUS"),
+    Index("ix_app_task_status_due", "STATUS", "DUE_AT"),
+)
+
+recon_approval_delegation = Table(
+    "RECON_APPROVAL_DELEGATION",
+    metadata,
+    pk_id_column(),
+    Column(
+        "FROM_USER_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_USER.ID", name="fk_app_del_from_user"),
+        nullable=False,
+    ),
+    Column(
+        "TO_USER_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_USER.ID", name="fk_app_del_to_user"),
+        nullable=False,
+    ),
+    Column("ENTITY_TYPE", String(40), nullable=False, default="*", server_default="*"),
+    Column(
+        "POLICY_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_APPROVAL_POLICY.ID", name="fk_app_del_policy", ondelete="SET NULL"),
+        nullable=True,
+    ),
+    Column("VALID_FROM", DateTime, nullable=False),
+    Column("VALID_TO", DateTime, nullable=False),
+    Column("REASON", String(500), nullable=True),
+    Column("IS_ACTIVE", String(1), nullable=False, default="Y", server_default="Y"),
+    Column("CREATED_BY", String(60), nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Column("UPDATED_BY", String(60), nullable=True),
+    Column("UPDATED_AT", DateTime, nullable=True),
+    Column("ROW_VERSION", Integer, nullable=False, default=1, server_default="1"),
+    CheckConstraint("IS_ACTIVE IN ('Y', 'N')", name="ck_app_del_active"),
+    Index("ix_app_del_from_active", "FROM_USER_ID", "IS_ACTIVE", "VALID_FROM", "VALID_TO"),
+    Index("ix_app_del_to_active", "TO_USER_ID", "IS_ACTIVE"),
 )

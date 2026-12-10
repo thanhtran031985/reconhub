@@ -1,12 +1,14 @@
-"""Pydantic v2 DTOs & hằng số nghiệp vụ cho Hệ thống Quy trình phê duyệt nhiều cấp (Task 132).
+"""Pydantic v2 DTOs & hằng số nghiệp vụ cho Hệ thống Quy trình phê duyệt nhiều cấp (Task 132–133).
 
-Thiết kế tham số hóa đa phân hệ theo ``ENTITY_TYPE`` (GĐ1 áp dụng ``OCR_DOC``,
-sẵn sàng mở rộng ``ISSUE``, ``TEMPLATE``, ``DATASET_BATCH`` ở Task 133).
+Thiết kế tham số hóa đa phân hệ theo ``ENTITY_TYPE`` (``OCR_DOC``, ``ISSUE``,
+``TEMPLATE``, ``DATASET_BATCH``), hỗ trợ SLA, chuyển cấp quá hạn, ủy quyền tạm thời
+và duyệt hàng loạt.
 """
 
 from __future__ import annotations
 
 import re
+from datetime import datetime, timezone
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -25,6 +27,10 @@ ApprovalInstanceStatus = Literal["IN_PROGRESS", "SENT_BACK", "APPROVED", "REJECT
 ApprovalStepTaskStatus = Literal["WAITING", "PENDING", "APPROVED", "SKIPPED", "SENT_BACK", "REJECTED", "CANCELLED"]
 OcrApprovalState = Literal["NONE", "IN_PROGRESS", "SENT_BACK", "APPROVED", "REJECTED"]
 ApprovalActionType = Literal["APPROVE", "SEND_BACK", "REJECT"]
+SlaCalendarMode = Literal["WALL_CLOCK", "BUSINESS_HOURS"]
+EscalationAction = Literal["NONE", "WARN_ONLY", "ESCALATE_TO", "AUTO_SKIP_IF_CLEAN"]
+NotifyChannel = Literal["IN_APP", "EMAIL", "CHAT"]
+DelegationEntityType = Literal["*", "OCR_DOC", "ISSUE"]
 ConditionLogic = Literal["ALL", "ANY"]
 ConditionOperator = Literal[
     "EQ",
@@ -89,6 +95,35 @@ SEND_BACK_TARGET_LABELS: dict[str, str] = {
     "PREVIOUS_STEP": "Cấp duyệt liền trước",
 }
 
+VALID_SLA_CALENDAR_MODES: tuple[str, ...] = ("WALL_CLOCK", "BUSINESS_HOURS")
+VALID_ESCALATION_ACTIONS: tuple[str, ...] = ("NONE", "WARN_ONLY", "ESCALATE_TO", "AUTO_SKIP_IF_CLEAN")
+VALID_NOTIFY_CHANNELS: tuple[str, ...] = ("IN_APP", "EMAIL", "CHAT")
+VALID_DELEGATION_ENTITY_TYPES: tuple[str, ...] = ("*", "OCR_DOC", "ISSUE")
+
+SLA_CALENDAR_MODE_LABELS: dict[str, str] = {
+    "WALL_CLOCK": "Giờ thực tế liên tục",
+    "BUSINESS_HOURS": "Giờ hành chính",
+}
+
+ESCALATION_ACTION_LABELS: dict[str, str] = {
+    "NONE": "Không xử lý tự động",
+    "WARN_ONLY": "Chỉ gửi cảnh báo quá hạn",
+    "ESCALATE_TO": "Chuyển cấp cho người thay thế",
+    "AUTO_SKIP_IF_CLEAN": "Tự bỏ qua nếu hồ sơ sạch lỗi",
+}
+
+NOTIFY_CHANNEL_LABELS: dict[str, str] = {
+    "IN_APP": "Thông báo trên ứng dụng",
+    "EMAIL": "Thư điện tử",
+    "CHAT": "Chat nội bộ",
+}
+
+DELEGATION_ENTITY_TYPE_LABELS: dict[str, str] = {
+    "*": "Tất cả phân hệ",
+    "OCR_DOC": "OCR Chứng từ",
+    "ISSUE": "Xử lý chênh lệch",
+}
+
 # Catalog biến hệ thống dùng chung cho Dynamic Rule Builder (phân hệ OCR_DOC)
 OCR_SYSTEM_RULE_FIELDS: list[dict[str, Any]] = [
     {"key": "doc_type_code", "label": "Mã loại chứng từ", "type": "str", "group": "Hệ thống"},
@@ -97,6 +132,18 @@ OCR_SYSTEM_RULE_FIELDS: list[dict[str, Any]] = [
     {"key": "has_validation_error", "label": "Có lỗi hậu kiểm", "type": "bool", "group": "Hệ thống"},
     {"key": "has_validation_warning", "label": "Có cảnh báo hậu kiểm", "type": "bool", "group": "Hệ thống"},
     {"key": "line_count", "label": "Số dòng hàng hóa", "type": "decimal", "group": "Hệ thống"},
+]
+
+# Catalog biến hệ thống dùng chung cho Dynamic Rule Builder (phân hệ ISSUE)
+ISSUE_SYSTEM_RULE_FIELDS: list[dict[str, Any]] = [
+    {"key": "status", "label": "Trạng thái xử lý", "type": "str", "group": "Hệ thống"},
+    {"key": "reason_code", "label": "Mã lý do chênh lệch", "type": "str", "group": "Hệ thống"},
+    {"key": "template_code", "label": "Mã template đối soát", "type": "str", "group": "Hệ thống"},
+    {"key": "profile_code", "label": "Mã profile đối soát", "type": "str", "group": "Hệ thống"},
+    {"key": "abs_diff_amount", "label": "Giá trị lệch tuyệt đối", "type": "decimal", "group": "Hệ thống"},
+    {"key": "diff_amount", "label": "Giá trị chênh lệch", "type": "decimal", "group": "Hệ thống"},
+    {"key": "has_assignee", "label": "Đã gán người xử lý", "type": "bool", "group": "Hệ thống"},
+    {"key": "note_length", "label": "Độ dài ghi chú xử lý", "type": "decimal", "group": "Hệ thống"},
 ]
 
 _CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_\-]{1,59}$")
@@ -161,6 +208,14 @@ class ApprovalPolicyStepDTO(BaseModel):
     quorum_count: int | None = Field(default=None, ge=1, le=50)
     skip_condition: ConditionGroupDTO | None = None
     send_back_target: SendBackTarget = "SUBMITTER"
+    allow_bulk: bool = False
+    sla_hours: int | None = Field(default=None, ge=1, le=720)
+    sla_calendar_mode: SlaCalendarMode = "WALL_CLOCK"
+    remind_before_minutes: int | None = Field(default=None, ge=5)
+    notify_channels: list[str] = Field(default_factory=lambda: ["IN_APP"])
+    escalation_action: EscalationAction = "NONE"
+    escalate_to_type: ApproverType | None = None
+    escalate_to_refs: list[str] = Field(default_factory=list)
 
     @field_validator("step_name")
     @classmethod
@@ -170,7 +225,7 @@ class ApprovalPolicyStepDTO(BaseModel):
             raise ValueError("Tên cấp duyệt không được để trống.")
         return s
 
-    @field_validator("approver_refs")
+    @field_validator("approver_refs", "escalate_to_refs")
     @classmethod
     def _clean_refs(cls, v: list[str]) -> list[str]:
         out: list[str] = []
@@ -181,6 +236,40 @@ class ApprovalPolicyStepDTO(BaseModel):
                 seen.add(s)
                 out.append(s)
         return out
+
+    @field_validator("notify_channels")
+    @classmethod
+    def _clean_notify_channels(cls, v: list[str]) -> list[str]:
+        allowed = set(VALID_NOTIFY_CHANNELS)
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in v or []:
+            ch = str(item or "").strip().upper()
+            if not ch:
+                continue
+            if ch not in allowed:
+                raise ValueError(f"Kênh thông báo không hợp lệ: {ch}.")
+            if ch not in seen:
+                seen.add(ch)
+                out.append(ch)
+        return out
+
+    @model_validator(mode="after")
+    def _validate_sla_and_escalation(self) -> ApprovalPolicyStepDTO:
+        if (
+            self.remind_before_minutes is not None
+            and self.sla_hours is not None
+            and self.remind_before_minutes >= self.sla_hours * 60
+        ):
+            raise ValueError("Thời gian nhắc trước hạn phải nhỏ hơn tổng thời hạn SLA.")
+        if self.escalation_action == "ESCALATE_TO" and (
+            self.escalate_to_type is None or not self.escalate_to_refs
+        ):
+            raise ValueError("Khi chọn chuyển cấp quá hạn cần chỉ định loại và danh sách người nhận chuyển cấp.")
+        return self
+
+
+ApprovalStepDTO = ApprovalPolicyStepDTO
 
 
 class ApprovalPolicySaveDTO(BaseModel):
@@ -245,3 +334,121 @@ class ApprovalActionDTO(BaseModel):
             return None
         s = v.strip()
         return s or None
+
+
+def _parse_iso_datetime(raw: str, label: str) -> datetime:
+    s = str(raw or "").strip()
+    if not s:
+        raise ValueError(f"{label} không được để trống.")
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"{label} không đúng định dạng ngày giờ hợp lệ.") from exc
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+class ApprovalDelegationSaveDTO(BaseModel):
+    id: int | None = None
+    from_user_id: int | None = Field(default=None, ge=1)
+    to_user_id: int = Field(..., ge=1)
+    entity_type: str = "*"
+    policy_id: int | None = Field(default=None, ge=1)
+    valid_from: str = Field(..., min_length=1)
+    valid_to: str = Field(..., min_length=1)
+    reason: str | None = Field(default=None, max_length=500)
+    is_active: bool = True
+    row_version: int | None = None
+
+    @field_validator("entity_type")
+    @classmethod
+    def _validate_entity_type(cls, v: str) -> str:
+        et = str(v or "").strip().upper()
+        if et not in VALID_DELEGATION_ENTITY_TYPES:
+            raise ValueError("Phạm vi phân hệ ủy quyền không hợp lệ.")
+        return et
+
+    @field_validator("reason")
+    @classmethod
+    def _clean_reason(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        s = v.strip()
+        return s or None
+
+    @model_validator(mode="after")
+    def _validate_time_window(self) -> ApprovalDelegationSaveDTO:
+        dt_from = _parse_iso_datetime(self.valid_from, "Thời điểm bắt đầu")
+        dt_to = _parse_iso_datetime(self.valid_to, "Thời điểm kết thúc")
+        if dt_to <= dt_from:
+            raise ValueError("Thời điểm kết thúc ủy quyền phải lớn hơn thời điểm bắt đầu.")
+        return self
+
+
+class ApprovalBulkApproveDTO(BaseModel):
+    entity_type: str = "OCR_DOC"
+    entity_ids: list[int] = Field(..., min_length=1, max_length=200)
+    comment: str | None = Field(default=None, max_length=1000)
+
+    @field_validator("entity_type")
+    @classmethod
+    def _validate_entity_type(cls, v: str) -> str:
+        et = str(v or "").strip().upper()
+        if et not in ENTITY_TYPE_LABELS:
+            raise ValueError("Loại đối tượng phê duyệt không hợp lệ.")
+        return et
+
+    @field_validator("entity_ids")
+    @classmethod
+    def _clean_entity_ids(cls, v: list[int]) -> list[int]:
+        out: list[int] = []
+        seen: set[int] = set()
+        for item in v or []:
+            val = int(item)
+            if val <= 0:
+                raise ValueError("Mã hồ sơ phê duyệt phải là số nguyên dương.")
+            if val not in seen:
+                seen.add(val)
+                out.append(val)
+        if not out or len(out) > 200:
+            raise ValueError("Số lượng hồ sơ duyệt hàng loạt phải từ 1 đến 200.")
+        return out
+
+    @field_validator("comment")
+    @classmethod
+    def _clean_comment(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        s = v.strip()
+        return s or None
+
+
+class ApprovalAdminReassignDTO(BaseModel):
+    instance_id: int = Field(..., ge=1)
+    step_no: int = Field(..., ge=1, le=50)
+    target_type: ApproverType
+    target_refs: list[str] = Field(..., min_length=1)
+    reason: str = Field(..., min_length=3, max_length=1000)
+
+    @field_validator("target_refs")
+    @classmethod
+    def _clean_target_refs(cls, v: list[str]) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in v or []:
+            s = str(item or "").strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+        if not out:
+            raise ValueError("Danh sách người nhận chuyển giao không được để trống.")
+        return out
+
+    @field_validator("reason")
+    @classmethod
+    def _clean_reason(cls, v: str) -> str:
+        s = v.strip()
+        if len(s) < 3:
+            raise ValueError("Lý do chuyển giao phải có ít nhất 3 ký tự.")
+        return s

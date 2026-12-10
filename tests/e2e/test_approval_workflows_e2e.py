@@ -343,7 +343,10 @@ def test_approval_workflows_and_ocr_multistep_e2e(live_approval_server: dict[str
     bad_responses: list[str] = []
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
+        browser = p.chromium.launch(
+            headless=True,
+            args=["--disable-background-timer-throttling", "--disable-renderer-backgrounding"],
+        )
         context = browser.new_context(viewport={"width": 1440, "height": 900})
         page = context.new_page()
 
