@@ -10,3 +10,5 @@
 
 ## Câu hỏi còn mở
 - _Không còn câu hỏi mở (đã chốt mặc định seed quy trình mẫu Nháp `WF_OCR_INVOICE_2STEP`)._
+
+- **2026-12-11 (Cập nhật chéo từ Task 1002)**: Thêm bảng `RECON_APPROVAL_NOTIF_LOG` (Alembic `0040`), ghi nhận kết quả gửi notification đa kênh (`IN_APP`, `EMAIL`, `CHAT`) vào `track_log` + `app/ui/components/approval_flow_diagram.py`, và bổ sung `can_user_access_approval_instance_in_conn` / `list_accessible_instance_ids_for_user_in_conn`.

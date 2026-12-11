@@ -1157,6 +1157,19 @@ _TRACK_EVENT_META: dict[str, tuple[str, str, str]] = {
     "SLA_BREACHED": ("crit", "lucide:flame", "Quá hạn SLA"),
     "ESCALATED": ("warn", "lucide:arrow-up-right", "Đã leo thang"),
     "REASSIGNED": ("orange", "lucide:user-cog", "Điều phối lại"),
+    "NOTIFICATION": ("info", "lucide:bell-ring", "Thông báo"),
+}
+
+_NOTIF_STATUS_META: dict[str, tuple[str, str, str]] = {
+    "SENT": ("ok", "lucide:check-circle-2", "Đã gửi"),
+    "FAILED": ("crit", "lucide:x-circle", "Lỗi"),
+    "SKIPPED": ("off", "lucide:minus-circle", "Bỏ qua"),
+}
+
+_NOTIF_CHANNEL_META: dict[str, tuple[str, str]] = {
+    "IN_APP": ("lucide:bell", "IN_APP"),
+    "EMAIL": ("lucide:mail", "EMAIL"),
+    "CHAT": ("lucide:message-square", "CHAT"),
 }
 
 
@@ -1723,21 +1736,51 @@ def render_approval_history_modal_content(
             ts_vn = _format_vn_datetime(ev.get("timestamp"))
             detail_txt = str(ev.get("detail") or "—")
 
+            step_cell: Any = html.Span(step_label)
+            status_badge = dmc.Badge(
+                r_label,
+                color=r_color,
+                variant="light",
+                size="xs",
+                leftSection=DashIconify(icon=r_icon, width=11),
+            )
+            actor_cell: Any = html.Span(actor)
+
+            if ev_type == "NOTIFICATION":
+                ch_code = str(ev.get("channel") or "IN_APP").upper()
+                ch_icon, ch_label = _NOTIF_CHANNEL_META.get(ch_code, ("lucide:bell", ch_code))
+                nst_code = str(ev.get("notif_status") or "SENT").upper()
+                r_color, r_icon, r_label = _NOTIF_STATUS_META.get(nst_code, ("off", "lucide:info", nst_code))
+                rec_name = str(ev.get("recipient") or actor or "—")
+                step_cell = html.Span(
+                    [
+                        html.Span(step_label),
+                        dmc.Badge(
+                            ch_label,
+                            color="info",
+                            variant="outline",
+                            size="xs",
+                            leftSection=DashIconify(icon=ch_icon, width=11),
+                        ),
+                    ],
+                    style={"display": "inline-flex", "alignItems": "center", "gap": "6px", "flexWrap": "wrap"},
+                )
+                status_badge = dmc.Badge(
+                    r_label,
+                    color=r_color,
+                    variant="light",
+                    size="xs",
+                    leftSection=DashIconify(icon=r_icon, width=11),
+                )
+                actor_cell = html.Span(rec_name, className="aflow-mono")
+
             history_rows.append(
                 html.Div(
                     [
                         html.Span(f"Vòng {r_no}", className="aflow-mono"),
-                        html.Span(step_label),
-                        html.Span(
-                            dmc.Badge(
-                                r_label,
-                                color=r_color,
-                                variant="light",
-                                size="xs",
-                                leftSection=DashIconify(icon=r_icon, width=11),
-                            )
-                        ),
-                        html.Span(actor),
+                        step_cell,
+                        html.Span(status_badge),
+                        actor_cell,
                         html.Span(ts_vn, className="aflow-mono"),
                         html.Span(detail_txt, className="aflow-history-note"),
                     ],

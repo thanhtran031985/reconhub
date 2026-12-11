@@ -18,3 +18,5 @@
 
 ## Câu hỏi còn mở
 - Không có.
+
+- **2026-12-11 (Cập nhật chéo từ Task 1002)**: Bổ sung `appendTextWithSafeLinks` trong `app/ui/assets/chat.js` (100% `document.createElement("a")` + `textContent`, 0 `innerHTML`) cho phép click link nội bộ `/` (chặn `//`) và `http(s)://` để điều hướng thẳng sang chứng từ/mục liên quan.

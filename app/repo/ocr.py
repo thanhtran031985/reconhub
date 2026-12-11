@@ -6,6 +6,7 @@ Hỗ trợ song song SQLite và Oracle (tránh cú pháp đặc thù engine, dù
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from decimal import Decimal
 from typing import Any
@@ -778,6 +779,8 @@ def list_docs(
     review_status: str | None = None,
     approval_state: str | None = None,
     doc_ids_filter: list[int] | None = None,
+    created_by_owner: str | None = None,
+    accessible_approval_instance_ids: Sequence[int] | None = None,
     source_channel: str | None = None,
     channel_id: int | None = None,
     created_from: datetime | None = None,
@@ -789,6 +792,14 @@ def list_docs(
     if doc_ids_filter is not None and len(doc_ids_filter) == 0:
         return []
     stmt = _doc_select_with_channel().order_by(recon_ocr_doc.c.ID.desc())
+    if created_by_owner is not None:
+        inst_chunks = list(chunked_ints(accessible_approval_instance_ids or ()))
+        if not inst_chunks:
+            stmt = stmt.where(recon_ocr_doc.c.CREATED_BY == created_by_owner)
+        else:
+            owner_clauses = [recon_ocr_doc.c.CREATED_BY == created_by_owner]
+            owner_clauses.extend(recon_ocr_doc.c.APPROVAL_INSTANCE_ID.in_(chunk) for chunk in inst_chunks)
+            stmt = stmt.where(or_(*owner_clauses))
     if batch_id is not None:
         stmt = stmt.where(recon_ocr_doc.c.BATCH_ID == int(batch_id))
     if doc_type_code and doc_type_code.upper() not in {"ALL", "AUTO"}:

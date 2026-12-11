@@ -268,6 +268,35 @@ def _dispatch_multi_channel_notifications(engine: Engine, items: list[dict[str, 
             except Exception as exc:  # noqa: BLE001 — không làm hỏng luồng sau commit
                 logger.warn("Không nạp được danh bạ người nhận thông báo phê duyệt", error=str(exc))
 
+    log_rows: list[dict[str, Any]] = []
+    sent_ts = utc_now_naive()
+
+    def _append_log(
+        inst_id: int | None,
+        round_no: int,
+        step_no: int | None,
+        ev_type: str,
+        channel: str,
+        recipient: str,
+        status: str,
+        error_detail: str | None = None,
+    ) -> None:
+        if inst_id is None:
+            return
+        log_rows.append(
+            {
+                "instance_id": int(inst_id),
+                "round_no": int(round_no or 1),
+                "step_no": int(step_no) if step_no is not None else None,
+                "event_type": ev_type,
+                "channel": channel,
+                "recipient": recipient,
+                "status": status,
+                "error_detail": str(error_detail)[:500] if error_detail else None,
+                "sent_at": sent_ts,
+            }
+        )
+
     for item in items:
         recipients = [
             str(u).strip()
@@ -286,29 +315,78 @@ def _dispatch_multi_channel_notifications(engine: Engine, items: list[dict[str, 
         link = item.get("link")
         related_type = item.get("related_type")
         related_id = item.get("related_id")
+        raw_inst_id = item.get("instance_id")
+        inst_id_val = int(raw_inst_id) if raw_inst_id is not None else None
+        round_no_val = int(item.get("round_no") or 1)
+        raw_step_no = item.get("step_no")
+        step_no_val = int(raw_step_no) if raw_step_no is not None else None
 
         if "IN_APP" in channels:
             for username in recipients:
-                notify_user(
-                    engine,
-                    username,
-                    event_type,
-                    title,
-                    message,
-                    link=link,
-                    related_type=related_type,
-                    related_id=related_id,
-                )
+                try:
+                    sent_ok = notify_user(
+                        engine,
+                        username,
+                        event_type,
+                        title,
+                        message,
+                        link=link,
+                        related_type=related_type,
+                        related_id=related_id,
+                    )
+                    if sent_ok is False:
+                        _append_log(
+                            inst_id_val,
+                            round_no_val,
+                            step_no_val,
+                            event_type,
+                            "IN_APP",
+                            username,
+                            "SKIPPED",
+                            "Người dùng tắt thông báo hoặc không hoạt động",
+                        )
+                    else:
+                        _append_log(inst_id_val, round_no_val, step_no_val, event_type, "IN_APP", username, "SENT")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warn(
+                        "Gửi thông báo In-App thất bại",
+                        username=username,
+                        event_type=event_type,
+                        error=str(exc),
+                    )
+                    _append_log(
+                        inst_id_val,
+                        round_no_val,
+                        step_no_val,
+                        event_type,
+                        "IN_APP",
+                        username,
+                        "FAILED",
+                        str(exc),
+                    )
 
         if "EMAIL" in channels:
-            emails = sorted(
-                {
-                    str(contacts[u]["email"]).strip()
-                    for u in recipients
-                    if u in contacts and contacts[u].get("email")
-                }
-            )
+            email_users: list[tuple[str, str]] = []
+            for u in recipients:
+                em = str((contacts.get(u) or {}).get("email") or "").strip()
+                if em:
+                    email_users.append((u, em))
+                else:
+                    _append_log(
+                        inst_id_val,
+                        round_no_val,
+                        step_no_val,
+                        event_type,
+                        "EMAIL",
+                        u,
+                        "SKIPPED",
+                        "Người nhận chưa cấu hình địa chỉ email",
+                    )
+
+            emails = sorted({em for _, em in email_users})
             if emails:
+                email_status = "SENT"
+                email_err: str | None = None
                 try:
                     mail_payload = item.get("mail_payload") or {
                         "title": title,
@@ -316,29 +394,70 @@ def _dispatch_multi_channel_notifications(engine: Engine, items: list[dict[str, 
                         "event_type": event_type,
                         "links": {"detail": str(link or "")},
                     }
-                    dispatch_event_mail(
+                    mail_res = dispatch_event_mail(
                         event_type,
                         emails,
                         mail_payload,
                         custom_subject=title,
                         fallback_subject=title,
                     )
+                    if isinstance(mail_res, dict) and not mail_res.get("ok"):
+                        err_code = str(mail_res.get("code") or "").strip().upper()
+                        email_err = str(mail_res.get("message") or err_code or "Gửi email thất bại")
+                        email_status = "SKIPPED" if err_code == "SMTP_NOT_CONFIGURED" else "FAILED"
                 except Exception as exc:  # noqa: BLE001 — SMTP chưa cấu hình không được làm sập luồng
                     logger.warn("Gửi email thông báo phê duyệt thất bại", event_type=event_type, error=str(exc))
+                    email_status = "FAILED"
+                    email_err = str(exc)
+
+                for u, _em in email_users:
+                    _append_log(
+                        inst_id_val,
+                        round_no_val,
+                        step_no_val,
+                        event_type,
+                        "EMAIL",
+                        u,
+                        email_status,
+                        email_err,
+                    )
 
         if "CHAT" in channels:
             for username in recipients:
                 info = contacts.get(username)
                 if not info or not info.get("id"):
+                    _append_log(
+                        inst_id_val,
+                        round_no_val,
+                        step_no_val,
+                        event_type,
+                        "CHAT",
+                        username,
+                        "SKIPPED",
+                        "Không tìm thấy tài khoản Chat của người nhận",
+                    )
                     continue
                 try:
-                    send_system_chat_notification(
+                    chat_ok = send_system_chat_notification(
                         engine,
                         int(info["id"]),
                         title,
                         message,
                         link_url=str(link) if link else None,
                     )
+                    if chat_ok is False:
+                        _append_log(
+                            inst_id_val,
+                            round_no_val,
+                            step_no_val,
+                            event_type,
+                            "CHAT",
+                            username,
+                            "FAILED",
+                            "Không thể gửi tin nhắn Chat nội bộ",
+                        )
+                    else:
+                        _append_log(inst_id_val, round_no_val, step_no_val, event_type, "CHAT", username, "SENT")
                 except Exception as exc:  # noqa: BLE001
                     logger.warn(
                         "Gửi tin nhắn Chat thông báo phê duyệt thất bại",
@@ -346,6 +465,23 @@ def _dispatch_multi_channel_notifications(engine: Engine, items: list[dict[str, 
                         event_type=event_type,
                         error=str(exc),
                     )
+                    _append_log(
+                        inst_id_val,
+                        round_no_val,
+                        step_no_val,
+                        event_type,
+                        "CHAT",
+                        username,
+                        "FAILED",
+                        str(exc),
+                    )
+
+    if log_rows:
+        try:
+            with engine.begin() as conn:
+                approval_repo.insert_notif_logs(conn, log_rows)
+        except Exception as exc:  # noqa: BLE001 — không làm sập luồng chính nếu lỗi ghi log phụ
+            logger.warn("Không lưu được nhật ký gửi thông báo phê duyệt", error=str(exc))
 
 
 def _fire_notifications(engine: Engine, items: list[dict[str, Any]]) -> None:
@@ -1276,6 +1412,9 @@ def maybe_auto_submit_clean_ocr_in_tx(
             )
             pending_notifs.append(
                 {
+                    "instance_id": inst_id,
+                    "round_no": 1,
+                    "step_no": first_step_no,
                     "recipients": details["eligible_approvers"],
                     "channels": list(first_step_def.get("notify_channels") or ["IN_APP"]),
                     "event_type": "APPROVAL_REQUESTED",
@@ -1464,6 +1603,9 @@ def submit_for_approval(
                 )
                 pending_notifs.append(
                     {
+                        "instance_id": inst_id,
+                        "round_no": round_no,
+                        "step_no": first_step_no,
                         "recipients": details["eligible_approvers"],
                         "channels": list(first_step_def.get("notify_channels") or ["IN_APP"]),
                         "event_type": "APPROVAL_REQUESTED",
@@ -1871,6 +2013,9 @@ def _execute_step_action_in_tx(
                 )
                 pending_notifs.append(
                     {
+                        "instance_id": instance_id,
+                        "round_no": round_no,
+                        "step_no": next_no,
                         "recipients": next_details["eligible_approvers"],
                         "channels": list(next_step_def.get("notify_channels") or ["IN_APP"]),
                         "event_type": "APPROVAL_REQUESTED",
@@ -1914,6 +2059,9 @@ def _execute_step_action_in_tx(
                 )
                 pending_notifs.append(
                     {
+                        "instance_id": instance_id,
+                        "round_no": round_no,
+                        "step_no": curr_step_no,
                         "recipients": [inst["submitted_by"]],
                         "channels": list(step_def.get("notify_channels") or ["IN_APP"]),
                         "event_type": "APPROVAL_COMPLETED",
@@ -2023,6 +2171,9 @@ def _execute_step_action_in_tx(
                 )
                 pending_notifs.append(
                     {
+                        "instance_id": instance_id,
+                        "round_no": round_no,
+                        "step_no": prev_approved_step_no,
                         "recipients": prev_details["eligible_approvers"],
                         "channels": list(prev_step_def.get("notify_channels") or ["IN_APP"]),
                         "event_type": "APPROVAL_SENT_BACK",
@@ -2078,6 +2229,9 @@ def _execute_step_action_in_tx(
             )
             pending_notifs.append(
                 {
+                    "instance_id": instance_id,
+                    "round_no": round_no,
+                    "step_no": curr_step_no,
                     "recipients": [inst["submitted_by"]],
                     "channels": list(step_def.get("notify_channels") or ["IN_APP"]),
                     "event_type": "APPROVAL_SENT_BACK",
@@ -2136,6 +2290,9 @@ def _execute_step_action_in_tx(
         )
         pending_notifs.append(
             {
+                "instance_id": instance_id,
+                "round_no": round_no,
+                "step_no": curr_step_no,
                 "recipients": [inst["submitted_by"]],
                 "channels": list(step_def.get("notify_channels") or ["IN_APP"]),
                 "event_type": "APPROVAL_REJECTED",
@@ -2216,6 +2373,25 @@ def act_on_approval_step(
     }
 
 
+def can_user_access_approval_instance_in_conn(conn: Connection, ctx: Ctx, instance_id: int) -> bool:
+    """Kiểm tra ``ctx`` có quyền truy cập phiên phê duyệt ``instance_id`` (ADMIN hoặc có liên kết)."""
+    if is_admin(ctx, engine=conn.engine):
+        return approval_repo.get_instance_by_id(conn, int(instance_id)) is not None
+    return approval_repo.is_actor_linked_to_instance(conn, int(instance_id), ctx.username, ctx.roles)
+
+
+def list_accessible_instance_ids_for_user_in_conn(
+    conn: Connection,
+    ctx: Ctx,
+    *,
+    entity_type: str | None = None,
+) -> list[int]:
+    """Liệt kê danh sách ``instance_id`` mà ``ctx`` được phép truy cập."""
+    if is_admin(ctx, engine=conn.engine):
+        return approval_repo.list_all_instance_ids(conn, entity_type=entity_type)
+    return approval_repo.list_instance_ids_for_actor(conn, ctx.username, ctx.roles, entity_type=entity_type)
+
+
 def build_entity_approval_timeline_in_conn(
     conn: Connection,
     ctx: Ctx,
@@ -2250,6 +2426,7 @@ def build_entity_approval_timeline_in_conn(
         else approval_repo.get_latest_instance_for_entity(conn, eff_entity, int(entity_id))
     )
     all_tasks = approval_repo.list_step_tasks(conn, int(inst["id"])) if inst is not None else []
+    notification_logs = approval_repo.list_notif_logs_by_instance(conn, int(inst["id"])) if inst is not None else []
     curr_round_tasks = _latest_round_tasks_by_step(all_tasks, int(inst["round_no"])) if inst is not None else []
 
     _, users, role_members_map = approval_repo.get_active_roles_and_users_map(conn)
@@ -2650,6 +2827,34 @@ def build_entity_approval_timeline_in_conn(
                     "detail": str(inst.get("final_note") or "Hồ sơ đã vượt qua tất cả các cấp duyệt"),
                 }
             )
+        _notif_status_labels = {"SENT": "Đã gửi", "FAILED": "Lỗi gửi", "SKIPPED": "Bỏ qua"}
+        for nlog in notification_logs:
+            ch = str(nlog.get("channel") or "IN_APP").upper()
+            rec = str(nlog.get("recipient") or "—")
+            nst = str(nlog.get("status") or "SENT").upper()
+            nst_label = _notif_status_labels.get(nst, nst)
+            n_ev = str(nlog.get("event_type") or "")
+            n_err = str(nlog.get("error_detail") or "").strip()
+            detail_parts = [nst_label]
+            if n_ev:
+                detail_parts.append(n_ev)
+            if n_err:
+                detail_parts.append(n_err)
+            track_log.append(
+                {
+                    "timestamp": nlog.get("sent_at") or "",
+                    "round_no": int(nlog.get("round_no") or 1),
+                    "event_type": "NOTIFICATION",
+                    "step_no": nlog.get("step_no"),
+                    "step_name": "Gửi thông báo đa kênh",
+                    "channel": ch,
+                    "recipient": rec,
+                    "notif_status": nst,
+                    "notif_event_type": n_ev,
+                    "actor": f"[{ch}] {rec}",
+                    "detail": " · ".join(detail_parts),
+                }
+            )
 
     return {
         "entity_type": eff_entity,
@@ -2659,6 +2864,7 @@ def build_entity_approval_timeline_in_conn(
         "last_cancelled_instance": inst if (inst is not None and inst["status"] == "CANCELLED") else None,
         "current_round_tasks": curr_round_tasks if (inst is not None and inst["status"] != "CANCELLED") else [],
         "all_tasks": all_tasks,
+        "notification_logs": notification_logs,
         "track_log": track_log,
         "matched_policy": matched_policy_preview,
         "has_matching_policy": matched_policy is not None or (inst is not None and inst["status"] != "CANCELLED"),
@@ -3198,6 +3404,9 @@ def admin_reassign_step_task(
         )
         pending_notifs.append(
             {
+                "instance_id": int(dto.instance_id),
+                "round_no": int(inst["round_no"]),
+                "step_no": int(dto.step_no),
                 "recipients": new_details["eligible_approvers"],
                 "channels": list(step_def.get("notify_channels") or ["IN_APP"]),
                 "event_type": "APPROVAL_REASSIGNED",
@@ -3572,6 +3781,9 @@ def process_due_approval_slas(
                     stats["reminded"] += 1
                     pending_dispatches.append(
                         {
+                            "instance_id": inst_id,
+                            "round_no": int(task["round_no"]),
+                            "step_no": int(task["step_no"]),
                             "recipients": pending_approvers,
                             "channels": channels,
                             "event_type": "APPROVAL_SLA_REMINDER",
@@ -3613,6 +3825,9 @@ def process_due_approval_slas(
                         )
                         pending_dispatches.append(
                             {
+                                "instance_id": inst_id,
+                                "round_no": int(task["round_no"]),
+                                "step_no": int(task["step_no"]),
                                 "recipients": warn_recipients,
                                 "channels": channels,
                                 "event_type": "APPROVAL_SLA_ESCALATED",
@@ -3669,6 +3884,9 @@ def process_due_approval_slas(
                         notify_targets = sorted(set(esc_eligible) | set(pending_approvers))
                         pending_dispatches.append(
                             {
+                                "instance_id": inst_id,
+                                "round_no": int(task["round_no"]),
+                                "step_no": int(task["step_no"]),
                                 "recipients": notify_targets,
                                 "channels": channels,
                                 "event_type": "APPROVAL_SLA_ESCALATED",
@@ -3764,6 +3982,9 @@ def process_due_approval_slas(
                                         )
                                         task_dispatches.append(
                                             {
+                                                "instance_id": inst_id,
+                                                "round_no": round_no,
+                                                "step_no": next_no,
                                                 "recipients": next_details["eligible_approvers"],
                                                 "channels": list(next_step_def.get("notify_channels") or ["IN_APP"]),
                                                 "event_type": "APPROVAL_REQUESTED",
@@ -3794,6 +4015,9 @@ def process_due_approval_slas(
                                             task_auto_pushes.append((eff_entity, eid, auto_push_ds_id))
                                         task_dispatches.append(
                                             {
+                                                "instance_id": inst_id,
+                                                "round_no": round_no,
+                                                "step_no": curr_step_no,
                                                 "recipients": [task["submitted_by"]],
                                                 "channels": channels,
                                                 "event_type": "APPROVAL_COMPLETED",
@@ -3837,6 +4061,9 @@ def process_due_approval_slas(
                                     )
                                     task_dispatches.append(
                                         {
+                                            "instance_id": inst_id,
+                                            "round_no": int(task["round_no"]),
+                                            "step_no": int(task["step_no"]),
                                             "recipients": warn_recipients,
                                             "channels": channels,
                                             "event_type": "APPROVAL_SLA_ESCALATED",
