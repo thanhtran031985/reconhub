@@ -143,8 +143,15 @@
                 return "";
             }
             state.masterCtrl.lastRowsRef = rows;
+            var holder = container.querySelector(".tabulator-tableholder");
+            var prevTop = holder ? holder.scrollTop : 0;
+            var prevLeft = holder ? holder.scrollLeft : 0;
             state.masterCtrl.table.replaceData(data).then(function () {
                 highlightSelectedRow(state.masterCtrl.table, selectedItemId);
+                if (holder) {
+                    holder.scrollTop = prevTop;
+                    holder.scrollLeft = prevLeft;
+                }
             });
             return "";
         }
@@ -168,8 +175,8 @@
                 {
                     title: "Mã",
                     field: "code",
-                    width: 112,
-                    minWidth: 88,
+                    width: 96,
+                    minWidth: 74,
                     formatter: function (cell) {
                         var val = String(cell.getValue() || "");
                         return createTextEl(val, "kb-cell-mono kb-cell-ellipsis", val);
@@ -178,7 +185,7 @@
                 {
                     title: "Tiêu đề",
                     field: "title",
-                    minWidth: 140,
+                    minWidth: 110,
                     widthGrow: 3,
                     formatter: function (cell) {
                         var d = cell.getRow().getData() || {};
@@ -191,7 +198,8 @@
                 {
                     title: "Tầng",
                     field: "scope_tier",
-                    width: 68,
+                    width: 54,
+                    minWidth: 50,
                     hozAlign: "center",
                     formatter: function (cell) {
                         var tier = String(cell.getValue() || "PROJECT_LOCAL").toUpperCase();
@@ -202,8 +210,8 @@
                 {
                     title: "Danh mục",
                     field: "category_label",
-                    width: 108,
-                    minWidth: 84,
+                    width: 88,
+                    minWidth: 70,
                     formatter: function (cell) {
                         var val = String(cell.getValue() || "");
                         return createTextEl(val, "kb-cell-soft kb-cell-ellipsis", val);
@@ -212,7 +220,8 @@
                 {
                     title: "Dự án",
                     field: "project_code",
-                    width: 78,
+                    width: 66,
+                    minWidth: 58,
                     hozAlign: "center",
                     formatter: function (cell) {
                         var val = String(cell.getValue() || "");
@@ -222,7 +231,8 @@
                 {
                     title: "Cảnh báo",
                     field: "pitfall_count",
-                    width: 66,
+                    width: 58,
+                    minWidth: 54,
                     hozAlign: "center",
                     sorter: "number",
                     formatter: function (cell) {
@@ -238,7 +248,8 @@
                 {
                     title: "Phiên bản",
                     field: "item_version",
-                    width: 64,
+                    width: 60,
+                    minWidth: 56,
                     hozAlign: "center",
                     sorter: "number",
                     formatter: function (cell) {

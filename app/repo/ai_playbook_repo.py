@@ -102,6 +102,8 @@ def serialize_project(row: Any) -> dict[str, Any]:
 
 
 def serialize_item(row: Any) -> dict[str, Any]:
+    has_content = "CONTENT_MD" in row
+    has_prompt = "PROMPT_CORE_MD" in row
     return {
         "id": int(row["ID"]),
         "code": str(row["CODE"]),
@@ -112,8 +114,10 @@ def serialize_item(row: Any) -> dict[str, Any]:
         "stack_pack_code": str(row["STACK_PACK_CODE"]) if row["STACK_PACK_CODE"] else None,
         "archetype_code": str(row["ARCHETYPE_CODE"]) if row["ARCHETYPE_CODE"] else None,
         "summary": str(row["SUMMARY"] or ""),
-        "content_md": str(row["CONTENT_MD"] or ""),
-        "prompt_core_md": str(row["PROMPT_CORE_MD"]) if row["PROMPT_CORE_MD"] is not None else "",
+        "content_md": str(row["CONTENT_MD"] or "") if has_content else "",
+        "prompt_core_md": (
+            str(row["PROMPT_CORE_MD"]) if (has_prompt and row["PROMPT_CORE_MD"] is not None) else ""
+        ),
         "business_pitfalls": _parse_json_list(row["BUSINESS_PITFALLS_JSON"]),
         "tech_pitfalls": _parse_json_list(row["TECH_PITFALLS_JSON"]),
         "meta": _parse_json_dict(row["META_JSON"]),
@@ -179,6 +183,31 @@ def count_items(conn: Connection) -> int:
     return int(val or 0)
 
 
+_OVERVIEW_COLUMNS = (
+    recon_kb_item.c.ID,
+    recon_kb_item.c.CODE,
+    recon_kb_item.c.PROJECT_CODE,
+    recon_kb_item.c.TITLE,
+    recon_kb_item.c.CATEGORY,
+    recon_kb_item.c.SCOPE_TIER,
+    recon_kb_item.c.STACK_PACK_CODE,
+    recon_kb_item.c.ARCHETYPE_CODE,
+    recon_kb_item.c.SUMMARY,
+    recon_kb_item.c.PROMPT_CORE_MD,
+    recon_kb_item.c.BUSINESS_PITFALLS_JSON,
+    recon_kb_item.c.TECH_PITFALLS_JSON,
+    recon_kb_item.c.META_JSON,
+    recon_kb_item.c.SOURCE_REF,
+    recon_kb_item.c.ITEM_VERSION,
+    recon_kb_item.c.IS_ACTIVE,
+    recon_kb_item.c.CREATED_BY,
+    recon_kb_item.c.CREATED_AT,
+    recon_kb_item.c.UPDATED_BY,
+    recon_kb_item.c.UPDATED_AT,
+    recon_kb_item.c.ROW_VERSION,
+)
+
+
 def list_items(
     conn: Connection,
     *,
@@ -189,6 +218,7 @@ def list_items(
     stack_pack_code: str | None = None,
     only_active: bool = True,
     view_mode: str | None = None,
+    include_content: bool = True,
 ) -> list[dict[str, Any]]:
     conditions: list[Any] = []
     if only_active:
@@ -243,7 +273,7 @@ def list_items(
         (recon_kb_item.c.SCOPE_TIER == "STACK_PACK", 1),
         else_=2,
     )
-    stmt = select(recon_kb_item)
+    stmt = select(recon_kb_item) if include_content else select(*_OVERVIEW_COLUMNS)
     if conditions:
         stmt = stmt.where(and_(*conditions))
     stmt = stmt.order_by(
@@ -254,6 +284,67 @@ def list_items(
     )
     rows = conn.execute(stmt).mappings().all()
     return [serialize_item(r) for r in rows]
+
+
+def list_overview_stats_and_blueprints(
+    conn: Connection,
+) -> tuple[dict[str, int], list[dict[str, Any]]]:
+    """Truy vấn nhẹ chỉ lấy thống kê tầng/loại và ``META_JSON`` của Screen Blueprint đang hoạt động."""
+    bp_meta_col = case(
+        (recon_kb_item.c.CATEGORY == "SCREEN_BLUEPRINT", recon_kb_item.c.META_JSON),
+        else_=None,
+    ).label("BP_META_JSON")
+    stmt = select(
+        recon_kb_item.c.CODE,
+        recon_kb_item.c.CATEGORY,
+        recon_kb_item.c.SCOPE_TIER,
+        bp_meta_col,
+    ).where(recon_kb_item.c.IS_ACTIVE == "Y")
+    rows = conn.execute(stmt).mappings().all()
+    stats = {
+        "total": len(rows),
+        "universal": 0,
+        "stack_pack": 0,
+        "project_local": 0,
+        "blueprints": 0,
+        "standards": 0,
+    }
+    blueprints: list[dict[str, Any]] = []
+    for r in rows:
+        tier = str(r["SCOPE_TIER"] or "").upper()
+        cat = str(r["CATEGORY"] or "").upper()
+        if tier == "UNIVERSAL":
+            stats["universal"] += 1
+        elif tier == "STACK_PACK":
+            stats["stack_pack"] += 1
+        elif tier == "PROJECT_LOCAL":
+            stats["project_local"] += 1
+        if cat == "SCREEN_BLUEPRINT":
+            stats["blueprints"] += 1
+            blueprints.append(
+                {
+                    "code": str(r["CODE"] or ""),
+                    "category": cat,
+                    "meta": _parse_json_dict(r["BP_META_JSON"]),
+                }
+            )
+        else:
+            stats["standards"] += 1
+    return stats, blueprints
+
+
+def has_reconhub_blueprint_missing_deep_anatomy(conn: Connection) -> bool:
+    """Kiểm tra có ``SCREEN_BLUEPRINT`` nào của ``RECONHUB`` thiếu khóa ``deep_anatomy`` không."""
+    stmt = select(recon_kb_item.c.META_JSON).where(
+        and_(
+            recon_kb_item.c.PROJECT_CODE == "RECONHUB",
+            recon_kb_item.c.CATEGORY == "SCREEN_BLUEPRINT",
+        )
+    )
+    rows = conn.execute(stmt).mappings().all()
+    if not rows:
+        return False
+    return any("deep_anatomy" not in _parse_json_dict(r["META_JSON"]) for r in rows)
 
 
 def get_item_by_id(conn: Connection, item_id: int) -> dict[str, Any] | None:

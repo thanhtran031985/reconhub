@@ -79,6 +79,8 @@ Bảng tổng các task, chia theo giai đoạn GĐ0–GĐ3 (docs/PRD.md Phần 
 | 132 | [132-approval-workflow-core](132-approval-workflow-core/task.md) — Hệ thống Quy trình phê duyệt nhiều cấp GĐ1, Sơ đồ luồng trực quan (Visual Flow Builder & Tracker), Mô phỏng Dry-run và Phê duyệt Chứng từ OCR | ✅ | 19, 31, 120, 125, 128, 130 | feat/132-approval-workflow-core |
 | 133 | [133-approval-workflow-sla-delegation](133-approval-workflow-sla-delegation/task.md) — Quy trình phê duyệt GĐ2: SLA & Leo thang tự động, Ủy quyền vắng mặt, Duyệt hàng loạt, Quorum và Mở rộng đa phân hệ | ✅ | 14, 98, 124, 131, 132 | feat/133-approval-workflow-sla-delegation |
 | 999 | [999-ai-engineering-playbook](999-ai-engineering-playbook/task.md) — AI Engineering Playbook & Screen Knowledge Base (Kho tri thức cách code dự án bằng AI, Hồ sơ Màn hình Đa-Stack & Xuất gói Hybrid Đa-AI) | ✅ | 19, 31, 112, 118, 132 | feat/999-ai-engineering-playbook |
+| 1000 | [1000-ai-playbook-deep-blueprint-and-scroll-guard](1000-ai-playbook-deep-blueprint-and-scroll-guard/task.md) — Nâng cấp Chiều sâu Giải phẫu Màn hình `/ai-playbook`, Tách 2 Chế độ Đóng gói & Chuẩn hóa Kiểm thử Scroll Dọc-Ngang E2E | ✅ | 31, 112, 118, 999 | feat/1000-ai-playbook-deep-blueprint-and-scroll-guard |
+| 1001 | [1001-ai-playbook-task-artifacts-project-docs-and-screenshots](1001-ai-playbook-task-artifacts-project-docs-and-screenshots/task.md) — Liên kết Hồ sơ Task (`task/plan/decisions/checklist`), Tài liệu Dự án & Chụp Screenshot Màn hình/Chức năng/Modal | ⬜ | 31, 112, 118, 999, 1000 | feat/1001-ai-playbook-task-artifacts-project-docs-and-screenshots |
 
 Thiết kế: 11 màn (designs/components/Screen01–Screen11), 13 thành phần, Gallery. Giao diện dựng bằng Dash Mantine Components.
 

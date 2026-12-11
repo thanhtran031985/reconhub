@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -11,12 +12,14 @@ import pytest
 
 from app.engine.kb_introspector import (
     AUTH_UTILITY_MODULES,
+    UNIVERSAL_LESSON_IDS,
     detect_screen_drift,
     introspect_reconhub_repo,
     match_lessons_for_page,
     scan_agent_rules_and_skills,
     scan_ai_memory_lessons,
     scan_dash_pages,
+    scan_living_docs,
 )
 from app.engine.kb_seed_catalog import (
     VALID_CATEGORIES,
@@ -129,8 +132,12 @@ class TestKbIntrospector:
         lessons = scan_ai_memory_lessons(REPO_ROOT)
         by_id = {item["id"]: item for item in lessons}
 
-        for expected_id in ("UI-014", "UI-015", "SEC-001", "DB-002", "API-001", "UI-007", "UI-013"):
+        for expected_id in ("UI-014", "UI-015", "SEC-001", "DB-002", "API-001", "UI-007", "UI-013", "E2E-001"):
             assert expected_id in by_id, f"Thiếu bài học {expected_id}"
+
+        assert "E2E-001" in UNIVERSAL_LESSON_IDS
+        assert by_id["E2E-001"]["scope_tier"] == "UNIVERSAL"
+        assert by_id["E2E-001"]["stack_pack_code"] is None
 
         assert by_id["UI-014"]["scope_tier"] == "UNIVERSAL"
         assert by_id["UI-014"]["stack_pack_code"] is None
@@ -203,6 +210,40 @@ class TestKbIntrospector:
         assert "app/ui/pages/approval_workflows.py" in drift_missing["uncovered_business_pages"]
         assert drift_missing["coverage_pct"] < 100.0
 
+    def test_scan_living_docs_covers_prd_design_system_and_all_specs(self) -> None:
+        docs = scan_living_docs(REPO_ROOT)
+        assert len(docs) >= 16
+
+        by_code = {d["code"]: d for d in docs}
+        assert "DOC_RECONHUB_PRD" in by_code
+        assert by_code["DOC_RECONHUB_PRD"]["category"] == "PRD_SPEC_ADR"
+        assert by_code["DOC_RECONHUB_PRD"]["source_ref"] == "docs/PRD.md"
+
+        assert "DOC_RECONHUB_DESIGN_SYSTEM" in by_code
+        assert by_code["DOC_RECONHUB_DESIGN_SYSTEM"]["category"] == "DESIGN_SYSTEM"
+        assert by_code["DOC_RECONHUB_DESIGN_SYSTEM"]["source_ref"] == "docs/DESIGN_SYSTEM.md"
+
+        spec_files = sorted((REPO_ROOT / "docs" / "specs").glob("*.md"))
+        for sf in spec_files:
+            expected_code = f"DOC_SPEC_{sf.stem.upper()}"
+            assert expected_code in by_code, f"Thiếu tài liệu sống cho {sf.name}"
+            assert by_code[expected_code]["category"] == "PRD_SPEC_ADR"
+
+        for doc in docs:
+            assert doc["project_code"] == "RECONHUB"
+            assert doc["scope_tier"] == "PROJECT_LOCAL"
+            assert doc["meta"]["is_living_doc"] is True
+            assert doc["meta"]["doc_path"] == doc["source_ref"]
+            assert len(doc["meta"]["headings"]) >= 1
+            assert doc["meta"]["line_count"] >= 10
+            for text in (doc["title"], doc["summary"], doc["content_md"]):
+                assert not EMOJI_RE.search(text), f"{doc['code']} chứa emoji"
+                assert "!" not in text, f"{doc['code']} chứa dấu chấm than"
+
+        snapshot = introspect_reconhub_repo(REPO_ROOT)
+        assert len(snapshot["living_docs"]) == len(docs)
+        assert snapshot["summary"]["total_living_docs"] == len(docs)
+
 
 class TestKbSeedCatalog:
     def test_seed_projects_contract(self) -> None:
@@ -241,6 +282,11 @@ class TestKbSeedCatalog:
         assert "LESSON_UI_014" in codes
         assert "LESSON_DB_002" in codes
         assert "LESSON_SEC_001" in codes
+        assert "LESSON_E2E_001" in codes
+        assert "DOC_RECONHUB_PRD" in codes
+        assert "DOC_RECONHUB_DESIGN_SYSTEM" in codes
+        assert "DOC_SPEC_00_OVERVIEW" in codes
+        assert "DOC_SPEC_11_MENU_PERMISSION_TABLES" in codes
 
         for item in items:
             if item["category"] == "PROMPT_TEMPLATE":
@@ -318,11 +364,167 @@ class TestKbSeedCatalog:
                 for pat in SECRET_PATTERNS:
                     assert not pat.search(text), f"{item['code']}.{field_name} khớp mẫu bí mật"
 
+    def test_deep_screen_anatomy_contract_and_cache_speed(self) -> None:
+        # Warm-up cache
+        build_reconhub_screen_blueprints(REPO_ROOT)
+        t0 = time.perf_counter()
+        blueprints = build_reconhub_screen_blueprints(REPO_ROOT)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 200.0, f"Cache deep_anatomy quá chậm: {elapsed_ms:.1f} ms"
+        assert len(blueprints) == 27
+
+        required_anatomy_keys = {
+            "layout_and_components",
+            "interaction_matrix",
+            "api_rbac_audit_contract",
+            "database_schema",
+            "state_machine",
+        }
+        required_layout_keys = {
+            "regions",
+            "toolbar_groups",
+            "filters",
+            "tabs",
+            "grids",
+            "modals_and_drawers",
+            "form_fields",
+        }
+        required_rbac_keys = {
+            "menu_codes",
+            "allowed_roles",
+            "write_guard",
+            "dtos",
+            "service_functions",
+            "audit_entities",
+        }
+
+        for bp in blueprints:
+            da = bp["meta"].get("deep_anatomy")
+            assert isinstance(da, dict), f"{bp['code']} thiếu deep_anatomy"
+            assert set(da.keys()) == required_anatomy_keys, f"{bp['code']} thiếu khóa trong deep_anatomy"
+            assert set(da["layout_and_components"].keys()) == required_layout_keys
+            assert isinstance(da["interaction_matrix"], list)
+            assert set(da["api_rbac_audit_contract"].keys()) == required_rbac_keys
+            assert isinstance(da["database_schema"], list)
+
+            sm = da["state_machine"]
+            assert sm["entity"]
+            assert len(sm["states"]) >= 2
+            assert len(sm["transitions"]) >= 1
+            assert "stateDiagram-v2" in sm["mermaid"]
+            assert "!" not in sm["mermaid"]
+            assert not EMOJI_RE.search(sm["mermaid"])
+
+            for tbl in da["database_schema"]:
+                assert tbl["table_name"]
+                assert len(tbl["columns"]) >= 1, f"{bp['code']}.{tbl['table_name']} thiếu columns từ manifest"
+                assert len(tbl["primary_key"]) >= 1
+                for ck in tbl["check_constraints"]:
+                    assert "!" not in ck["sqltext"], f"{tbl['table_name']} check_constraint chứa '!'"
+
+        by_code = {bp["code"]: bp for bp in blueprints}
+
+        # 1. SCR_AI_PLAYBOOK
+        ai_da = by_code["SCR_AI_PLAYBOOK"]["meta"]["deep_anatomy"]
+        assert len(ai_da["layout_and_components"]["toolbar_groups"]) >= 2
+        assert len(ai_da["layout_and_components"]["tabs"]) == 3
+        assert any(g["id"] == "kb-master-grid" and len(g["columns"]) >= 7 for g in ai_da["layout_and_components"]["grids"])
+        assert len(ai_da["layout_and_components"]["modals_and_drawers"]) >= 5
+        assert any(cb["kind"] == "server" and cb["service_calls"] for cb in ai_da["interaction_matrix"])
+        assert any(cb["kind"] == "clientside" for cb in ai_da["interaction_matrix"])
+        assert any(d["name"] == "KbItemCreateDTO" for d in ai_da["api_rbac_audit_contract"]["dtos"])
+        assert any(s["name"] == "create_kb_item" for s in ai_da["api_rbac_audit_contract"]["service_functions"])
+        assert "KB_ITEM" in ai_da["api_rbac_audit_contract"]["audit_entities"]
+        assert any(t["table_name"] == "RECON_KB_ITEM" and t["check_constraints"] for t in ai_da["database_schema"])
+
+        # 2. SCR_APPROVAL_WORKFLOWS
+        aw_da = by_code["SCR_APPROVAL_WORKFLOWS"]["meta"]["deep_anatomy"]
+        assert len(aw_da["layout_and_components"]["toolbar_groups"]) >= 1
+        assert len(aw_da["layout_and_components"]["filters"]) >= 1
+        assert len(aw_da["layout_and_components"]["modals_and_drawers"]) >= 3
+        assert len(aw_da["interaction_matrix"]) >= 15
+        assert any(d["name"] == "ApprovalPolicySaveDTO" for d in aw_da["api_rbac_audit_contract"]["dtos"])
+        assert any(s["name"] == "save_policy_with_steps" for s in aw_da["api_rbac_audit_contract"]["service_functions"])
+        assert "RECON_APPROVAL_POLICY" in aw_da["api_rbac_audit_contract"]["audit_entities"]
+        assert any(t["table_name"] == "RECON_APPROVAL_POLICY" and t["check_constraints"] for t in aw_da["database_schema"])
+
+        # 3. SCR_OCR_DOCUMENT_STUDIO
+        ocr_da = by_code["SCR_OCR_DOCUMENT_STUDIO"]["meta"]["deep_anatomy"]
+        assert len(ocr_da["layout_and_components"]["tabs"]) >= 4
+        ocr_grids = {g["id"]: g for g in ocr_da["layout_and_components"]["grids"]}
+        assert {"ocr-doc-list-grid", "ocr-lines-grid", "ocr-hints-grid"}.issubset(ocr_grids.keys())
+        assert len(ocr_grids["ocr-doc-list-grid"]["columns"]) >= 3
+        assert len(ocr_grids["ocr-lines-grid"]["columns"]) >= 8
+        assert len(ocr_da["layout_and_components"]["modals_and_drawers"]) >= 8
+        assert len(ocr_da["interaction_matrix"]) >= 40
+        assert any(d["name"] == "OcrDocTypeCreateDTO" for d in ocr_da["api_rbac_audit_contract"]["dtos"])
+        assert "RECON_OCR_DOC" in ocr_da["api_rbac_audit_contract"]["audit_entities"]
+        assert any(t["table_name"] == "RECON_OCR_DOC" and t["check_constraints"] for t in ocr_da["database_schema"])
+
+        # 4. SCR_TEMPLATE_WIZARD
+        wiz_da = by_code["SCR_TEMPLATE_WIZARD"]["meta"]["deep_anatomy"]
+        assert len(wiz_da["layout_and_components"]["form_fields"]) >= 20
+        assert len(wiz_da["layout_and_components"]["modals_and_drawers"]) >= 1
+        assert len(wiz_da["interaction_matrix"]) >= 20
+        assert any(d["name"] == "TemplateConfig" for d in wiz_da["api_rbac_audit_contract"]["dtos"])
+        assert any(s["name"] == "save_draft_template" for s in wiz_da["api_rbac_audit_contract"]["service_functions"])
+        assert "TEMPLATE" in wiz_da["api_rbac_audit_contract"]["audit_entities"]
+        assert any(t["table_name"] == "RECON_TEMPLATE" and t["columns"] for t in wiz_da["database_schema"])
+
     def test_catalog_works_without_repo_root(self) -> None:
         catalog = build_full_seed_catalog(repo_root=None)
         assert len(catalog["projects"]) == 2
         assert len(catalog["items"]) >= 35
         bp_items = [i for i in catalog["items"] if i["category"] == "SCREEN_BLUEPRINT"]
         assert len(bp_items) >= 24
+        for bp in bp_items:
+            da = bp["meta"].get("deep_anatomy")
+            assert isinstance(da, dict)
+            assert set(da.keys()) == {
+                "layout_and_components",
+                "interaction_matrix",
+                "api_rbac_audit_contract",
+                "database_schema",
+                "state_machine",
+            }
+            assert "stateDiagram-v2" in da["state_machine"]["mermaid"]
         with pytest.raises(FileNotFoundError):
             scan_dash_pages(REPO_ROOT / "nonexistent_dir_xyz")
+
+    def test_deep_anatomy_cache_invalidates_on_inplace_edit_and_isolates_copies(
+        self, tmp_path: Path
+    ) -> None:
+        import os
+
+        from app.engine.kb_introspector import extract_all_screen_deep_anatomies
+
+        pages_dir = tmp_path / "app" / "ui" / "pages"
+        pages_dir.mkdir(parents=True)
+        page_file = pages_dir / "sample_page.py"
+        page_file.write_text(
+            "import dash\ndash.register_page(__name__, path='/sample')\n"
+            "layout = lambda: None\n",
+            encoding="utf-8",
+        )
+        specs = [{"code": "SCR_SAMPLE", "page_files": ["app/ui/pages/sample_page.py"]}]
+
+        first = extract_all_screen_deep_anatomies(tmp_path, specs)
+        assert first["SCR_SAMPLE"]["layout_and_components"]["tabs"] == []
+        # Sửa trả về của caller không được làm bẩn cache
+        first["SCR_SAMPLE"]["layout_and_components"]["tabs"].append({"value": "MUTATED", "label": "X"})
+        second = extract_all_screen_deep_anatomies(tmp_path, specs)
+        assert second["SCR_SAMPLE"]["layout_and_components"]["tabs"] == []
+
+        # Sửa file tại chỗ (không thêm/bớt file trong thư mục) và đẩy mtime -> cache phải nạp lại
+        page_file.write_text(
+            "import dash\nimport dash_mantine_components as dmc\n"
+            "dash.register_page(__name__, path='/sample')\n"
+            "def layout():\n    return dmc.TabsList([dmc.TabsTab('Tab Mới', value='new_tab')])\n",
+            encoding="utf-8",
+        )
+        st = page_file.stat()
+        os.utime(page_file, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+
+        third = extract_all_screen_deep_anatomies(tmp_path, specs)
+        tabs = third["SCR_SAMPLE"]["layout_and_components"]["tabs"]
+        assert any(t.get("value") == "new_tab" for t in tabs)

@@ -30,6 +30,7 @@ import re
 import zipfile
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Final
 
 from app.engine.kb_prompt_compiler import (
@@ -44,6 +45,9 @@ from app.engine.kb_prompt_compiler import (
 
 BUNDLE_SCHEMA_VERSION: Final[str] = "1.0"
 DEFAULT_INCLUDE_TIERS: Final[tuple[str, ...]] = ("UNIVERSAL", "STACK_PACK")
+DEFAULT_EXPORT_MODE: Final[str] = "NEW_PROJECT"
+SUPPORTED_EXPORT_MODES: Final[frozenset[str]] = frozenset({"NEW_PROJECT", "SYSTEM_BLUEPRINT"})
+DEFAULT_REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[2]
 
 AI_TARGET_ADAPTERS: dict[str, dict[str, Any]] = {
     "antigravity": {
@@ -177,6 +181,206 @@ def _is_item_active(item: Mapping[str, Any]) -> bool:
     return str(is_active).strip().upper() not in {"N", "FALSE", "0"}
 
 
+def _is_living_doc(item: Mapping[str, Any]) -> bool:
+    """Kiểm tra mục tri thức có phải Tài liệu Sống đặc thù của hệ thống hiện hữu không."""
+    meta = item.get("meta")
+    return isinstance(meta, Mapping) and bool(meta.get("is_living_doc"))
+
+
+def _resolve_export_mode(options: Mapping[str, Any]) -> str:
+    """Chuẩn hóa và xác thực `export_mode` (`NEW_PROJECT` hoặc `SYSTEM_BLUEPRINT`)."""
+    raw = options.get("export_mode")
+    if raw is None or not str(raw).strip():
+        return DEFAULT_EXPORT_MODE
+    mode = str(raw).strip().upper()
+    if mode not in SUPPORTED_EXPORT_MODES:
+        raise ValueError(f"Chế độ đóng gói không hợp lệ: {raw!r}")
+    return mode
+
+
+_SECRET_TOKEN_SPECS: tuple[tuple[str, re.Pattern[str], re.Pattern[str], str], ...] = (
+    (
+        "AWS Access Key",
+        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+        "<REDACTED_AWS_KEY>",
+    ),
+    (
+        "Private Key PEM",
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
+        ),
+        "<REDACTED_PRIVATE_KEY>",
+    ),
+    (
+        "GitHub Token",
+        re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+        re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+        "<REDACTED_GH_TOKEN>",
+    ),
+    (
+        "API Secret Key",
+        re.compile(r"\bsk-[A-Za-z0-9\-_]{20,}\b"),
+        re.compile(r"\bsk-[A-Za-z0-9\-_]{20,}\b"),
+        "<REDACTED_API_KEY>",
+    ),
+    (
+        "Google API Key",
+        re.compile(r"\bAIza[0-9A-Za-z\-_]{30,}\b"),
+        re.compile(r"\bAIza[0-9A-Za-z\-_]{30,}\b"),
+        "<REDACTED_GOOGLE_KEY>",
+    ),
+)
+
+_SECRET_ASSIGN_RE: Final[re.Pattern[str]] = re.compile(
+    r"""(?i)(\b(?:password|passwd|secret_key|api_secret|client_secret)\s*[:=]\s*['"])([^'"]{4,})(['"])"""
+)
+_DB_URI_CRED_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?i)((?:oracle|postgresql|postgres|mysql|mssql)://[^/\s:@<]+:)([^@\s<>{]{3,})(@)"
+)
+_PLACEHOLDER_MARKERS: Final[tuple[str, ...]] = (
+    "***",
+    "xxx",
+    "placeholder",
+    "changeme",
+    "your_",
+    "your-",
+    "example",
+    "sample",
+    "dummy",
+    "replace_me",
+    "secret_here",
+    "<",
+    "{{",
+)
+
+
+def _is_placeholder_secret(value: str) -> bool:
+    low = value.strip().lower()
+    if not low or set(low) <= {"*", "x", "."}:
+        return True
+    return any(marker in low for marker in _PLACEHOLDER_MARKERS)
+
+
+def iter_text_values(obj: Any, prefix: str = "") -> list[tuple[str, str]]:
+    """Thu thập đệ quy mọi cặp ``(field_path, text)`` từ cấu trúc lồng nhau để kiểm tra/khử bí mật."""
+    out: list[tuple[str, str]] = []
+    if isinstance(obj, str):
+        if obj:
+            out.append((prefix or "text", obj))
+    elif isinstance(obj, Mapping):
+        for k, v in obj.items():
+            sub_prefix = f"{prefix}.{k}" if prefix else str(k)
+            out.extend(iter_text_values(v, sub_prefix))
+    elif isinstance(obj, (list, tuple)):
+        for idx, v in enumerate(obj):
+            sub_prefix = f"{prefix}[{idx}]"
+            out.extend(iter_text_values(v, sub_prefix))
+    return out
+
+
+def find_secret_violations(fields_to_scan: Mapping[str, Any]) -> list[dict[str, str]]:
+    """Phát hiện chuỗi bí mật hoặc mật khẩu thực gán cứng; trả danh sách vi phạm (rỗng nếu an toàn)."""
+    violations: list[dict[str, str]] = []
+    for field_path, text in iter_text_values(fields_to_scan):
+        for label, detect_re, _redact_re, _replacement in _SECRET_TOKEN_SPECS:
+            if detect_re.search(text):
+                violations.append(
+                    {
+                        "field": field_path,
+                        "rule": label,
+                        "message": (
+                            f"Phát hiện chuỗi nghi ngờ là {label} tại trường {field_path}. "
+                            "Vui lòng xóa hoặc thay bằng placeholder trước khi lưu."
+                        ),
+                    }
+                )
+                return violations
+        for match in _SECRET_ASSIGN_RE.finditer(text):
+            candidate = match.group(2)
+            if not _is_placeholder_secret(candidate):
+                violations.append(
+                    {
+                        "field": field_path,
+                        "rule": "hardcoded_password",
+                        "message": (
+                            f"Phát hiện mật khẩu hoặc khóa bí mật gán cứng tại trường {field_path}. "
+                            "Vui lòng thay bằng placeholder trước khi lưu."
+                        ),
+                    }
+                )
+                return violations
+        for match in _DB_URI_CRED_RE.finditer(text):
+            candidate = match.group(2)
+            if not _is_placeholder_secret(candidate):
+                violations.append(
+                    {
+                        "field": field_path,
+                        "rule": "db_uri_credential",
+                        "message": (
+                            f"Phát hiện chuỗi kết nối CSDL chứa mật khẩu thực tại trường {field_path}. "
+                            "Vui lòng thay bằng placeholder trước khi lưu."
+                        ),
+                    }
+                )
+                return violations
+    return violations
+
+
+def sanitize_blueprint_text(text: str) -> str:
+    """Khử sạch khóa bí mật hoặc mật khẩu thực trước khi đóng gói tài liệu hệ thống."""
+    cleaned = text
+    for _label, _detect_re, redact_re, replacement in _SECRET_TOKEN_SPECS:
+        cleaned = redact_re.sub(replacement, cleaned)
+
+    def _mask_assign(match: re.Match[str]) -> str:
+        val = match.group(2)
+        if _is_placeholder_secret(val):
+            return match.group(0)
+        return f"{match.group(1)}<REDACTED_SECRET>{match.group(3)}"
+
+    def _mask_uri(match: re.Match[str]) -> str:
+        val = match.group(2)
+        if _is_placeholder_secret(val):
+            return match.group(0)
+        return f"{match.group(1)}<REDACTED_PASSWORD>{match.group(3)}"
+
+    cleaned = _SECRET_ASSIGN_RE.sub(_mask_assign, cleaned)
+    cleaned = _DB_URI_CRED_RE.sub(_mask_uri, cleaned)
+    return cleaned
+
+
+def _sanitize_nested_value(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return sanitize_blueprint_text(obj)
+    if isinstance(obj, Mapping):
+        return {k: _sanitize_nested_value(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_nested_value(v) for v in obj]
+    if isinstance(obj, tuple):
+        return [_sanitize_nested_value(v) for v in obj]
+    return copy.deepcopy(obj)
+
+
+def _sanitize_item_for_export(item: Mapping[str, Any]) -> dict[str, Any]:
+    """Sao chép và khử sạch mọi khóa bí mật khỏi toàn bộ trường văn bản/JSON của một item trước khi export."""
+    clean_item = copy.deepcopy(dict(item))
+    for field_name in (
+        "title",
+        "summary",
+        "content_md",
+        "prompt_core_md",
+        "source_ref",
+        "business_pitfalls",
+        "tech_pitfalls",
+        "meta",
+    ):
+        if field_name in clean_item and clean_item[field_name] is not None:
+            clean_item[field_name] = _sanitize_nested_value(clean_item[field_name])
+    return clean_item
+
+
 def _safe_json_for_html(payload: Any) -> str:
     """Serialize JSON an toàn để nhúng vào thẻ `<script type="application/json">`.
 
@@ -221,19 +425,24 @@ def filter_items_for_export(
     items: Sequence[Mapping[str, Any]],
     options: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Lọc nghiêm ngặt danh sách mục tri thức trước khi xuất gói Starter Kit.
+    """Lọc nghiêm ngặt danh sách mục tri thức trước khi xuất gói Starter Kit / System Blueprint.
 
     Quy tắc chống rò rỉ dữ liệu nội bộ:
-    - `UNIVERSAL`: chỉ xuất khi `"UNIVERSAL"` nằm trong `include_tiers`.
-    - `STACK_PACK`: chỉ xuất khi `"STACK_PACK"` nằm trong `include_tiers` VÀ
-      `stack_pack_code` thuộc `stack_packs` đã chọn (hoặc khớp `target_stack` nếu không truyền `stack_packs`).
-    - `PROJECT_LOCAL`: mặc định KHÔNG xuất. Chỉ xuất khi:
-      1) Là `SCREEN_BLUEPRINT` và `include_screen_blueprints=True` (nếu có `selected_screen_codes`
-         thì bắt buộc khớp mã trong danh sách đó); HOẶC
-      2) Người dùng tường minh đưa `"PROJECT_LOCAL"` vào `include_tiers` (và không bị loại bởi
-         `selected_project_codes` hoặc `include_screen_blueprints=False`).
+    - Chế độ ``NEW_PROJECT`` (mặc định):
+      - Loại bỏ tuyệt đối các mục Tài liệu Sống (``meta.is_living_doc == True``) đặc thù hệ thống
+        cũ (trừ khi người dùng chọn đích danh mã dự án tương ứng qua ``selected_project_codes``).
+      - ``UNIVERSAL``: chỉ xuất khi ``"UNIVERSAL"`` nằm trong ``include_tiers``.
+      - ``STACK_PACK``: chỉ xuất khi ``"STACK_PACK"`` nằm trong ``include_tiers`` VÀ
+        ``stack_pack_code`` khớp ``stack_packs`` đã chọn (hoặc ``target_stack``).
+      - ``PROJECT_LOCAL``: chỉ xuất ``SCREEN_BLUEPRINT`` khi ``include_screen_blueprints=True``
+        (và khớp ``selected_screen_codes`` nếu có) hoặc khi ``"PROJECT_LOCAL"`` được chọn tường minh.
+    - Chế độ ``SYSTEM_BLUEPRINT``:
+      - Bao gồm toàn bộ ``UNIVERSAL`` + ``STACK_PACK`` phù hợp + toàn bộ Tài liệu Sống
+        (``is_living_doc``) + toàn bộ ``SCREEN_BLUEPRINT`` (trừ khi ``include_screen_blueprints=False``
+        hoặc lọc theo ``selected_screen_codes``).
     """
     opts: Mapping[str, Any] = options if options is not None else {}
+    export_mode = _resolve_export_mode(opts)
 
     raw_tiers = opts.get("include_tiers")
     if raw_tiers is None:
@@ -251,7 +460,12 @@ def filter_items_for_export(
             selected_packs = {target_stack_norm}
 
     include_blueprints_raw = opts.get("include_screen_blueprints")
-    include_blueprints = bool(include_blueprints_raw)
+    if export_mode == "SYSTEM_BLUEPRINT":
+        include_blueprints = (
+            True if include_blueprints_raw is None else bool(include_blueprints_raw)
+        )
+    else:
+        include_blueprints = bool(include_blueprints_raw)
 
     has_selected_screens = (
         "selected_screen_codes" in opts and opts.get("selected_screen_codes") is not None
@@ -285,6 +499,22 @@ def filter_items_for_export(
         code_upper = str(raw_item.get("code") or "").strip().upper()
         project_upper = str(raw_item.get("project_code") or "").strip().upper()
         pack_lower = str(raw_item.get("stack_pack_code") or "").strip().lower()
+        is_living = _is_living_doc(raw_item)
+
+        if is_living:
+            if export_mode == "SYSTEM_BLUEPRINT":
+                include = (
+                    project_upper in selected_project_codes
+                    if has_selected_projects
+                    else True
+                )
+            else:
+                include = bool(
+                    has_selected_projects and project_upper in selected_project_codes
+                )
+            if include:
+                filtered.append(copy.deepcopy(dict(raw_item)))
+            continue
 
         include = False
         if tier == "UNIVERSAL":
@@ -545,20 +775,33 @@ def _build_root_guide_markdown(
     items: Sequence[Mapping[str, Any]],
     rules_location: str,
     skills_location: str,
+    export_mode: str = DEFAULT_EXPORT_MODE,
+    db_dialect: str = "",
 ) -> str:
     """Sinh nội dung tệp chỉ dẫn gốc (`AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`)."""
     profile = get_stack_profile(target_stack)
-    vars_map = {"project_name": project_name, "custom_stack": target_stack}
+    vars_map = {
+        "project_name": project_name,
+        "custom_stack": target_stack,
+        "db_dialect": db_dialect,
+    }
     stack_name = render_template_vars(str(profile["name"]), vars_map)
     frontend = render_template_vars(str(profile["frontend"]), vars_map)
     backend = render_template_vars(str(profile["backend"]), vars_map)
-    db_default = render_template_vars(str(profile["database_default"]), vars_map)
+    db_default = db_dialect or render_template_vars(str(profile["database_default"]), vars_map)
     testing = render_template_vars(str(profile["testing"]), vars_map)
+
+    mode_desc = (
+        "Chuyển đổi Hệ thống hiện hữu sang AI & Tech Stack mới (`SYSTEM_BLUEPRINT`)"
+        if export_mode == "SYSTEM_BLUEPRINT"
+        else "Khởi tạo Dự án Mới từ đầu (`NEW_PROJECT`)"
+    )
 
     lines: list[str] = [
         f"# {heading}",
         "",
         f"Tài liệu vận hành AI Engineering cho dự án **{project_name}**, xuất tự động từ AI Engineering Playbook.",
+        f"- **Chế độ đóng gói**: {mode_desc}",
         "",
         "## 1. Tech Stack mục tiêu",
         "",
@@ -584,11 +827,33 @@ def _build_root_guide_markdown(
             "4. **UX & mật độ màn hình (1440x900 / 1366x768)**: tràn ngang, cuộn toàn trang hoặc thiếu 4 trạng thái dữ liệu.",
             "5. **Kiến trúc & hiệu năng**: vòng lặp sự kiện, truy vấn N+1, phình DOM hoặc phá tách lớp.",
             "",
-            "## 3. Cấu trúc quy tắc & kỹ năng trong dự án",
+            "## 3. Cấu trúc quy tắc, tài liệu & bản đồ hệ thống",
             "",
             f"- Quy tắc chuyên sâu: `{rules_location}`",
             f"- Quy trình / kỹ năng tái sử dụng: `{skills_location}`",
-            "- Khung tài liệu thiết kế & quản lý task: `docs/PRD.md`, `docs/specs/`, `docs/tasks/`, `docs/ai-memory/`",
+        ]
+    )
+    if export_mode == "SYSTEM_BLUEPRINT":
+        lines.extend(
+            [
+                "- Tài liệu Sống hệ thống: `docs/PRD.md`, `docs/DESIGN_SYSTEM.md`, `designs/tokens.json`, `docs/specs/00_*.md .. 11_*.md`",
+                "- Bản đồ Schema CSDL đầy đủ (94 bảng): `system-blueprint/DATABASE_SCHEMA.md`",
+                "- Bản đồ Liên kết & Tương tác Màn hình: `system-blueprint/SCREEN_INTERACTION_MAP.md`",
+                "- Hồ sơ chi tiết từng màn hình kèm Giải phẫu 5 khối: `screen-blueprints/<CODE>.md`",
+                "- Hướng dẫn quy trình chuyển đổi toàn hệ thống: `README_SYSTEM_BLUEPRINT.md`",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                "- Prompt mồi khởi tạo 4 pha từ số 0: `00_BOOTSTRAP_NEW_PROJECT.md`",
+                "- Khuôn PRD & Bộ Specs 00..07: `docs/PRD.template.md`, `docs/PRD.md`, `docs/specs/00_overview.md .. 07_test_and_e2e_strategy.md`",
+                "- Design System & Tokens chuẩn Fluent Compact: `docs/DESIGN_SYSTEM.md`, `designs/tokens.json`",
+                "- Khung quản lý task & bài học: `docs/tasks/`, `docs/ai-memory/`",
+            ]
+        )
+    lines.extend(
+        [
             "- Tra cứu offline toàn bộ tri thức & sinh Prompt Đa-Stack: mở `kb-explorer.html` trực tiếp trên trình duyệt.",
             "",
             "## 4. Danh mục tri thức đã đóng gói",
@@ -610,7 +875,7 @@ def _build_root_guide_markdown(
             "## 5. Cổng nghiệm thu bắt buộc trước khi hoàn tất task",
             "",
             "- Viết test hành vi trước (red -> green) cho nghiệp vụ thuần và phân quyền RBAC server-side.",
-            "- Chạy sạch typecheck, lint, unit/integration test và E2E full-action (`requestAnimationFrame < 1500 ms`).",
+            "- Chạy sạch typecheck, lint, unit/integration test và E2E full-action (`requestAnimationFrame < 1500 ms`) kèm kiểm thử cuộn 2 chiều (`E2E-001`) ở `1440x900` và `1366x768`.",
             "- Rà soát diff kỹ lưỡng theo chuẩn bảo mật (không lộ secret, không XSS, không SQLi).",
         ]
     )
@@ -709,19 +974,400 @@ def _put_unique_file(files: dict[str, str], path: str, content: str) -> str:
     return unique_path
 
 
-def _build_scaffold_files(
-    *,
-    project_name: str,
-    target_stack: str,
-) -> dict[str, str]:
-    """Sinh bộ khung tài liệu chuẩn cho dự án mới."""
+def _load_design_tokens_json(repo_root: Path | None = None) -> str:
+    """Đọc `designs/tokens.json` chuẩn từ repo (fallback về `_STARTER_DESIGN_TOKENS` nếu thiếu)."""
+    root = repo_root or DEFAULT_REPO_ROOT
+    tokens_path = root / "designs" / "tokens.json"
+    if tokens_path.is_file():
+        try:
+            raw = tokens_path.read_text(encoding="utf-8")
+            parsed = json.loads(raw)
+            if isinstance(parsed, Mapping) and "color" in parsed:
+                return json.dumps(parsed, ensure_ascii=False, indent=2) + "\n"
+        except (OSError, json.JSONDecodeError):
+            pass
+    return json.dumps(_STARTER_DESIGN_TOKENS, ensure_ascii=False, indent=2) + "\n"
+
+
+def _build_design_system_md(*, project_name: str, target_stack: str) -> str:
+    """Sinh tài liệu `docs/DESIGN_SYSTEM.md` chuẩn Fluent Compact + Master–Detail."""
     profile = get_stack_profile(target_stack)
     vars_map = {"project_name": project_name, "custom_stack": target_stack}
     stack_name = render_template_vars(str(profile["name"]), vars_map)
 
-    prd_md = "\n".join(
+    return "\n".join(
+        [
+            f"# Design System — {project_name} (Fluent Compact + Master–Detail)",
+            "",
+            f"- **Hồ sơ công nghệ**: {stack_name} (`{profile['code']}`)",
+            "- **Nguồn sự thật token**: `designs/tokens.json` (không viết cứng mã màu hex hoặc px trong code màn hình).",
+            "- **Mật độ & độ phân giải mục tiêu**: tối ưu desktop `1440x900` và `1366x768`, không cuộn toàn trang.",
+            "",
+            "## 1. Bảng Token Màu (Chế độ Sáng / Tối)",
+            "",
+            "| Token | Light | Dark | Mục đích sử dụng |",
+            "|---|---|---|---|",
+            "| `bg` | `#F5F5F5` | `#1F1F1F` | Nền vùng nội dung tổng thể |",
+            "| `surface` | `#FFFFFF` | `#292929` | Mặt panel, bảng dữ liệu, ô nhập, modal, drawer |",
+            "| `surface-2` | `#FAFAFA` | `#2E2E2E` | Header bảng, hover dòng, panel phụ |",
+            "| `line` | `#E0E0E0` | `#3D3D3D` | Viền mảnh chia khối và đường kẻ bảng |",
+            "| `ink` | `#242424` | `#F0F0F0` | Chữ chính (độ tương phản >= 4.5:1) |",
+            "| `ink-soft` | `#616161` | `#ADADAD` | Chữ phụ, nhãn cột, ghi chú |",
+            "| `primary` | `#0F6CBD` | `#479EF5` | Nút chính, tab/bước đang chọn, đường dẫn |",
+            "| `primary-soft` | `#EBF3FC` | `#0F2C48` | Nền dòng đang chọn, chip thông tin |",
+            "| `ok` / `ok-soft` | `#107C10` / `#F1FAF1` | `#54B054` / `#0D2E0D` | Trạng thái thành công, khớp |",
+            "| `warn` / `warn-soft` | `#BC4B09` / `#FFF9F5` | `#F7A46B` / `#3A2210` | Cảnh báo, thiếu dữ liệu |",
+            "| `crit` / `crit-soft` | `#C50F1F` / `#FDF3F4` | `#F1707B` / `#3B1418` | Lỗi nghiêm trọng, thao tác xóa |",
+            "",
+            "## 2. Typography & Spacing",
+            "",
+            "- **Font UI**: `Segoe UI`, `Roboto`, `Arial`, `sans-serif`; kích thước thân `13px–14px`, không dùng cỡ chữ dưới `11px`.",
+            "- **Font Mono**: `Consolas`, `Cascadia Mono`, `ui-monospace`, `monospace` cho mã định danh, số chứng từ, cột DB, câu SQL và log.",
+            "- **Số liệu**: dùng `tabular-nums`, căn phải cho cột tiền tệ và số lượng.",
+            "- **Thang khoảng cách**: `4 / 8 / 12 / 16 / 24 px` (`xs`, `sm`, `md`, `lg`, `xl`); bo góc `4px` cho nút/input, `6px` cho card.",
+            "",
+            "## 3. Khóa Chiều Cao Viewport & Cuộn Nội Bộ Độc Lập",
+            "",
+            "- Vùng làm việc chính khóa chiều cao tường minh: `height: calc(100vh - var(--size-header) - var(--space-24))`.",
+            "- Bố cục lưới dùng `grid-template-rows: auto minmax(0, 1fr)` và `min-height: 0` xuyên suốt từ container cha tới bảng dữ liệu và khung chi tiết.",
+            "- Thanh toolbar gom nút thao tác chính trên **1 hàng**, phân nhóm bằng dấu `|`.",
+            "- Mọi vùng bảng/code dài phải có cuộn dọc (`scrollTop`) và cuộn ngang (`scrollLeft`) hoạt động độc lập, không bị cắt đáy ở `1440x900` và `1366x768`.",
+            "",
+            "## 4. Bốn Trạng Thái Bắt Buộc Trên Mọi Màn Hình",
+            "",
+            "1. **Đang tải (Loading)**: hiển thị Skeleton đúng kích thước vùng dữ liệu hoặc thanh tiến trình cho tác vụ lâu.",
+            "2. **Trống (Empty)**: nêu rõ lý do trống và cung cấp 1 hành động khởi tạo tiếp theo.",
+            "3. **Lỗi (Error)**: giữ nguyên dữ liệu cũ đang xem trên màn hình, hiển thị thông báo rõ phần nào lỗi kèm nút **Thử lại**.",
+            "4. **Có dữ liệu (Data)**: hiển thị đầy đủ dữ liệu với phân trang/ảo hóa và tìm kiếm mượt.",
+            "",
+            "## 5. Rubric 6 Tiêu Chí Nghiệm Thu UI/UX",
+            "",
+            "1. **Phân cấp thị giác & Mật độ**: thông tin chính nổi bật ngay trên một khung nhìn `1440x900` / `1366x768`.",
+            "2. **Nhất quán Master–Detail**: danh sách chọn bên trái/trên, chi tiết đa tab bên phải/dưới; toolbar 1 hàng gọn.",
+            "3. **4 Trạng thái & Phản hồi tức thì**: không trắng màn hình khi lỗi/trống; không treo spinner.",
+            "4. **Sáng/Tối & Tương phản**: hỗ trợ đầy đủ 2 giao diện Light/Dark từ token, không mã màu cứng.",
+            "5. **Chuẩn bảng & Dữ liệu định lượng**: mã/SQL dùng mono, số căn phải, trạng thái luôn có icon + chữ.",
+            "6. **Cuộn 2 chiều & Bàn phím (`E2E-001`)**: `rect.bottom <= innerHeight`, `rect.right <= innerWidth`, kéo được tới dòng cuối và cột cuối.",
+        ]
+    ) + "\n"
+
+
+def _build_bootstrap_new_project_md(
+    *,
+    project_name: str,
+    target_stack: str,
+    db_dialect: str,
+) -> str:
+    """Sinh Prompt mồi 4 pha `00_BOOTSTRAP_NEW_PROJECT.md` cho dự án mới từ con số 0."""
+    profile = get_stack_profile(target_stack)
+    vars_map = {
+        "project_name": project_name,
+        "custom_stack": target_stack,
+        "db_dialect": db_dialect,
+    }
+    stack_name = render_template_vars(str(profile["name"]), vars_map)
+    resolved_db = db_dialect or render_template_vars(str(profile["database_default"]), vars_map)
+
+    return "\n".join(
+        [
+            f"# Prompt Mồi Khởi Tạo Dự Án Mới — {project_name}",
+            "",
+            "Tài liệu này dẫn dắt AI Coding Agent khởi tạo dự án **{project_name}** từ con số 0 theo quy trình 4 pha có kiểm soát.",
+            "",
+            f"- **Dự án**: {project_name}",
+            f"- **Tech Stack đích**: {stack_name} (`{profile['code']}`)",
+            f"- **Hệ quản trị CSDL**: {resolved_db}",
+            "- **Chuẩn giao diện**: Fluent Compact + Master–Detail (`docs/DESIGN_SYSTEM.md`, `designs/tokens.json`)",
+            "- **Tra cứu tri thức nền**: `kb-explorer.html`, `docs/specs/00_overview.md .. 07_test_and_e2e_strategy.md`",
+            "",
+            "---",
+            "",
+            "## Pha 1 — Phỏng vấn Nghiệp vụ có Cấu trúc (Structured Discovery)",
+            "",
+            "Trước khi viết bất kỳ dòng code nào, hãy phỏng vấn người dùng theo 6 nhóm câu hỏi ngắn gọn để chốt phạm vi:",
+            "1. **Bối cảnh & Mục tiêu**: bài toán cốt lõi, đối tượng sử dụng chính, KPI đo thành công và phạm vi ngoài dự án (Non-goals).",
+            "2. **Vai trò & Phân quyền RBAC**: liệt kê từng vai trò (`ADMIN`, `OWNER`, `OPERATOR`, `VIEWER`...), ma trận quyền đọc/tạo/sửa/xóa/duyệt và quy tắc Maker-Checker.",
+            "3. **Danh mục Màn hình & Luồng nghiệp vụ**: các màn hình chính, mẫu bố cục (Master-Detail, Wizard, Studio, Analytics) và luồng chuyển trạng thái.",
+            "4. **Quy tắc Tiền tệ, Số lượng & Thời gian**: kiểu `Decimal` chính xác (cấm float), múi giờ chuẩn, quy tắc lọc biên từ ngày – đến ngày.",
+            "5. **Tích hợp & Nhập/Xuất dữ liệu**: nguồn API/DB ngoài (chống SSRF, SQL Guard), định dạng import/export (Excel/CSV/JSON).",
+            "6. **SLA & Phi chức năng**: ngưỡng tải đồng thời, dung lượng file tối đa, chính sách lưu trữ dữ liệu tạm và Audit Log.",
+            "",
+            "---",
+            "",
+            "## Pha 2 — Sinh `docs/PRD.md` theo Màn hình & Hoàn thiện Bộ `docs/specs/00..07`",
+            "",
+            "1. Dựa trên kết quả Pha 1 và khuôn `docs/PRD.template.md`, sinh đầy đủ `docs/PRD.md` theo từng màn hình (đủ 4 trạng thái: Đang tải, Trống, Lỗi giữ dữ liệu cũ + Thử lại, Có dữ liệu; kèm biên dữ liệu và Non-goals).",
+            "2. Hoàn thiện trọn bộ 8 hồ sơ đặc tả kỹ thuật:",
+            "   - `docs/specs/00_overview.md` (biên giới hệ thống, thuật ngữ)",
+            "   - `docs/specs/01_architecture_adr.md` (phân tầng một chiều & ADR)",
+            "   - `docs/specs/02_database_schema.md` (chuẩn hóa bảng, PK/FK/Index/Audit)",
+            "   - `docs/specs/03_domain_engine_rules.md` (hàm thuần, Decimal, state machine)",
+            "   - `docs/specs/04_execution_and_worker.md` (job bất đồng bộ, retry, dữ liệu tạm)",
+            "   - `docs/specs/05_services_and_pages.md` (hợp đồng ServiceResult, DTO, routes, menu)",
+            "   - `docs/specs/06_security_and_ops.md` (auth, RBAC server-side, secret encryption, audit)",
+            "   - `docs/specs/07_test_and_e2e_strategy.md` (unit/integration/E2E & `E2E-001`)",
+            "",
+            "---",
+            "",
+            "## Pha 3 — Thiết kế Schema CSDL Chuẩn hóa & Migration Đầu tiên",
+            "",
+            f"1. Thiết kế mô hình dữ liệu chuẩn hóa trên **{resolved_db}** và **{stack_name}**.",
+            "2. Bắt buộc có: khóa chính rõ ràng, khóa ngoại có chỉ mục đi kèm, cột `ROW_VERSION` (optimistic locking), `CREATED_BY/AT`, `UPDATED_BY/AT` và bảng `AUDIT_LOG`.",
+            "3. Tạo migration khởi tạo đầu tiên kèm dữ liệu seed tối thiểu (vai trò, tài khoản quản trị mẫu không hardcode mật khẩu thực).",
+            "",
+            "---",
+            "",
+            "## Pha 4 — Lập Backlog Task `docs/tasks/` & Thực thi theo Cổng Chất lượng",
+            "",
+            "1. Chia nhỏ công việc thành các task độc lập trong `docs/tasks/README.md` và `docs/tasks/NN-slug/` (dùng khuôn `docs/tasks/_template/task.md` và `checklist.md`).",
+            "2. Với mỗi task, bắt buộc tuân thủ:",
+            "   - **Challenge-before-Edit (5 Red Flags)**: tự soi Biên dữ liệu, Toàn vẹn nghiệp vụ/Audit, Bảo mật/RBAC server-side, UX 1440x900 & 1366x768, Kiến trúc/Hiệu năng (N+1, DOM bloat).",
+            "   - **TDD (Red -> Green)**: viết unit/integration test cho pure engine & service trước khi viết code thực thi.",
+            "   - **Ponytail Review**: rà soát toàn diff và caller/callee liên quan tới `Must fix = 0`, `Should fix = 0`.",
+            "   - **Playwright E2E Full-action & Cuộn 2 chiều (`E2E-001`)**: kiểm kê 100% nút/action, đo `requestAnimationFrame < 1500 ms`, và xác minh `rect.bottom <= innerHeight`, `rect.right <= innerWidth`, `scrollTop > 0` tới dòng cuối và `scrollLeft` tới cột cuối trên mọi vùng cuộn nội bộ ở `1440x900` & `1366x768`.",
+        ]
+    ).replace("{project_name}", project_name) + "\n"
+
+
+def _build_new_project_prd_template_md(*, project_name: str) -> str:
+    """Sinh khuôn `docs/PRD.template.md` chi tiết theo màn hình và 4 trạng thái."""
+    return "\n".join(
+        [
+            f"# PRD Template — {project_name}",
+            "",
+            "> Sao chép và điền đầy đủ khuôn này vào `docs/PRD.md` sau khi hoàn tất Pha 1 trong `00_BOOTSTRAP_NEW_PROJECT.md`.",
+            "",
+            "## 1. Tóm tắt Sản phẩm & Phạm vi (Scope / Non-goals)",
+            "- **Mục tiêu kinh doanh**: `<Mô tả bài toán và giá trị đo được>`",
+            "- **Đối tượng người dùng**: `<Danh sách nhóm người dùng>`",
+            "- **Ngoài phạm vi (Non-goals)**: `<Liệt kê rõ những tính năng KHÔNG làm ở giai đoạn này>`",
+            "",
+            "## 2. Ma trận Vai trò & Phân quyền (RBAC)",
+            "| Vai trò | Xem | Tạo / Sửa | Phê duyệt (Maker-Checker) | Xóa / Cấu hình | Ghi chú kiểm quyền server-side |",
+            "|---|---|---|---|---|---|",
+            "| `ADMIN` | Có | Có | Không tự duyệt bản ghi mình tạo | Có | Ghi `AUDIT_LOG` trong cùng transaction |",
+            "| `OWNER` | Có | Có | Theo chính sách | Hạn chế bản ghi đang khóa | Kiểm tra `row_version` chống ghi đè |",
+            "| `OPERATOR` | Có | Tác nghiệp | Không | Không | Chỉ thao tác dữ liệu thuộc phạm vi được giao |",
+            "| `VIEWER` | Có | Không | Không | Không | Chặn 403 ở Service với mọi API đột biến |",
+            "",
+            "## 3. Đặc tả Từng Màn hình (Khuôn Chuẩn 6 Mục)",
+            "",
+            "### Màn hình `SCR_01` — `<Tên màn hình>` (`/route`)",
+            "1. **Mục tiêu & Vai trò truy cập**: `<Vai trò được phép vào menu và thao tác chính>`",
+            "2. **Bố cục & Mật độ (`1440x900` / `1366x768`)**: `<Master-Detail / Wizard / Studio; thanh toolbar 1 hàng ngăn bằng |; cuộn nội bộ độc lập>`",
+            "3. **Danh mục Thành phần & Trường dữ liệu**: `<Toolbar, Bộ lọc, Bảng cột, Modal/Drawer, Validation>`",
+            "4. **4 Trạng thái dữ liệu bắt buộc**:",
+            "   - **Đang tải**: Skeleton đúng kích thước.",
+            "   - **Trống**: Thông điệp lý do + 1 CTA rõ ràng.",
+            "   - **Lỗi**: Giữ dữ liệu đang hiển thị + cảnh báo phần lỗi + nút Thử lại.",
+            "   - **Có dữ liệu**: Bảng/chi tiết cuộn dọc-ngang mượt (`E2E-001`).",
+            "5. **Biên dữ liệu & Quy tắc nghiệp vụ**: `<Decimal, múi giờ, độ dài tối đa, luật khóa bản ghi đang bật>`",
+            "6. **Tiêu chí nghiệm thu (Acceptance Criteria)**:",
+            "   - [ ] Unit/Integration test phủ nghiệp vụ thuần và từ chối quyền 403.",
+            "   - [ ] E2E full-action + kiểm chứng scroll 2 chiều ở `1440x900` và `1366x768`.",
+        ]
+    ) + "\n"
+
+
+def _build_new_project_specs_00_07(
+    *,
+    project_name: str,
+    target_stack: str,
+    db_dialect: str,
+) -> dict[str, str]:
+    """Sinh trọn bộ 8 khuôn đặc tả `docs/specs/00..07` cho dự án mới."""
+    profile = get_stack_profile(target_stack)
+    vars_map = {
+        "project_name": project_name,
+        "custom_stack": target_stack,
+        "db_dialect": db_dialect,
+    }
+    stack_name = render_template_vars(str(profile["name"]), vars_map)
+    frontend = render_template_vars(str(profile["frontend"]), vars_map)
+    backend = render_template_vars(str(profile["backend"]), vars_map)
+    resolved_db = db_dialect or render_template_vars(str(profile["database_default"]), vars_map)
+    validation = render_template_vars(str(profile["validation"]), vars_map)
+    testing = render_template_vars(str(profile["testing"]), vars_map)
+
+    return {
+        "docs/specs/00_overview.md": "\n".join(
+            [
+                f"# Spec 00 — Tổng quan Hệ thống ({project_name})",
+                "",
+                "## 1. Biên giới Hệ thống & Mục tiêu",
+                f"- **Tên dự án**: {project_name}",
+                f"- **Tech Stack**: {stack_name} (`{profile['code']}`)",
+                f"- **CSDL mục tiêu**: {resolved_db}",
+                "- **Phạm vi**: `<Mô tả các phân hệ chính và hệ thống tích hợp ngoài>`",
+                "",
+                "## 2. Bảng Thuật ngữ Nghiệp vụ (Ubiquitous Language)",
+                "| Thuật ngữ | Định nghĩa chuẩn | Mã / Thực thể tương ứng |",
+                "|---|---|---|",
+                "| `<Entity>` | `<Định nghĩa nghiệp vụ>` | `<TABLE_NAME>` |",
+                "",
+                "## 3. Nguyên tắc Thiết kế Cốt lõi",
+                "- Tách nghiệp vụ thuần khỏi framework UI/DB.",
+                "- Mọi cấu hình/danh mục ưu tiên đọc từ registry/DB, tránh hardcode theo 1 trường hợp riêng.",
+            ]
+        )
+        + "\n",
+        "docs/specs/01_architecture_adr.md": "\n".join(
+            [
+                f"# Spec 01 — Kiến trúc Hệ thống & ADR ({project_name})",
+                "",
+                f"- **Tech Stack**: {stack_name} (`{profile['code']}`)",
+                f"- **Frontend**: {frontend}",
+                f"- **Backend**: {backend}",
+                f"- **CSDL**: {resolved_db}",
+                f"- **Validation**: {validation}",
+                "",
+                "## Quyết định Kiến trúc Cốt lõi (ADR)",
+                "",
+                "1. **ADR-01 — Phân tầng một chiều**: UI/Routes -> Application Services -> Pure Domain Engine -> Repository/DB.",
+                "2. **ADR-02 — Hợp đồng ServiceResult thống nhất**: tầng Service trả cấu trúc `{ok, data | code, message, details}`, không để exception thô lọt ra UI.",
+                "3. **ADR-03 — Audit & Optimistic Concurrency**: mọi đột biến trọng yếu ghi `AUDIT_LOG` cùng transaction và kiểm tra `row_version`.",
+                "4. **ADR-04 — Progressive Loading tài liệu**: mỗi task chỉ nạp đúng spec liên quan và giữ đồng bộ schema manifest.",
+            ]
+        )
+        + "\n",
+        "docs/specs/02_database_schema.md": "\n".join(
+            [
+                f"# Spec 02 — Thiết kế Schema CSDL & Migration ({project_name})",
+                "",
+                f"- **CSDL đích**: {resolved_db}",
+                "",
+                "## 1. Quy ước Bảng & Cột Chuẩn",
+                "- Tên bảng viết HOA dạng `DOMAIN_ENTITY`, khóa chính `ID` (hoặc UUID/Identity nhất quán).",
+                "- Mọi bảng nghiệp vụ có cột kiểm soát: `ROW_VERSION`, `IS_ACTIVE`, `CREATED_BY`, `CREATED_AT`, `UPDATED_BY`, `UPDATED_AT`.",
+                "- Mọi khóa ngoại bắt buộc có index hỗ trợ truy vấn và quy tắc `ON DELETE` tường minh.",
+                "",
+                "## 2. Nhóm Bảng Nền tảng Bắt buộc",
+                "- `APP_USER` & `APP_ROLE_MENU`: quản lý tài khoản, vai trò RBAC và phân quyền menu.",
+                "- `APP_AUDIT_LOG`: vết kiểm toán bất biến (actor, action, entity_type, entity_id, before/after summary, created_at).",
+                "- `<DOMAIN_TABLE>`: mô tả chi tiết cột, PK, FK, Unique, Check Constraint cho từng phân hệ.",
+                "",
+                "## 3. Chính sách Migration & Kiểm tra Drift",
+                "- Mọi thay đổi schema thực hiện qua migration script có khả năng rollback an toàn.",
+                "- Không sửa tay cấu trúc bảng trực tiếp trên môi trường chạy; kiểm tra drift định kỳ qua CI.",
+            ]
+        )
+        + "\n",
+        "docs/specs/03_domain_engine_rules.md": "\n".join(
+            [
+                f"# Spec 03 — Quy tắc Nghiệp vụ Thuần & State Machine ({project_name})",
+                "",
+                "## 1. Nguyên tắc Tầng Domain Engine",
+                "- 100% hàm thuần (pure functions), không phụ thuộc I/O, DB connection hay HTTP/UI context.",
+                "- Tiền tệ và số lượng định lượng bắt buộc tính bằng `Decimal` / kiểu số thập phân chính xác, cấm dùng `float`.",
+                "- Múi giờ và lọc khoảng thời gian `[from_ts, to_ts]` xử lý nhất quán ở cả truy vấn DB và dữ liệu đọc từ file.",
+                "",
+                "## 2. Bảng Chân lý & Chuyển Trạng thái (State Machine)",
+                "| Thực thể | Trạng thái đầu | Sự kiện | Trạng thái đích | Điều kiện chắn (Guard) |",
+                "|---|---|---|---|---|",
+                "| `<Document>` | `DRAFT` | `SUBMIT` | `PENDING` | Hợp lệ DTO & người tạo có quyền |",
+                "| `<Document>` | `PENDING` | `APPROVE` | `APPROVED` | `actor_id != created_by` (Maker-Checker) |",
+            ]
+        )
+        + "\n",
+        "docs/specs/04_execution_and_worker.md": "\n".join(
+            [
+                f"# Spec 04 — Luồng Thực thi, Hàng đợi & Dữ liệu Tạm ({project_name})",
+                "",
+                "## 1. Xử lý Tác vụ Bất đồng bộ (Worker / Queue)",
+                "- Tác vụ chạy nặng (import file lớn, đối chiếu, kết xuất báo cáo, đồng bộ ngoài) đẩy vào hàng đợi job trạng thái `QUEUED -> RUNNING -> DONE | FAILED`.",
+                "- Hỗ trợ idempotency key và timeout/retry có giới hạn, không để job treo vô hạn.",
+                "",
+                "## 2. Quản lý Dữ liệu Tạm & Dọn dẹp An toàn",
+                "- Dữ liệu tải lên tạm chỉ xóa theo hành động chủ động của người dùng (kèm xác nhận và ghi `AUDIT_LOG`), không tự ý xóa ngầm gây mất bằng chứng đối soát.",
+                "- Sau khi xóa dữ liệu tạm, giao diện hiển thị rõ dấu thời gian đã xóa.",
+            ]
+        )
+        + "\n",
+        "docs/specs/05_services_and_pages.md": "\n".join(
+            [
+                f"# Spec 05 — Hợp đồng Service, DTO & Danh mục Màn hình ({project_name})",
+                "",
+                "## 1. Hợp đồng Tầng Service",
+                "- Mỗi hàm Service nhận ngữ cảnh người dùng (`ctx`), tự kiểm tra menu/RBAC và điều kiện khóa trạng thái trước khi thao tác DB.",
+                "- Trả về `ServiceResult {ok, data | code, message, details}` với mã lỗi chuẩn hóa.",
+                "- Chia lô tham số `IN` khi tập khóa lớn, tránh truy vấn N+1 trong vòng lặp.",
+                "",
+                "## 2. Danh mục Tuyến đường & Màn hình",
+                "| Mã Màn hình | Route | Menu Code | Vai trò cho phép | Mẫu UX |",
+                "|---|---|---|---|---|",
+                "| `SCR_HOME` | `/` | `home` | Tất cả vai trò đăng nhập | Dashboard / Master-Detail |",
+            ]
+        )
+        + "\n",
+        "docs/specs/06_security_and_ops.md": "\n".join(
+            [
+                f"# Spec 06 — Bảo mật, Phân quyền & Vận hành ({project_name})",
+                "",
+                "## 1. Xác thực & Phân quyền Server-side",
+                "- Mật khẩu người dùng băm bằng thuật toán kháng brute-force (Argon2id/bcrypt); khóa bí mật tích hợp mã hóa đối xứng trước khi lưu.",
+                "- Kiểm quyền RBAC và chính sách Maker-Checker ở tầng Service cho 100% thao tác đọc nhạy cảm và đột biến.",
+                "- Không đặt secret vào biến client, state trình duyệt, log hay audit payload.",
+                "",
+                "## 2. Phòng chống Lỗ hổng OWASP",
+                "- SQL: chỉ dùng bind parameters; nếu có SQL động phải qua SQL Guard + allowlist bảng/cột được quote.",
+                "- XSS: cấm render HTML thô từ dữ liệu người dùng; dùng cơ chế escape/textContent chuẩn.",
+                "- SSRF & Path Traversal: kiểm tra scheme/host private net cho webhook/API ngoài và chuẩn hóa đường dẫn tệp.",
+            ]
+        )
+        + "\n",
+        "docs/specs/07_test_and_e2e_strategy.md": "\n".join(
+            [
+                f"# Spec 07 — Chiến lược Kiểm thử & Cổng Nghiệm thu E2E ({project_name})",
+                "",
+                f"- **Bộ công cụ kiểm thử**: {testing}",
+                "",
+                "## 1. Tháp Kiểm thử Bắt buộc",
+                "- **Unit Tests**: phủ 100% hàm thuần ở Domain Engine, biên dữ liệu (0, âm, rỗng, trùng khóa, tràn độ dài).",
+                "- **Service & Integration Tests**: test cả nhánh thành công, từ chối quyền 403, xung đột `row_version` và bản ghi `AUDIT_LOG`.",
+                "- **UI Component & Hygiene Tests**: kiểm tra đủ 4 trạng thái, không hardcode màu/px, không chuỗi nhạy cảm.",
+                "",
+                "## 2. Hợp đồng Kiểm thử Cuộn 2 Chiều & Full-Action (`E2E-001`)",
+                "- Bấm kiểm kê 100% thành phần có hành động trên màn hình; đo độ trễ main thread (`requestAnimationFrame < 1500 ms`) và không còn spinner treo.",
+                "- Kiểm chứng trên cả `1440x900` (Light & Dark) và `1366x768` với dữ liệu nhiều dòng và nhiều cột:",
+                "  1. Khung bao vùng cuộn nằm gọn trong viewport (`rect.bottom <= innerHeight`, `rect.right <= innerWidth`).",
+                "  2. Cuộn dọc thực tế (`scrollTop > 0`) chạm tới dòng cuối cùng của danh sách/bảng.",
+                "  3. Cột cuối hiển thị đầy đủ hoặc kéo `scrollLeft > 0` tới sát cột cuối mà thanh cuộn ngang không bị che.",
+            ]
+        )
+        + "\n",
+    }
+
+
+def _build_new_project_scaffold_files(
+    *,
+    project_name: str,
+    target_stack: str,
+    db_dialect: str = "",
+    repo_root: Path | None = None,
+) -> dict[str, str]:
+    """Sinh trọn bộ khung khởi tạo sạch cho chế độ `NEW_PROJECT` (không rò rỉ tài liệu đặc thù ReconHub)."""
+    root = repo_root or DEFAULT_REPO_ROOT
+    scaffold: dict[str, str] = {}
+
+    scaffold["00_BOOTSTRAP_NEW_PROJECT.md"] = _build_bootstrap_new_project_md(
+        project_name=project_name,
+        target_stack=target_stack,
+        db_dialect=db_dialect,
+    )
+    scaffold["docs/DESIGN_SYSTEM.md"] = _build_design_system_md(
+        project_name=project_name,
+        target_stack=target_stack,
+    )
+    scaffold["designs/tokens.json"] = _load_design_tokens_json(root)
+    scaffold["docs/PRD.template.md"] = _build_new_project_prd_template_md(
+        project_name=project_name
+    )
+    scaffold["docs/PRD.md"] = "\n".join(
         [
             f"# PRD — {project_name}",
+            "",
+            "> Tài liệu khởi tạo ban đầu. Thực hiện Pha 1 & Pha 2 trong `00_BOOTSTRAP_NEW_PROJECT.md` "
+            "và điền đầy đủ theo khuôn `docs/PRD.template.md`.",
             "",
             "## 1. Mục tiêu sản phẩm",
             f"Mô tả phạm vi nghiệp vụ, đối tượng người dùng và giá trị cốt lõi của **{project_name}**.",
@@ -734,29 +1380,19 @@ def _build_scaffold_files(
             "| `VIEWER` | Chỉ xem báo cáo và tra cứu | Không có quyền đột biến |",
             "",
             "## 3. Danh mục màn hình",
-            "Liệt kê từng màn hình theo cấu trúc: Đường dẫn, Luồng nghiệp vụ, Trạng thái dữ liệu (Đang tải / Trống / Lỗi / Có dữ liệu), Cảnh báo biên dữ liệu.",
+            "Liệt kê từng màn hình theo cấu trúc: Đường dẫn, Luồng nghiệp vụ, 4 trạng thái dữ liệu (Đang tải / Trống / Lỗi / Có dữ liệu), Cảnh báo biên dữ liệu.",
         ]
     ) + "\n"
 
-    adr_md = "\n".join(
-        [
-            f"# Spec 01 — Kiến trúc hệ thống & ADR ({project_name})",
-            "",
-            f"- **Tech Stack**: {stack_name} (`{profile['code']}`)",
-            f"- **Frontend**: {render_template_vars(str(profile['frontend']), vars_map)}",
-            f"- **Backend**: {render_template_vars(str(profile['backend']), vars_map)}",
-            f"- **CSDL**: {render_template_vars(str(profile['database_default']), vars_map)}",
-            f"- **Validation**: {render_template_vars(str(profile['validation']), vars_map)}",
-            "",
-            "## Quyết định kiến trúc cốt lõi (ADR)",
-            "",
-            "1. **Phân tầng một chiều**: UI/Routes -> Application Services -> Pure Engine -> Repository/DB.",
-            "2. **Hợp đồng kết quả thống nhất**: tầng Service trả về kết quả có cấu trúc (`ok`, `data` | `code`, `message`), không để exception nội bộ lọt ra giao diện.",
-            "3. **Audit & Concurrency**: mọi thay đổi dữ liệu trọng yếu ghi Audit Log cùng transaction và dùng `row_version` chống ghi đè.",
-        ]
-    ) + "\n"
+    scaffold.update(
+        _build_new_project_specs_00_07(
+            project_name=project_name,
+            target_stack=target_stack,
+            db_dialect=db_dialect,
+        )
+    )
 
-    tasks_readme_md = "\n".join(
+    scaffold["docs/tasks/README.md"] = "\n".join(
         [
             f"# Bảng theo dõi Task — {project_name}",
             "",
@@ -766,7 +1402,7 @@ def _build_scaffold_files(
         ]
     ) + "\n"
 
-    task_template_md = "\n".join(
+    scaffold["docs/tasks/_template/task.md"] = "\n".join(
         [
             "# NN-slug — Tiêu đề task",
             "",
@@ -789,13 +1425,23 @@ def _build_scaffold_files(
             "- Kiểm tra: ...",
             "",
             "## Chấp nhận khi",
-            "- [ ] Toàn bộ test đơn vị, tích hợp và E2E xanh.",
+            "- [ ] Toàn bộ test đơn vị, tích hợp và E2E (`E2E-001` cuộn 2 chiều) xanh.",
             "- [ ] Đã kiểm tra RBAC server-side và Audit Log.",
             "- [ ] Không lộ bí mật, không lỗ hổng XSS/SQLi.",
         ]
     ) + "\n"
 
-    ai_memory_readme_md = "\n".join(
+    scaffold["docs/tasks/_template/checklist.md"] = "\n".join(
+        [
+            "# Checklist Nghiệm thu Task",
+            "",
+            "- [ ] Đã đối chiếu `docs/ai-memory/README.md` và bài học liên quan.",
+            "- [ ] Đã kiểm tra 5 Red Flags (Biên dữ liệu, Toàn vẹn nghiệp vụ, Bảo mật RBAC, UX 1440x900/1366x768, Hiệu năng).",
+            "- [ ] Unit + Integration + E2E (`E2E-001`) + Lint + Typecheck xanh 100%.",
+        ]
+    ) + "\n"
+
+    scaffold["docs/ai-memory/README.md"] = "\n".join(
         [
             f"# Project Learning Memory — {project_name}",
             "",
@@ -810,19 +1456,396 @@ def _build_scaffold_files(
             "| ID | Khu vực | Phạm vi | Tóm tắt | Mức độ |",
             "|---|---|---|---|---|",
             "| `SEC-001` | Security | Services / UI | Khóa sửa/xóa cấu hình đang bật ở cả Service lẫn UI | High |",
+            "| `E2E-001` | E2E | UI / Playwright | Kiểm chứng scroll dọc/ngang thực tế trên mọi vùng cuộn nội bộ ở 1440x900 & 1366x768 | High |",
         ]
     ) + "\n"
 
-    tokens_json = json.dumps(_STARTER_DESIGN_TOKENS, ensure_ascii=False, indent=2) + "\n"
+    return scaffold
 
-    return {
-        "docs/PRD.md": prd_md,
-        "docs/specs/01_architecture_adr.md": adr_md,
-        "designs/tokens.json": tokens_json,
-        "docs/tasks/README.md": tasks_readme_md,
-        "docs/tasks/_template/task.md": task_template_md,
-        "docs/ai-memory/README.md": ai_memory_readme_md,
-    }
+
+def _md_table_cell(value: Any, *, fallback: str = "—") -> str:
+    """Chuẩn hóa nội dung ô bảng Markdown trên một dòng và escape ký tự `|`."""
+    if value is None:
+        return fallback
+    text = " ".join(str(value).replace("\r\n", "\n").splitlines()).strip()
+    return text.replace("|", "\\|") if text else fallback
+
+
+def build_database_schema_blueprint_md(
+    *,
+    repo_root: Path | None = None,
+    schema_manifest: Mapping[str, Any] | None = None,
+    target_stack: str = DEFAULT_STACK_CODE,
+    db_dialect: str = "PostgreSQL",
+) -> str:
+    """Sinh `system-blueprint/DATABASE_SCHEMA.md` đầy đủ từ `docs/data-model/schema-manifest.json`."""
+    manifest: Mapping[str, Any]
+    if isinstance(schema_manifest, Mapping):
+        manifest = schema_manifest
+    else:
+        root = repo_root or DEFAULT_REPO_ROOT
+        manifest_path = root / "docs" / "data-model" / "schema-manifest.json"
+        if manifest_path.is_file():
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        else:
+            manifest = {"tables": []}
+
+    raw_tables = manifest.get("tables")
+    tables: list[Mapping[str, Any]] = [
+        t for t in (raw_tables if isinstance(raw_tables, Sequence) else []) if isinstance(t, Mapping)
+    ]
+    total_tables = len(tables)
+    total_columns = sum(
+        len(t.get("columns") or []) for t in tables if isinstance(t.get("columns"), Sequence)
+    )
+
+    profile = get_stack_profile(target_stack)
+    stack_name = render_template_vars(
+        str(profile["name"]), {"custom_stack": target_stack, "db_dialect": db_dialect}
+    )
+
+    lines: list[str] = [
+        "# System Blueprint — Toàn bộ Schema CSDL Hệ thống",
+        "",
+        f"- **Tech Stack đích**: {stack_name} (`{profile['code']}`)",
+        f"- **CSDL đích**: {db_dialect}",
+        f"- **Tổng số bảng**: {total_tables}",
+        f"- **Tổng số cột**: {total_columns}",
+        f"- **Nguồn manifest**: `docs/data-model/schema-manifest.json` (CSDL tham chiếu: `{manifest.get('database', 'sqlite')}`)",
+        "",
+        "## 1. Bảng Tổng hợp Toàn hệ thống",
+        "",
+        "| # | Phân hệ | Tên bảng | Số cột | Primary Key | Mô tả |",
+        "|---|---|---|---|---|---|",
+    ]
+
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
+    for idx, tbl in enumerate(tables, start=1):
+        domain_label = str(tbl.get("domain_label") or tbl.get("domain") or "Khác").strip()
+        grouped.setdefault(domain_label, []).append(tbl)
+        tname = str(tbl.get("name") or tbl.get("table_name") or "").strip()
+        cols = tbl.get("columns") or []
+        col_count = len(cols) if isinstance(cols, Sequence) else 0
+        pk_list = tbl.get("primary_key") or []
+        pk_str = (
+            ", ".join(f"`{c}`" for c in pk_list if str(c).strip())
+            if isinstance(pk_list, Sequence) and pk_list
+            else "—"
+        )
+        desc = _md_table_cell(tbl.get("description"))
+        lines.append(
+            f"| {idx} | {_md_table_cell(domain_label)} | `{tname}` | {col_count} | {pk_str} | {desc} |"
+        )
+
+    lines.extend(["", "## 2. Chi tiết Từng Bảng theo Phân hệ", ""])
+
+    for domain_label, domain_tables in grouped.items():
+        lines.extend([f"### Phân hệ: {domain_label} ({len(domain_tables)} bảng)", ""])
+        for tbl in domain_tables:
+            tname = str(tbl.get("name") or tbl.get("table_name") or "").strip()
+            desc = str(tbl.get("description") or "").strip()
+            pk_list = tbl.get("primary_key") or []
+            pk_str = (
+                ", ".join(f"`{c}`" for c in pk_list if str(c).strip())
+                if isinstance(pk_list, Sequence) and pk_list
+                else "—"
+            )
+            lines.append(f"#### `{tname}`")
+            lines.append("")
+            if desc:
+                lines.append(f"- **Mô tả**: {desc}")
+            lines.append(f"- **Primary Key**: {pk_str}")
+
+            uqs = tbl.get("unique_constraints") or []
+            if isinstance(uqs, Sequence) and uqs:
+                uq_parts: list[str] = []
+                for uq in uqs:
+                    if isinstance(uq, Mapping):
+                        ucols = uq.get("columns") or []
+                        uname = str(uq.get("name") or "uq").strip()
+                        col_s = ", ".join(str(c) for c in ucols)
+                        uq_parts.append(f"`{uname}` ({col_s})")
+                if uq_parts:
+                    lines.append(f"- **Unique Constraints**: {', '.join(uq_parts)}")
+
+            cols = tbl.get("columns") or []
+            if isinstance(cols, Sequence) and cols:
+                lines.extend(
+                    [
+                        "",
+                        "| Cột | Kiểu | Nullable | PK/UQ/FK | Mặc định |",
+                        "|---|---|---|---|---|",
+                    ]
+                )
+                for col in cols:
+                    if not isinstance(col, Mapping):
+                        continue
+                    flags: list[str] = []
+                    if col.get("primary_key"):
+                        flags.append("PK")
+                    if col.get("unique"):
+                        flags.append("UQ")
+                    fk_ref = str(col.get("foreign_key") or "").strip()
+                    if fk_ref:
+                        flags.append(f"FK -> `{fk_ref}`")
+                    flag_str = ", ".join(flags) if flags else "—"
+                    nullable_str = "NULL" if bool(col.get("nullable", True)) else "NOT NULL"
+                    default_val = col.get("default")
+                    default_str = (
+                        f"`{_md_table_cell(default_val)}`"
+                        if default_val is not None and str(default_val).strip()
+                        else "—"
+                    )
+                    lines.append(
+                        f"| `{_md_table_cell(col.get('name'))}` | `{_md_table_cell(col.get('type'))}` | "
+                        f"{nullable_str} | {flag_str} | {default_str} |"
+                    )
+
+            fks = tbl.get("foreign_keys") or []
+            if isinstance(fks, Sequence) and fks:
+                lines.extend(["", "- **Foreign Keys**:"])
+                for fk in fks:
+                    if isinstance(fk, Mapping):
+                        col = str(fk.get("column") or "").strip()
+                        rt = str(fk.get("references_table") or "").strip()
+                        rc = str(fk.get("references_column") or "").strip()
+                        cname = str(fk.get("constraint_name") or "").strip()
+                        on_del = str(fk.get("on_delete") or "").strip()
+                        extra = ", ".join(
+                            p for p in (cname, f"ON DELETE {on_del}" if on_del else "") if p
+                        )
+                        suffix = f" ({extra})" if extra else ""
+                        lines.append(f"  - `{col}` -> `{rt}({rc})`{suffix}")
+
+            idxs = tbl.get("indexes") or []
+            if isinstance(idxs, Sequence) and idxs:
+                lines.append("- **Indexes**:")
+                for idx in idxs:
+                    if isinstance(idx, Mapping):
+                        iname = str(idx.get("name") or "index").strip()
+                        uflag = " [UNIQUE]" if idx.get("unique") else ""
+                        icols = ", ".join(
+                            f"`{c}`" for c in (idx.get("columns") or []) if str(c).strip()
+                        )
+                        lines.append(f"  - `{iname}`{uflag}: {icols or '—'}")
+
+            lines.append("")
+
+    return "\n".join(lines).strip() + "\n"
+
+
+def _mermaid_node_id(code: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", (code or "").strip())
+    if not cleaned or not cleaned[0].isalpha():
+        cleaned = f"N_{cleaned}"
+    return cleaned[:48]
+
+
+def _mermaid_label(text: str) -> str:
+    return (text or "").replace('"', "'").replace("<", "").replace(">", "").strip()
+
+
+def _as_mapping(value: Any) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def build_screen_interaction_map_md(
+    blueprints: Sequence[Mapping[str, Any]],
+    *,
+    target_stack: str = DEFAULT_STACK_CODE,
+    project_name: str = "System",
+) -> str:
+    """Sinh `system-blueprint/SCREEN_INTERACTION_MAP.md` liên kết toàn bộ Hồ sơ Màn hình."""
+    screen_items = [
+        it
+        for it in blueprints
+        if str(it.get("category") or "SCREEN_BLUEPRINT").strip().upper() == "SCREEN_BLUEPRINT"
+    ]
+    screen_items.sort(key=lambda it: str(it.get("code") or "").upper())
+
+    profile = get_stack_profile(target_stack)
+    stack_name = render_template_vars(str(profile["name"]), {"custom_stack": target_stack})
+
+    lines: list[str] = [
+        f"# System Blueprint — Bản đồ Liên kết & Tương tác Màn hình ({project_name})",
+        "",
+        f"- **Tech Stack đích**: {stack_name} (`{profile['code']}`)",
+        f"- **Số lượng Hồ sơ Màn hình**: {len(screen_items)}",
+        "",
+        "## 1. Bảng Tổng hợp Toàn bộ Màn hình",
+        "",
+        "| Mã Blueprint | Màn hình | Routes | Menu & Roles | UX Pattern | Services | Bảng DB |",
+        "|---|---|---|---|---|---|---|",
+    ]
+
+    table_to_codes: dict[str, list[str]] = {}
+
+    for item in screen_items:
+        code = str(item.get("code") or "").strip()
+        title = str(item.get("title") or code).strip()
+        meta = _as_mapping(item.get("meta"))
+        anatomy = _as_mapping(meta.get("deep_anatomy"))
+        contract = _as_mapping(anatomy.get("api_rbac_audit_contract"))
+
+        raw_routes = meta.get("routes") or meta.get("route") or []
+        routes_list = (
+            [str(r).strip() for r in raw_routes if str(r).strip()]
+            if isinstance(raw_routes, Sequence) and not isinstance(raw_routes, (str, bytes))
+            else ([str(raw_routes).strip()] if str(raw_routes or "").strip() else [])
+        )
+
+        menu_codes = meta.get("menu_codes") or contract.get("menu_codes") or []
+        roles = meta.get("roles") or contract.get("allowed_roles") or []
+        ux_pattern = str(
+            item.get("archetype_code") or meta.get("ux_pattern") or "Master-Detail"
+        ).strip()
+        services = meta.get("services") or [
+            f"{fn.get('module', '')}.{fn.get('name', '')}".strip(".")
+            for fn in (contract.get("service_functions") or [])
+            if isinstance(fn, Mapping)
+        ]
+        tables = meta.get("tables") or [
+            str(t.get("table_name") or "").strip()
+            for t in (anatomy.get("database_schema") or [])
+            if isinstance(t, Mapping) and str(t.get("table_name") or "").strip()
+        ]
+        for t in tables:
+            tname = str(t).strip()
+            if tname:
+                table_to_codes.setdefault(tname, []).append(code)
+
+        routes_cell = ", ".join(f"`{r}`" for r in routes_list) or "—"
+        menu_cell = ", ".join(f"`{m}`" for m in menu_codes) or "—"
+        roles_cell = ", ".join(f"`{r}`" for r in roles) or "—"
+        menu_role_cell = f"Menu: {menu_cell} / Roles: {roles_cell}"
+        svc_cell = ", ".join(f"`{s}`" for s in services[:6]) or "—"
+        tbl_cell = ", ".join(f"`{t}`" for t in tables[:6]) or "—"
+
+        lines.append(
+            "| "
+            + " | ".join(
+                [
+                    f"`{_md_table_cell(code)}`",
+                    _md_table_cell(title),
+                    _md_table_cell(routes_cell),
+                    _md_table_cell(menu_role_cell),
+                    f"`{_md_table_cell(ux_pattern)}`",
+                    _md_table_cell(svc_cell),
+                    _md_table_cell(tbl_cell),
+                ]
+            )
+            + " |"
+        )
+
+    # 2. Sơ đồ luồng liên màn hình Mermaid
+    lines.extend(["", "## 2. Sơ đồ Luồng Liên Màn hình (Mermaid)", "", "```mermaid", "flowchart LR"])
+    lines.append('    HUB_AUTH["Dang nhap & Phan quyen RBAC"]')
+    for item in screen_items:
+        code = str(item.get("code") or "").strip()
+        title = str(item.get("title") or code).strip()
+        meta = _as_mapping(item.get("meta"))
+        raw_routes = meta.get("routes") or meta.get("route") or []
+        first_route = ""
+        if isinstance(raw_routes, Sequence) and not isinstance(raw_routes, (str, bytes)) and raw_routes:
+            first_route = str(raw_routes[0]).strip()
+        elif isinstance(raw_routes, str):
+            first_route = raw_routes.strip()
+        nid = _mermaid_node_id(code)
+        lbl = _mermaid_label(f"{code}: {title}" + (f" ({first_route})" if first_route else ""))
+        lines.append(f'    {nid}["{lbl}"]')
+        lines.append(f"    HUB_AUTH --> {nid}")
+
+    # Nối cạnh theo liên kết bảng dữ liệu dùng chung (tối đa 1 cạnh đại diện cho mỗi cặp)
+    seen_edges: set[tuple[str, str]] = set()
+    for tname, linked_codes in sorted(table_to_codes.items()):
+        unique_codes = list(dict.fromkeys(linked_codes))
+        if len(unique_codes) < 2:
+            continue
+        src = unique_codes[0]
+        for dst in unique_codes[1:4]:
+            if src != dst and (src, dst) not in seen_edges:
+                seen_edges.add((src, dst))
+                lines.append(
+                    f'    {_mermaid_node_id(src)} -. "{_mermaid_label(tname)}" .-> {_mermaid_node_id(dst)}'
+                )
+    lines.append("```")
+
+    # 3. Tóm tắt Ma trận Sự kiện & State Machine theo từng màn hình
+    lines.extend(["", "## 3. Tóm tắt Ma trận Sự kiện & State Machine từng Màn hình", ""])
+    for item in screen_items:
+        code = str(item.get("code") or "").strip()
+        title = str(item.get("title") or code).strip()
+        meta = _as_mapping(item.get("meta"))
+        anatomy = _as_mapping(meta.get("deep_anatomy"))
+        matrix = anatomy.get("interaction_matrix") or []
+        sm = _as_mapping(anatomy.get("state_machine"))
+
+        lines.append(f"### `{code}` — {title}")
+        if isinstance(matrix, Sequence) and matrix:
+            lines.append(f"- **Sự kiện tương tác ({len(matrix)})**:")
+            for row in list(matrix)[:8]:
+                if isinstance(row, Mapping):
+                    fn = str(row.get("callback_fn") or "callback").strip()
+                    trigs = ", ".join(str(x) for x in (row.get("triggers") or [])) or "—"
+                    svcs = ", ".join(str(x) for x in (row.get("service_calls") or [])) or "—"
+                    outs = ", ".join(str(x) for x in (row.get("outputs") or [])) or "—"
+                    lines.append(f"  - `{fn}`: `{trigs}` -> `{svcs}` -> `{outs}`")
+        else:
+            lines.append(
+                f"- **Sự kiện tương tác**: _Xem chi tiết trong `screen-blueprints/{code}.md`._"
+            )
+
+        transitions = sm.get("transitions")
+        if isinstance(transitions, Sequence) and not isinstance(transitions, (str, bytes)) and transitions:
+            entity = str(sm.get("entity") or code).strip()
+            lines.append(f"- **State Machine (`{entity}`)**:")
+            for tr in list(transitions)[:8]:
+                if isinstance(tr, Mapping):
+                    lines.append(
+                        f"  - `{tr.get('from_state')}` --[`{tr.get('event')}`]--> `{tr.get('to_state')}`"
+                    )
+        lines.append("")
+
+    return "\n".join(lines).strip() + "\n"
+
+
+def _build_system_blueprint_docs(
+    *,
+    items: Sequence[Mapping[str, Any]],
+    repo_root: Path | None = None,
+) -> dict[str, str]:
+    """Thu thập trọn bộ Tài liệu Sống (`docs/PRD.md`, `docs/DESIGN_SYSTEM.md`, `designs/tokens.json`, `docs/specs/00..11`)."""
+    root = repo_root or DEFAULT_REPO_ROOT
+    docs_map: dict[str, str] = {}
+
+    # 1. Ưu tiên lấy nội dung Tài liệu Sống từ items đã truyền vào
+    for item in items:
+        if not _is_living_doc(item):
+            continue
+        meta = _as_mapping(item.get("meta"))
+        ref = str(item.get("source_ref") or meta.get("doc_path") or "").strip().replace("\\", "/")
+        content = str(item.get("content_md") or "").strip()
+        if ref and content and (ref in {"docs/PRD.md", "docs/DESIGN_SYSTEM.md"} or ref.startswith("docs/specs/")):
+            docs_map[ref] = sanitize_blueprint_text(content) + "\n"
+
+    # 2. Bổ sung trực tiếp từ repo_root cho bất kỳ tệp Tài liệu Sống nào chưa có trong items
+    candidate_paths: list[Path] = [
+        root / "docs" / "PRD.md",
+        root / "docs" / "DESIGN_SYSTEM.md",
+    ]
+    specs_dir = root / "docs" / "specs"
+    if specs_dir.is_dir():
+        candidate_paths.extend(sorted(specs_dir.glob("*.md")))
+
+    for path in candidate_paths:
+        if path.is_file():
+            rel = path.relative_to(root).as_posix()
+            if rel not in docs_map:
+                raw = path.read_text(encoding="utf-8")
+                docs_map[rel] = sanitize_blueprint_text(raw)
+
+    docs_map["designs/tokens.json"] = _load_design_tokens_json(root)
+    return docs_map
 
 
 def _build_starter_kit_readme(
@@ -834,7 +1857,7 @@ def _build_starter_kit_readme(
     blueprint_count: int,
     include_explorer_html: bool,
 ) -> str:
-    """Sinh hướng dẫn khởi động nhanh tiếng Việt `README_STARTER_KIT.md`."""
+    """Sinh hướng dẫn khởi động nhanh tiếng Việt `README_STARTER_KIT.md` cho chế độ `NEW_PROJECT`."""
     profile = get_stack_profile(target_stack)
     vars_map = {"project_name": project_name, "custom_stack": target_stack}
     stack_name = render_template_vars(str(profile["name"]), vars_map)
@@ -847,7 +1870,7 @@ def _build_starter_kit_readme(
     lines: list[str] = [
         f"# AI Engineering Starter Kit — {project_name}",
         "",
-        f"Gói khởi tạo đa-AI cho dự án **{project_name}** (Tech Stack: **{stack_name}**), "
+        f"Gói khởi tạo dự án mới đa-AI (`NEW_PROJECT`) cho **{project_name}** (Tech Stack: **{stack_name}**), "
         f"đóng gói **{item_count}** mục tri thức chuẩn hóa (trong đó có **{blueprint_count}** Hồ sơ Màn hình tham chiếu).",
         "",
         "## 1. Hướng dẫn sử dụng nhanh",
@@ -855,11 +1878,12 @@ def _build_starter_kit_readme(
         "1. Giải nén toàn bộ tệp vào thư mục gốc repository của dự án mới.",
         "2. Mở dự án bằng AI coding agent ưa thích (các cấu hình dưới đây đã được biên dịch sẵn):",
         *target_lines,
-        "3. Cập nhật `docs/PRD.md` và `docs/specs/01_architecture_adr.md` theo nghiệp vụ cụ thể của dự án.",
+        "3. Đưa tệp **`00_BOOTSTRAP_NEW_PROJECT.md`** cho AI đọc đầu tiên để chạy quy trình 4 pha: Phỏng vấn nghiệp vụ -> Sinh `docs/PRD.md` (từ `docs/PRD.template.md`) & hoàn thiện `docs/specs/00..07` -> Thiết kế Schema CSDL -> Lập Backlog Task.",
+        "4. Tham chiếu chuẩn giao diện Fluent Compact trong `docs/DESIGN_SYSTEM.md` và `designs/tokens.json`.",
     ]
     if include_explorer_html:
         lines.append(
-            "4. Mở tệp **`kb-explorer.html`** trực tiếp bằng trình duyệt Chrome/Edge "
+            "5. Mở tệp **`kb-explorer.html`** trực tiếp bằng trình duyệt Chrome/Edge "
             "(hoạt động 100% offline qua `file://`, không cần chạy server) để tìm kiếm mục tri thức, "
             "đổi Tech Stack động và sao chép Prompt chỉ với 1 lần bấm."
         )
@@ -871,6 +1895,63 @@ def _build_starter_kit_readme(
             "- Tệp `kb-bundle.json` (chuẩn schema `1.0`) lưu toàn bộ dự án và mục tri thức đi kèm gói.",
             "- Khi dự án mới tích lũy thêm bài học hoặc Hồ sơ Màn hình mới, hãy cập nhật `kb-bundle.json` "
             "và dùng tính năng **Nhập gói dự án** tại trang `/ai-playbook` của ReconHub để hợp nhất theo khóa `(PROJECT_CODE, CODE)`.",
+        ]
+    )
+    return "\n".join(lines).strip() + "\n"
+
+
+def _build_system_blueprint_readme(
+    *,
+    project_name: str,
+    target_stack: str,
+    db_dialect: str,
+    ai_targets: Sequence[str],
+    item_count: int,
+    blueprint_count: int,
+    include_explorer_html: bool,
+) -> str:
+    """Sinh hướng dẫn chuyển đổi toàn hệ thống `README_SYSTEM_BLUEPRINT.md` cho chế độ `SYSTEM_BLUEPRINT`."""
+    profile = get_stack_profile(target_stack)
+    vars_map = {
+        "project_name": project_name,
+        "custom_stack": target_stack,
+        "db_dialect": db_dialect,
+    }
+    stack_name = render_template_vars(str(profile["name"]), vars_map)
+    resolved_db = db_dialect or render_template_vars(str(profile["database_default"]), vars_map)
+
+    target_lines: list[str] = []
+    for key in ai_targets:
+        adapter = AI_TARGET_ADAPTERS[key]
+        target_lines.append(f"- **{adapter['name']}**: `{adapter['description']}`")
+
+    lines: list[str] = [
+        f"# System Blueprint Migration Guide — {project_name}",
+        "",
+        f"Gói đặc tả chuyển đổi toàn hệ thống (`SYSTEM_BLUEPRINT`) sang Tech Stack **{stack_name}** (`{profile['code']}`) "
+        f"và CSDL **{resolved_db}**, đóng gói **{item_count}** mục tri thức cùng **{blueprint_count}** Hồ sơ Màn hình Sâu.",
+        "",
+        "## 1. Trình tự Đọc & Port Hệ thống cho AI Coding Agent",
+        "",
+        "1. **Hiểu tổng thể & quy tắc AI đích**: đọc tệp cấu hình AI tương ứng (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/*.mdc`, `.github/copilot-instructions.md`, `.windsurf/rules/`):",
+        *target_lines,
+        "2. **Nắm toàn bộ nghiệp vụ & kiến trúc gốc**: đọc `docs/PRD.md`, `docs/DESIGN_SYSTEM.md`, `designs/tokens.json` và trọn bộ `docs/specs/00_*.md .. 11_*.md`.",
+        "3. **Sinh Schema CSDL & Migration đích**: đọc `system-blueprint/DATABASE_SCHEMA.md` (đủ 94 bảng, >1.300 cột, PK/FK/Index) để tạo Prisma/Drizzle/SQLAlchemy/EF Core schema tương ứng trên "
+        f"**{resolved_db}**.",
+        "4. **Nắm bản đồ liên màn hình & phân quyền**: đọc `system-blueprint/SCREEN_INTERACTION_MAP.md` (tuyến đường, menu RBAC, luồng chuyển màn hình và tóm tắt ma trận sự kiện).",
+        "5. **Triển khai từng màn hình theo thứ tự phụ thuộc**: đọc từng tệp `screen-blueprints/<CODE>.md` — mỗi tệp chứa đầy đủ **5 khối Giải phẫu Màn hình Sâu** (Layout/Components, Interaction Matrix, DTO/RBAC/Audit, Schema CSDL màn hình, State Machine) và **Cảnh báo Lỗi Nghiệp vụ bắt buộc bảo toàn 100%**.",
+    ]
+    if include_explorer_html:
+        lines.append(
+            "6. **Tra cứu nhanh offline**: mở **`kb-explorer.html`** trên trình duyệt để lọc theo màn hình/bài học, xem trực quan 5 khối Giải phẫu Màn hình Sâu và biên dịch lại Prompt sang Tech Stack khác khi cần."
+        )
+    lines.extend(
+        [
+            "",
+            "## 2. Cổng Kiểm tra Chuyển đổi",
+            "",
+            "- Bảo toàn 100% quy tắc RBAC server-side, Maker-Checker, Decimal cho tiền tệ và Audit Log cùng transaction.",
+            "- Xác minh giao diện mới ở `1440x900` (Sáng/Tối) và `1366x768` với kiểm thử E2E cuộn 2 chiều (`E2E-001`).",
         ]
     )
     return "\n".join(lines).strip() + "\n"
@@ -1101,6 +2182,47 @@ html, body {
   color: var(--ink-soft);
   text-align: center;
 }
+.anatomy-sub {
+  margin: 12px 0 6px 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--primary);
+}
+.anatomy-kv {
+  margin: 4px 0;
+  font-size: 12px;
+}
+.anatomy-list {
+  margin: 4px 0 8px 0;
+  padding-left: 18px;
+  font-size: 12px;
+}
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 6px 0 10px 0;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.anatomy-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+.anatomy-table th, .anatomy-table td {
+  padding: 6px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+  vertical-align: top;
+}
+.anatomy-table thead th {
+  background: var(--surface-2);
+  font-weight: 600;
+  white-space: nowrap;
+}
+.anatomy-table tbody tr:last-child td {
+  border-bottom: none;
+}
 </style>
 </head>
 <body>
@@ -1141,6 +2263,14 @@ html, body {
   var dataNode = document.getElementById("kb-data");
   var KB = JSON.parse(dataNode ? dataNode.textContent : "{}");
   var ALL_ITEMS = Array.isArray(KB.items) ? KB.items : [];
+  var SEARCH_INDEX = ALL_ITEMS.map(function (it) {
+    return [
+      it.code, it.title, it.summary, it.content_md, it.prompt_core_md,
+      JSON.stringify(it.business_pitfalls || []),
+      JSON.stringify(it.tech_pitfalls || []),
+      JSON.stringify((it.meta && it.meta.deep_anatomy) || {})
+    ].join(" ").toLowerCase();
+  });
   var STACK_PROFILES = Array.isArray(KB.stack_profiles) ? KB.stack_profiles : [];
   var STACK_BY_CODE = {};
   STACK_PROFILES.forEach(function (sp) { STACK_BY_CODE[sp.code] = sp; });
@@ -1211,6 +2341,395 @@ html, body {
     }).filter(Boolean);
   }
 
+  function joinTokens(arr, sep) {
+    if (!Array.isArray(arr) || arr.length === 0) { return "—"; }
+    var out = [];
+    arr.forEach(function (v) {
+      if (v && typeof v === "object") {
+        var lbl = v.name || v.field || v.id || v.header || v.title || "";
+        if (String(lbl).trim()) { out.push(String(lbl).trim()); }
+      } else if (v !== undefined && v !== null && String(v).trim()) {
+        out.push(String(v).trim());
+      }
+    });
+    return out.length > 0 ? out.join(sep || ", ") : "—";
+  }
+
+  function mdCell(val) {
+    if (val === undefined || val === null) { return "—"; }
+    var s = String(val).replace(/\r\n/g, "\n").split("\n").join(" ").trim();
+    return s ? s.replace(/\|/g, "\\|") : "—";
+  }
+
+  function hasDeepAnatomy(anatomy) {
+    if (!anatomy || typeof anatomy !== "object") { return false; }
+    var l = anatomy.layout_and_components;
+    if (l && typeof l === "object") {
+      if ((Array.isArray(l.regions) && l.regions.length) ||
+          (Array.isArray(l.toolbar_groups) && l.toolbar_groups.length) ||
+          (Array.isArray(l.filters) && l.filters.length) ||
+          (Array.isArray(l.tabs) && l.tabs.length) ||
+          (Array.isArray(l.grids) && l.grids.length) ||
+          (Array.isArray(l.modals_and_drawers) && l.modals_and_drawers.length) ||
+          (Array.isArray(l.form_fields) && l.form_fields.length)) {
+        return true;
+      }
+    }
+    if (Array.isArray(anatomy.interaction_matrix) && anatomy.interaction_matrix.length) { return true; }
+    var c = anatomy.api_rbac_audit_contract;
+    if (c && typeof c === "object") {
+      if ((Array.isArray(c.menu_codes) && c.menu_codes.length) ||
+          (Array.isArray(c.allowed_roles) && c.allowed_roles.length) ||
+          c.write_guard ||
+          (Array.isArray(c.dtos) && c.dtos.length) ||
+          (Array.isArray(c.service_functions) && c.service_functions.length) ||
+          (Array.isArray(c.audit_entities) && c.audit_entities.length)) {
+        return true;
+      }
+    }
+    if (Array.isArray(anatomy.database_schema) && anatomy.database_schema.length) { return true; }
+    var sm = anatomy.state_machine;
+    if (sm && typeof sm === "object") {
+      if (sm.entity || sm.mermaid ||
+          (Array.isArray(sm.states) && sm.states.length) ||
+          (Array.isArray(sm.transitions) && sm.transitions.length)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function formatDeepAnatomyJs(anatomy) {
+    if (!hasDeepAnatomy(anatomy)) { return ""; }
+    var out = [
+      "## 3. Giải phẫu Màn hình Sâu (Deep Screen Anatomy — Độc lập Ngôn ngữ)",
+      "",
+      "### 3.1 Sơ đồ Bố cục & Danh mục Component (UI Layout & Component Inventory)",
+      ""
+    ];
+    var l = anatomy.layout_and_components || {};
+    if (Array.isArray(l.regions) && l.regions.length) {
+      out.push("- **Vùng bố cục (Regions)**: " + joinTokens(l.regions, ", "));
+    }
+    if (Array.isArray(l.toolbar_groups) && l.toolbar_groups.length) {
+      var groups = l.toolbar_groups.map(function (g) {
+        return Array.isArray(g) ? joinTokens(g, ", ") : String(g || "");
+      }).filter(function (s) { return s && s !== "—"; });
+      if (groups.length) { out.push("- **Cụm nút Toolbar**: " + groups.join(" | ")); }
+    }
+    if (Array.isArray(l.filters) && l.filters.length) {
+      out.push("- **Bộ lọc**: " + l.filters.map(function (f) {
+        return f && typeof f === "object" ? ("`" + (f.id || "") + "` (" + (f.kind || "") + " - " + (f.label || "") + ")") : String(f);
+      }).join(", "));
+    }
+    if (Array.isArray(l.tabs) && l.tabs.length) {
+      out.push("- **Tabs**: " + l.tabs.map(function (t) {
+        return t && typeof t === "object" ? ("`" + (t.value || "") + "` (" + (t.label || "") + ")") : String(t);
+      }).join(", "));
+    }
+    if (Array.isArray(l.grids) && l.grids.length) {
+      out.push("- **Bảng dữ liệu (Grids)**:");
+      l.grids.forEach(function (g) {
+        if (g && typeof g === "object") {
+          out.push("  - `" + (g.id || "grid") + "` (`" + (g.engine || "DataGrid") + "`): " + joinTokens(g.columns, ", "));
+        }
+      });
+    }
+    if (Array.isArray(l.modals_and_drawers) && l.modals_and_drawers.length) {
+      out.push("- **Modals & Drawers**:");
+      l.modals_and_drawers.forEach(function (m) {
+        if (m && typeof m === "object") {
+          out.push("  - `" + (m.id || "modal") + "` (`" + (m.kind || "Modal") + "`) \"" + (m.title || "") + "\" — Trường: " + joinTokens(m.fields, ", ") + " · Hành động: " + joinTokens(m.actions, ", "));
+        }
+      });
+    }
+    if (Array.isArray(l.form_fields) && l.form_fields.length) {
+      out.push("", "| ID trường | Widget | Nhãn | Ràng buộc (Validation) |", "|---|---|---|---|");
+      l.form_fields.forEach(function (f) {
+        if (f && typeof f === "object") {
+          out.push("| `" + mdCell(f.id) + "` | " + mdCell(f.widget) + " | " + mdCell(f.label) + " | " + mdCell(f.validation) + " |");
+        }
+      });
+    }
+
+    out.push("", "### 3.2 Ma trận Sự kiện & Luồng Tương tác (Trigger -> Input/State -> Service -> Outputs & Side Effects)", "");
+    var mx = Array.isArray(anatomy.interaction_matrix) ? anatomy.interaction_matrix : [];
+    if (mx.length) {
+      out.push("| Hàm xử lý | Loại | Trigger | State | Service Call | Outputs | Side Effects |", "|---|---|---|---|---|---|---|");
+      mx.forEach(function (r) {
+        if (r && typeof r === "object") {
+          out.push("| `" + mdCell(r.callback_fn) + "` | " + mdCell(r.kind) + " | " + mdCell(joinTokens(r.triggers)) + " | " + mdCell(joinTokens(r.states)) + " | " + mdCell(joinTokens(r.service_calls)) + " | " + mdCell(joinTokens(r.outputs)) + " | " + mdCell(joinTokens(r.side_effects)) + " |");
+        }
+      });
+    } else {
+      out.push("_Không có sự kiện tương tác khai báo._");
+    }
+
+    out.push("", "### 3.3 Hợp đồng DTO / API, Phân quyền RBAC & Audit Log", "");
+    var c = anatomy.api_rbac_audit_contract || {};
+    out.push("- **Menu Codes**: " + joinTokens(c.menu_codes, ", "));
+    out.push("- **Vai trò được phép**: " + joinTokens(c.allowed_roles, ", "));
+    out.push("- **Quy tắc khóa ghi server-side**: " + (c.write_guard || "Kiểm quyền server-side theo vai trò"));
+    out.push("- **Thực thể ghi Audit Log**: " + joinTokens(c.audit_entities, ", "));
+    if (Array.isArray(c.dtos)) {
+      c.dtos.forEach(function (d) {
+        if (d && typeof d === "object") {
+          out.push("", "#### DTO `" + (d.name || "DTO") + "`" + (d.module ? " (`" + d.module + "`)" : ""), "");
+          if (Array.isArray(d.fields) && d.fields.length) {
+            out.push("| Trường | Kiểu | Ràng buộc |", "|---|---|---|");
+            d.fields.forEach(function (f) {
+              out.push("| `" + mdCell(f.name) + "` | `" + mdCell(f.type) + "` | " + mdCell(f.constraints) + " |");
+            });
+          }
+        }
+      });
+    }
+    if (Array.isArray(c.service_functions) && c.service_functions.length) {
+      out.push("", "| Hàm Service | Module | Decorators | Ghi Audit | Thực thể Audit |", "|---|---|---|---|---|");
+      c.service_functions.forEach(function (fn) {
+        if (fn && typeof fn === "object") {
+          out.push("| `" + mdCell(fn.name) + "` | `" + mdCell(fn.module) + "` | " + mdCell(joinTokens(fn.decorators)) + " | " + (fn.writes_audit ? "Có" : "Không") + " | " + mdCell(joinTokens(fn.audit_entities)) + " |");
+        }
+      });
+    }
+
+    out.push("", "### 3.4 Schema CSDL Chi tiết của Màn hình", "");
+    var dbs = Array.isArray(anatomy.database_schema) ? anatomy.database_schema : [];
+    if (dbs.length) {
+      dbs.forEach(function (t) {
+        if (!t || typeof t !== "object") { return; }
+        out.push("#### Bảng `" + (t.table_name || t.name || "TABLE") + "`" + (t.domain ? " (" + t.domain + ")" : ""), "");
+        if (t.description) { out.push("- **Mô tả**: " + t.description); }
+        out.push("- **Primary Key**: " + joinTokens(t.primary_key, ", "));
+        if (Array.isArray(t.columns) && t.columns.length) {
+          out.push("", "| Cột | Kiểu | Nullable | PK/UQ/FK | Mặc định |", "|---|---|---|---|---|");
+          t.columns.forEach(function (col) {
+            var flags = [];
+            if (col.primary_key) { flags.push("PK"); }
+            if (col.unique) { flags.push("UQ"); }
+            if (col.foreign_key) { flags.push("FK -> " + col.foreign_key); }
+            out.push("| `" + mdCell(col.name) + "` | `" + mdCell(col.type) + "` | " + (col.nullable === false ? "NOT NULL" : "NULL") + " | " + (flags.length ? flags.join(", ") : "—") + " | " + (col.default !== undefined && col.default !== null && String(col.default).trim() ? "`" + mdCell(col.default) + "`" : "—") + " |");
+          });
+        }
+        if (Array.isArray(t.foreign_keys) && t.foreign_keys.length) {
+          out.push("- **Foreign Keys**: " + t.foreign_keys.map(function (fk) {
+            return "`" + (fk.column || "") + "` -> `" + (fk.references_table || "") + "(" + (fk.references_column || "") + ")`";
+          }).join(", "));
+        }
+        if (Array.isArray(t.indexes) && t.indexes.length) {
+          out.push("- **Indexes**: " + t.indexes.map(function (ix) {
+            return "`" + (ix.name || "") + "` (" + joinTokens(ix.columns, ", ") + ")";
+          }).join(", "));
+        }
+        if (Array.isArray(t.check_constraints) && t.check_constraints.length) {
+          out.push("- **Check Constraints**: " + joinTokens(t.check_constraints, ", "));
+        }
+        out.push("");
+      });
+    } else {
+      out.push("_Màn hình không gắn bảng CSDL trực tiếp._");
+    }
+
+    out.push("", "### 3.5 Sơ đồ Chuyển Trạng thái (State Machine)", "");
+    var sm = anatomy.state_machine || {};
+    if (sm.entity) { out.push("- **Thực thể**: `" + sm.entity + "`"); }
+    if (Array.isArray(sm.states) && sm.states.length) {
+      out.push("- **Tập trạng thái**: " + joinTokens(sm.states, ", "));
+    }
+    if (Array.isArray(sm.transitions) && sm.transitions.length) {
+      out.push("", "| Từ trạng thái | Sự kiện | Sang trạng thái | Điều kiện chắn (Guard) |", "|---|---|---|---|");
+      sm.transitions.forEach(function (tr) {
+        out.push("| `" + mdCell(tr.from_state) + "` | `" + mdCell(tr.event) + "` | `" + mdCell(tr.to_state) + "` | " + mdCell(tr.guard) + " |");
+      });
+    }
+    var mSrc = String(sm.mermaid || "").trim();
+    if (!mSrc && Array.isArray(sm.transitions) && sm.transitions.length) {
+      var mLines = ["stateDiagram-v2"];
+      sm.transitions.forEach(function (tr) {
+        mLines.push("    " + (tr.from_state || "[*]") + " --> " + (tr.to_state || "[*]") + (tr.event ? ": " + tr.event : ""));
+      });
+      mSrc = mLines.join("\n");
+    }
+    if (mSrc) {
+      if (mSrc.indexOf("stateDiagram") !== 0) { mSrc = "stateDiagram-v2\n" + mSrc; }
+      out.push("", "```mermaid", mSrc, "```");
+    }
+    return out.join("\n");
+  }
+
+  function renderAnatomyTable(headers, rows) {
+    var wrap = el("div", "table-wrap");
+    var tbl = el("table", "anatomy-table");
+    var thead = el("thead");
+    var htr = el("tr");
+    headers.forEach(function (h) { htr.appendChild(el("th", "", h)); });
+    thead.appendChild(htr);
+    tbl.appendChild(thead);
+    var tbody = el("tbody");
+    rows.forEach(function (r) {
+      var tr = el("tr");
+      r.forEach(function (cell) { tr.appendChild(el("td", "", cell)); });
+      tbody.appendChild(tr);
+    });
+    tbl.appendChild(tbody);
+    wrap.appendChild(tbl);
+    return wrap;
+  }
+
+  function renderDeepAnatomyCard(anatomy) {
+    var card = el("div", "card");
+    card.appendChild(el("h3", "card-title", "Giải phẫu Màn hình Sâu (5 khối)"));
+
+    // 3.1 Bố cục & Component
+    card.appendChild(el("div", "anatomy-sub", "3.1 Sơ đồ Bố cục & Danh mục Component"));
+    var l = anatomy.layout_and_components || {};
+    if (Array.isArray(l.regions) && l.regions.length) {
+      card.appendChild(el("div", "anatomy-kv", "Vùng bố cục: " + joinTokens(l.regions, ", ")));
+    }
+    if (Array.isArray(l.toolbar_groups) && l.toolbar_groups.length) {
+      var grpTxt = l.toolbar_groups.map(function (g) {
+        return Array.isArray(g) ? joinTokens(g, ", ") : String(g || "");
+      }).filter(Boolean).join(" | ");
+      card.appendChild(el("div", "anatomy-kv", "Toolbar: " + grpTxt));
+    }
+    if (Array.isArray(l.filters) && l.filters.length) {
+      card.appendChild(el("div", "anatomy-kv", "Bộ lọc: " + l.filters.map(function (f) {
+        return (f.id || "") + " (" + (f.kind || "") + ": " + (f.label || "") + ")";
+      }).join(", ")));
+    }
+    if (Array.isArray(l.tabs) && l.tabs.length) {
+      card.appendChild(el("div", "anatomy-kv", "Tabs: " + l.tabs.map(function (t) {
+        return (t.value || "") + " (" + (t.label || "") + ")";
+      }).join(", ")));
+    }
+    if (Array.isArray(l.grids) && l.grids.length) {
+      var gUl = el("ul", "anatomy-list");
+      l.grids.forEach(function (g) {
+        gUl.appendChild(el("li", "", (g.id || "grid") + " [" + (g.engine || "DataGrid") + "]: " + joinTokens(g.columns, ", ")));
+      });
+      card.appendChild(gUl);
+    }
+    if (Array.isArray(l.modals_and_drawers) && l.modals_and_drawers.length) {
+      var mUl = el("ul", "anatomy-list");
+      l.modals_and_drawers.forEach(function (m) {
+        mUl.appendChild(el("li", "", (m.id || "modal") + " [" + (m.kind || "Modal") + "] " + (m.title || "") + " — Trường: " + joinTokens(m.fields, ", ") + " · Nút: " + joinTokens(m.actions, ", ")));
+      });
+      card.appendChild(mUl);
+    }
+    if (Array.isArray(l.form_fields) && l.form_fields.length) {
+      card.appendChild(renderAnatomyTable(
+        ["ID trường", "Widget", "Nhãn", "Validation"],
+        l.form_fields.map(function (f) { return [f.id || "—", f.widget || "—", f.label || "—", f.validation || "—"]; })
+      ));
+    }
+
+    // 3.2 Ma trận Tương tác
+    card.appendChild(el("div", "anatomy-sub", "3.2 Ma trận Sự kiện & Luồng Tương tác"));
+    var mx = Array.isArray(anatomy.interaction_matrix) ? anatomy.interaction_matrix : [];
+    if (mx.length) {
+      card.appendChild(renderAnatomyTable(
+        ["Hàm xử lý", "Loại", "Trigger", "State", "Service Call", "Outputs", "Side Effects"],
+        mx.map(function (r) {
+          return [
+            r.callback_fn || "—",
+            r.kind || "—",
+            joinTokens(r.triggers),
+            joinTokens(r.states),
+            joinTokens(r.service_calls),
+            joinTokens(r.outputs),
+            joinTokens(r.side_effects)
+          ];
+        })
+      ));
+    } else {
+      card.appendChild(el("div", "anatomy-kv", "Không có sự kiện tương tác khai báo."));
+    }
+
+    // 3.3 Hợp đồng DTO / RBAC / Audit
+    card.appendChild(el("div", "anatomy-sub", "3.3 Hợp đồng DTO / API, Phân quyền RBAC & Audit Log"));
+    var c = anatomy.api_rbac_audit_contract || {};
+    card.appendChild(el("div", "anatomy-kv", "Menu Codes: " + joinTokens(c.menu_codes) + " · Vai trò: " + joinTokens(c.allowed_roles)));
+    if (c.write_guard) { card.appendChild(el("div", "anatomy-kv", "Write Guard: " + c.write_guard)); }
+    card.appendChild(el("div", "anatomy-kv", "Audit Entities: " + joinTokens(c.audit_entities)));
+    if (Array.isArray(c.dtos)) {
+      c.dtos.forEach(function (d) {
+        card.appendChild(el("div", "anatomy-kv mono", "DTO " + (d.name || "") + (d.module ? " (" + d.module + ")" : "")));
+        if (Array.isArray(d.fields) && d.fields.length) {
+          card.appendChild(renderAnatomyTable(
+            ["Trường", "Kiểu", "Ràng buộc"],
+            d.fields.map(function (f) { return [f.name || "—", f.type || "—", f.constraints || "—"]; })
+          ));
+        }
+      });
+    }
+    if (Array.isArray(c.service_functions) && c.service_functions.length) {
+      card.appendChild(renderAnatomyTable(
+        ["Hàm Service", "Module", "Decorators", "Ghi Audit", "Thực thể Audit"],
+        c.service_functions.map(function (fn) {
+          return [fn.name || "—", fn.module || "—", joinTokens(fn.decorators), fn.writes_audit ? "Có" : "Không", joinTokens(fn.audit_entities)];
+        })
+      ));
+    }
+
+    // 3.4 Schema CSDL Chi tiết
+    card.appendChild(el("div", "anatomy-sub", "3.4 Schema CSDL Chi tiết"));
+    var dbs = Array.isArray(anatomy.database_schema) ? anatomy.database_schema : [];
+    if (dbs.length) {
+      dbs.forEach(function (t) {
+        card.appendChild(el("div", "anatomy-kv mono", "Bảng " + (t.table_name || t.name || "") + (t.domain ? " (" + t.domain + ")" : "") + " · PK: " + joinTokens(t.primary_key)));
+        if (t.description) { card.appendChild(el("div", "anatomy-kv", t.description)); }
+        if (Array.isArray(t.columns) && t.columns.length) {
+          card.appendChild(renderAnatomyTable(
+            ["Cột", "Kiểu", "Nullable", "PK/UQ/FK", "Mặc định"],
+            t.columns.map(function (col) {
+              var flags = [];
+              if (col.primary_key) { flags.push("PK"); }
+              if (col.unique) { flags.push("UQ"); }
+              if (col.foreign_key) { flags.push("FK -> " + col.foreign_key); }
+              return [
+                col.name || "—",
+                col.type || "—",
+                col.nullable === false ? "NOT NULL" : "NULL",
+                flags.length ? flags.join(", ") : "—",
+                col.default !== undefined && col.default !== null && String(col.default).trim() ? String(col.default) : "—"
+              ];
+            })
+          ));
+        }
+      });
+    } else {
+      card.appendChild(el("div", "anatomy-kv", "Không gắn bảng CSDL trực tiếp."));
+    }
+
+    // 3.5 State Machine & Mermaid
+    card.appendChild(el("div", "anatomy-sub", "3.5 State Machine & Mermaid"));
+    var sm = anatomy.state_machine || {};
+    if (sm.entity || (Array.isArray(sm.states) && sm.states.length)) {
+      card.appendChild(el("div", "anatomy-kv", "Thực thể: " + (sm.entity || "—") + " · Trạng thái: " + joinTokens(sm.states)));
+    }
+    if (Array.isArray(sm.transitions) && sm.transitions.length) {
+      card.appendChild(renderAnatomyTable(
+        ["Từ trạng thái", "Sự kiện", "Sang trạng thái", "Điều kiện chắn (Guard)"],
+        sm.transitions.map(function (tr) {
+          return [tr.from_state || "—", tr.event || "—", tr.to_state || "—", tr.guard || "—"];
+        })
+      ));
+    }
+    var mSrc = String(sm.mermaid || "").trim();
+    if (!mSrc && Array.isArray(sm.transitions) && sm.transitions.length) {
+      var mLines = ["stateDiagram-v2"];
+      sm.transitions.forEach(function (tr) {
+        mLines.push("    " + (tr.from_state || "[*]") + " --> " + (tr.to_state || "[*]") + (tr.event ? ": " + tr.event : ""));
+      });
+      mSrc = mLines.join("\n");
+    }
+    if (mSrc) {
+      card.appendChild(el("pre", "code-block", mSrc));
+    }
+
+    return card;
+  }
+
   function compilePromptJs(item) {
     var profile = STACK_BY_CODE[state.targetStack] || STACK_PROFILES[0] || {
       code: state.targetStack,
@@ -1257,6 +2776,10 @@ html, body {
         lines.push("- " + substituteVars(r, vars));
       });
     }
+    var anatomyMd = formatDeepAnatomyJs(item.meta && item.meta.deep_anatomy);
+    if (anatomyMd) {
+      lines.push("", substituteVars(anatomyMd, vars));
+    }
     var biz = normalizePitfalls(item.business_pitfalls);
     if (state.includeBiz && biz.length > 0) {
       lines.push("", "## CẢNH BÁO LỖI NGHIỆP VỤ & EDGE CASES BẮT BUỘC PHÒNG TRÁNH", "");
@@ -1281,7 +2804,7 @@ html, body {
       "",
       "1. Unit tests cho nghiệp vụ thuần và biên dữ liệu.",
       "2. Kiểm quyền RBAC server-side và ghi Audit Log trong cùng transaction.",
-      "3. Đủ 4 trạng thái giao diện (Sáng/Tối) và E2E full-action (requestAnimationFrame < 1500 ms)."
+      "3. Đủ 4 trạng thái giao diện (Sáng/Tối), E2E full-action (requestAnimationFrame < 1500 ms) và kiểm chứng cuộn 2 chiều E2E-001 ở 1440x900 & 1366x768."
     );
     return lines.join("\n");
   }
@@ -1307,18 +2830,16 @@ html, body {
 
   function getFilteredItems() {
     var q = state.search.trim().toLowerCase();
-    return ALL_ITEMS.filter(function (it) {
-      if (state.tier && String(it.scope_tier || "") !== state.tier) { return false; }
-      if (state.category && String(it.category || "") !== state.category) { return false; }
-      if (state.project && String(it.project_code || "") !== state.project) { return false; }
-      if (!q) { return true; }
-      var hay = [
-        it.code, it.title, it.summary, it.content_md, it.prompt_core_md,
-        JSON.stringify(it.business_pitfalls || []),
-        JSON.stringify(it.tech_pitfalls || [])
-      ].join(" ").toLowerCase();
-      return hay.indexOf(q) !== -1;
-    });
+    var matched = [];
+    for (var i = 0; i < ALL_ITEMS.length; i++) {
+      var it = ALL_ITEMS[i];
+      if (state.tier && String(it.scope_tier || "") !== state.tier) { continue; }
+      if (state.category && String(it.category || "") !== state.category) { continue; }
+      if (state.project && String(it.project_code || "") !== state.project) { continue; }
+      if (q && SEARCH_INDEX[i].indexOf(q) === -1) { continue; }
+      matched.push(it);
+    }
+    return matched;
   }
 
   function copyText(text, btn) {
@@ -1368,6 +2889,11 @@ html, body {
       headCard.appendChild(p);
     }
     elDetail.appendChild(headCard);
+
+    var anatomyData = item.meta && item.meta.deep_anatomy;
+    if (hasDeepAnatomy(anatomyData)) {
+      elDetail.appendChild(renderDeepAnatomyCard(anatomyData));
+    }
 
     var biz = normalizePitfalls(item.business_pitfalls);
     if (biz.length > 0) {
@@ -1572,19 +3098,32 @@ def _compile_starter_kit_internal(
     items: Sequence[Mapping[str, Any]],
     projects: Sequence[Mapping[str, Any]],
     options: Mapping[str, Any] | None = None,
-) -> tuple[dict[str, str], list[dict[str, Any]], list[str], str, str]:
-    """Biên dịch cây tệp ảo kèm metadata đã lọc (dùng chung cho files & zip)."""
+) -> tuple[dict[str, str], list[dict[str, Any]], list[str], str, str, str]:
+    """Biên dịch cây tệp ảo kèm metadata đã lọc cho 2 chế độ `NEW_PROJECT` & `SYSTEM_BLUEPRINT`."""
     opts: Mapping[str, Any] = options if options is not None else {}
+    export_mode = _resolve_export_mode(opts)
     project_name = str(opts.get("project_name") or "NewProject").strip() or "NewProject"
     target_stack = str(opts.get("target_stack") or DEFAULT_STACK_CODE).strip() or DEFAULT_STACK_CODE
+    raw_db_dialect = str(opts.get("db_dialect") or "").strip()
+    db_dialect = raw_db_dialect or str(get_stack_profile(target_stack).get("database_default") or "")
     ai_targets = _resolve_ai_targets(opts.get("ai_targets"))
     include_explorer_html = bool(opts.get("include_explorer_html", True))
     include_scaffold = bool(opts.get("include_scaffold", True))
     exported_at = str(
         opts.get("exported_at") or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     )
+    raw_repo_root = opts.get("repo_root")
+    repo_root = Path(str(raw_repo_root)) if raw_repo_root else DEFAULT_REPO_ROOT
+    schema_manifest = (
+        opts.get("schema_manifest")
+        if isinstance(opts.get("schema_manifest"), Mapping)
+        else None
+    )
 
-    filtered_items = filter_items_for_export(items, opts)
+    filtered_items = [
+        _sanitize_item_for_export(it)
+        for it in filter_items_for_export(items, opts)
+    ]
     files: dict[str, str] = {}
 
     core_rule_item = _build_core_rule_item(project_name, target_stack)
@@ -1607,6 +3146,8 @@ def _compile_starter_kit_internal(
                     items=filtered_items,
                     rules_location=".agents/rules/*.md",
                     skills_location=".agents/skills/<slug>/SKILL.md",
+                    export_mode=export_mode,
+                    db_dialect=db_dialect,
                 ),
             )
             core_compiled = preview_item_for_ai_target(
@@ -1635,6 +3176,8 @@ def _compile_starter_kit_internal(
                     items=filtered_items,
                     rules_location=".claude/rules/*.md",
                     skills_location=".claude/commands/<slug>.md",
+                    export_mode=export_mode,
+                    db_dialect=db_dialect,
                 ),
             )
             core_compiled = preview_item_for_ai_target(
@@ -1674,6 +3217,8 @@ def _compile_starter_kit_internal(
                     items=filtered_items,
                     rules_location=".github/instructions/*.instructions.md",
                     skills_location=".github/prompts/*.prompt.md",
+                    export_mode=export_mode,
+                    db_dialect=db_dialect,
                 ),
             )
             core_compiled = preview_item_for_ai_target(
@@ -1717,27 +3262,63 @@ def _compile_starter_kit_internal(
                     ),
                 )
 
-    # 2. Khung dự án mới (Scaffold)
+    # 2. Tài liệu theo chế độ đóng gói (`NEW_PROJECT` vs `SYSTEM_BLUEPRINT`)
+    screen_blueprints = [
+        it
+        for it in filtered_items
+        if str(it.get("category") or "").strip().upper() == "SCREEN_BLUEPRINT"
+    ]
     if include_scaffold:
-        for path, content in _build_scaffold_files(
-            project_name=project_name, target_stack=target_stack
-        ).items():
-            _put_unique_file(files, path, content)
-
-    # 3. Hồ sơ màn hình tham chiếu (`screen-blueprints/<CODE>.md`)
-    blueprint_count = 0
-    for item in filtered_items:
-        if str(item.get("category") or "").strip().upper() == "SCREEN_BLUEPRINT":
-            blueprint_count += 1
-            safe_code = _safe_filename_code(str(item.get("code") or f"SCREEN_{blueprint_count}"))
-            compiled_bp = compile_prompt(
-                item,
-                target_stack=target_stack,
-                variables={"project_name": project_name},
-                include_business_pitfalls=True,
-                include_tech_pitfalls=True,
+        if export_mode == "SYSTEM_BLUEPRINT":
+            for path, content in _build_system_blueprint_docs(
+                items=filtered_items,
+                repo_root=repo_root,
+            ).items():
+                _put_unique_file(files, path, content)
+            _put_unique_file(
+                files,
+                "system-blueprint/DATABASE_SCHEMA.md",
+                build_database_schema_blueprint_md(
+                    repo_root=repo_root,
+                    schema_manifest=schema_manifest,
+                    target_stack=target_stack,
+                    db_dialect=db_dialect,
+                ),
             )
-            _put_unique_file(files, f"screen-blueprints/{safe_code}.md", compiled_bp["prompt_md"])
+            _put_unique_file(
+                files,
+                "system-blueprint/SCREEN_INTERACTION_MAP.md",
+                build_screen_interaction_map_md(
+                    screen_blueprints,
+                    target_stack=target_stack,
+                    project_name=project_name,
+                ),
+            )
+        else:
+            for path, content in _build_new_project_scaffold_files(
+                project_name=project_name,
+                target_stack=target_stack,
+                db_dialect=raw_db_dialect,
+                repo_root=repo_root,
+            ).items():
+                _put_unique_file(files, path, content)
+
+    # 3. Hồ sơ màn hình tham chiếu (`screen-blueprints/<CODE>.md`) kèm 5 khối Deep Screen Anatomy
+    blueprint_vars: dict[str, str] = {"project_name": project_name}
+    if raw_db_dialect:
+        blueprint_vars["db_dialect"] = raw_db_dialect
+    blueprint_count = 0
+    for item in screen_blueprints:
+        blueprint_count += 1
+        safe_code = _safe_filename_code(str(item.get("code") or f"SCREEN_{blueprint_count}"))
+        compiled_bp = compile_prompt(
+            item,
+            target_stack=target_stack,
+            variables=blueprint_vars,
+            include_business_pitfalls=True,
+            include_tech_pitfalls=True,
+        )
+        _put_unique_file(files, f"screen-blueprints/{safe_code}.md", compiled_bp["prompt_md"])
 
     # 4. Tệp trao đổi liên dự án `kb-bundle.json` (chỉ kèm dự án liên quan)
     referenced_project_codes = {
@@ -1755,9 +3336,11 @@ def _compile_starter_kit_internal(
     bundle_payload = {
         "schema_version": BUNDLE_SCHEMA_VERSION,
         "exported_at": exported_at,
+        "export_mode": export_mode,
         "source_project": source_project,
         "project_name": project_name,
         "target_stack": target_stack,
+        "db_dialect": db_dialect,
         "projects": filtered_projects,
         "items": filtered_items,
     }
@@ -1779,21 +3362,36 @@ def _compile_starter_kit_internal(
             ),
         )
 
-    # 6. Hướng dẫn khởi động nhanh
-    _put_unique_file(
-        files,
-        "README_STARTER_KIT.md",
-        _build_starter_kit_readme(
-            project_name=project_name,
-            target_stack=target_stack,
-            ai_targets=ai_targets,
-            item_count=len(filtered_items),
-            blueprint_count=blueprint_count,
-            include_explorer_html=include_explorer_html,
-        ),
-    )
+    # 6. Hướng dẫn sử dụng theo từng chế độ
+    if export_mode == "SYSTEM_BLUEPRINT":
+        _put_unique_file(
+            files,
+            "README_SYSTEM_BLUEPRINT.md",
+            _build_system_blueprint_readme(
+                project_name=project_name,
+                target_stack=target_stack,
+                db_dialect=db_dialect,
+                ai_targets=ai_targets,
+                item_count=len(filtered_items),
+                blueprint_count=blueprint_count,
+                include_explorer_html=include_explorer_html,
+            ),
+        )
+    else:
+        _put_unique_file(
+            files,
+            "README_STARTER_KIT.md",
+            _build_starter_kit_readme(
+                project_name=project_name,
+                target_stack=target_stack,
+                ai_targets=ai_targets,
+                item_count=len(filtered_items),
+                blueprint_count=blueprint_count,
+                include_explorer_html=include_explorer_html,
+            ),
+        )
 
-    return files, filtered_items, ai_targets, project_name, target_stack
+    return files, filtered_items, ai_targets, project_name, target_stack, export_mode
 
 
 def compile_starter_kit_files(
@@ -1801,9 +3399,9 @@ def compile_starter_kit_files(
     projects: Sequence[Mapping[str, Any]],
     options: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
-    """Biên dịch toàn bộ cây tệp ảo (`path -> utf-8 content`) cho Gói Starter Kit Đa-AI."""
-    files, _filtered, _targets, _project_name, _target_stack = _compile_starter_kit_internal(
-        items, projects, options
+    """Biên dịch toàn bộ cây tệp ảo (`path -> utf-8 content`) cho Gói Starter Kit / System Blueprint."""
+    files, _filtered, _targets, _project_name, _target_stack, _mode = (
+        _compile_starter_kit_internal(items, projects, options)
     )
     return files
 
@@ -1813,8 +3411,8 @@ def build_starter_kit_zip_bytes(
     projects: Sequence[Mapping[str, Any]],
     options: Mapping[str, Any] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Nén toàn bộ Gói Starter Kit Đa-AI thành bytes `.zip` xác định trong bộ nhớ."""
-    files, filtered_items, ai_targets, project_name, target_stack = (
+    """Nén toàn bộ Gói Starter Kit / System Blueprint thành bytes `.zip` xác định trong bộ nhớ."""
+    files, filtered_items, ai_targets, project_name, target_stack, export_mode = (
         _compile_starter_kit_internal(items, projects, options)
     )
     sorted_paths = sorted(files.keys())
@@ -1829,6 +3427,7 @@ def build_starter_kit_zip_bytes(
 
     zip_bytes = buf.getvalue()
     manifest: dict[str, Any] = {
+        "export_mode": export_mode,
         "file_count": len(sorted_paths),
         "byte_size": len(zip_bytes),
         "ai_targets": ai_targets,

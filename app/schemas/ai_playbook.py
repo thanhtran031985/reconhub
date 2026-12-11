@@ -85,6 +85,18 @@ KB_AI_TARGET_LABELS: dict[str, str] = {
     "windsurf": "Windsurf / Cline (.windsurf/)",
 }
 
+KbExportMode = Literal["NEW_PROJECT", "SYSTEM_BLUEPRINT"]
+
+KB_EXPORT_MODES: tuple[str, ...] = (
+    "NEW_PROJECT",
+    "SYSTEM_BLUEPRINT",
+)
+
+KB_EXPORT_MODE_LABELS: dict[str, str] = {
+    "NEW_PROJECT": "Khởi tạo Dự án Mới (New Project Starter Kit)",
+    "SYSTEM_BLUEPRINT": "Chuyển đổi Hệ thống sang AI và Tech Stack Khác (Full System Blueprint)",
+}
+
 KbPitfallSeverity = Literal["HIGH", "MEDIUM", "LOW"]
 
 _PROJECT_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_\-]{1,59}$")
@@ -390,6 +402,7 @@ class KbPromptCompileRequestDTO(BaseModel):
 
 
 class KbBundleExportOptionsDTO(BaseModel):
+    export_mode: KbExportMode = "NEW_PROJECT"
     project_name: str = Field(..., min_length=1, max_length=200)
     project_code: str = Field(..., min_length=2, max_length=60)
     target_stack: str = Field(default="python-dash-mantine", min_length=1, max_length=60)
@@ -400,6 +413,16 @@ class KbBundleExportOptionsDTO(BaseModel):
     selected_screen_codes: list[str] | None = None
     ai_targets: list[str] = Field(default_factory=lambda: list(KB_AI_TARGETS))
     include_explorer_html: bool = True
+
+    @field_validator("export_mode", mode="before")
+    @classmethod
+    def _normalize_export_mode(cls, v: Any) -> Any:
+        if v is None:
+            return "NEW_PROJECT"
+        if isinstance(v, str):
+            s = v.strip().upper()
+            return s if s else "NEW_PROJECT"
+        return v
 
     @field_validator("project_name", "target_stack", "db_dialect")
     @classmethod

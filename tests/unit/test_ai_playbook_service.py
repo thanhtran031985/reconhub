@@ -159,25 +159,42 @@ class TestLazySeedAndFilters:
         assert data is not None
         assert len(data["projects"]) == 2
         assert {p["code"] for p in data["projects"]} == {"GLOBAL", "RECONHUB"}
-        assert len(data["items"]) == 58
-        assert data["stats"]["total"] == 58
-        assert data["stats"]["blueprints"] + data["stats"]["standards"] == 58
+        assert len(data["items"]) >= 75
+        total_items = len(data["items"])
+        assert data["stats"]["total"] == total_items
+        assert data["stats"]["blueprints"] + data["stats"]["standards"] == total_items
         assert data["stats"]["blueprints"] == 27
-        assert data["stats"]["standards"] == 31
+        assert data["stats"]["standards"] >= 48
         assert data["can_edit"] is True
         assert len(data["stack_profiles"]) == 6
         assert len(data["ai_targets"]) == 5
         assert data["drift"]["total_business_pages"] > 0
 
-        # Kiểm tra revision v1 được tạo cho tất cả 58 mục
+        # Kiểm tra revision v1 được tạo cho tất cả mục seed
         with eng.connect() as conn:
             rev_count = conn.execute(select(recon_kb_item_revision.c.ID)).all()
-            assert len(rev_count) == 58
+            assert len(rev_count) == total_items
+
+        # Kiểm tra đã nạp Tài liệu Sống & Deep Screen Anatomy 5 khối
+        by_code = {it["code"]: it for it in data["items"]}
+        assert "DOC_RECONHUB_PRD" in by_code
+        assert "DOC_RECONHUB_DESIGN_SYSTEM" in by_code
+        assert "DOC_SPEC_00_OVERVIEW" in by_code
+        assert "LESSON_E2E_001" in by_code
+        scr_ai = by_code["SCR_AI_PLAYBOOK"]
+        anatomy = (scr_ai.get("meta") or {}).get("deep_anatomy") or {}
+        assert set(anatomy.keys()) >= {
+            "layout_and_components",
+            "interaction_matrix",
+            "api_rbac_audit_contract",
+            "database_schema",
+            "state_machine",
+        }
 
         # Gọi lần 2 không nhân đôi dữ liệu và owner có can_edit = False
         res_owner = kb_svc.list_kb_overview(owner)
         assert res_owner.ok
-        assert res_owner.data["stats"]["total"] == 58
+        assert res_owner.data["stats"]["total"] == total_items
         assert res_owner.data["can_edit"] is False
 
         # Lọc theo view_mode
@@ -188,7 +205,7 @@ class TestLazySeedAndFilters:
 
         res_std = kb_svc.list_kb_overview(admin, view_mode="STANDARDS")
         assert res_std.ok
-        assert len(res_std.data["items"]) == 31
+        assert len(res_std.data["items"]) == total_items - 27
         assert all(it["category"] != "SCREEN_BLUEPRINT" for it in res_std.data["items"])
 
         # Lọc theo scope_tier, project_code, category và search
@@ -921,6 +938,38 @@ class TestSyncAndBundleRoundTrip:
         assert not stale_restore.ok
         assert stale_restore.code == ErrorCode.STALE_DATA
 
+    def test_backfill_deep_catalog_preserves_custom_edits(self, kb_env: dict[str, Any]) -> None:
+        eng: Engine = kb_env["engine"]
+        admin: Ctx = kb_env["admin"]
+        kb_svc.list_kb_overview(admin)
+
+        # Giả lập DB đã seed từ bản Task 999 cũ: xóa DOC_RECONHUB_PRD & gỡ deep_anatomy,
+        # nhưng giữ chỉnh sửa thủ công của người dùng trên SCR_APPROVAL_WORKFLOWS
+        with eng.begin() as conn:
+            conn.execute(text("DELETE FROM RECON_KB_ITEM WHERE CODE = 'DOC_RECONHUB_PRD'"))
+            bp = kb_repo.get_item_by_project_code(conn, "RECONHUB", "SCR_APPROVAL_WORKFLOWS")
+            assert bp is not None
+            old_meta = dict(bp.get("meta") or {})
+            old_meta.pop("deep_anatomy", None)
+            kb_repo.update_item(
+                conn,
+                int(bp["id"]),
+                {
+                    "META_JSON": old_meta,
+                    "PROMPT_CORE_MD": "CUSTOM BACKFILL GUARD PROMPT",
+                    "ITEM_VERSION": 2,
+                },
+            )
+
+        # Khi gọi lại list_kb_overview -> tự động backfill không phá hủy chỉnh sửa
+        ov = kb_svc.list_kb_overview(admin)
+        assert ov.ok
+        by_code = {it["code"]: it for it in ov.data["items"]}
+        assert "DOC_RECONHUB_PRD" in by_code
+        restored_bp = by_code["SCR_APPROVAL_WORKFLOWS"]
+        assert restored_bp["prompt_core_md"] == "CUSTOM BACKFILL GUARD PROMPT"
+        assert "deep_anatomy" in (restored_bp.get("meta") or {})
+
 
 class TestFlaskDownloadRoutes:
     def _make_client(self) -> Any:
@@ -1003,8 +1052,29 @@ class TestFlaskDownloadRoutes:
         assert resp_bundle.mimetype == "application/json"
         bundle_data = json.loads(resp_bundle.data.decode("utf-8"))
         validated = KbBundlePayloadDTO.model_validate(bundle_data)
-        assert len(validated.items) == 58
+        assert len(validated.items) >= 75
         assert len(validated.projects) == 2
+
+        # 5. Tải Chế độ 2: SYSTEM_BLUEPRINT (Full System Blueprint cho chuyển đổi AI/Stack)
+        resp_sys = client.get(
+            "/download/ai-playbook-kit"
+            "?export_mode=SYSTEM_BLUEPRINT"
+            "&project_name=ReconHubPort&project_code=RECONHUB_PORT"
+            "&target_stack=nextjs-ts-tailwind&db_dialect=PostgreSQL"
+            "&tiers=UNIVERSAL,STACK_PACK&ai_targets=antigravity,claude,cursor"
+            "&include_blueprints=true&include_explorer=true"
+        )
+        assert resp_sys.status_code == 200
+        assert "reconhub_port_system_blueprint.zip" in resp_sys.headers.get("Content-Disposition", "")
+        with zipfile.ZipFile(io.BytesIO(resp_sys.data), mode="r") as zf_sys:
+            sys_names = set(zf_sys.namelist())
+            assert "docs/PRD.md" in sys_names
+            assert "docs/DESIGN_SYSTEM.md" in sys_names
+            assert "system-blueprint/DATABASE_SCHEMA.md" in sys_names
+            assert "system-blueprint/SCREEN_INTERACTION_MAP.md" in sys_names
+            assert "README_SYSTEM_BLUEPRINT.md" in sys_names
+            assert "screen-blueprints/SCR_AI_PLAYBOOK.md" in sys_names
+            assert "Giải phẫu Màn hình Sâu" in zf_sys.read("screen-blueprints/SCR_AI_PLAYBOOK.md").decode("utf-8")
 
     def test_download_kit_invalid_project_code_returns_400_without_500(
         self, kb_env: dict[str, Any]
@@ -1019,3 +1089,44 @@ class TestFlaskDownloadRoutes:
         assert body["ok"] is False
         assert body["code"] == ErrorCode.VALIDATION_ERROR
         assert isinstance(body["details"], list) and len(body["details"]) >= 1
+
+        # Chế độ đóng gói không hợp lệ -> 400 sạch
+        resp_mode = client.get("/download/ai-playbook-kit?export_mode=INVALID_MODE")
+        assert resp_mode.status_code == 400
+        body_mode = resp_mode.get_json()
+        assert body_mode["ok"] is False
+        assert body_mode["code"] == ErrorCode.VALIDATION_ERROR
+
+        # Lọc theo screen_codes trong SYSTEM_BLUEPRINT chỉ xuất đúng màn hình đã chọn
+        resp_filtered = client.get(
+            "/download/ai-playbook-kit"
+            "?export_mode=SYSTEM_BLUEPRINT"
+            "&project_name=ReconHubPort&project_code=RECONHUB_PORT"
+            "&screen_codes=SCR_AI_PLAYBOOK&ai_targets=antigravity"
+        )
+        assert resp_filtered.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(resp_filtered.data), mode="r") as zf_f:
+            bp_files = sorted(n for n in zf_f.namelist() if n.startswith("screen-blueprints/"))
+            assert bp_files == ["screen-blueprints/SCR_AI_PLAYBOOK.md"]
+
+    def test_deleted_living_doc_not_resurrected_by_list_overview(
+        self, kb_env: dict[str, Any]
+    ) -> None:
+        admin: Ctx = kb_env["admin"]
+        ov_initial = kb_svc.list_kb_overview(admin)
+        assert ov_initial.ok
+        prd_item = next(it for it in ov_initial.data["items"] if it["code"] == "DOC_RECONHUB_PRD")
+
+        del_res = kb_svc.delete_kb_item(admin, int(prd_item["id"]))
+        assert del_res.ok
+
+        ov_after = kb_svc.list_kb_overview(admin)
+        assert ov_after.ok
+        codes_after = {it["code"] for it in ov_after.data["items"]}
+        assert "DOC_RECONHUB_PRD" not in codes_after
+
+        # Lọc theo search/category vẫn giữ stats & drift nhất quán với tổng bản ghi đang bật
+        ov_bp = kb_svc.list_kb_overview(admin, view_mode="BLUEPRINTS", search="APPROVAL")
+        assert ov_bp.ok
+        assert ov_bp.data["stats"]["blueprints"] == 27
+        assert ov_bp.data["stats"]["total"] == ov_after.data["stats"]["total"]

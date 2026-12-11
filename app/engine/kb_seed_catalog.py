@@ -15,9 +15,13 @@ from pathlib import Path
 from typing import Any
 
 from app.engine.kb_introspector import (
+    build_static_deep_anatomy,
+    extract_all_screen_deep_anatomies,
     match_lessons_for_page,
+    sanitize_kb_text,
     scan_ai_memory_lessons,
     scan_dash_pages,
+    scan_living_docs,
 )
 
 VALID_CATEGORIES: frozenset[str] = frozenset(
@@ -926,8 +930,8 @@ def _build_lesson_items(
             if lesson["status"] != "active":
                 continue
             code = "LESSON_" + lesson["id"].replace("-", "_").upper()
-            clean_title = lesson["title"].replace("!", ".")
-            clean_summary = lesson["summary"].replace("!", ".")
+            clean_title = sanitize_kb_text(lesson["title"])
+            clean_summary = sanitize_kb_text(lesson["summary"])
             items.append(
                 _make_item(
                     code=code,
@@ -1012,17 +1016,61 @@ def _build_lesson_items(
     ]
 
 
+def _build_living_doc_items(
+    repo_root: Path | None,
+    *,
+    scanned_docs: Sequence[Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Đồng bộ bộ Tài liệu Sống (`docs/PRD.md`, `docs/DESIGN_SYSTEM.md`, `docs/specs/*.md`)."""
+    docs: Sequence[Mapping[str, Any]] | None = scanned_docs
+    if docs is None and repo_root is not None and (repo_root / "docs").is_dir():
+        docs = scan_living_docs(repo_root)
+    if not docs:
+        return []
+
+    items: list[dict[str, Any]] = []
+    for doc in docs:
+        clean_title = sanitize_kb_text(str(doc.get("title") or doc["code"]))
+        clean_summary = sanitize_kb_text(str(doc.get("summary") or clean_title))
+        clean_content = sanitize_kb_text(str(doc.get("content_md") or clean_summary))
+        items.append(
+            _make_item(
+                code=str(doc["code"]),
+                project_code=str(doc.get("project_code") or "RECONHUB"),
+                title=clean_title,
+                category=str(doc["category"]),
+                scope_tier=str(doc.get("scope_tier") or "PROJECT_LOCAL"),
+                stack_pack_code=doc.get("stack_pack_code"),
+                archetype_code=doc.get("archetype_code"),
+                summary=clean_summary,
+                content_md=clean_content,
+                prompt_core_md=None,
+                business_pitfalls=[],
+                tech_pitfalls=[],
+                meta=dict(doc.get("meta") or {}),
+                source_ref=doc.get("source_ref"),
+            )
+        )
+    return items
+
+
 def build_standard_framework_items(
     repo_root: Path | None = None,
     *,
     repo_snapshot: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Trả về toàn bộ mục Khung Chuẩn 8 trụ cột (`GLOBAL`) kèm bài học đồng bộ từ repo."""
+    """Trả về toàn bộ mục Khung Chuẩn 8 trụ cột (`GLOBAL`), bài học và Tài liệu Sống (`RECONHUB`)."""
     scanned_lessons: Sequence[Mapping[str, Any]] | None = None
-    if repo_snapshot is not None and "lessons" in repo_snapshot:
-        scanned_lessons = repo_snapshot["lessons"]
-    return _build_static_framework_items() + _build_lesson_items(
-        repo_root, scanned_lessons=scanned_lessons
+    scanned_docs: Sequence[Mapping[str, Any]] | None = None
+    if repo_snapshot is not None:
+        if "lessons" in repo_snapshot:
+            scanned_lessons = repo_snapshot["lessons"]
+        if "living_docs" in repo_snapshot:
+            scanned_docs = repo_snapshot["living_docs"]
+    return (
+        _build_static_framework_items()
+        + _build_lesson_items(repo_root, scanned_lessons=scanned_lessons)
+        + _build_living_doc_items(repo_root, scanned_docs=scanned_docs)
     )
 
 
@@ -2801,8 +2849,17 @@ def build_reconhub_screen_blueprints(
         if (repo_root / "docs" / "ai-memory").is_dir():
             scanned_lessons = scan_ai_memory_lessons(repo_root)
 
+    specs = _blueprint_specs()
+    deep_anatomies: dict[str, dict[str, Any]] = {}
+    if repo_root is not None and (repo_root / "app" / "ui" / "pages").is_dir():
+        deep_anatomies = extract_all_screen_deep_anatomies(
+            repo_root,
+            specs,
+            page_snapshots=scanned_by_file,
+        )
+
     blueprints: list[dict[str, Any]] = []
-    for spec in _blueprint_specs():
+    for spec in specs:
         page_files: list[str] = list(spec["page_files"])
         routes: list[str] = list(spec["routes"])
         services_set: set[str] = set(spec["services"])
@@ -2850,6 +2907,8 @@ def build_reconhub_screen_blueprints(
             security_rules=spec["security_rules"],
         )
 
+        deep_anatomy = deep_anatomies.get(spec["code"]) or build_static_deep_anatomy(spec)
+
         meta: dict[str, Any] = {
             "routes": routes,
             "page_files": page_files,
@@ -2860,20 +2919,21 @@ def build_reconhub_screen_blueprints(
             "services": services_sorted,
             "related_lessons": lessons_sorted,
             "callback_count": callback_total,
+            "deep_anatomy": deep_anatomy,
         }
 
         blueprints.append(
             _make_item(
                 code=spec["code"],
                 project_code="RECONHUB",
-                title=spec["title"],
+                title=sanitize_kb_text(spec["title"]),
                 category="SCREEN_BLUEPRINT",
                 scope_tier="PROJECT_LOCAL",
                 stack_pack_code=None,
                 archetype_code=spec["archetype_code"],
-                summary=spec["summary"],
-                content_md=content_md,
-                prompt_core_md=prompt_core_md,
+                summary=sanitize_kb_text(spec["summary"]),
+                content_md=sanitize_kb_text(content_md),
+                prompt_core_md=sanitize_kb_text(prompt_core_md),
                 business_pitfalls=spec["business_pitfalls"],
                 tech_pitfalls=spec["tech_pitfalls"],
                 meta=meta,
