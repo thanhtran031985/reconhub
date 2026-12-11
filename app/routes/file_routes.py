@@ -210,3 +210,40 @@ def download_chat_attachment(attachment_id: int) -> Any:
     )
     resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+@file_bp.route("/download/ai-analyst-export/<int:msg_id>", methods=["GET"])
+def download_ai_analyst_export(msg_id: int) -> Any:
+    """Tải file Excel/Word từ AI Report Analyst (Task 1003 — anti-IDOR, confined, as_attachment)."""
+    from flask import request
+
+    ctx = get_current_ctx()
+    if ctx is None:
+        abort(401)
+
+    fmt = str(request.args.get("fmt") or "xlsx").strip().lower()
+    if fmt not in ("xlsx", "docx"):
+        abort(400)
+
+    from app.services.ai_analyst import prepare_export_file
+
+    res = prepare_export_file(ctx, msg_id, fmt)
+    if not res.ok or not isinstance(res.data, dict):
+        if res.code == ErrorCode.NOT_FOUND:
+            abort(404)
+        abort(403)
+
+    export_path = _resolve_confined_storage_path(str(res.data.get("file_path") or ""))
+    if export_path is None:
+        abort(403)
+    if not export_path.exists():
+        abort(404)
+
+    resp = send_file(
+        export_path,
+        as_attachment=True,
+        download_name=str(res.data.get("file_name") or export_path.name),
+        mimetype=str(res.data.get("media_type") or "application/octet-stream"),
+    )
+    resp.headers["Cache-Control"] = "no-store"
+    return resp

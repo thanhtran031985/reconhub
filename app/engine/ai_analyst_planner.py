@@ -1,0 +1,626 @@
+"""AI Analyst Planner (Task 1003 Bước 2).
+
+Chuyển câu hỏi tiếng Việt tự nhiên thành ``SemanticQueryIntent`` +
+``AiAnalystChartSpecDTO`` thông qua ``OllamaRuntimeClient`` (Local-First),
+tuyệt đối không sinh hoặc chạy Raw SQL từ LLM. Mọi kế hoạch đều đi qua
+``resolve_semantic_plan`` (và tối đa 1 lượt self-correction khi sai tên
+trường/toán tử).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import unicodedata
+from collections.abc import Callable
+from typing import Any
+
+from pydantic import ValidationError
+
+from app.engine.ollama_client import OllamaClientError, OllamaRuntimeClient
+from app.engine.semantic_planner import ResolvedSemanticPlan, resolve_semantic_plan
+from app.schemas.ai_analyst import VALID_ANALYST_CHART_TYPES, AiAnalystChartSpecDTO, AiAnalystQueryPlanDTO
+from app.schemas.errors import ErrorCode, ServiceError
+from app.schemas.semantic_query import (
+    AGGREGATIONS,
+    DATE_PARTS,
+    FILTER_OPERATORS,
+    RELATIVE_DATE_VALUES,
+    SemanticQueryIntent,
+)
+
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
+_MAX_HISTORY_TURNS = 4
+_REASONING_MODEL_HINTS = ("qwen3", "deepseek", "qwq", "r1", "gpt-oss")
+_MAX_PROMPT_FIELDS = 30
+
+_BILINGUAL_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "doanh": ("amount", "revenue", "amt", "total", "bill", "price", "money", "tien"),
+    "thu": ("amount", "revenue", "amt", "total", "bill"),
+    "tien": ("amount", "amt", "total", "price", "vat", "fee"),
+    "hoa": ("invoice", "inv", "bill", "so"),
+    "don": ("invoice", "inv", "bill", "order", "unit"),
+    "ngay": ("date", "day", "time", "dt"),
+    "thang": ("date", "month", "dt", "invoice_date", "transaction_date"),
+    "nam": ("date", "year", "dt", "invoice_date", "transaction_date"),
+    "khach": ("cust", "customer", "client", "payer"),
+    "hang": ("cust", "customer", "item", "cargo", "line"),
+    "chi": ("branch", "unit", "dept", "org", "site", "terminal"),
+    "nhanh": ("branch", "site", "terminal", "org"),
+    "vi": ("unit", "org", "dept", "branch"),
+    "trang": ("status", "state"),
+    "thai": ("status", "state"),
+    "loai": ("type", "kind", "cat"),
+    "so": ("no", "num", "code", "count", "qty", "quantity"),
+    "luong": ("qty", "quantity", "count", "cnt"),
+}
+
+
+def _strip_accents(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", text or "")
+    s = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return s.replace("đ", "d").replace("Đ", "D").lower()
+
+
+def _question_tokens(question: str) -> set[str]:
+    norm = _strip_accents(question)
+    raw_tokens = {t for t in re.split(r"[^a-z0-9]+", norm) if len(t) >= 2}
+    expanded = set(raw_tokens)
+    for tok in raw_tokens:
+        for syn in _BILINGUAL_SYNONYMS.get(tok, ()):
+            expanded.add(syn)
+    return expanded
+
+
+def select_relevant_fields_for_question(
+    fields: list[dict[str, Any]],
+    question: str,
+    *,
+    max_fields: int = _MAX_PROMPT_FIELDS,
+) -> list[dict[str, Any]]:
+    """Chọn tập trường liên quan nhất với câu hỏi khi Semantic Model có quá nhiều cột (>45)."""
+    if len(fields) <= max_fields:
+        return fields
+    q_tokens = _question_tokens(question)
+
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, f in enumerate(fields):
+        score = 0
+        haystack = _strip_accents(f"{f.get('code', '')} {f.get('label', '')} {f.get('table', '')}")
+        h_tokens = {t for t in re.split(r"[^a-z0-9]+", haystack) if len(t) >= 2}
+        for qt in q_tokens:
+            if qt in h_tokens:
+                score += 12
+            elif qt in haystack:
+                score += 6
+        role = str(f.get("role") or "").upper()
+        dtype = str(f.get("type") or "").upper()
+        if role == "MEASURE_CANDIDATE" or str(f.get("agg") or "").upper() not in ("", "NONE"):
+            score += 4
+        if dtype in ("DATE", "DATETIME"):
+            score += 3
+        if "FACT" in str(f.get("table") or "").upper():
+            score += 2
+        scored.append((score, -idx, f))
+
+    scored.sort(reverse=True)
+    return [item[2] for item in scored[:max_fields]]
+
+
+def _compact_field_entry(f: dict[str, Any], table_label: str) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "field_id": int(f["id"]),
+        "code": str(f.get("field_code") or ""),
+        "label": str(f.get("display_name") or f.get("field_code") or ""),
+        "type": str(f.get("data_type") or "STRING").upper(),
+        "role": str(f.get("field_role") or "").upper(),
+    }
+    if table_label:
+        out["table"] = table_label
+    agg = str(f.get("default_agg") or "").upper()
+    if agg and agg != "NONE":
+        out["agg"] = agg
+    return out
+
+
+def summarize_semantic_model_for_ai(
+    bundle: dict[str, Any],
+    *,
+    question: str | None = None,
+    max_fields: int = _MAX_PROMPT_FIELDS,
+    allowed_field_codes: list[str] | set[str] | None = None,
+) -> dict[str, Any]:
+    """Rút gọn metadata Semantic Model ACTIVE cho prompt LLM, loại bỏ hoàn toàn trường HIDDEN."""
+    model = bundle.get("model") or {}
+    version = bundle.get("version") or {}
+    fields_out: list[dict[str, Any]] = []
+    for table in bundle.get("tables") or []:
+        if table.get("is_visible") is False:
+            continue
+        table_label = str(table.get("display_name") or table.get("alias") or table.get("source_object") or "")
+        for f in table.get("fields") or []:
+            role = str(f.get("field_role") or "").upper()
+            if role == "HIDDEN" or f.get("is_visible") is False:
+                continue
+            fields_out.append(_compact_field_entry(f, table_label))
+
+    total_visible_fields = len(fields_out)
+    selection_mode = "auto_all"
+    allowed_set = {str(c).strip() for c in (allowed_field_codes or []) if str(c).strip()}
+    if allowed_set:
+        pinned = [f for f in fields_out if f["code"] in allowed_set]
+        if pinned:
+            fields_out = pinned
+            selection_mode = "pinned"
+    if selection_mode != "pinned" and question and len(fields_out) > max_fields:
+        fields_out = select_relevant_fields_for_question(fields_out, question, max_fields=max_fields)
+        selection_mode = "auto_top"
+
+    measures_out: list[dict[str, Any]] = []
+    for m in bundle.get("measures") or []:
+        if m.get("is_visible") is False:
+            continue
+        entry: dict[str, Any] = {
+            "measure_id": int(m["id"]),
+            "code": str(m.get("code") or ""),
+            "label": str(m.get("name") or m.get("code") or ""),
+        }
+        if m.get("aggregation"):
+            entry["agg"] = m["aggregation"]
+        measures_out.append(entry)
+
+    return {
+        "model_name": str(model.get("name") or model.get("code") or ""),
+        "model_version_id": int(version.get("id") or 0),
+        "total_visible_fields": total_visible_fields,
+        "selection_mode": selection_mode,
+        "fields": fields_out,
+        "measures": measures_out,
+        "allowed_operators": list(FILTER_OPERATORS),
+        "allowed_date_parts": list(DATE_PARTS),
+        "allowed_aggregations": list(AGGREGATIONS),
+        "allowed_relative_dates": list(RELATIVE_DATE_VALUES),
+        "allowed_chart_types": list(VALID_ANALYST_CHART_TYPES),
+    }
+
+
+def _parse_ollama_json(raw_text: str) -> dict[str, Any]:
+    """Trích xuất JSON object từ phản hồi của Ollama (hỗ trợ bỏ code fence)."""
+    text = (raw_text or "").strip()
+    if not text:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, "Ollama trả về nội dung rỗng.")
+
+    fence_match = _CODE_FENCE_RE.search(text)
+    if fence_match:
+        text = fence_match.group(1).strip()
+
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start == -1 or end <= start:
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR,
+                "Phản hồi của AI không đúng định dạng JSON SemanticQueryIntent.",
+            ) from None
+        try:
+            parsed = json.loads(text[start : end + 1])
+        except json.JSONDecodeError as exc:
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Không thể phân tích JSON từ AI: {exc}",
+            ) from exc
+
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("intent"), dict):
+        raise ServiceError(
+            ErrorCode.VALIDATION_ERROR,
+            "JSON trả về thiếu khối 'intent' hợp lệ.",
+        )
+    return parsed
+
+
+def _build_system_prompt(model_summary: dict[str, Any]) -> str:
+    """Dựng system prompt compact (giảm token cho Ollama CPU) hướng dẫn sinh SemanticQueryIntent JSON."""
+    fields_lines = "\n".join(
+        f"{f['field_id']}|{f['code']}|{f['label']}|{f['type']}|{f.get('table', '')}"
+        for f in model_summary.get("fields") or []
+    )
+    measures = list(model_summary.get("measures") or [])
+    if measures:
+        measures_lines = "\n".join(
+            f"{m['measure_id']}|{m['code']}|{m['label']}|{m.get('agg', '')}" for m in measures
+        )
+        measure_hint = '[{"measure_id": <id>}] hoặc [{"field_id": <id>, "aggregation": "SUM"}] (KHÔNG dùng cả measure_id và field_id trong cùng 1 phần tử)'
+        measures_block = f"MEASURES (measure_id|code|label|agg):\n{measures_lines}\n"
+    else:
+        measure_hint = '[{"field_id": <id>, "aggregation": "SUM|AVG|MIN|MAX|COUNT|COUNT_DISTINCT"}]'
+        measures_block = "MEASURES: (Chưa định nghĩa measure sẵn, hãy dùng field_id + aggregation)\n"
+
+    return (
+        f"Bạn là Trợ lý AI Phân tích Dữ liệu cho mô hình '{model_summary['model_name']}'.\n"
+        "Trả về ĐÚNG 1 JSON object gồm 3 khóa: intent, chart_spec, summary. KHÔNG sinh câu SQL.\n"
+        "Khuôn JSON:\n"
+        "{\n"
+        '  "intent": {\n'
+        '    "dimensions": [{"field_id": <int>, "date_part": "DAY|MONTH|QUARTER|YEAR (chỉ dùng nếu cần nhóm theo ngày)"}],\n'
+        f'    "measures": {measure_hint},\n'
+        '    "filters": [{"field_id": <int>, "operator": "=|>=|<=|BETWEEN|IN|LIKE_PREFIX|IS_NULL|RELATIVE_DATE", "value": <val>}],\n'
+        '    "sorts": [],\n'
+        '    "visual_type": "TABLE|BAR|LINE|PIE|KPI",\n'
+        '    "limit": 10000\n'
+        "  },\n"
+        '  "chart_spec": {"chart_type": "table|bar|line|pie|kpi", "title": "<tiêu đề>", "x_field": "<code hoặc null>", "y_fields": []},\n'
+        '  "summary": "<giải thích ngắn tiếng Việt>"\n'
+        "}\n"
+        "Quy tắc: BETWEEN dùng value là mảng 2 phần tử [from, to] (vd ngày ['2026-12-01','2026-12-31']). "
+        "CHỈ gắn date_part cho cột kiểu DATE/DATETIME (TUYỆT ĐỐI KHÔNG gắn cho cột NUMBER/STRING). "
+        "Ưu tiên cột chính có nhãn tiếng Việt rõ nghĩa. Chỉ dùng field_id/measure_id có trong danh sách sau:\n"
+        f"FIELDS (field_id|code|label|type|table):\n{fields_lines}\n"
+        f"{measures_block}"
+    )
+
+
+def _sanitize_intent_dict(intent_raw: dict[str, Any], bundle: dict[str, Any], version_id: int) -> dict[str, Any]:
+    """Chuẩn hóa nhẹ các lỗi cấu trúc hay gặp ở LLM nhỏ (vd gộp measure_id + field_id, date_part trên NUMBER)."""
+    out = dict(intent_raw)
+    out["model_version_id"] = version_id
+    valid_measure_ids = {int(m["id"]) for m in (bundle.get("measures") or [])}
+    field_types: dict[int, str] = {}
+    for tbl in bundle.get("tables") or []:
+        for fld in tbl.get("fields") or []:
+            field_types[int(fld["id"])] = str(fld.get("data_type") or "STRING").upper()
+
+    clean_dims: list[dict[str, Any]] = []
+    for d in out.get("dimensions") or []:
+        if not isinstance(d, dict) or not d.get("field_id"):
+            continue
+        fid = int(d["field_id"])
+        item: dict[str, Any] = {"field_id": fid}
+        dp = str(d.get("date_part") or "").strip().upper()
+        if dp in DATE_PARTS and field_types.get(fid, "") in ("DATE", "DATETIME"):
+            item["date_part"] = dp
+        if d.get("alias"):
+            item["alias"] = str(d["alias"])
+        clean_dims.append(item)
+    out["dimensions"] = clean_dims
+
+    clean_measures: list[dict[str, Any]] = []
+    for m in out.get("measures") or []:
+        if not isinstance(m, dict):
+            continue
+        m_mid = m.get("measure_id")
+        m_fid = m.get("field_id")
+        agg = str(m.get("aggregation") or "").strip().upper()
+        if m_mid is not None and int(m_mid) in valid_measure_ids:
+            clean_m: dict[str, Any] = {"measure_id": int(m_mid)}
+        elif m_fid is not None:
+            clean_m = {"field_id": int(m_fid), "aggregation": agg if agg in AGGREGATIONS else "SUM"}
+        elif m_mid is not None:
+            clean_m = {"measure_id": int(m_mid)}
+        else:
+            continue
+        if m.get("alias"):
+            clean_m["alias"] = str(m["alias"])
+        clean_measures.append(clean_m)
+    out["measures"] = clean_measures
+
+    clean_filters: list[dict[str, Any]] = []
+    for f in out.get("filters") or []:
+        if not isinstance(f, dict) or not f.get("field_id") or not f.get("operator"):
+            continue
+        op = str(f["operator"]).strip().upper()
+        val = f.get("value")
+        # Chuẩn hóa các biến thể operator hay gặp của model nhỏ, tuyệt đối không âm thầm bỏ filter
+        if op in ("=DATE", "DATE=", "DATE_EQ", "ON_DATE", "EQUALS", "EQ"):
+            op = "BETWEEN" if isinstance(val, list) and len(val) == 2 else "="
+        elif op in ("DATE_BETWEEN", "RANGE"):
+            op = "BETWEEN"
+        elif op in ("LIKE", "CONTAINS", "STARTS_WITH"):
+            op = "LIKE_PREFIX"
+        elif op == "=" and isinstance(val, list) and len(val) == 2:
+            op = "BETWEEN"
+        clean_filters.append({"field_id": int(f["field_id"]), "operator": op, "value": val})
+    out["filters"] = clean_filters
+    if not out.get("limit"):
+        out["limit"] = 10000
+    if not out.get("visual_type"):
+        out["visual_type"] = "TABLE"
+    return out
+
+
+def _normalize_chart_spec(
+    raw_spec: Any,
+    intent: SemanticQueryIntent,
+    bundle: dict[str, Any] | None = None,
+    question: str = "",
+) -> AiAnalystChartSpecDTO:
+    spec_dict = dict(raw_spec) if isinstance(raw_spec, dict) else {}
+    ctype = str(spec_dict.get("chart_type") or intent.visual_type or "table").strip().lower()
+    if ctype not in VALID_ANALYST_CHART_TYPES:
+        ctype = "table"
+    q_norm = _strip_accents(question)
+    if any(kw in q_norm for kw in ("bieu do tron", "pie")):
+        ctype = "pie"
+    elif any(kw in q_norm for kw in ("bieu do duong", "xu huong", "line")):
+        ctype = "line"
+    elif any(kw in q_norm for kw in ("bieu do cot", "bar chart")):
+        ctype = "bar"
+    elif "kpi" in q_norm:
+        ctype = "kpi"
+    elif not any(kw in q_norm for kw in ("bieu do", "chart", "do thi", "kpi")):
+        # Mặc định ưu tiên hiển thị dạng Bảng (table) theo thiết kế chuẩn
+        ctype = "table"
+
+    field_code_by_id: dict[int, str] = {}
+    measure_code_by_id: dict[int, str] = {}
+    if bundle:
+        for tbl in bundle.get("tables") or []:
+            for fld in tbl.get("fields") or []:
+                field_code_by_id[int(fld["id"])] = str(fld.get("field_code") or "")
+        for m in bundle.get("measures") or []:
+            measure_code_by_id[int(m["id"])] = str(m.get("code") or "")
+
+    raw_y = spec_dict.get("y_fields")
+    y_fields: list[str] = []
+    if isinstance(raw_y, list):
+        for y in raw_y:
+            if isinstance(y, dict):
+                if y.get("measure_id") and int(y["measure_id"]) in measure_code_by_id:
+                    y_fields.append(measure_code_by_id[int(y["measure_id"])])
+                elif y.get("field_id") and int(y["field_id"]) in field_code_by_id:
+                    y_fields.append(field_code_by_id[int(y["field_id"])])
+            elif y:
+                ys = str(y).strip()
+                if ys.isdigit() and int(ys) in field_code_by_id:
+                    y_fields.append(field_code_by_id[int(ys)])
+                else:
+                    y_fields.append(ys[:128])
+    return AiAnalystChartSpecDTO(
+        chart_type=ctype,  # type: ignore[arg-type]
+        title=str(spec_dict.get("title") or "")[:200],
+        x_field=str(spec_dict["x_field"])[:128] if spec_dict.get("x_field") else None,
+        y_fields=y_fields,
+        series_field=str(spec_dict["series_field"])[:128] if spec_dict.get("series_field") else None,
+    )
+
+
+def explain_compiled_sql(
+    resolved: ResolvedSemanticPlan,
+    intent: SemanticQueryIntent,
+    compiled_sql: str,
+    binds: dict[str, Any],
+) -> str:
+    """Diễn giải cách Semantic Engine tự sinh câu SQL từ SemanticQueryIntent (0 Raw LLM SQL)."""
+    root = resolved.root_table or {}
+    root_name = str(root.get("source_object") or root.get("alias") or "bảng gốc")
+    parts: list[str] = [f"Truy vấn xuất phát từ bảng gốc `{root_name}`"]
+    if resolved.join_steps:
+        joins = ", ".join(f"{j.rel_name} ({j.join_type})" for j in resolved.join_steps)
+        parts.append(f"nối (JOIN) qua {len(resolved.join_steps)} quan hệ: {joins}")
+    if resolved.selected_dims:
+        dims = ", ".join(
+            f"{d.source_column}" + (f" ({d.date_part})" if d.date_part else "")
+            for d in resolved.selected_dims
+        )
+        parts.append(f"nhóm theo chiều: {dims}")
+    if resolved.selected_measures:
+        meas = ", ".join(
+            f"{m.aggregation or 'EXPR'}({m.code})" for m in resolved.selected_measures
+        )
+        parts.append(f"tính chỉ số: {meas}")
+    if resolved.resolved_filters:
+        flts = ", ".join(f"{f.source_column} {f.operator}" for f in resolved.resolved_filters)
+        parts.append(f"lọc theo: {flts}")
+    if resolved.resolved_rls:
+        parts.append(f"áp dụng {len(resolved.resolved_rls)} chính sách bảo mật dòng (RLS)")
+    if binds:
+        parts.append(f"tham số hóa {len(binds)} bind param an toàn ({', '.join(sorted(binds.keys()))})")
+    parts.append(f"giới hạn tối đa {intent.limit} dòng")
+    if compiled_sql:
+        parts.append("và đã qua kiểm tra chỉ đọc SELECT-only của SQL Guard.")
+    return "; ".join(parts)
+
+
+def plan_question_with_ollama(
+    client: OllamaRuntimeClient,
+    *,
+    model_name: str,
+    question: str,
+    bundle: dict[str, Any],
+    history: list[dict[str, str]] | None = None,
+    max_corrections: int = 1,
+    allowed_field_codes: list[str] | set[str] | None = None,
+    on_progress: Callable[[list[dict[str, Any]], dict[str, Any]], None] | None = None,
+) -> AiAnalystQueryPlanDTO:
+    """Sinh SemanticQueryIntent từ câu hỏi tiếng Việt qua Ollama, kèm tối đa 1 lượt tự sửa và trace realtime."""
+    clean_question = (question or "").strip()
+    if not clean_question:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, "Câu hỏi không được để trống.")
+
+    version = bundle.get("version") or {}
+    version_id = int(version.get("id") or 0)
+    if version_id <= 0 or str(version.get("status") or "").upper() != "ACTIVE":
+        raise ServiceError(
+            ErrorCode.MODEL_VERSION_LOCKED,
+            "Chỉ Semantic Model ở trạng thái ACTIVE mới dùng được với AI Analyst.",
+        )
+
+    t0 = time.perf_counter()
+    model_summary = summarize_semantic_model_for_ai(
+        bundle,
+        question=clean_question,
+        allowed_field_codes=allowed_field_codes,
+    )
+    total_fields = sum(len(t.get("fields") or []) for t in (bundle.get("tables") or []))
+    hidden_count = max(0, total_fields - int(model_summary["total_visible_fields"]))
+    sys_prompt = _build_system_prompt(model_summary)
+
+    messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
+    for item in (history or [])[-_MAX_HISTORY_TURNS:]:
+        role = str(item.get("role") or "user").lower()
+        if role not in ("user", "assistant"):
+            role = "user"
+        content = str(item.get("content") or "").strip()
+        if content:
+            messages.append({"role": role, "content": content[:1500]})
+    messages.append({"role": "user", "content": clean_question})
+
+    llm_input_preview = json.dumps(messages, ensure_ascii=False, indent=2)
+    mode_txt = "đã ghim theo cấu hình" if model_summary.get("selection_mode") == "pinned" else "lọc tự động"
+    trace_extra: dict[str, Any] = {
+        "llm_model": model_name,
+        "llm_input_chars": len(llm_input_preview),
+        "llm_input_preview": llm_input_preview[:8000],
+        "llm_raw_output": "",
+        "llm_metrics": {},
+    }
+    trace_steps: list[dict[str, Any]] = [
+        {
+            "step": 1,
+            "key": "summarize_metadata",
+            "title": "Nạp & rút gọn dữ liệu gửi vào LLM",
+            "status": "OK",
+            "duration_ms": int((time.perf_counter() - t0) * 1000),
+            "detail": (
+                f"Mô hình '{model_summary['model_name']}': chọn {len(model_summary['fields'])}/{model_summary['total_visible_fields']} "
+                f"trường ({mode_txt}), {len(model_summary['measures'])} measure (ẩn {hidden_count} HIDDEN) · "
+                f"Payload gửi LLM: {len(llm_input_preview):,} ký tự."
+            ),
+        }
+    ]
+    if on_progress:
+        on_progress(list(trace_steps), dict(trace_extra))
+
+    last_err: ServiceError | None = None
+    total_attempts = max(1, 1 + max(0, int(max_corrections)))
+    model_lower = model_name.strip().lower()
+    disable_think: bool | None = False if any(h in model_lower for h in _REASONING_MODEL_HINTS) else None
+    for attempt in range(1, total_attempts + 1):
+        step_idx = len(trace_steps) + 1
+        running_step = {
+            "step": step_idx,
+            "key": f"ollama_attempt_{attempt}",
+            "title": f"Gửi dữ liệu & chờ LLM ({model_name}) phản hồi (lần {attempt})",
+            "status": "RUNNING",
+            "started_at_ms": int(time.time() * 1000),
+            "duration_ms": 0,
+            "detail": f"Đang gửi {len(llm_input_preview):,} ký tự tới Ollama và chờ sinh SemanticQueryIntent JSON...",
+        }
+        trace_steps.append(running_step)
+        if on_progress:
+            on_progress(list(trace_steps), dict(trace_extra))
+
+        t_call = time.perf_counter()
+        try:
+            chat_kwargs: dict[str, Any] = {
+                "model": model_name,
+                "messages": messages,
+                "format_schema": "json",
+                "options": {"temperature": 0.1, "num_predict": 400, "num_ctx": 4096},
+                "keep_alive": "10m",
+            }
+            if disable_think is not None:
+                chat_kwargs["think"] = disable_think
+            resp = client.chat(**chat_kwargs)
+        except OllamaClientError as exc:
+            call_ms = int((time.perf_counter() - t_call) * 1000)
+            trace_steps[-1] = {
+                "step": step_idx,
+                "key": f"ollama_attempt_{attempt}",
+                "title": f"Gọi Ollama Local ({model_name})",
+                "status": "ERROR",
+                "duration_ms": call_ms,
+                "detail": exc.message,
+            }
+            if on_progress:
+                on_progress(list(trace_steps), dict(trace_extra))
+            raise ServiceError(
+                exc.code,
+                exc.message,
+                {"trace_steps": trace_steps, **trace_extra, **exc.details},
+            ) from exc
+
+        call_ms = int((time.perf_counter() - t_call) * 1000)
+        raw_content = resp.content
+        metrics_obj = getattr(resp, "metrics", None)
+        metrics_dict = metrics_obj.to_dict() if metrics_obj is not None and hasattr(metrics_obj, "to_dict") else {}
+        trace_extra["llm_raw_output"] = (raw_content or "")[:6000]
+        trace_extra["llm_metrics"] = metrics_dict
+        tok_note = ""
+        if metrics_dict:
+            ptok = int(metrics_dict.get("prompt_tokens") or 0)
+            etok = int(metrics_dict.get("eval_tokens") or 0)
+            if ptok or etok:
+                tok_note = f" (prompt {ptok} tok, sinh {etok} tok)"
+
+        try:
+            parsed = _parse_ollama_json(raw_content)
+            intent_raw = _sanitize_intent_dict(dict(parsed["intent"]), bundle, version_id)
+            intent = SemanticQueryIntent.model_validate(intent_raw)
+            resolved = resolve_semantic_plan(intent, bundle)
+            chart_spec = _normalize_chart_spec(parsed.get("chart_spec"), intent, bundle, question=clean_question)
+            summary = str(parsed.get("summary") or "").strip()[:4000]
+            trace_steps[-1] = {
+                "step": step_idx,
+                "key": f"ollama_attempt_{attempt}",
+                "title": f"LLM phản hồi & kiểm chứng SemanticQueryIntent (lần {attempt})",
+                "status": "OK",
+                "duration_ms": call_ms,
+                "detail": (
+                    f"Phản hồi sau {call_ms / 1000:.2f}s{tok_note}: chọn {len(resolved.selected_dims)} chiều, "
+                    f"{len(resolved.selected_measures)} chỉ số, {len(resolved.resolved_filters)} bộ lọc, biểu đồ '{chart_spec.chart_type}'."
+                ),
+            }
+            if on_progress:
+                on_progress(list(trace_steps), dict(trace_extra))
+            return AiAnalystQueryPlanDTO(
+                intent=intent.model_dump(mode="json"),
+                chart_spec=chart_spec,
+                summary=summary,
+                attempts=attempt,
+                trace_steps=trace_steps,
+                sql_explanation=explain_compiled_sql(resolved, intent, "", {}),
+                llm_input_preview=trace_extra["llm_input_preview"],
+                llm_raw_output=trace_extra["llm_raw_output"],
+                llm_metrics=metrics_dict,
+            )
+        except ValidationError as exc:
+            err_msg = f"Lỗi cấu trúc SemanticQueryIntent: {exc.errors()[0].get('msg', str(exc))}"
+            last_err = ServiceError(ErrorCode.VALIDATION_ERROR, err_msg)
+        except ServiceError as exc:
+            last_err = exc
+
+        trace_steps[-1] = {
+            "step": step_idx,
+            "key": f"ollama_attempt_{attempt}",
+            "title": f"Kiểm chứng phản hồi LLM (lần {attempt})",
+            "status": "RETRY" if attempt < total_attempts else "ERROR",
+            "duration_ms": call_ms,
+            "detail": f"Phản hồi sau {call_ms / 1000:.2f}s{tok_note} nhưng lỗi: {last_err.message}",
+        }
+        if on_progress:
+            on_progress(list(trace_steps), dict(trace_extra))
+
+        if attempt < total_attempts:
+            messages.append({"role": "assistant", "content": raw_content[:2000]})
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"JSON vừa tạo bị lỗi kiểm chứng: {last_err.message}. "
+                        "Hãy sửa lại đúng field_id / measure_id / operator có trong Metadata và trả về JSON hợp lệ."
+                    ),
+                }
+            )
+            llm_input_preview = json.dumps(messages, ensure_ascii=False, indent=2)
+            trace_extra["llm_input_chars"] = len(llm_input_preview)
+            trace_extra["llm_input_preview"] = llm_input_preview[:8000]
+
+    assert last_err is not None
+    raise ServiceError(
+        last_err.code,
+        last_err.message,
+        {"trace_steps": trace_steps, **trace_extra, **last_err.details},
+    )

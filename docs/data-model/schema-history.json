@@ -1600,5 +1600,41 @@
     "migration_id": "0040_approval_notif_log",
     "task_id": null,
     "timestamp": "2026-12-11T09:29:14.327959+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_AI_ANALYST_MSG",
+    "migration_id": "0041_ai_analyst",
+    "task_id": null,
+    "timestamp": "2026-12-11T13:19:10.137649+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_AI_ANALYST_SESSION",
+    "migration_id": "0041_ai_analyst",
+    "task_id": null,
+    "timestamp": "2026-12-11T13:19:10.137649+00:00"
+  },
+  {
+    "after": "TEXT, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_AI_ANALYST_MSG.TRACE_JSON",
+    "migration_id": "0042_ai_analyst_trace",
+    "task_id": null,
+    "timestamp": "2026-12-11T14:03:24.236797+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_AI_ANALYST_MODEL_CFG",
+    "migration_id": "0043_ai_analyst_model_cfg",
+    "task_id": null,
+    "timestamp": "2026-12-11T15:05:48.656791+00:00"
   }
 ]

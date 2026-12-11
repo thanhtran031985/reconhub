@@ -5613,6 +5613,538 @@ tr.menus-drop-into > td {
 }
 
 /* =========================================================================
+   AI Report Analyst (/ai-analyst) — Modern AI Layout (Sidebar · Chat · Slider SQL)
+   ========================================================================= */
+.ai-analyst-page-root {
+  height: calc(100vh - var(--size-header, 52px) - var(--space-24, 24px));
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.ai-analyst-workspace {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+}
+
+.ai-analyst-sidebar {
+  width: 268px;
+  min-width: 240px;
+  max-width: 290px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--line);
+  background-color: var(--surface);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.ai-analyst-sidebar-closed {
+  display: none !important;
+}
+
+.ai-analyst-sidebar-head {
+  padding: var(--space-10) var(--space-12);
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  flex-shrink: 0;
+}
+
+.ai-analyst-session-list {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-6);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ai-analyst-session-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 8px;
+  padding: 2px 4px;
+}
+
+.ai-analyst-session-row:hover {
+  background-color: var(--surface-2);
+}
+
+.ai-analyst-session-row-active {
+  background-color: var(--primary-soft);
+}
+
+.ai-analyst-session-btn {
+  flex: 1 1 0%;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  padding: 6px 8px;
+  cursor: pointer;
+  color: var(--ink);
+  font-family: var(--font-ui);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ai-analyst-session-title {
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-analyst-session-meta {
+  font-size: 11px;
+  color: var(--ink-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-analyst-session-del {
+  border: none;
+  background: transparent;
+  color: var(--ink-soft);
+  cursor: pointer;
+  padding: 4px 6px;
+  border-radius: 6px;
+  flex-shrink: 0;
+}
+
+.ai-analyst-session-del:hover {
+  color: var(--crit);
+  background-color: var(--crit-soft);
+}
+
+.ai-analyst-main-chat {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background-color: var(--bg);
+}
+
+.ai-analyst-controls-bar {
+  display: grid;
+  grid-template-columns: 1.3fr 1.1fr 90px;
+  gap: var(--space-8);
+  padding: var(--space-8) var(--space-14);
+  border-bottom: 1px solid var(--line);
+  background-color: var(--surface-2);
+  flex-shrink: 0;
+}
+
+.ai-analyst-chat-body {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+  background-color: var(--bg);
+  background-image: radial-gradient(color-mix(in srgb, var(--line) 55%, transparent) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.ai-analyst-chat-body .chat-messages-pane {
+  background-color: transparent;
+  background-image: none;
+}
+
+.ai-analyst-left-rail-host {
+  width: 52px;
+  flex-shrink: 0;
+  align-self: flex-start;
+  height: fit-content;
+  max-height: calc(100% - 28px);
+  margin: var(--space-14) var(--space-4) var(--space-14) var(--space-14);
+  padding: var(--space-10) var(--space-6);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background-color: var(--surface);
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  overflow-y: auto;
+}
+
+.ai-analyst-welcome-hero {
+  max-width: 680px;
+  margin: var(--space-32) auto var(--space-16);
+  padding: var(--space-16) var(--space-20);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-10);
+}
+
+.ai-analyst-welcome-badge {
+  width: 44px;
+  height: 44px;
+  border-radius: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--primary-soft);
+  color: var(--primary);
+  border: 1px solid var(--line);
+}
+
+.ai-analyst-welcome-title {
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--ink);
+}
+
+.ai-analyst-welcome-sub {
+  font-size: 14px;
+  color: var(--ink-soft);
+}
+
+.ai-analyst-icon-rail {
+  width: 100%;
+  flex: 1 1 0%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-analyst-rail-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px !important;
+  color: var(--ink-soft) !important;
+  background-color: transparent !important;
+  border: 1px solid transparent !important;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.ai-analyst-rail-btn:hover:not(:disabled) {
+  background-color: var(--surface-2) !important;
+  color: var(--ink) !important;
+}
+
+.ai-analyst-rail-btn:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+}
+
+.ai-analyst-rail-btn-active {
+  color: var(--primary) !important;
+  background-color: var(--primary-soft) !important;
+  border: 1.5px solid var(--primary) !important;
+}
+
+.ai-analyst-rail-xlsx:not(:disabled) {
+  color: var(--ok) !important;
+}
+
+.ai-analyst-rail-xlsx:hover:not(:disabled) {
+  background-color: var(--ok-soft) !important;
+  color: var(--ok) !important;
+}
+
+.ai-analyst-rail-docx:not(:disabled) {
+  color: var(--primary) !important;
+}
+
+.ai-analyst-rail-docx:hover:not(:disabled) {
+  background-color: var(--primary-soft) !important;
+  color: var(--primary) !important;
+}
+
+.ai-analyst-rail-sep {
+  width: 24px;
+  height: 1px;
+  background-color: var(--line);
+  margin: 4px 0;
+  flex-shrink: 0;
+}
+
+.ai-analyst-rail-spacer {
+  height: 2px;
+}
+
+.ai-analyst-chat-column {
+  flex: 1 1 0%;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ai-analyst-table-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  padding-top: var(--space-6);
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.ai-analyst-tree-node {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background-color: var(--surface);
+  margin-bottom: 6px;
+  overflow: hidden;
+}
+
+.ai-analyst-tree-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  padding: 6px 10px;
+  background-color: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.ai-analyst-tree-children {
+  padding: 6px 10px 6px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ai-analyst-main-chat .chat-msg-other .chat-msg-col {
+  max-width: 88%;
+}
+
+.ai-analyst-result-card {
+  margin-top: 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background-color: var(--surface-2);
+  padding: var(--space-8);
+  overflow: hidden;
+}
+
+.ai-analyst-chat-table-wrap {
+  max-height: 320px;
+  width: 100%;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background-color: var(--surface);
+}
+
+.ai-analyst-msg-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-6);
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--line);
+}
+
+.ai-analyst-sql-slider {
+  width: 430px;
+  min-width: 360px;
+  max-width: 480px;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--line);
+  background-color: var(--surface);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.ai-analyst-slider-closed {
+  display: none !important;
+}
+
+.ai-analyst-slider-head {
+  height: 56px;
+  padding: 0 var(--space-14);
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  flex-shrink: 0;
+}
+
+.ai-analyst-slider-body {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow: auto;
+  padding: var(--space-12);
+}
+
+.ai-analyst-samples-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  padding: var(--space-8) var(--space-12) 0 var(--space-12);
+  justify-content: center;
+}
+
+.ai-analyst-sample-chip {
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background-color: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.ai-analyst-sample-chip:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.ai-analyst-trace-details {
+  margin-top: 4px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background-color: var(--surface-2);
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+.ai-analyst-trace-summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--primary);
+  user-select: none;
+}
+
+.ai-analyst-step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.ai-analyst-step-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-left: 8px;
+  border-left: 2px solid var(--primary);
+}
+
+.ai-analyst-step-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.ai-analyst-step-detail {
+  color: var(--ink-soft);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.ai-analyst-sql-inline {
+  margin-top: 8px;
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  line-height: 1.45;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background-color: var(--surface);
+  color: var(--ink);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow: auto;
+}
+
+.ai-analyst-sql-box {
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  padding: var(--space-10);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background-color: var(--surface-2);
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+}
+
+.ai-analyst-step-spinner {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  border: 2px solid var(--line);
+  border-top-color: var(--primary);
+  border-radius: 50%;
+  animation: aiAnalystSpin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+
+@keyframes aiAnalystSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.ai-analyst-sub-details {
+  margin-top: 6px;
+  border-top: 1px dashed var(--line);
+  padding-top: 4px;
+}
+
+.ai-analyst-sub-summary {
+  cursor: pointer;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-soft);
+  user-select: none;
+}
+
+.ai-analyst-sub-summary:hover {
+  color: var(--primary);
+}
+
+.ai-analyst-fields-scroll {
+  max-height: 360px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: var(--space-8);
+}
+
+/* =========================================================================
    Task 132: Visual Approval Flow Diagram (.aflow-*) — 100% Design Tokens
    ========================================================================= */
 

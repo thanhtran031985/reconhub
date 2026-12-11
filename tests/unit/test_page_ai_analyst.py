@@ -1,0 +1,166 @@
+"""Unit tests Bước 4 — Giao diện /ai-analyst (Master–Detail theo layout Chat, 4 trạng thái & RBAC)."""
+
+from __future__ import annotations
+
+import pytest
+
+from app.core.context import Ctx, Role
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _ensure_dash_app() -> None:
+    from app.ui.app import create_app
+
+    create_app()
+
+
+def test_ai_analyst_page_registered_and_rbac(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dash
+
+    import app.ui.pages.ai_analyst as page
+
+    assert page.MENU_CODE == "ai_analyst"
+    assert any(p.get("path") == "/ai-analyst" for p in dash.page_registry.values())
+
+    # Không đăng nhập -> cảnh báo không có quyền
+    monkeypatch.setattr(page, "get_current_ctx", lambda: None)
+    unauth = page.layout()
+    assert "Không có quyền truy cập" in str(unauth)
+
+    # Có đăng nhập nhưng thiếu menu ai_analyst -> cảnh báo không có quyền
+    monkeypatch.setattr(
+        page,
+        "get_current_ctx",
+        lambda: Ctx(user_id=2, username="u2", full_name="User 2", role=Role.VIEWER),
+    )
+    monkeypatch.setattr(page, "effective_menus", lambda _ctx: {"dashboard"})
+    denied = page.layout()
+    assert "Không có quyền truy cập" in str(denied)
+
+
+def test_ai_analyst_layout_uses_chat_master_detail_and_tabs(monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.ui.pages.ai_analyst as page
+    from app.schemas.errors import ServiceResult
+
+    ctx = Ctx(user_id=1, username="admin", full_name="Admin", role=Role.ADMIN)
+    monkeypatch.setattr(page, "get_current_ctx", lambda: ctx)
+    monkeypatch.setattr(page, "effective_menus", lambda _ctx: {"ai_analyst"})
+    monkeypatch.setattr(
+        page,
+        "list_active_models_for_analyst",
+        lambda _ctx: ServiceResult.success(
+            [{"model_id": 10, "code": "DTP", "name": "Doanh thu DTP", "active_version_id": 100, "version_no": 1}]
+        ),
+    )
+    monkeypatch.setattr(
+        page,
+        "list_ollama_models_for_analyst",
+        lambda _ctx: ServiceResult.success({"online": True, "models": ["qwen2.5:7b"], "warning": None}),
+    )
+    monkeypatch.setattr(page, "list_sessions", lambda _ctx: ServiceResult.success([]))
+    monkeypatch.setattr(
+        page,
+        "get_model_ai_fields_config",
+        lambda _ctx, _mid, _vid: ServiceResult.success({"total_fields": 5, "selected_codes": ["BRANCH_NAME"]}),
+    )
+
+    node = page.layout()
+    rendered = str(node)
+    # Bố cục AI hiện đại 3 vùng + thanh icon rail trái: Sidebar Phiên Chat · Left Rail · Chat Center · Slider SQL (ẩn)
+    assert page._TABLE_PAGE_SIZE == 20
+    assert "ai-analyst-page-root" in rendered
+    assert "ai-analyst-sidebar" in rendered
+    assert "ai-analyst-left-rail-host" in rendered
+    assert "ai-analyst-icon-rail" in rendered
+    assert "ai-analyst-main-chat" in rendered
+    assert "ai-analyst-slider-closed" in rendered
+    assert "ai-analyst-btn-new-session" in rendered
+    assert "Cuộc trò chuyện mới" in rendered
+    assert "ai-analyst-btn-open-fields" in rendered
+    assert "Trường LLM (1/5)" in rendered
+    assert "ai-analyst-fields-count-badge" in rendered
+    assert "Tôi là Trợ lý AI Dữ liệu, tôi có thể giúp gì cho bạn?" in rendered
+    assert "Sẵn sàng hỏi đáp dữ liệu" not in rendered
+    assert "Xin chào Admin" in rendered
+    assert "chat-detail-header" in rendered
+    assert "chat-messages-pane" in rendered
+    assert "chat-composer-card" in rendered
+    assert "chat-send-circle-btn" in rendered
+    assert "Kiểm chứng & SQL" in rendered
+    assert "Chạy lại Test" in rendered
+
+    # Danh sách sidebar ẩn phiên nháp rỗng cũ
+    visible = page._visible_sidebar_sessions(
+        [
+            {"id": 1, "title": "Phân tích dữ liệu mới", "msg_count": 0},
+            {"id": 2, "title": "Doanh thu theo chi nhánh", "msg_count": 2},
+        ]
+    )
+    assert [int(s["id"]) for s in visible] == [2]
+
+
+def test_ai_analyst_render_chart_and_table_helpers() -> None:
+    import app.ui.pages.ai_analyst as page
+
+    cols = [
+        {"key": "BRANCH", "label": "Chi nhánh", "data_type": "STRING"},
+        {"key": "TOTAL", "label": "Tổng tiền", "data_type": "NUMBER"},
+    ]
+    rows = [{"BRANCH": "Hà Nội", "TOTAL": 1200}, {"BRANCH": "Đà Nẵng", "TOTAL": 800}]
+
+    for ctype in ("bar", "line", "pie", "kpi", "table"):
+        vis = page.render_output_visual(
+            chart_spec={"chart_type": ctype, "title": "Demo", "x_field": "BRANCH", "y_fields": ["TOTAL"]},
+            columns=cols,
+            rows=rows,
+            dark_mode=False,
+        )
+        assert vis is not None
+        if ctype == "table":
+            assert "Table(" in str(vis)
+            assert "AgGrid" not in str(vis)
+
+    # Trạng thái trống & lỗi
+    empty_vis = page.render_output_visual(chart_spec={"chart_type": "bar"}, columns=[], rows=[], dark_mode=True)
+    assert "Chưa có dữ liệu" in str(empty_vis)
+
+    trace_node = page._render_trace_steps_block(
+        {
+            "duration_ms": 140,
+            "compiled_sql": "SELECT BRANCH_NAME FROM FACT_SALES",
+            "trace": {
+                "steps": [{"step": 1, "title": "Nạp metadata", "status": "OK", "duration_ms": 5, "detail": "1 bảng"}],
+                "sql_explanation": "Truy vấn từ FACT_SALES",
+            },
+        },
+        open_by_default=True,
+    )
+    assert "Quá trình xử lý (1 bước" in str(trace_node)
+    assert "SELECT BRANCH_NAME FROM FACT_SALES" in str(trace_node)
+
+    # Phân trang bảng 20 dòng/trang + cây chọn trường Bảng -> Field
+    many_rows = [{"BRANCH": f"CN {i}", "TOTAL": i * 10} for i in range(1, 21)]
+    tbl_paged = page.render_output_visual(
+        chart_spec={"chart_type": "table", "title": "Demo Paging"},
+        columns=cols,
+        rows=many_rows,
+        total_rows=25,
+        msg_id=99,
+        page=1,
+        page_size=20,
+    )
+    tbl_str = str(tbl_paged)
+    assert "Trang 1/2" in tbl_str
+    assert "25 dòng" in tbl_str
+    assert "Chi nhánh" in tbl_str
+
+    tree_nodes, badge_txt = page._render_fields_tree(
+        [
+            {"field_code": "BRANCH_NAME", "display_name": "Chi nhánh", "data_type": "STRING", "table_name": "Bảng A"},
+            {"field_code": "AMOUNT", "display_name": "Doanh thu", "data_type": "NUMBER", "table_name": "Bảng A"},
+        ],
+        selected_codes=["BRANCH_NAME"],
+    )
+    assert badge_txt == "Đã chọn: 1 / 2 trường"
+    assert "Bảng A" in str(tree_nodes)
+    assert "1/2" in str(tree_nodes)

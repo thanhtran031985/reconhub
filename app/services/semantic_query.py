@@ -350,7 +350,7 @@ def _rows_to_dicts(plan: SemanticQueryPlan, rows: list[tuple[Any, ...]]) -> list
 
 
 @service
-@requires_menu("report_center", "report_admin", "report_model", any_of=True)
+@requires_menu("report_center", "report_admin", "report_model", "ai_analyst", any_of=True)
 def execute_semantic_preview(
     ctx: Ctx,
     intent_payload: dict[str, Any] | SemanticQueryIntent,
@@ -403,7 +403,7 @@ def execute_semantic_preview(
 
 
 @service
-@requires_menu("report_center")
+@requires_menu("report_center", "ai_analyst", any_of=True)
 def execute_semantic_query_for_run(
     ctx: Ctx,
     model_version_id: int,

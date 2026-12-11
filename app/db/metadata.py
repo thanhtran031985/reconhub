@@ -2858,3 +2858,75 @@ recon_kb_item_revision = Table(
     Column("CREATED_AT", DateTime, nullable=False),
     Index("ix_kb_rev_item_ver", "ITEM_ID", "ITEM_VERSION"),
 )
+
+
+# ---------------------------------------------------------------------------
+# Task 1003: AI Report Analyst (Ollama Local · Chat · Test SQL · Export)
+# ---------------------------------------------------------------------------
+
+recon_ai_analyst_session = Table(
+    "RECON_AI_ANALYST_SESSION",
+    metadata,
+    pk_id_column(),
+    Column("TITLE", String(200), nullable=False),
+    Column(
+        "MODEL_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_RPT_MODEL.ID", name="fk_ai_analyst_sess_model", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column(
+        "MODEL_VERSION_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_RPT_MODEL_VER.ID", name="fk_ai_analyst_sess_ver", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column("OLLAMA_MODEL", String(120), nullable=False),
+    Column("CREATED_BY", String(60), nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Column("UPDATED_AT", DateTime, nullable=False),
+    Index("ix_ai_analyst_sess_owner_upd", "CREATED_BY", "UPDATED_AT"),
+)
+
+recon_ai_analyst_msg = Table(
+    "RECON_AI_ANALYST_MSG",
+    metadata,
+    pk_id_column(),
+    Column(
+        "SESSION_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_AI_ANALYST_SESSION.ID", name="fk_ai_analyst_msg_sess", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column("ROLE", String(20), nullable=False),
+    Column("CONTENT", Text, nullable=False),
+    Column("INTENT_JSON", Text, nullable=True),
+    Column("CHART_SPEC_JSON", Text, nullable=True),
+    Column("COMPILED_SQL", Text, nullable=True),
+    Column("BINDS_JSON", Text, nullable=True),
+    Column("TRACE_JSON", Text, nullable=True),
+    Column("ROW_COUNT", Integer, nullable=True),
+    Column("DURATION_MS", Integer, nullable=True),
+    Column("STATUS", String(20), nullable=False, default="OK", server_default="OK"),
+    Column("ERROR_CODE", String(60), nullable=True),
+    Column("ERROR_MESSAGE", String(500), nullable=True),
+    Column("CREATED_BY", String(60), nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    CheckConstraint("ROLE IN ('USER', 'ASSISTANT')", name="ck_ai_analyst_msg_role"),
+    CheckConstraint("STATUS IN ('OK', 'ERROR', 'RUNNING')", name="ck_ai_analyst_msg_status"),
+    Index("ix_ai_analyst_msg_sess_at", "SESSION_ID", "CREATED_AT"),
+)
+
+recon_ai_analyst_model_cfg = Table(
+    "RECON_AI_ANALYST_MODEL_CFG",
+    metadata,
+    Column(
+        "MODEL_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_RPT_MODEL.ID", name="fk_ai_analyst_mcfg_model", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    Column("ALLOWED_FIELD_CODES_JSON", Text, nullable=False),
+    Column("UPDATED_BY", String(60), nullable=False),
+    Column("UPDATED_AT", DateTime, nullable=False),
+)
