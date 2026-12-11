@@ -1,0 +1,71 @@
+"""Pydantic DTOs cho AI Report Analyst (Task 1003)."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator
+
+VALID_ANALYST_CHART_TYPES: tuple[str, ...] = ("bar", "line", "pie", "kpi", "table")
+VALID_ANALYST_MSG_ROLES: tuple[str, ...] = ("USER", "ASSISTANT")
+VALID_ANALYST_MSG_STATUSES: tuple[str, ...] = ("OK", "ERROR", "RUNNING")
+
+
+class AiAnalystSessionCreateDTO(BaseModel):
+    """Tạo phiên hỏi đáp mới gắn với một Semantic Model ACTIVE và Ollama model."""
+
+    title: str = Field(min_length=1, max_length=200)
+    model_id: int = Field(gt=0)
+    model_version_id: int = Field(gt=0)
+    ollama_model: str = Field(min_length=1, max_length=120)
+
+    @field_validator("title", "ollama_model")
+    @classmethod
+    def _strip_non_empty(cls, v: str) -> str:
+        s = v.strip()
+        if not s:
+            raise ValueError("Giá trị không được để trống.")
+        return s
+
+
+class AiAnalystAskDTO(BaseModel):
+    """Yêu cầu đặt câu hỏi tiếng Việt tự nhiên trong một phiên."""
+
+    session_id: int = Field(gt=0)
+    question: str = Field(min_length=1, max_length=4000)
+    ollama_model: str | None = Field(default=None, max_length=120)
+
+    @field_validator("question")
+    @classmethod
+    def _strip_question(cls, v: str) -> str:
+        s = v.strip()
+        if not s:
+            raise ValueError("Câu hỏi không được để trống.")
+        return s
+
+
+class AiAnalystChartSpecDTO(BaseModel):
+    """Đặc tả biểu đồ đề xuất bởi AI hoặc người dùng chuyển đổi trên UI."""
+
+    chart_type: Literal["bar", "line", "pie", "kpi", "table"] = "bar"
+    title: str = Field(default="", max_length=200)
+    x_field: str | None = Field(default=None, max_length=128)
+    y_fields: list[str] = Field(default_factory=list)
+    series_field: str | None = Field(default=None, max_length=128)
+
+
+class AiAnalystQueryPlanDTO(BaseModel):
+    """Kế hoạch truy vấn đã kiểm chứng do AI Analyst Planner trả về."""
+
+    intent: dict[str, Any]
+    chart_spec: AiAnalystChartSpecDTO
+    summary: str = Field(default="", max_length=4000)
+    attempts: int = Field(default=1, ge=1, le=2)
+
+
+class AiAnalystRetestDTO(BaseModel):
+    """Tham số chạy lại Test SQL hoặc đổi loại biểu đồ cho một message kết quả."""
+
+    msg_id: int = Field(gt=0)
+    chart_type: Literal["bar", "line", "pie", "kpi", "table"] | None = None
+    limit: int | None = Field(default=None, ge=1, le=10000)

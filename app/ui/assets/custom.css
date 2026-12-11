@@ -5613,6 +5613,191 @@ tr.menus-drop-into > td {
 }
 
 /* =========================================================================
+   AI Report Analyst (/ai-analyst) — Tái sử dụng layout Chat nội bộ (Task 1003)
+   ========================================================================= */
+.ai-analyst-page-root {
+  height: calc(100vh - var(--size-header, 52px) - var(--space-24, 24px));
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+
+.ai-analyst-workspace {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(340px, 38%) minmax(0, 1fr);
+}
+
+.ai-analyst-chat-pane {
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-right: 1px solid var(--line);
+  background-color: var(--surface);
+  overflow: hidden;
+}
+
+.ai-analyst-controls-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  border-bottom: 1px solid var(--line);
+  background-color: var(--surface-2);
+}
+
+.ai-analyst-session-bar {
+  display: flex;
+  align-items: flex-end;
+  gap: var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  border-bottom: 1px solid var(--line);
+}
+
+.ai-analyst-session-select {
+  flex: 1 1 0%;
+  min-width: 0;
+}
+
+.ai-analyst-samples-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  padding: var(--space-8) var(--space-12) 0 var(--space-12);
+}
+
+.ai-analyst-sample-chip {
+  font-size: 12px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background-color: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.ai-analyst-sample-chip:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.ai-analyst-output-pane {
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background-color: var(--surface);
+  overflow: hidden;
+}
+
+.ai-analyst-output-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  border-bottom: 1px solid var(--line);
+  flex-wrap: wrap;
+}
+
+.ai-analyst-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  flex-wrap: wrap;
+}
+
+.ai-analyst-tabs-root {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ai-analyst-tab-panel {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  padding: var(--space-12);
+}
+
+.ai-analyst-sql-box {
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  padding: var(--space-12);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background-color: var(--surface-2);
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.ai-analyst-msg-row {
+  display: flex;
+  flex-direction: column;
+  margin-bottom: var(--space-8);
+}
+
+.ai-analyst-msg-user {
+  align-items: flex-end;
+}
+
+.ai-analyst-msg-assistant {
+  align-items: flex-start;
+}
+
+.ai-analyst-bubble {
+  max-width: 88%;
+  padding: 8px 12px;
+  border-radius: 10px;
+  font-size: 13px;
+  line-height: 1.45;
+  border: 1px solid var(--line);
+}
+
+.ai-analyst-bubble-user {
+  background-color: var(--primary);
+  color: var(--mantine-color-white);
+  border-color: transparent;
+}
+
+.ai-analyst-bubble-assistant {
+  background-color: var(--surface);
+  color: var(--ink);
+}
+
+.ai-analyst-bubble-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--ink-soft);
+}
+
+@media (max-width: 1100px) {
+  .ai-analyst-workspace {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  }
+  .ai-analyst-chat-pane {
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+  }
+}
+
+/* =========================================================================
    Task 132: Visual Approval Flow Diagram (.aflow-*) — 100% Design Tokens
    ========================================================================= */
 

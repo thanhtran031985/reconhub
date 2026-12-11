@@ -67,6 +67,7 @@ MENUS: list[MenuDef] = [
     # thiết kế NOTIFICATION-01).
     MenuDef("notifications", "Thông báo", "QUAN_TRI", "/notifications", 70, "lucide:bell"),
     MenuDef("report_center", "Trung tâm báo cáo", "DOI_SOAT", "/reports", 70, "lucide:bar-chart-3"),
+    MenuDef("ai_analyst", "Trợ lý AI Dữ liệu", "DOI_SOAT", "/ai-analyst", 75, "lucide:sparkles"),
     MenuDef("report_history", "Lịch sử báo cáo", "DOI_SOAT", "/report-runs", 80, "lucide:clipboard-list"),
     # Task 66: tách card sức khỏe khỏi dashboard thành tab riêng.
     MenuDef("queue_health", "Hàng đợi & worker", "DOI_SOAT", "/queue-health", 90, "lucide:activity"),
@@ -107,6 +108,7 @@ ROLE_MENUS_SEED: dict[str, list[str]] = {
         "report_studio",
         "report_lov",
         "report_center",
+        "ai_analyst",
         "report_history",
         "queue_health",
         "notifications",
@@ -122,6 +124,7 @@ ROLE_MENUS_SEED: dict[str, list[str]] = {
         "issue",
         "datasets",
         "report_center",
+        "ai_analyst",
         "report_history",
         "queue_health",
         "notifications",
@@ -133,6 +136,7 @@ ROLE_MENUS_SEED: dict[str, list[str]] = {
         "template",
         "batch_def",
         "report_center",
+        "ai_analyst",
         "report_history",
         "queue_health",
         "chat",

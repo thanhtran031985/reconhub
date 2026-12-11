@@ -1,10 +1,294 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-11T09:29:14.111030+00:00",
+  "generated_at": "2026-12-11T13:19:10.006156+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_AI_ANALYST_SESSION.ID",
+          "name": "SESSION_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ROLE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CONTENT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "INTENT_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CHART_SPEC_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "COMPILED_SQL",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "BINDS_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ROW_COUNT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "DURATION_MS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "OK",
+          "foreign_key": null,
+          "name": "STATUS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ERROR_CODE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ERROR_MESSAGE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_BY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [
+        {
+          "column": "SESSION_ID",
+          "constraint_name": "fk_ai_analyst_msg_sess",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_AI_ANALYST_SESSION"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "SESSION_ID",
+            "CREATED_AT"
+          ],
+          "name": "ix_ai_analyst_msg_sess_at",
+          "unique": false
+        }
+      ],
+      "name": "RECON_AI_ANALYST_MSG",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0041_ai_analyst",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": []
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "TITLE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(200)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_RPT_MODEL.ID",
+          "name": "MODEL_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_RPT_MODEL_VER.ID",
+          "name": "MODEL_VERSION_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "OLLAMA_MODEL",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(120)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_BY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [
+        {
+          "column": "MODEL_ID",
+          "constraint_name": "fk_ai_analyst_sess_model",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_RPT_MODEL"
+        },
+        {
+          "column": "MODEL_VERSION_ID",
+          "constraint_name": "fk_ai_analyst_sess_ver",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_RPT_MODEL_VER"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "CREATED_BY",
+            "UPDATED_AT"
+          ],
+          "name": "ix_ai_analyst_sess_owner_upd",
+          "unique": false
+        }
+      ],
+      "name": "RECON_AI_ANALYST_SESSION",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0041_ai_analyst",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": []
+    },
     {
       "columns": [
         {
@@ -15550,6 +15834,6 @@
       ]
     }
   ],
-  "version": "0040_approval_notif_log",
+  "version": "0041_ai_analyst",
   "warnings": []
 }
