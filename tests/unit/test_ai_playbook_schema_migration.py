@@ -242,6 +242,17 @@ def test_kb_dtos_validation() -> None:
     stack_profile = StackProfileDTO(code="python-dash-mantine", label="Python Dash + Mantine")
     assert stack_profile.code == "python-dash-mantine"
 
+    assert export_opt.include_task_artifacts is True
+    assert export_opt.include_screenshots is True
+    opts_no_extra = KbBundleExportOptionsDTO(
+        project_name="Demo",
+        project_code="DEMO_APP",
+        include_task_artifacts=False,
+        include_screenshots=False,
+    )
+    assert opts_no_extra.include_task_artifacts is False
+    assert opts_no_extra.include_screenshots is False
+
 
 def test_alembic_0039_upgrade_downgrade_upgrade_and_zero_drift(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

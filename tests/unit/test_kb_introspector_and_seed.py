@@ -20,10 +20,13 @@ from app.engine.kb_introspector import (
     scan_ai_memory_lessons,
     scan_dash_pages,
     scan_living_docs,
+    scan_screen_screenshots_manifest,
+    scan_task_artifacts,
 )
 from app.engine.kb_seed_catalog import (
     VALID_CATEGORIES,
     VALID_SCOPE_TIERS,
+    _blueprint_specs,
     build_full_seed_catalog,
     build_initial_seed_projects,
     build_reconhub_screen_blueprints,
@@ -427,7 +430,7 @@ class TestKbSeedCatalog:
         # 1. SCR_AI_PLAYBOOK
         ai_da = by_code["SCR_AI_PLAYBOOK"]["meta"]["deep_anatomy"]
         assert len(ai_da["layout_and_components"]["toolbar_groups"]) >= 2
-        assert len(ai_da["layout_and_components"]["tabs"]) == 3
+        assert len(ai_da["layout_and_components"]["tabs"]) >= 7
         assert any(g["id"] == "kb-master-grid" and len(g["columns"]) >= 7 for g in ai_da["layout_and_components"]["grids"])
         assert len(ai_da["layout_and_components"]["modals_and_drawers"]) >= 5
         assert any(cb["kind"] == "server" and cb["service_calls"] for cb in ai_da["interaction_matrix"])
@@ -528,3 +531,159 @@ class TestKbSeedCatalog:
         third = extract_all_screen_deep_anatomies(tmp_path, specs)
         tabs = third["SCR_SAMPLE"]["layout_and_components"]["tabs"]
         assert any(t.get("value") == "new_tab" for t in tabs)
+
+    def test_scan_task_artifacts_maps_screens_redacts_secrets_and_stays_lightweight(
+        self, tmp_path: Path
+    ) -> None:
+        specs = _blueprint_specs()
+        scanned = scan_task_artifacts(REPO_ROOT, specs)
+        task_items = scanned["task_items"]
+        tasks_by_screen = scanned["tasks_by_screen"]
+
+        assert len(task_items) >= 50
+        task_dirs = {item["meta"]["task_dir"] for item in task_items}
+        assert "_template" not in task_dirs
+        assert "_archive" not in task_dirs
+
+        for item in task_items:
+            assert len(item["code"]) <= 80
+            assert item["code"].startswith("TASK_")
+            assert item["category"] == "PRD_SPEC_ADR"
+            assert item["scope_tier"] == "PROJECT_LOCAL"
+            assert item["archetype_code"] == "TASK_ARTIFACT"
+            assert item["project_code"] == "RECONHUB"
+            assert item["meta"]["artifact_kind"] == "TASK_ARTIFACT"
+            assert set(item["meta"]["task_files"].keys()) == {
+                "task_md",
+                "plan_md",
+                "decisions_md",
+                "checklist_md",
+            }
+
+        ai_task_nums = {entry["task_num"] for entry in tasks_by_screen.get("SCR_AI_PLAYBOOK", [])}
+        assert 999 in ai_task_nums
+        assert 1000 in ai_task_nums
+
+        aw_task_nums = {entry["task_num"] for entry in tasks_by_screen.get("SCR_APPROVAL_WORKFLOWS", [])}
+        assert 132 in aw_task_nums
+        assert 133 in aw_task_nums
+
+        # Kiểm tra SCREEN_BLUEPRINT.meta["related_tasks"] chỉ chứa metadata nhẹ, không nhồi task_files
+        blueprints = build_reconhub_screen_blueprints(REPO_ROOT)
+        by_code = {bp["code"]: bp for bp in blueprints}
+        ai_related = by_code["SCR_AI_PLAYBOOK"]["meta"]["related_tasks"]
+        assert any(t["task_num"] == 999 for t in ai_related)
+        for entry in ai_related:
+            assert set(entry.keys()) == {"code", "task_dir", "task_num", "title"}
+            assert "task_files" not in entry
+            assert "content_md" not in entry
+
+        # Kiểm tra khử secret và bỏ qua _template/_archive trên tmp_path
+        fake_tasks = tmp_path / "docs" / "tasks"
+        (fake_tasks / "_template").mkdir(parents=True)
+        (fake_tasks / "_template" / "task.md").write_text("# Template", encoding="utf-8")
+        (fake_tasks / "_archive").mkdir(parents=True)
+        (fake_tasks / "_archive" / "task.md").write_text("# Archive", encoding="utf-8")
+        t_dir = fake_tasks / "01-secret-test"
+        t_dir.mkdir(parents=True)
+        (t_dir / "task.md").write_text(
+            "# Task Secret Test!\n\nConnect oracle://admin:MyRealPass123@db.local:1521/ORCL and /ai-playbook\n",
+            encoding="utf-8",
+        )
+        fake_res = scan_task_artifacts(tmp_path, specs)
+        assert len(fake_res["task_items"]) == 1
+        fake_item = fake_res["task_items"][0]
+        assert "MyRealPass123" not in fake_item["meta"]["task_files"]["task_md"]
+        assert "<REDACTED_PASSWORD>" in fake_item["meta"]["task_files"]["task_md"]
+        assert "!" not in fake_item["title"]
+        assert "SCR_AI_PLAYBOOK" in fake_item["meta"]["related_screens"]
+
+    def test_scan_screen_screenshots_manifest_blocks_traversal_and_missing_files(
+        self, tmp_path: Path
+    ) -> None:
+        import json
+
+        shots_dir = tmp_path / "docs" / "ai-playbook" / "screenshots"
+        valid_dir = shots_dir / "SCR_AI_PLAYBOOK"
+        valid_dir.mkdir(parents=True)
+        valid_file = valid_dir / "main.png"
+        valid_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        outside_file = tmp_path / "secret.png"
+        outside_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+        manifest = {
+            "screenshots": [
+                {
+                    "screen_code": "SCR_AI_PLAYBOOK",
+                    "rel_path": "SCR_AI_PLAYBOOK/main.png",
+                    "kind": "SCREEN",
+                    "title": "Màn hình chính!",
+                    "caption": "Ảnh chụp hợp lệ",
+                },
+                {
+                    "screen_code": "SCR_AI_PLAYBOOK",
+                    "rel_path": "../../../secret.png",
+                    "kind": "SCREEN",
+                    "title": "Traversal",
+                },
+                {
+                    "screen_code": "SCR_AI_PLAYBOOK",
+                    "rel_path": "SCR_AI_PLAYBOOK/missing.png",
+                    "kind": "MODAL",
+                    "title": "Missing",
+                },
+                {
+                    "screen_code": "SCR_AI_PLAYBOOK",
+                    "rel_path": "/abs/path.png",
+                    "kind": "SCREEN",
+                    "title": "Absolute",
+                },
+            ]
+        }
+        (shots_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        grouped = scan_screen_screenshots_manifest(tmp_path)
+        assert list(grouped.keys()) == ["SCR_AI_PLAYBOOK"]
+        assert len(grouped["SCR_AI_PLAYBOOK"]) == 1
+        entry = grouped["SCR_AI_PLAYBOOK"][0]
+        assert entry["rel_path"] == "SCR_AI_PLAYBOOK/main.png"
+        assert entry["filename"] == "main.png"
+        assert "!" not in entry["title"]
+
+    def test_full_catalog_includes_task_artifacts_project_prompt_and_doc_roles(self) -> None:
+        catalog = build_full_seed_catalog(REPO_ROOT)
+        items = catalog["items"]
+        by_code = {item["code"]: item for item in items}
+
+        task_artifacts = [i for i in items if i["archetype_code"] == "TASK_ARTIFACT"]
+        assert len(task_artifacts) >= 50
+        assert any(i["meta"]["task_num"] == 999 for i in task_artifacts)
+
+        assert "PROMPT_RECONHUB_SCREEN_PORT" in by_code
+        prompt_item = by_code["PROMPT_RECONHUB_SCREEN_PORT"]
+        assert prompt_item["category"] == "PROMPT_TEMPLATE"
+        assert prompt_item["project_code"] == "RECONHUB"
+        assert prompt_item["scope_tier"] == "PROJECT_LOCAL"
+        assert prompt_item["archetype_code"] == "PROJECT_PROMPT"
+        assert prompt_item["meta"]["doc_role"] == "PROMPT"
+        assert prompt_item["meta"]["is_project_doc"] is True
+        assert prompt_item["prompt_core_md"] and "{{project_name}}" in prompt_item["prompt_core_md"]
+
+        prd_doc = by_code["DOC_RECONHUB_PRD"]
+        assert prd_doc["meta"]["doc_role"] == "PRD"
+        assert prd_doc["meta"]["is_project_doc"] is True
+
+        ds_doc = by_code["DOC_RECONHUB_DESIGN_SYSTEM"]
+        assert ds_doc["meta"]["doc_role"] == "DESIGN_SYSTEM"
+        assert ds_doc["meta"]["is_project_doc"] is True
+
+        spec_doc = by_code["DOC_SPEC_00_OVERVIEW"]
+        assert spec_doc["meta"]["doc_role"] == "SPEC"
+        assert spec_doc["meta"]["is_project_doc"] is True
+
+        # Khi repo_root is None -> related_tasks và screenshots mặc định []
+        no_root_bps = build_reconhub_screen_blueprints(repo_root=None)
+        for bp in no_root_bps:
+            assert bp["meta"]["related_tasks"] == []
+            assert bp["meta"]["screenshots"] == []

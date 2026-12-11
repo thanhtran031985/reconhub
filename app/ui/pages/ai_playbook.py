@@ -41,6 +41,7 @@ from dash import ctx as dash_ctx
 from dash_iconify import DashIconify
 from pydantic import ValidationError
 
+import app.services.ai_playbook as kb_svc
 from app.core.context import Ctx
 from app.core.session import get_current_ctx
 from app.schemas.ai_playbook import (
@@ -168,6 +169,27 @@ _SEVERITY_LABELS: dict[str, str] = {
     "LOW": "Thấp",
 }
 
+TASK_FILE_TABS: list[str] = ["task.md", "plan.md", "decisions.md", "checklist.md"]
+
+SHOT_KIND_FILTER_OPTIONS: list[dict[str, str]] = [
+    {"value": "ALL", "label": "Tất cả"},
+    {"value": "SCREEN", "label": "Màn hình chính"},
+    {"value": "FEATURE", "label": "Chức năng / Tab"},
+    {"value": "MODAL", "label": "Modal / Drawer"},
+]
+
+SHOT_KIND_LABELS: dict[str, str] = {
+    "SCREEN": "Màn hình chính",
+    "FEATURE": "Chức năng / Tab",
+    "MODAL": "Modal / Drawer",
+}
+
+SHOT_KIND_BADGE_COLORS: dict[str, str] = {
+    "SCREEN": "primary",
+    "FEATURE": "info",
+    "MODAL": "purple",
+}
+
 
 # ---------------------------------------------------------------------------
 # Pure Helpers (chuẩn hóa dữ liệu, dựng URL tải gói, render thành phần)
@@ -289,6 +311,8 @@ def build_starter_kit_download_url(
     ai_targets: list[str] | None,
     include_blueprints: bool | None,
     include_explorer: bool | None,
+    include_task_artifacts: bool | None = True,
+    include_screenshots: bool | None = True,
 ) -> str:
     """Dựng URL GET `/download/ai-playbook-kit?...` tương thích hoàn toàn với `app/routes/kb_routes.py`."""
     eff_mode = str(export_mode or "NEW_PROJECT").strip().upper() or "NEW_PROJECT"
@@ -317,6 +341,8 @@ def build_starter_kit_download_url(
         "ai_targets": ",".join(eff_ai),
         "include_blueprints": "1" if include_blueprints else "0",
         "include_explorer": "1" if include_explorer else "0",
+        "include_task_artifacts": "1" if include_task_artifacts else "0",
+        "include_screenshots": "1" if include_screenshots else "0",
     }
     if eff_packs:
         params["stack_packs"] = ",".join(eff_packs)
@@ -1079,6 +1105,273 @@ def render_detail_content_panel(item: dict[str, Any] | None) -> Any:
     )
 
 
+def _compact_screen_context(
+    raw_ctx: Mapping[str, Any] | None,
+    item: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Chuẩn hóa metadata ngữ cảnh màn hình để lưu gọn trong dcc.Store (UI-012)."""
+    data = raw_ctx if isinstance(raw_ctx, Mapping) else {}
+    project_docs: list[dict[str, Any]] = []
+    for doc in data.get("project_docs") or []:
+        if not isinstance(doc, Mapping) or doc.get("id") is None:
+            continue
+        project_docs.append(
+            {
+                "id": int(doc["id"]),
+                "code": str(doc.get("code") or "").strip(),
+                "title": str(doc.get("title") or doc.get("code") or "").strip(),
+                "category": str(doc.get("category") or "").strip().upper(),
+                "doc_kind": str(doc.get("doc_kind") or "").strip().upper(),
+            }
+        )
+
+    related_tasks: list[dict[str, Any]] = []
+    for idx, task in enumerate(data.get("related_tasks") or []):
+        if not isinstance(task, Mapping):
+            continue
+        raw_id = task.get("item_id") if task.get("item_id") is not None else task.get("id")
+        task_item_id = int(raw_id) if raw_id is not None else None
+        code = str(task.get("task_code") or task.get("code") or f"TASK_{idx + 1}").strip()
+        title = str(task.get("title") or code).strip()
+        raw_files_obj = task.get("task_files") or task.get("files")
+        raw_files: Mapping[str, Any] = raw_files_obj if isinstance(raw_files_obj, Mapping) else {}
+        files: dict[str, str] = {}
+        for fname in TASK_FILE_TABS:
+            alt_key = fname.replace(".", "_")
+            val = raw_files.get(fname)
+            if val is None:
+                val = raw_files.get(alt_key)
+            if val is None:
+                val = task.get(alt_key)
+            if val is None and fname == "task.md":
+                val = task.get("content_md")
+            files[fname] = str(val or "")
+        related_tasks.append(
+            {
+                "key": f"{task_item_id if task_item_id is not None else idx}:{code}",
+                "item_id": task_item_id,
+                "code": code,
+                "title": title,
+                "files": files,
+            }
+        )
+
+    item_meta = item.get("meta") if isinstance(item, Mapping) else {}
+    item_meta_map: Mapping[str, Any] = item_meta if isinstance(item_meta, Mapping) else {}
+    is_direct_task = bool(
+        item
+        and (
+            str(item.get("category") or "").upper() == "TASK_ARTIFACT"
+            or str(item.get("archetype_code") or "").upper() == "TASK_ARTIFACT"
+            or str(item_meta_map.get("artifact_kind") or "").upper() == "TASK_ARTIFACT"
+        )
+    )
+    if not related_tasks and is_direct_task:
+        assert item is not None
+        item_id_val = int(item["id"]) if item.get("id") is not None else None
+        code = str(item.get("code") or "TASK_ARTIFACT").strip()
+        meta_files_obj = item_meta_map.get("task_files")
+        meta_files: Mapping[str, Any] = meta_files_obj if isinstance(meta_files_obj, Mapping) else {}
+        direct_files: dict[str, str] = {}
+        for fname in TASK_FILE_TABS:
+            alt_key = fname.replace(".", "_")
+            val = meta_files.get(fname)
+            if val is None:
+                val = meta_files.get(alt_key)
+            if val is None and fname == "task.md":
+                val = item.get("content_md")
+            direct_files[fname] = str(val or "")
+        related_tasks.append(
+            {
+                "key": f"{item_id_val if item_id_val is not None else 0}:{code}",
+                "item_id": item_id_val,
+                "code": code,
+                "title": str(item.get("title") or code).strip(),
+                "files": direct_files,
+            }
+        )
+
+    screenshots: list[dict[str, Any]] = []
+    for shot in data.get("screenshots") or []:
+        if not isinstance(shot, Mapping):
+            continue
+        url = str(shot.get("url") or "").strip()
+        if not url:
+            continue
+        kind = str(shot.get("kind") or "SCREEN").strip().upper()
+        if kind not in SHOT_KIND_LABELS:
+            kind = "SCREEN"
+        screenshots.append(
+            {
+                "kind": kind,
+                "title": str(shot.get("title") or shot.get("filename") or "Ảnh chụp màn hình").strip(),
+                "caption": str(shot.get("caption") or "").strip(),
+                "url": url,
+            }
+        )
+
+    return {
+        "item_id": int(item["id"]) if (item and item.get("id") is not None) else None,
+        "project_docs": project_docs,
+        "related_tasks": related_tasks,
+        "screenshots": screenshots,
+    }
+
+
+def _fetch_screen_context(
+    ctx: Ctx | None,
+    item_id: int | None,
+    item: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    if ctx is None or not item_id:
+        return _compact_screen_context({}, item)
+    fn = getattr(kb_svc, "get_kb_screen_context", None)
+    if callable(fn):
+        try:
+            res = fn(ctx, int(item_id))
+            if getattr(res, "ok", False) and isinstance(getattr(res, "data", None), Mapping):
+                return _compact_screen_context(res.data, item)
+        except Exception:
+            pass
+    return _compact_screen_context({}, item)
+
+
+def render_project_docs_panel(project_docs: Sequence[Mapping[str, Any]] | None) -> Any:
+    docs = [d for d in (project_docs or []) if isinstance(d, Mapping) and d.get("id") is not None]
+    if not docs:
+        return html.Div(
+            className="kb-project-jump-bar",
+            children=[
+                DashIconify(icon="lucide:book-open", width=14),
+                dmc.Text("Tài liệu dự án:", size="xs", fw=600, c="var(--ink-soft)"),
+                dmc.Text("Chưa có tài liệu dự án liên kết.", size="xs", c="dimmed"),
+            ],
+        )
+
+    chips: list[Any] = [
+        dmc.Group(
+            gap=4,
+            align="center",
+            children=[
+                DashIconify(icon="lucide:book-open", width=14),
+                dmc.Text("Tài liệu dự án:", size="xs", fw=600, c="var(--ink-soft)"),
+            ],
+        )
+    ]
+    for doc in docs:
+        doc_id = int(doc["id"])
+        label = str(doc.get("title") or doc.get("code") or f"Tài liệu {doc_id}").strip()
+        chips.append(
+            dmc.Button(
+                label,
+                id={"type": "kb-jump-item", "item_id": doc_id},
+                size="compact-xs",
+                variant="light",
+                color="primary",
+                leftSection=DashIconify(icon="lucide:file-text", width=12),
+                n_clicks=0,
+            )
+        )
+    return html.Div(className="kb-project-jump-bar", children=chips)
+
+
+def _resolve_task_file_content(task_entry: Mapping[str, Any] | None, file_name: str | None) -> str:
+    if not task_entry:
+        return "Chưa có dữ liệu hồ sơ task."
+    eff_file = str(file_name or "task.md").strip()
+    if eff_file not in TASK_FILE_TABS:
+        eff_file = "task.md"
+    files_obj = task_entry.get("files")
+    files: Mapping[str, Any] = files_obj if isinstance(files_obj, Mapping) else {}
+    content = str(files.get(eff_file) or "").strip()
+    if not content:
+        return f"Tệp {eff_file} hiện chưa có nội dung cho task này."
+    return content
+
+
+def _build_task_panel_state(
+    screen_ctx: Mapping[str, Any] | None,
+    selected_task_key: str | None = None,
+    active_file: str | None = "task.md",
+    current_item_id: int | None = None,
+) -> tuple[list[dict[str, str]], str | None, str, bool]:
+    tasks = list((screen_ctx or {}).get("related_tasks") or [])
+    options: list[dict[str, str]] = []
+    chosen: Mapping[str, Any] | None = None
+    for t in tasks:
+        if not isinstance(t, Mapping):
+            continue
+        key = str(t.get("key") or "")
+        code = str(t.get("code") or key)
+        title = str(t.get("title") or code)
+        label = f"{code} — {title}" if title and title != code else code
+        options.append({"value": key, "label": label})
+        if selected_task_key and key == selected_task_key:
+            chosen = t
+    if chosen is None and tasks:
+        chosen = tasks[0]
+    selected_val = str(chosen.get("key")) if chosen else None
+    preview_text = _resolve_task_file_content(chosen, active_file)
+    target_id = chosen.get("item_id") if chosen else None
+    open_disabled = target_id is None or (current_item_id is not None and int(target_id) == int(current_item_id))
+    return options, selected_val, preview_text, open_disabled
+
+
+def _filter_screenshots(
+    screenshots: Sequence[Mapping[str, Any]] | None,
+    kind_filter: str | None = "ALL",
+) -> list[dict[str, Any]]:
+    eff_kind = str(kind_filter or "ALL").strip().upper() or "ALL"
+    out: list[dict[str, Any]] = []
+    for shot in screenshots or []:
+        if not isinstance(shot, Mapping) or not shot.get("url"):
+            continue
+        skind = str(shot.get("kind") or "SCREEN").strip().upper()
+        if eff_kind != "ALL" and skind != eff_kind:
+            continue
+        out.append(dict(shot))
+    return out
+
+
+def render_screenshots_grid(
+    screenshots: Sequence[Mapping[str, Any]] | None,
+    kind_filter: str | None = "ALL",
+) -> Any:
+    filtered = _filter_screenshots(screenshots, kind_filter)
+    if not filtered:
+        msg = (
+            "Chưa có ảnh chụp màn hình nào cho mục này."
+            if not (screenshots or [])
+            else "Không có ảnh chụp nào khớp bộ lọc đang chọn."
+        )
+        return dmc.Text(msg, size="xs", c="dimmed")
+
+    cards: list[Any] = []
+    for idx, shot in enumerate(filtered):
+        kind = str(shot.get("kind") or "SCREEN").upper()
+        kind_label = SHOT_KIND_LABELS.get(kind, kind)
+        badge_color = SHOT_KIND_BADGE_COLORS.get(kind, "info")
+        title = str(shot.get("title") or f"Ảnh chụp {idx + 1}")
+        cards.append(
+            html.Button(
+                id={"type": "kb-open-shot", "index": idx},
+                type="button",
+                className="kb-shot-card",
+                n_clicks=0,
+                children=[
+                    html.Img(
+                        src=str(shot["url"]),
+                        alt=title,
+                        className="kb-shot-thumb",
+                    ),
+                    dmc.Badge(kind_label, color=badge_color, variant="light", size="xs"),
+                    dmc.Text(title, size="xs", fw=600, c="var(--ink)", lineClamp=1),
+                ],
+            )
+        )
+    return cards
+
+
 def render_revisions_panel(
     revisions: list[dict[str, Any]] | None,
     *,
@@ -1583,6 +1876,22 @@ def _build_export_modal(stack_options: list[dict[str, str]]) -> dmc.Modal:
                                 size="xs",
                             )
                         ),
+                        _inline_switch(
+                            dmc.Switch(
+                                id="kb-exp-inc-tasks",
+                                label="Kèm Hồ sơ Task (task/plan/decisions/checklist)",
+                                checked=True,
+                                size="xs",
+                            )
+                        ),
+                        _inline_switch(
+                            dmc.Switch(
+                                id="kb-exp-inc-screenshots",
+                                label="Kèm Ảnh chụp Screenshot",
+                                checked=True,
+                                size="xs",
+                            )
+                        ),
                     ],
                 ),
                 dmc.Text(
@@ -1734,6 +2043,16 @@ def layout(**_: Any) -> Any:
     )
     promote_style: dict[str, str] = {} if show_promote else {"display": "none"}
     has_item = initial_item is not None
+    initial_screen_ctx = _fetch_screen_context(ctx, initial_selected_id, initial_item)
+    (
+        initial_task_opts,
+        initial_task_val,
+        initial_task_preview,
+        initial_task_open_disabled,
+    ) = _build_task_panel_state(
+        initial_screen_ctx,
+        current_item_id=initial_selected_id,
+    )
 
     return html.Div(
         className="kb-page-root",
@@ -1743,6 +2062,8 @@ def layout(**_: Any) -> Any:
             dcc.Store(id="kb-projects-store", data=projects),
             dcc.Store(id="kb-selected-item-id", data=initial_selected_id),
             dcc.Store(id="kb-active-item-store", data=initial_item),
+            dcc.Store(id="kb-screen-context-store", data=initial_screen_ctx),
+            dcc.Store(id="kb-lightbox-index", data=0),
             dcc.Store(id="kb-refresh-seq", data=0),
             dcc.Store(id="kb-editor-state", data=None),
             dmc.NotificationContainer(id="kb-toast-slot", position="top-right", zIndex=9999),
@@ -2040,6 +2361,136 @@ def layout(**_: Any) -> Any:
                                                         children=render_detail_meta_panel(initial_item),
                                                     ),
                                                     html.Div(
+                                                        id="kb-project-docs-panel",
+                                                        children=render_project_docs_panel(
+                                                            initial_screen_ctx.get("project_docs")
+                                                        ),
+                                                    ),
+                                                    html.Div(
+                                                        id="kb-task-artifacts-panel",
+                                                        className="kb-task-artifacts-box",
+                                                        style={} if initial_task_opts else {"display": "none"},
+                                                        children=[
+                                                            dmc.Group(
+                                                                justify="space-between",
+                                                                align="center",
+                                                                wrap="wrap",
+                                                                gap="xs",
+                                                                children=[
+                                                                    dmc.Group(
+                                                                        gap=6,
+                                                                        align="center",
+                                                                        children=[
+                                                                            DashIconify(
+                                                                                icon="lucide:folder-kanban",
+                                                                                width=15,
+                                                                            ),
+                                                                            dmc.Text(
+                                                                                "Hồ sơ Task liên quan",
+                                                                                size="sm",
+                                                                                fw=600,
+                                                                                c="var(--ink)",
+                                                                            ),
+                                                                        ],
+                                                                    ),
+                                                                    dmc.Group(
+                                                                        gap="xs",
+                                                                        align="center",
+                                                                        children=[
+                                                                            dmc.Select(
+                                                                                id="kb-task-select",
+                                                                                data=initial_task_opts,
+                                                                                value=initial_task_val,
+                                                                                allowDeselect=False,
+                                                                                size="xs",
+                                                                                w=280,
+                                                                                **{
+                                                                                    "aria-label": "Chọn task liên quan"
+                                                                                },
+                                                                            ),
+                                                                            dmc.Button(
+                                                                                "Mở mục Task đầy đủ",
+                                                                                id="kb-btn-open-full-task",
+                                                                                variant="light",
+                                                                                size="xs",
+                                                                                leftSection=DashIconify(
+                                                                                    icon="lucide:external-link",
+                                                                                    width=13,
+                                                                                ),
+                                                                                disabled=initial_task_open_disabled,
+                                                                            ),
+                                                                        ],
+                                                                    ),
+                                                                ],
+                                                            ),
+                                                            dmc.Tabs(
+                                                                id="kb-task-file-tabs",
+                                                                value="task.md",
+                                                                children=dmc.TabsList(
+                                                                    children=[
+                                                                        dmc.TabsTab("task.md", value="task.md"),
+                                                                        dmc.TabsTab("plan.md", value="plan.md"),
+                                                                        dmc.TabsTab(
+                                                                            "decisions.md", value="decisions.md"
+                                                                        ),
+                                                                        dmc.TabsTab(
+                                                                            "checklist.md", value="checklist.md"
+                                                                        ),
+                                                                    ]
+                                                                ),
+                                                            ),
+                                                            html.Pre(
+                                                                id="kb-task-file-preview",
+                                                                className="kb-code-preview kb-code-preview-sm",
+                                                                children=initial_task_preview,
+                                                            ),
+                                                        ],
+                                                    ),
+                                                    html.Div(
+                                                        id="kb-screenshots-panel",
+                                                        className="kb-task-artifacts-box",
+                                                        children=[
+                                                            dmc.Group(
+                                                                justify="space-between",
+                                                                align="center",
+                                                                wrap="wrap",
+                                                                gap="xs",
+                                                                children=[
+                                                                    dmc.Group(
+                                                                        gap=6,
+                                                                        align="center",
+                                                                        children=[
+                                                                            DashIconify(
+                                                                                icon="lucide:images",
+                                                                                width=15,
+                                                                            ),
+                                                                            dmc.Text(
+                                                                                "Thư viện Screenshot",
+                                                                                size="sm",
+                                                                                fw=600,
+                                                                                c="var(--ink)",
+                                                                            ),
+                                                                        ],
+                                                                    ),
+                                                                    dmc.SegmentedControl(
+                                                                        id="kb-shot-kind-filter",
+                                                                        data=SHOT_KIND_FILTER_OPTIONS,
+                                                                        value="ALL",
+                                                                        size="xs",
+                                                                    ),
+                                                                ],
+                                                            ),
+                                                            html.Div(
+                                                                id="kb-shot-grid",
+                                                                className="kb-shot-grid",
+                                                                children=render_screenshots_grid(
+                                                                    initial_screen_ctx.get("screenshots"),
+                                                                    "ALL",
+                                                                ),
+                                                            ),
+                                                        ],
+                                                    ),
+                                                    html.Div(
                                                         id="kb-detail-anatomy-panel",
                                                         children=render_detail_deep_anatomy_panel(initial_item),
                                                     ),
@@ -2247,7 +2698,65 @@ def layout(**_: Any) -> Any:
             _build_delete_modal(),
             _build_import_modal(),
             _build_export_modal(stack_options),
+            _build_shot_lightbox_modal(),
         ],
+    )
+
+
+def _build_shot_lightbox_modal() -> dmc.Modal:
+    return dmc.Modal(
+        id="kb-shot-lightbox-modal",
+        title=dmc.Group(
+            gap="xs",
+            align="center",
+            children=[
+                DashIconify(icon="lucide:image", width=16),
+                dmc.Text("Xem ảnh chụp màn hình", id="kb-shot-lightbox-title", size="sm", fw=600),
+            ],
+        ),
+        size="xl",
+        centered=True,
+        opened=False,
+        children=dmc.Stack(
+            gap="xs",
+            children=[
+                html.Img(
+                    id="kb-shot-lightbox-img",
+                    src="",
+                    alt="Ảnh chụp màn hình phóng to",
+                    className="kb-lightbox-img",
+                ),
+                dmc.Text("", id="kb-shot-lightbox-caption", size="xs", c="dimmed"),
+                dmc.Group(
+                    justify="space-between",
+                    align="center",
+                    children=[
+                        dmc.Group(
+                            gap="xs",
+                            children=[
+                                dmc.Button(
+                                    "Trước",
+                                    id="kb-shot-prev",
+                                    variant="light",
+                                    size="xs",
+                                    leftSection=DashIconify(icon="lucide:chevron-left", width=14),
+                                    disabled=True,
+                                ),
+                                dmc.Button(
+                                    "Sau",
+                                    id="kb-shot-next",
+                                    variant="light",
+                                    size="xs",
+                                    rightSection=DashIconify(icon="lucide:chevron-right", width=14),
+                                    disabled=True,
+                                ),
+                            ],
+                        ),
+                        dmc.Button("Đóng", id="kb-shot-close", variant="subtle", color="gray", size="xs"),
+                    ],
+                ),
+            ],
+        ),
     )
 
 
@@ -2418,6 +2927,16 @@ def load_kb_overview_cb(
     Output("kb-btn-edit-item", "disabled"),
     Output("kb-btn-open-delete", "disabled"),
     Output("kb-detail-anatomy-panel", "children"),
+    Output("kb-screen-context-store", "data"),
+    Output("kb-project-docs-panel", "children"),
+    Output("kb-task-artifacts-panel", "style"),
+    Output("kb-task-select", "data"),
+    Output("kb-task-select", "value"),
+    Output("kb-task-file-tabs", "value"),
+    Output("kb-task-file-preview", "children"),
+    Output("kb-btn-open-full-task", "disabled"),
+    Output("kb-shot-kind-filter", "value"),
+    Output("kb-shot-grid", "children"),
     Input("kb-selected-item-id", "data"),
     Input("kb-refresh-seq", "data"),
     prevent_initial_call=True,
@@ -2428,6 +2947,7 @@ def load_kb_detail_cb(
 ) -> tuple[Any, ...]:
     ctx = get_current_ctx()
     can_edit = _can_edit_kb(ctx)
+    empty_ctx = _compact_screen_context({}, None)
     if ctx is None or not selected_item_id:
         return (
             None,
@@ -2443,6 +2963,16 @@ def load_kb_detail_cb(
             True,
             True,
             None,
+            empty_ctx,
+            render_project_docs_panel([]),
+            {"display": "none"},
+            [],
+            None,
+            "task.md",
+            "Chưa có dữ liệu hồ sơ task.",
+            True,
+            "ALL",
+            render_screenshots_grid([], "ALL"),
         )
 
     res = get_kb_item_detail(ctx, int(selected_item_id))
@@ -2461,6 +2991,16 @@ def load_kb_detail_cb(
             True,
             True,
             None,
+            empty_ctx,
+            render_project_docs_panel([]),
+            {"display": "none"},
+            [],
+            None,
+            "task.md",
+            "Chưa có dữ liệu hồ sơ task.",
+            True,
+            "ALL",
+            render_screenshots_grid([], "ALL"),
         )
 
     item = dict(res.data.get("item") or {})
@@ -2468,6 +3008,12 @@ def load_kb_detail_cb(
     eff_can_edit = bool(res.data.get("can_edit", can_edit))
     show_promote = eff_can_edit and str(item.get("scope_tier") or "").upper() != "UNIVERSAL"
     promote_style: dict[str, str] = {} if show_promote else {"display": "none"}
+
+    screen_ctx = _fetch_screen_context(ctx, int(selected_item_id), item)
+    task_opts, task_val, task_preview, task_open_disabled = _build_task_panel_state(
+        screen_ctx,
+        current_item_id=int(selected_item_id),
+    )
 
     return (
         item,
@@ -2487,6 +3033,181 @@ def load_kb_detail_cb(
         not eff_can_edit,
         not eff_can_edit,
         render_detail_deep_anatomy_panel(item),
+        screen_ctx,
+        render_project_docs_panel(screen_ctx.get("project_docs")),
+        {} if task_opts else {"display": "none"},
+        task_opts,
+        task_val,
+        "task.md",
+        task_preview,
+        task_open_disabled,
+        "ALL",
+        render_screenshots_grid(screen_ctx.get("screenshots"), "ALL"),
+    )
+
+
+@callback(
+    Output("kb-selected-item-id", "data", allow_duplicate=True),
+    Input({"type": "kb-jump-item", "item_id": ALL}, "n_clicks"),
+    State("kb-selected-item-id", "data"),
+    prevent_initial_call=True,
+)
+def jump_to_kb_item_cb(
+    n_clicks_list: list[int | None] | None,
+    current_selected_id: int | None,
+) -> Any:
+    trig = dash_ctx.triggered_id
+    if not isinstance(trig, dict) or trig.get("type") != "kb-jump-item":
+        return no_update
+    if not any(c for c in (n_clicks_list or []) if c):
+        return no_update
+    raw_target = trig.get("item_id")
+    if raw_target is None:
+        return no_update
+    target_id = int(raw_target)
+    if current_selected_id is not None and int(current_selected_id) == target_id:
+        return no_update
+    return target_id
+
+
+@callback(
+    Output("kb-task-file-preview", "children", allow_duplicate=True),
+    Output("kb-btn-open-full-task", "disabled", allow_duplicate=True),
+    Input("kb-task-select", "value"),
+    Input("kb-task-file-tabs", "value"),
+    State("kb-screen-context-store", "data"),
+    State("kb-selected-item-id", "data"),
+    prevent_initial_call=True,
+)
+def update_task_artifact_preview_cb(
+    selected_task_key: str | None,
+    active_file: str | None,
+    screen_ctx: dict[str, Any] | None,
+    current_item_id: int | None,
+) -> tuple[str, bool]:
+    _opts, _val, preview_text, open_disabled = _build_task_panel_state(
+        screen_ctx,
+        selected_task_key=selected_task_key,
+        active_file=active_file,
+        current_item_id=current_item_id,
+    )
+    return preview_text, open_disabled
+
+
+@callback(
+    Output("kb-selected-item-id", "data", allow_duplicate=True),
+    Input("kb-btn-open-full-task", "n_clicks"),
+    State("kb-task-select", "value"),
+    State("kb-screen-context-store", "data"),
+    State("kb-selected-item-id", "data"),
+    prevent_initial_call=True,
+)
+def open_full_task_item_cb(
+    n_clicks: int | None,
+    selected_task_key: str | None,
+    screen_ctx: dict[str, Any] | None,
+    current_selected_id: int | None,
+) -> Any:
+    if not n_clicks:
+        return no_update
+    for task in (screen_ctx or {}).get("related_tasks") or []:
+        if not isinstance(task, Mapping):
+            continue
+        if selected_task_key and str(task.get("key") or "") != str(selected_task_key):
+            continue
+        raw_id = task.get("item_id")
+        if raw_id is None:
+            return no_update
+        target_id = int(raw_id)
+        if current_selected_id is not None and int(current_selected_id) == target_id:
+            return no_update
+        return target_id
+    return no_update
+
+
+@callback(
+    Output("kb-shot-grid", "children", allow_duplicate=True),
+    Input("kb-shot-kind-filter", "value"),
+    State("kb-screen-context-store", "data"),
+    prevent_initial_call=True,
+)
+def filter_screenshots_cb(
+    kind_filter: str | None,
+    screen_ctx: dict[str, Any] | None,
+) -> Any:
+    return render_screenshots_grid((screen_ctx or {}).get("screenshots"), kind_filter)
+
+
+@callback(
+    Output("kb-shot-lightbox-modal", "opened"),
+    Output("kb-lightbox-index", "data"),
+    Output("kb-shot-lightbox-img", "src"),
+    Output("kb-shot-lightbox-title", "children"),
+    Output("kb-shot-lightbox-caption", "children"),
+    Output("kb-shot-prev", "disabled"),
+    Output("kb-shot-next", "disabled"),
+    Input({"type": "kb-open-shot", "index": ALL}, "n_clicks"),
+    Input("kb-shot-prev", "n_clicks"),
+    Input("kb-shot-next", "n_clicks"),
+    Input("kb-shot-close", "n_clicks"),
+    State("kb-lightbox-index", "data"),
+    State("kb-shot-kind-filter", "value"),
+    State("kb-screen-context-store", "data"),
+    prevent_initial_call=True,
+)
+def control_shot_lightbox_cb(
+    open_clicks: list[int | None] | None,
+    prev_clicks: int | None,
+    next_clicks: int | None,
+    close_clicks: int | None,
+    current_index: int | None,
+    kind_filter: str | None,
+    screen_ctx: dict[str, Any] | None,
+) -> tuple[Any, ...]:
+    trig = dash_ctx.triggered_id
+    if trig == "kb-shot-close" and close_clicks:
+        return False, no_update, no_update, no_update, no_update, no_update, no_update
+
+    shots = _filter_screenshots((screen_ctx or {}).get("screenshots"), kind_filter)
+    if not shots:
+        return False, 0, "", "Xem ảnh chụp màn hình", "", True, True
+
+    new_idx: int | None = None
+    if isinstance(trig, dict) and trig.get("type") == "kb-open-shot":
+        if not any(c for c in (open_clicks or []) if c):
+            return (no_update,) * 7
+        raw_idx = trig.get("index")
+        if raw_idx is None:
+            return (no_update,) * 7
+        new_idx = int(raw_idx)
+    elif trig == "kb-shot-prev" and prev_clicks:
+        new_idx = int(current_index or 0) - 1
+    elif trig == "kb-shot-next" and next_clicks:
+        new_idx = int(current_index or 0) + 1
+    else:
+        return (no_update,) * 7
+
+    if new_idx < 0:
+        new_idx = 0
+    if new_idx >= len(shots):
+        new_idx = len(shots) - 1
+
+    shot = shots[new_idx]
+    kind = str(shot.get("kind") or "SCREEN").upper()
+    kind_label = SHOT_KIND_LABELS.get(kind, kind)
+    title = str(shot.get("title") or f"Ảnh chụp {new_idx + 1}")
+    caption_base = str(shot.get("caption") or "").strip()
+    counter = f"{new_idx + 1}/{len(shots)} · {kind_label}"
+    caption = f"{counter} — {caption_base}" if caption_base else counter
+
+    return (
+        True,
+        new_idx,
+        str(shot["url"]),
+        title,
+        caption,
+        new_idx <= 0,
+        new_idx >= len(shots) - 1,
     )
 
 
@@ -3127,6 +3848,8 @@ def toggle_export_modal_cb(
     Input("kb-exp-inc-blueprints", "checked"),
     Input("kb-exp-inc-explorer", "checked"),
     Input("kb-exp-mode", "value"),
+    Input("kb-exp-inc-tasks", "checked"),
+    Input("kb-exp-inc-screenshots", "checked"),
     running=[(Output("kb-exp-download-btn", "loading"), True, False)],
 )
 def update_export_download_link_cb(
@@ -3140,6 +3863,8 @@ def update_export_download_link_cb(
     include_blueprints: bool | None,
     include_explorer: bool | None,
     export_mode: str | None = "NEW_PROJECT",
+    include_task_artifacts: bool | None = True,
+    include_screenshots: bool | None = True,
 ) -> tuple[str, str, Any, str]:
     eff_mode = str(export_mode or "NEW_PROJECT").strip().upper() or "NEW_PROJECT"
     if eff_mode not in KB_EXPORT_MODES:
@@ -3156,6 +3881,8 @@ def update_export_download_link_cb(
         ai_targets=ai_targets,
         include_blueprints=include_blueprints,
         include_explorer=include_explorer,
+        include_task_artifacts=include_task_artifacts,
+        include_screenshots=include_screenshots,
     )
     eff_ai = ai_targets or list(KB_AI_TARGETS)
     eff_tiers = tiers or ["UNIVERSAL", "STACK_PACK"]

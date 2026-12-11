@@ -1,0 +1,159 @@
+{
+  "generated_at": "2026-12-11T08:49:21.575542+00:00",
+  "viewport": "1440x900",
+  "items": [
+    {
+      "screen_code": "SCR_DASHBOARD",
+      "id": "screen_main",
+      "title": "Dashboard tổng quan hệ thống",
+      "kind": "SCREEN",
+      "rel_path": "SCR_DASHBOARD/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-11T08:46:50.644337+00:00"
+    },
+    {
+      "screen_code": "SCR_AI_PLAYBOOK",
+      "id": "screen_main",
+      "title": "Kho Tri thức & Master-Detail",
+      "kind": "SCREEN",
+      "rel_path": "SCR_AI_PLAYBOOK/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-11T08:47:16.922767+00:00"
+    },
+    {
+      "screen_code": "SCR_AI_PLAYBOOK",
+      "id": "feature_prompt_gen",
+      "title": "Trình sinh Prompt Đa-Stack",
+      "kind": "FEATURE",
+      "rel_path": "SCR_AI_PLAYBOOK/feature_prompt_gen.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-11T08:47:17.688341+00:00"
+    },
+    {
+      "screen_code": "SCR_AI_PLAYBOOK",
+      "id": "feature_cross_ai",
+      "title": "Xem trước Chuẩn Đa-AI & Lịch sử",
+      "kind": "FEATURE",
+      "rel_path": "SCR_AI_PLAYBOOK/feature_cross_ai.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-11T08:47:18.453523+00:00"
+    },
+    {
+      "screen_code": "SCR_AI_PLAYBOOK",
+      "id": "modal_export",
+      "title": "Modal Đóng gói Bộ Tri thức",
+      "kind": "MODAL",
+      "rel_path": "SCR_AI_PLAYBOOK/modal_export.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-11T08:47:19.514443+00:00"
+    },
+    {
+      "screen_code": "SCR_AI_PLAYBOOK",
+      "id": "modal_new_item",
+      "title": "Modal Tạo mới Bài học / Quy tắc",
+      "kind": "MODAL",
+      "rel_path": "SCR_AI_PLAYBOOK/modal_new_item.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-11T08:47:20.758899+00:00"
+    },
+    {
+      "screen_code": "SCR_APPROVAL_WORKFLOWS",
+      "id": "screen_main",
+      "title": "Danh sách & cấu hình quy trình phê duyệt",
+      "kind": "SCREEN",
+      "rel_path": "SCR_APPROVAL_WORKFLOWS/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-11T08:47:22.131744+00:00"
+    },
+    {
+      "screen_code": "SCR_APPROVAL_WORKFLOWS",
+      "id": "feature_new_workflow",
+      "title": "Khởi tạo nháp quy trình mới",
+      "kind": "FEATURE",
+      "rel_path": "SCR_APPROVAL_WORKFLOWS/feature_new_workflow.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-11T08:47:26.092541+00:00"
+    },
+    {
+      "screen_code": "SCR_APPROVAL_WORKFLOWS",
+      "id": "modal_dryrun",
+      "title": "Modal Mô phỏng thử quy trình phê duyệt",
+      "kind": "MODAL",
+      "rel_path": "SCR_APPROVAL_WORKFLOWS/modal_dryrun.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-11T08:47:27.052161+00:00"
+    },
+    {
+      "screen_code": "SCR_DATA_MODEL_EXPLORER",
+      "id": "screen_main",
+      "title": "Khám phá mô hình dữ liệu & kiểm tra drift",
+      "kind": "SCREEN",
+      "rel_path": "SCR_DATA_MODEL_EXPLORER/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-11T08:49:11.691607+00:00"
+    },
+    {
+      "screen_code": "SCR_TEMPLATES_CATALOG",
+      "id": "screen_main",
+      "title": "Danh sách Template đối soát",
+      "kind": "SCREEN",
+      "rel_path": "SCR_TEMPLATES_CATALOG/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-11T08:49:12.887204+00:00"
+    },
+    {
+      "screen_code": "SCR_NEW_RUN",
+      "id": "screen_main",
+      "title": "Màn hình khởi tạo lượt đối soát",
+      "kind": "SCREEN",
+      "rel_path": "SCR_NEW_RUN/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-11T08:49:14.253361+00:00"
+    },
+    {
+      "screen_code": "SCR_RUN_HISTORY",
+      "id": "screen_main",
+      "title": "Lịch sử chạy đối soát & dữ liệu tạm",
+      "kind": "SCREEN",
+      "rel_path": "SCR_RUN_HISTORY/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-11T08:49:15.813809+00:00"
+    },
+    {
+      "screen_code": "SCR_ISSUE_HANDLING",
+      "id": "screen_main",
+      "title": "Danh sách & xử lý sai lệch",
+      "kind": "SCREEN",
+      "rel_path": "SCR_ISSUE_HANDLING/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-11T08:49:17.178408+00:00"
+    },
+    {
+      "screen_code": "SCR_DATA_SOURCES_MIGRATION",
+      "id": "screen_main",
+      "title": "Kết nối nguồn dữ liệu Oracle",
+      "kind": "SCREEN",
+      "rel_path": "SCR_DATA_SOURCES_MIGRATION/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-11T08:49:18.377046+00:00"
+    },
+    {
+      "screen_code": "SCR_USERS_ROLES_MENUS_SSO",
+      "id": "screen_main",
+      "title": "Danh sách tài khoản & phân quyền",
+      "kind": "SCREEN",
+      "rel_path": "SCR_USERS_ROLES_MENUS_SSO/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-11T08:49:19.721330+00:00"
+    },
+    {
+      "screen_code": "SCR_AUTH_SESSION_FLOW",
+      "id": "screen_main",
+      "title": "Màn hình đăng nhập ReconHub",
+      "kind": "SCREEN",
+      "rel_path": "SCR_AUTH_SESSION_FLOW/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-11T08:49:21.430424+00:00"
+    }
+  ]
+}

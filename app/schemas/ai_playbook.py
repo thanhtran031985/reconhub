@@ -97,6 +97,16 @@ KB_EXPORT_MODE_LABELS: dict[str, str] = {
     "SYSTEM_BLUEPRINT": "Chuyển đổi Hệ thống sang AI và Tech Stack Khác (Full System Blueprint)",
 }
 
+KbScreenshotKind = Literal["SCREEN", "FEATURE", "MODAL"]
+
+KB_SCREENSHOT_KINDS: tuple[str, ...] = ("SCREEN", "FEATURE", "MODAL")
+
+KB_SCREENSHOT_KIND_LABELS: dict[str, str] = {
+    "SCREEN": "Màn hình chính",
+    "FEATURE": "Chức năng / Tab",
+    "MODAL": "Modal / Drawer",
+}
+
 KbPitfallSeverity = Literal["HIGH", "MEDIUM", "LOW"]
 
 _PROJECT_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_\-]{1,59}$")
@@ -413,6 +423,8 @@ class KbBundleExportOptionsDTO(BaseModel):
     selected_screen_codes: list[str] | None = None
     ai_targets: list[str] = Field(default_factory=lambda: list(KB_AI_TARGETS))
     include_explorer_html: bool = True
+    include_task_artifacts: bool = True
+    include_screenshots: bool = True
 
     @field_validator("export_mode", mode="before")
     @classmethod

@@ -99,12 +99,76 @@ _SYMBOL_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("❓", "[?]"),
 )
 
+_KB_SECRET_TOKEN_SPECS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "<REDACTED_AWS_KEY>"),
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
+        ),
+        "<REDACTED_PRIVATE_KEY>",
+    ),
+    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), "<REDACTED_GH_TOKEN>"),
+    (re.compile(r"\bsk-[A-Za-z0-9\-_]{20,}\b"), "<REDACTED_API_KEY>"),
+    (re.compile(r"\bAIza[0-9A-Za-z\-_]{30,}\b"), "<REDACTED_GOOGLE_KEY>"),
+)
+
+_KB_SECRET_ASSIGN_RE = re.compile(
+    r"""(?i)(\b(?:password|passwd|secret_key|api_secret|client_secret)\s*[:=]\s*['"])([^'"]{4,})(['"])"""
+)
+_KB_DB_URI_CRED_RE = re.compile(
+    r"(?i)((?:oracle|postgresql|postgres|mysql|mssql)://[^/\s:@<]+:)([^@\s<>{]{3,})(@)"
+)
+_KB_PLACEHOLDER_MARKERS: tuple[str, ...] = (
+    "***",
+    "xxx",
+    "placeholder",
+    "changeme",
+    "your_",
+    "your-",
+    "example",
+    "sample",
+    "dummy",
+    "replace_me",
+    "secret_here",
+    "<",
+    "{{",
+)
+
+
+def _is_kb_placeholder_secret(value: str) -> bool:
+    low = value.strip().lower()
+    if not low or set(low) <= {"*", "x", "."}:
+        return True
+    return any(marker in low for marker in _KB_PLACEHOLDER_MARKERS)
+
+
+def _redact_kb_secrets(text: str) -> str:
+    cleaned = text
+    for redact_re, replacement in _KB_SECRET_TOKEN_SPECS:
+        cleaned = redact_re.sub(replacement, cleaned)
+
+    def _mask_assign(match: re.Match[str]) -> str:
+        val = match.group(2)
+        if _is_kb_placeholder_secret(val):
+            return match.group(0)
+        return f"{match.group(1)}<REDACTED_SECRET>{match.group(3)}"
+
+    def _mask_uri(match: re.Match[str]) -> str:
+        val = match.group(2)
+        if _is_kb_placeholder_secret(val):
+            return match.group(0)
+        return f"{match.group(1)}<REDACTED_PASSWORD>{match.group(3)}"
+
+    cleaned = _KB_SECRET_ASSIGN_RE.sub(_mask_assign, cleaned)
+    cleaned = _KB_DB_URI_CRED_RE.sub(_mask_uri, cleaned)
+    return cleaned
+
 
 def sanitize_kb_text(text: str | None) -> str:
-    """Làm sạch emoji trang trí và dấu chấm than để tuân thủ chuẩn vệ sinh KB."""
+    """Làm sạch emoji trang trí, dấu chấm than và chuỗi bí mật để tuân thủ chuẩn vệ sinh KB."""
     if not text:
         return ""
-    cleaned = str(text)
+    cleaned = _redact_kb_secrets(str(text))
     for src, dst in _SYMBOL_REPLACEMENTS:
         if src in cleaned:
             cleaned = cleaned.replace(src, dst)
@@ -121,6 +185,8 @@ _FILE_AST_CACHE: dict[tuple[str, int, int], ast.Module] = {}
 _DASH_PAGES_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], list[dict[str, Any]]]] = {}
 _LESSONS_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], list[dict[str, Any]]]] = {}
 _LIVING_DOCS_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], list[dict[str, Any]]]] = {}
+_TASK_ARTIFACTS_CACHE: dict[str, tuple[tuple[Any, ...], str, str]] = {}
+_SCREENSHOTS_MANIFEST_CACHE: dict[str, tuple[tuple[int, int], str]] = {}
 _METADATA_CHECKS_CACHE: dict[str, tuple[tuple[int, int], dict[str, list[dict[str, str]]]]] = {}
 _MANIFEST_CACHE: dict[str, tuple[tuple[int, int], dict[str, dict[str, Any]]]] = {}
 _JS_GRIDS_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], dict[str, Any]]] = {}
@@ -707,7 +773,7 @@ def scan_living_docs(repo_root: Path) -> list[dict[str, Any]]:
     if not docs_dir.is_dir():
         return []
 
-    candidate_specs: list[tuple[Path, str, str, str | None]] = []
+    candidate_specs: list[tuple[Path, str, str, str | None, str]] = []
     prd_path = docs_dir / "PRD.md"
     if prd_path.is_file():
         candidate_specs.append(
@@ -716,6 +782,7 @@ def scan_living_docs(repo_root: Path) -> list[dict[str, Any]]:
                 "DOC_RECONHUB_PRD",
                 "PRD_SPEC_ADR",
                 "Tài liệu PRD Tổng thể Hệ thống ReconHub (Living PRD)",
+                "PRD",
             )
         )
     ds_path = docs_dir / "DESIGN_SYSTEM.md"
@@ -726,6 +793,7 @@ def scan_living_docs(repo_root: Path) -> list[dict[str, Any]]:
                 "DOC_RECONHUB_DESIGN_SYSTEM",
                 "DESIGN_SYSTEM",
                 "Hệ thống Thiết kế Fluent Compact & Design Tokens (Living Design System)",
+                "DESIGN_SYSTEM",
             )
         )
     specs_dir = docs_dir / "specs"
@@ -737,6 +805,7 @@ def scan_living_docs(repo_root: Path) -> list[dict[str, Any]]:
                     f"DOC_SPEC_{spec_path.stem.upper()}",
                     "PRD_SPEC_ADR",
                     None,
+                    "SPEC",
                 )
             )
 
@@ -744,13 +813,13 @@ def scan_living_docs(repo_root: Path) -> list[dict[str, Any]]:
         return []
 
     root_key = str(repo_root.resolve())
-    sig = tuple((_to_posix(p, repo_root), *_file_sig(p)) for p, _, _, _ in candidate_specs)
+    sig = tuple((_to_posix(p, repo_root), *_file_sig(p)) for p, _, _, _, _ in candidate_specs)
     cached = _LIVING_DOCS_CACHE.get(root_key)
     if cached is not None and cached[0] == sig:
         return copy.deepcopy(cached[1])
 
     records: list[dict[str, Any]] = []
-    for doc_path, code, category, fixed_title in candidate_specs:
+    for doc_path, code, category, fixed_title, doc_role in candidate_specs:
         raw_text = doc_path.read_text(encoding="utf-8").replace("\r\n", "\n").lstrip("\ufeff")
         sanitized_md = sanitize_kb_text(raw_text).strip()
         headings = _extract_living_doc_headings(sanitized_md)
@@ -776,6 +845,8 @@ def scan_living_docs(repo_root: Path) -> list[dict[str, Any]]:
                 "source_ref": rel_path,
                 "meta": {
                     "is_living_doc": True,
+                    "is_project_doc": True,
+                    "doc_role": doc_role,
                     "doc_path": rel_path,
                     "headings": headings,
                     "line_count": line_count,
@@ -785,6 +856,303 @@ def scan_living_docs(repo_root: Path) -> list[dict[str, Any]]:
 
     _LIVING_DOCS_CACHE[root_key] = (sig, records)
     return copy.deepcopy(records)
+
+
+def _task_folder_sort_key(folder_name: str) -> tuple[int, int, str]:
+    m = re.match(r"^(\d+)", folder_name)
+    if m:
+        return (0, int(m.group(1)), folder_name)
+    return (1, 0, folder_name)
+
+
+def _extract_task_title(task_md: str, folder_name: str) -> str:
+    for raw_line in task_md.splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("# "):
+            heading = sanitize_kb_text(stripped[2:].strip())
+            if heading:
+                return heading[:200]
+    return sanitize_kb_text(f"Task {folder_name}")[:200]
+
+
+def _extract_task_summary(task_md: str, title: str, folder_name: str) -> str:
+    lines: list[str] = []
+    for raw_line in task_md.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or _HEADING_RE.match(stripped):
+            continue
+        if stripped.startswith("```") or stripped.startswith("---"):
+            continue
+        lines.append(stripped)
+        if sum(len(x) for x in lines) >= 320:
+            break
+    candidate = sanitize_kb_text(" ".join(lines)).strip()
+    if len(candidate) >= 15:
+        return candidate[:450]
+    fallback = sanitize_kb_text(f"Hồ sơ triển khai {folder_name}: {title}").strip()
+    if len(fallback) < 15:
+        fallback = f"Hồ sơ task {folder_name}"
+    return fallback[:450]
+
+
+def _match_task_to_screens(
+    match_corpus: str,
+    blueprint_specs: Sequence[Mapping[str, Any]],
+) -> list[str]:
+    if not match_corpus.strip():
+        return []
+    matched: list[str] = []
+    for spec in blueprint_specs:
+        screen_code = str(spec.get("code") or "").strip()
+        if not screen_code:
+            continue
+        hit = False
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(screen_code)}(?![A-Za-z0-9_])", match_corpus):
+            hit = True
+
+        if not hit:
+            for pf in spec.get("page_files") or []:
+                pf_str = str(pf).strip()
+                if not pf_str:
+                    continue
+                if pf_str in match_corpus or pf_str.replace("/", "\\") in match_corpus:
+                    hit = True
+                    break
+                basename = Path(pf_str).name
+                if basename and re.search(
+                    rf"(?<![A-Za-z0-9_]){re.escape(basename)}(?![A-Za-z0-9_])",
+                    match_corpus,
+                ):
+                    hit = True
+                    break
+
+        if not hit:
+            for route in spec.get("routes") or []:
+                route_str = str(route).strip()
+                if not route_str:
+                    continue
+                if route_str == "/":
+                    if re.search(
+                        r"(?<![A-Za-z0-9_])(?:dashboard\.py|SCR_DASHBOARD|dashboard)(?![A-Za-z0-9_])",
+                        match_corpus,
+                        re.IGNORECASE,
+                    ):
+                        hit = True
+                        break
+                elif re.search(
+                    rf"(?<![A-Za-z0-9_\-/]){re.escape(route_str)}(?![A-Za-z0-9_\-])",
+                    match_corpus,
+                ):
+                    hit = True
+                    break
+
+        if hit:
+            matched.append(screen_code)
+    return matched
+
+
+def scan_task_artifacts(
+    repo_root: Path,
+    blueprint_specs: Sequence[Mapping[str, Any]],
+    *,
+    include_task_items: bool = True,
+) -> dict[str, Any]:
+    """Quét `docs/tasks/NN-slug/` (bỏ qua `_template`, `_archive`), khử secret và ánh xạ màn hình."""
+    tasks_dir = repo_root / "docs" / "tasks"
+    if not tasks_dir.is_dir():
+        return {"task_items": [], "tasks_by_screen": {}}
+
+    folders = [
+        d
+        for d in tasks_dir.iterdir()
+        if d.is_dir()
+        and d.name not in {"_template", "_archive"}
+        and not d.name.startswith("_")
+        and not d.name.startswith(".")
+        and (d / "task.md").is_file()
+    ]
+    folders.sort(key=lambda d: _task_folder_sort_key(d.name))
+
+    file_names = ("task.md", "plan.md", "decisions.md", "checklist.md")
+    sig_parts: list[Any] = [tuple(str(s.get("code") or "") for s in blueprint_specs)]
+    for folder in folders:
+        for fname in file_names:
+            fpath = folder / fname
+            if fpath.is_file():
+                sig_parts.append((folder.name, fname, *_file_sig(fpath)))
+    sig = tuple(sig_parts)
+
+    root_key = str(repo_root.resolve())
+    cached = _TASK_ARTIFACTS_CACHE.get(root_key)
+    if cached is not None and cached[0] == sig:
+        loaded_items: list[dict[str, Any]] = json.loads(cached[1]) if include_task_items else []
+        loaded_by_screen: dict[str, list[dict[str, Any]]] = json.loads(cached[2])
+        return {
+            "task_items": loaded_items,
+            "tasks_by_screen": loaded_by_screen,
+        }
+
+    task_items: list[dict[str, Any]] = []
+    tasks_by_screen: dict[str, list[dict[str, Any]]] = {}
+    used_codes: set[str] = set()
+
+    for folder in folders:
+        task_files: dict[str, str] = {}
+        for fname in file_names:
+            key = fname.replace(".", "_")
+            fpath = folder / fname
+            if fpath.is_file():
+                raw = fpath.read_text(encoding="utf-8").replace("\r\n", "\n").lstrip("\ufeff")
+                task_files[key] = sanitize_kb_text(raw).strip()
+            else:
+                task_files[key] = ""
+
+        task_md = task_files["task_md"]
+        plan_md = task_files["plan_md"]
+        title = _extract_task_title(task_md, folder.name)
+        summary = _extract_task_summary(task_md, title, folder.name)
+        content_md = task_md if len(task_md.strip()) >= 40 else f"{task_md}\n\nThư mục task: {folder.name}".strip()
+
+        m_num = re.match(r"^(\d+)", folder.name)
+        task_num: int | str = int(m_num.group(1)) if m_num else folder.name
+
+        slug = re.sub(r"[^A-Z0-9]+", "_", folder.name.upper()).strip("_")[:74]
+        if not slug:
+            slug = "UNNAMED"
+        code = f"TASK_{slug}"
+        if code in used_codes:
+            suffix_idx = 2
+            while True:
+                suffix = f"_{suffix_idx}"
+                candidate = f"TASK_{slug[: 74 - len(suffix)]}{suffix}"
+                if candidate not in used_codes:
+                    code = candidate
+                    break
+                suffix_idx += 1
+        used_codes.add(code)
+
+        related_screens = _match_task_to_screens(f"{task_md}\n{plan_md}", blueprint_specs)
+
+        task_items.append(
+            {
+                "code": code,
+                "project_code": "RECONHUB",
+                "title": title,
+                "category": "PRD_SPEC_ADR",
+                "scope_tier": "PROJECT_LOCAL",
+                "stack_pack_code": None,
+                "archetype_code": "TASK_ARTIFACT",
+                "summary": summary,
+                "content_md": content_md,
+                "prompt_core_md": None,
+                "business_pitfalls": [],
+                "tech_pitfalls": [],
+                "source_ref": _to_posix(folder / "task.md", repo_root),
+                "meta": {
+                    "artifact_kind": "TASK_ARTIFACT",
+                    "task_dir": folder.name,
+                    "task_num": task_num,
+                    "related_screens": related_screens,
+                    "task_files": task_files,
+                },
+            }
+        )
+
+        light_entry = {
+            "code": code,
+            "task_dir": folder.name,
+            "task_num": task_num,
+            "title": title,
+        }
+        for screen_code in related_screens:
+            tasks_by_screen.setdefault(screen_code, []).append(light_entry)
+
+    _TASK_ARTIFACTS_CACHE[root_key] = (
+        sig,
+        json.dumps(task_items, ensure_ascii=False),
+        json.dumps(tasks_by_screen, ensure_ascii=False),
+    )
+    return {
+        "task_items": task_items if include_task_items else [],
+        "tasks_by_screen": tasks_by_screen,
+    }
+
+
+def scan_screen_screenshots_manifest(repo_root: Path) -> dict[str, list[dict[str, Any]]]:
+    """Đọc `docs/ai-playbook/screenshots/manifest.json` an toàn, chặn path traversal và file thiếu."""
+    screenshots_dir = repo_root / "docs" / "ai-playbook" / "screenshots"
+    manifest_path = screenshots_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return {}
+
+    root_key = str(repo_root.resolve())
+    manifest_sig = _file_sig(manifest_path)
+    cached_manifest = _SCREENSHOTS_MANIFEST_CACHE.get(root_key)
+    if cached_manifest is not None and cached_manifest[0] == manifest_sig:
+        loaded_shots: dict[str, list[dict[str, Any]]] = json.loads(cached_manifest[1])
+        return loaded_shots
+
+    try:
+        raw_payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+    entries: list[tuple[str | None, Mapping[str, Any]]] = []
+    if isinstance(raw_payload, list):
+        for item in raw_payload:
+            if isinstance(item, Mapping):
+                entries.append((None, item))
+    elif isinstance(raw_payload, Mapping):
+        for list_key in ("screenshots", "items"):
+            val = raw_payload.get(list_key)
+            if isinstance(val, list):
+                for item in val:
+                    if isinstance(item, Mapping):
+                        entries.append((None, item))
+                break
+        else:
+            for sc_key, sc_items in raw_payload.items():
+                if isinstance(sc_items, list):
+                    for item in sc_items:
+                        if isinstance(item, Mapping):
+                            entries.append((str(sc_key), item))
+
+    screenshots_root_resolved = screenshots_dir.resolve()
+    grouped: dict[str, list[dict[str, Any]]] = {}
+
+    for fallback_sc, entry in entries:
+        screen_code = str(entry.get("screen_code") or fallback_sc or "").strip()
+        rel_path_raw = entry.get("rel_path")
+        if not screen_code or not isinstance(rel_path_raw, str):
+            continue
+        rel_path_clean = rel_path_raw.strip()
+        if not rel_path_clean or "\x00" in rel_path_clean or "\\" in rel_path_clean:
+            continue
+        rel_path_obj = Path(rel_path_clean)
+        if rel_path_obj.is_absolute() or ".." in rel_path_obj.parts or ".." in rel_path_clean:
+            continue
+
+        resolved = (screenshots_root_resolved / rel_path_obj).resolve()
+        if not resolved.is_relative_to(screenshots_root_resolved) or not resolved.is_file():
+            continue
+
+        kind_raw = str(entry.get("kind") or "SCREEN").strip().upper()
+        kind = kind_raw if kind_raw in {"SCREEN", "FEATURE", "MODAL"} else "SCREEN"
+        item_record: dict[str, Any] = {
+            "screen_code": screen_code,
+            "rel_path": rel_path_obj.as_posix(),
+            "filename": resolved.name,
+            "kind": kind,
+            "title": sanitize_kb_text(str(entry.get("title") or resolved.stem)),
+            "caption": sanitize_kb_text(str(entry.get("caption") or "")),
+        }
+        for optional_key in ("theme", "viewport", "captured_at"):
+            if entry.get(optional_key) is not None:
+                item_record[optional_key] = sanitize_kb_text(str(entry[optional_key]))
+        grouped.setdefault(screen_code, []).append(item_record)
+
+    _SCREENSHOTS_MANIFEST_CACHE[root_key] = (manifest_sig, json.dumps(grouped, ensure_ascii=False))
+    return grouped
 
 
 def introspect_reconhub_repo(repo_root: Path) -> dict[str, Any]:

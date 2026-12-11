@@ -18,8 +18,12 @@ from pydantic import ValidationError
 from app.core.context import Ctx
 from app.core.session import get_current_ctx
 from app.schemas.ai_playbook import KB_AI_TARGETS, KbBundleExportOptionsDTO
-from app.schemas.errors import ErrorCode
-from app.services.ai_playbook import export_kb_bundle_json, export_starter_kit_zip
+from app.schemas.errors import ErrorCode, ServiceError
+from app.services.ai_playbook import (
+    export_kb_bundle_json,
+    export_starter_kit_zip,
+    resolve_kb_screenshot_file,
+)
 from app.services.perm import effective_menus
 
 kb_bp = Blueprint("kb_routes", __name__)
@@ -118,6 +122,13 @@ def _extract_export_options() -> KbBundleExportOptionsDTO:
             else body.get("include_explorer")
         )
         include_explorer = _parse_bool(raw_explorer, default=True)
+        raw_inc_tasks = (
+            body.get("include_task_artifacts")
+            if "include_task_artifacts" in body
+            else body.get("include_tasks")
+        )
+        include_task_artifacts = _parse_bool(raw_inc_tasks, default=True)
+        include_screenshots = _parse_bool(body.get("include_screenshots"), default=True)
         raw_mode = body.get("export_mode") if "export_mode" in body else body.get("mode")
         export_mode = str(raw_mode or "NEW_PROJECT").strip().upper() or "NEW_PROJECT"
 
@@ -133,6 +144,8 @@ def _extract_export_options() -> KbBundleExportOptionsDTO:
             selected_screen_codes=selected_screens,
             ai_targets=ai_targets,
             include_explorer_html=include_explorer,
+            include_task_artifacts=include_task_artifacts,
+            include_screenshots=include_screenshots,
         )
 
     # GET query parameters
@@ -163,6 +176,11 @@ def _extract_export_options() -> KbBundleExportOptionsDTO:
     if raw_explorer is None:
         raw_explorer = args.get("include_explorer_html")
     include_explorer = _parse_bool(raw_explorer, default=True)
+    raw_inc_tasks = args.get("include_task_artifacts")
+    if raw_inc_tasks is None:
+        raw_inc_tasks = args.get("include_tasks")
+    include_task_artifacts = _parse_bool(raw_inc_tasks, default=True)
+    include_screenshots = _parse_bool(args.get("include_screenshots"), default=True)
     raw_mode = args.get("export_mode") or args.get("mode")
     export_mode = str(raw_mode or "NEW_PROJECT").strip().upper() or "NEW_PROJECT"
 
@@ -178,6 +196,8 @@ def _extract_export_options() -> KbBundleExportOptionsDTO:
         selected_screen_codes=selected_screens,
         ai_targets=ai_targets,
         include_explorer_html=include_explorer,
+        include_task_artifacts=include_task_artifacts,
+        include_screenshots=include_screenshots,
     )
 
 
@@ -253,3 +273,18 @@ def download_ai_playbook_bundle() -> Any:
     )
     resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+@kb_bp.route("/download/kb-screenshot/<screen_code>/<filename>", methods=["GET"])
+def download_kb_screenshot(screen_code: str, filename: str) -> Any:
+    """Phục vụ ảnh chụp màn hình PNG an toàn cho KB Explorer (chống path traversal)."""
+    _require_kb_ctx()
+    try:
+        path = resolve_kb_screenshot_file(screen_code, filename)
+    except ServiceError as exc:
+        if exc.code == ErrorCode.VALIDATION_ERROR:
+            return jsonify({"ok": False, "code": exc.code, "message": exc.message}), 400
+        if exc.code == ErrorCode.NOT_FOUND:
+            return jsonify({"ok": False, "code": exc.code, "message": exc.message}), 404
+        abort(500)
+    return send_file(path, mimetype="image/png", conditional=True)

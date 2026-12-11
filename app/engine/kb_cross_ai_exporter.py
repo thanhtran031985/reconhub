@@ -187,6 +187,17 @@ def _is_living_doc(item: Mapping[str, Any]) -> bool:
     return isinstance(meta, Mapping) and bool(meta.get("is_living_doc"))
 
 
+def is_task_artifact(item: Mapping[str, Any]) -> bool:
+    """Kiểm tra mục tri thức có phải hồ sơ Task Artifact (`docs/tasks/NN-slug/`) không."""
+    archetype = str(item.get("archetype_code") or "").strip().upper()
+    if archetype == "TASK_ARTIFACT":
+        return True
+    meta = item.get("meta")
+    if isinstance(meta, Mapping):
+        return str(meta.get("artifact_kind") or "").strip().upper() == "TASK_ARTIFACT"
+    return False
+
+
 def _resolve_export_mode(options: Mapping[str, Any]) -> str:
     """Chuẩn hóa và xác thực `export_mode` (`NEW_PROJECT` hoặc `SYSTEM_BLUEPRINT`)."""
     raw = options.get("export_mode")
@@ -467,6 +478,10 @@ def filter_items_for_export(
     else:
         include_blueprints = bool(include_blueprints_raw)
 
+    include_task_artifacts = (
+        True if opts.get("include_task_artifacts") is None else bool(opts.get("include_task_artifacts"))
+    )
+
     has_selected_screens = (
         "selected_screen_codes" in opts and opts.get("selected_screen_codes") is not None
     )
@@ -500,6 +515,17 @@ def filter_items_for_export(
         project_upper = str(raw_item.get("project_code") or "").strip().upper()
         pack_lower = str(raw_item.get("stack_pack_code") or "").strip().lower()
         is_living = _is_living_doc(raw_item)
+
+        if is_task_artifact(raw_item):
+            if export_mode == "SYSTEM_BLUEPRINT" and include_task_artifacts:
+                include = (
+                    project_upper in selected_project_codes
+                    if has_selected_projects
+                    else True
+                )
+                if include:
+                    filtered.append(copy.deepcopy(dict(raw_item)))
+            continue
 
         if is_living:
             if export_mode == "SYSTEM_BLUEPRINT":
@@ -2223,6 +2249,115 @@ html, body {
 .anatomy-table tbody tr:last-child td {
   border-bottom: none;
 }
+.quick-nav-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+.tab-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.tab-btn {
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--ink);
+  font-size: 12px;
+  font-family: var(--font-mono);
+  cursor: pointer;
+}
+.tab-btn.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-primary);
+  font-weight: 600;
+}
+.screenshot-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
+}
+.screenshot-card {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface-2);
+  overflow: hidden;
+  cursor: pointer;
+  padding: 0;
+  text-align: left;
+  color: var(--ink);
+}
+.screenshot-card:hover {
+  border-color: var(--primary);
+}
+.screenshot-thumb {
+  display: block;
+  width: 100%;
+  height: 140px;
+  object-fit: cover;
+  background: var(--bg);
+}
+.screenshot-caption {
+  padding: 6px 8px;
+  font-size: 12px;
+}
+.lightbox-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 9999;
+}
+.lightbox-dialog {
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  max-width: 92vw;
+  max-height: 90vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.lightbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+}
+.lightbox-body {
+  padding: 12px;
+  overflow: auto;
+  text-align: center;
+}
+.lightbox-img {
+  max-width: 100%;
+  max-height: 70vh;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+}
+.lightbox-meta {
+  padding: 8px 14px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--ink-soft);
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
 </style>
 </head>
 <body>
@@ -2274,6 +2409,14 @@ html, body {
   var STACK_PROFILES = Array.isArray(KB.stack_profiles) ? KB.stack_profiles : [];
   var STACK_BY_CODE = {};
   STACK_PROFILES.forEach(function (sp) { STACK_BY_CODE[sp.code] = sp; });
+
+  var TASK_BY_DIR = {};
+  ALL_ITEMS.forEach(function (it) {
+    var m = it && it.meta;
+    if (m && m.task_dir && m.task_files) {
+      TASK_BY_DIR[String(m.task_dir)] = it;
+    }
+  });
 
   var state = {
     search: "",
@@ -2868,6 +3011,238 @@ html, body {
     window.setTimeout(function () { btn.textContent = "Sao chép Prompt"; }, 1800);
   }
 
+  function isSafeRelPath(raw) {
+    if (typeof raw !== "string") { return false; }
+    var s = raw.trim();
+    if (!s || s.indexOf("..") !== -1 || s.indexOf("\\") !== -1) { return false; }
+    var lower = s.toLowerCase();
+    if (lower.indexOf("http:") === 0 || lower.indexOf("https:") === 0 || lower.indexOf("javascript:") === 0 || lower.indexOf("data:") === 0) {
+      return false;
+    }
+    return true;
+  }
+
+  function findProjectQuickDocs(item) {
+    var proj = String(item.project_code || "").toUpperCase();
+    if (!proj) { return []; }
+    var found = { PRD: null, DESIGN_SYSTEM: null, PROMPT: null };
+    ALL_ITEMS.forEach(function (it) {
+      if (!it || String(it.project_code || "").toUpperCase() !== proj || it.code === item.code) { return; }
+      var m = it.meta || {};
+      if (it.archetype_code === "TASK_ARTIFACT" || m.artifact_kind === "TASK_ARTIFACT") { return; }
+      var role = String(m.doc_role || "").toUpperCase();
+      var cat = String(it.category || "").toUpperCase();
+      if (!found.PRD && (role === "PRD" || String(it.code || "").toUpperCase().indexOf("_PRD") !== -1)) {
+        found.PRD = it;
+      } else if (!found.DESIGN_SYSTEM && (role === "DESIGN_SYSTEM" || cat === "DESIGN_SYSTEM")) {
+        found.DESIGN_SYSTEM = it;
+      } else if (!found.PROMPT && (role === "PROMPT" || cat === "PROMPT_TEMPLATE")) {
+        found.PROMPT = it;
+      }
+    });
+    var out = [];
+    if (found.PRD) { out.push({ label: "PRD", item: found.PRD }); }
+    if (found.DESIGN_SYSTEM) { out.push({ label: "DESIGN_SYSTEM", item: found.DESIGN_SYSTEM }); }
+    if (found.PROMPT) { out.push({ label: "Prompt", item: found.PROMPT }); }
+    return out;
+  }
+
+  function jumpToItem(targetItem) {
+    if (!targetItem) { return; }
+    state.search = "";
+    state.tier = "";
+    state.category = "";
+    if (state.project && String(targetItem.project_code || "") !== state.project) {
+      state.project = "";
+      elProj.value = "";
+    }
+    elSearch.value = "";
+    elTier.value = "";
+    elCat.value = "";
+    var list = getFilteredItems();
+    var idx = list.indexOf(targetItem);
+    state.selectedIndex = idx >= 0 ? idx : 0;
+    render();
+  }
+
+  function renderTaskArtifactsCard(item) {
+    var meta = item.meta || {};
+    var entries = [];
+    if (meta.task_files && typeof meta.task_files === "object") {
+      entries.push({
+        task_dir: String(meta.task_dir || item.code || "task"),
+        title: String(item.title || ""),
+        task_files: meta.task_files
+      });
+    } else if (Array.isArray(meta.related_tasks) && meta.related_tasks.length > 0) {
+      meta.related_tasks.forEach(function (rt) {
+        if (!rt) { return; }
+        var tDir = typeof rt === "object" ? String(rt.task_dir || "") : String(rt || "");
+        if (!tDir) { return; }
+        var taskObj = TASK_BY_DIR[tDir];
+        entries.push({
+          task_dir: tDir,
+          title: (typeof rt === "object" && rt.title) ? String(rt.title) : (taskObj ? String(taskObj.title || "") : ""),
+          task_files: taskObj && taskObj.meta ? (taskObj.meta.task_files || null) : null
+        });
+      });
+    }
+    if (entries.length === 0) { return null; }
+
+    var card = el("div", "card");
+    card.appendChild(el("h3", "card-title", "Hồ sơ Task liên quan (" + entries.length + ")"));
+
+    var activeTaskIdx = 0;
+    var activeFileKey = "task_md";
+    var fileTabs = [
+      { key: "task_md", label: "task.md" },
+      { key: "plan_md", label: "plan.md" },
+      { key: "decisions_md", label: "decisions.md" },
+      { key: "checklist_md", label: "checklist.md" }
+    ];
+
+    var taskBar = el("div", "tab-bar");
+    var fileBar = el("div", "tab-bar");
+    var pre = el("pre", "code-block", "");
+
+    function refreshTaskView() {
+      clearNode(taskBar);
+      clearNode(fileBar);
+      entries.forEach(function (ent, idx) {
+        var lbl = ent.task_dir + (ent.title ? " — " + ent.title : "");
+        var btn = el("button", "tab-btn" + (idx === activeTaskIdx ? " active" : ""), lbl);
+        btn.type = "button";
+        btn.addEventListener("click", function () {
+          activeTaskIdx = idx;
+          refreshTaskView();
+        });
+        taskBar.appendChild(btn);
+      });
+      var cur = entries[activeTaskIdx];
+      fileTabs.forEach(function (ft) {
+        var fBtn = el("button", "tab-btn" + (ft.key === activeFileKey ? " active" : ""), ft.label);
+        fBtn.type = "button";
+        fBtn.addEventListener("click", function () {
+          activeFileKey = ft.key;
+          refreshTaskView();
+        });
+        fileBar.appendChild(fBtn);
+      });
+      if (cur && cur.task_files) {
+        var txt = String(cur.task_files[activeFileKey] || "").trim();
+        pre.textContent = txt || "Tệp này chưa có nội dung trong hồ sơ task.";
+      } else {
+        pre.textContent = "Hồ sơ task chưa được nhúng trong gói hiện tại (chọn chế độ SYSTEM_BLUEPRINT để xem đầy đủ).";
+      }
+    }
+
+    refreshTaskView();
+    card.appendChild(taskBar);
+    card.appendChild(fileBar);
+    card.appendChild(pre);
+    return card;
+  }
+
+  function openLightbox(shots, startIdx) {
+    var curIdx = startIdx || 0;
+    var backdrop = el("div", "lightbox-backdrop");
+    var dialog = el("div", "lightbox-dialog");
+    var head = el("div", "lightbox-head");
+    var titleEl = el("strong", "", "");
+    var closeBtn = el("button", "btn", "Đóng");
+    closeBtn.type = "button";
+    head.appendChild(titleEl);
+    head.appendChild(closeBtn);
+
+    var body = el("div", "lightbox-body");
+    var img = el("img", "lightbox-img");
+    body.appendChild(img);
+
+    var foot = el("div", "lightbox-meta");
+    var metaText = el("span", "", "");
+    var navBox = el("div", "row-meta");
+    var prevBtn = el("button", "btn", "Trước");
+    prevBtn.type = "button";
+    var nextBtn = el("button", "btn", "Tiếp");
+    nextBtn.type = "button";
+    navBox.appendChild(prevBtn);
+    navBox.appendChild(nextBtn);
+    foot.appendChild(metaText);
+    foot.appendChild(navBox);
+
+    dialog.appendChild(head);
+    dialog.appendChild(body);
+    dialog.appendChild(foot);
+    backdrop.appendChild(dialog);
+
+    function syncShot() {
+      var s = shots[curIdx];
+      var rel = String(s.rel_path || "").replace(/^\/+/, "");
+      titleEl.textContent = String(s.title || s.filename || rel);
+      img.src = "screenshots/" + rel;
+      img.alt = titleEl.textContent;
+      var parts = [];
+      if (s.kind) { parts.push(String(s.kind)); }
+      if (s.viewport) { parts.push(String(s.viewport)); }
+      if (s.theme) { parts.push(String(s.theme)); }
+      if (s.caption) { parts.push(String(s.caption)); }
+      metaText.textContent = (curIdx + 1) + "/" + shots.length + (parts.length ? " · " + parts.join(" · ") : "");
+      prevBtn.disabled = shots.length <= 1;
+      nextBtn.disabled = shots.length <= 1;
+    }
+
+    function cleanup() {
+      document.removeEventListener("keydown", onKey);
+      if (backdrop.parentNode) { backdrop.parentNode.removeChild(backdrop); }
+    }
+    function onKey(ev) {
+      if (ev.key === "Escape") { cleanup(); }
+      else if (ev.key === "ArrowLeft" && shots.length > 1) { curIdx = (curIdx - 1 + shots.length) % shots.length; syncShot(); }
+      else if (ev.key === "ArrowRight" && shots.length > 1) { curIdx = (curIdx + 1) % shots.length; syncShot(); }
+    }
+
+    closeBtn.addEventListener("click", cleanup);
+    backdrop.addEventListener("click", function (ev) { if (ev.target === backdrop) { cleanup(); } });
+    prevBtn.addEventListener("click", function () { curIdx = (curIdx - 1 + shots.length) % shots.length; syncShot(); });
+    nextBtn.addEventListener("click", function () { curIdx = (curIdx + 1) % shots.length; syncShot(); });
+    document.addEventListener("keydown", onKey);
+
+    syncShot();
+    document.body.appendChild(backdrop);
+  }
+
+  function renderScreenshotsCard(item) {
+    var rawShots = (item.meta && Array.isArray(item.meta.screenshots)) ? item.meta.screenshots : [];
+    var validShots = rawShots.filter(function (s) {
+      return s && typeof s === "object" && isSafeRelPath(s.rel_path);
+    });
+    if (validShots.length === 0) { return null; }
+
+    var card = el("div", "card");
+    card.appendChild(el("h3", "card-title", "Ảnh chụp màn hình (" + validShots.length + ")"));
+    var grid = el("div", "screenshot-grid");
+    validShots.forEach(function (s, idx) {
+      var rel = String(s.rel_path || "").replace(/^\/+/, "");
+      var btn = el("button", "screenshot-card");
+      btn.type = "button";
+      var img = el("img", "screenshot-thumb");
+      img.loading = "lazy";
+      img.src = "screenshots/" + rel;
+      img.alt = String(s.title || s.filename || rel);
+      btn.appendChild(img);
+      var cap = el("div", "screenshot-caption");
+      cap.appendChild(el("div", "row-title", String(s.title || s.filename || rel)));
+      if (s.kind || s.viewport) {
+        cap.appendChild(el("div", "row-meta", [s.kind, s.viewport].filter(Boolean).join(" · ")));
+      }
+      btn.appendChild(cap);
+      btn.addEventListener("click", function () { openLightbox(validShots, idx); });
+      grid.appendChild(btn);
+    });
+    card.appendChild(grid);
+    return card;
+  }
+
   function renderDetail(item) {
     clearNode(elDetail);
     if (!item) {
@@ -2883,12 +3258,34 @@ html, body {
     metaRow.appendChild(el("span", "badge badge-ok", item.category || ""));
     metaRow.appendChild(el("span", "badge badge-warn", item.project_code || "GLOBAL"));
     headCard.appendChild(metaRow);
+    var quickDocs = findProjectQuickDocs(item);
+    if (quickDocs.length > 0) {
+      var quickBar = el("div", "quick-nav-bar");
+      quickBar.appendChild(el("span", "row-meta", "Nhảy nhanh cùng dự án:"));
+      quickDocs.forEach(function (qd) {
+        var qBtn = el("button", "btn", qd.label);
+        qBtn.type = "button";
+        qBtn.addEventListener("click", function () { jumpToItem(qd.item); });
+        quickBar.appendChild(qBtn);
+      });
+      headCard.appendChild(quickBar);
+    }
     if (item.summary) {
       var p = el("p", "", item.summary);
       p.style.margin = "8px 0 0 0";
       headCard.appendChild(p);
     }
     elDetail.appendChild(headCard);
+
+    var taskCard = renderTaskArtifactsCard(item);
+    if (taskCard) {
+      elDetail.appendChild(taskCard);
+    }
+
+    var shotCard = renderScreenshotsCard(item);
+    if (shotCard) {
+      elDetail.appendChild(shotCard);
+    }
 
     var anatomyData = item.meta && item.meta.deep_anatomy;
     if (hasDeepAnatomy(anatomyData)) {
@@ -3094,11 +3491,186 @@ def build_kb_explorer_html(
     )
 
 
+def _safe_task_dir(raw_dir: Any) -> str:
+    """Chuẩn hóa tên thư mục task, chặn path traversal và ký tự điều khiển."""
+    cleaned = str(raw_dir or "").strip()
+    if not cleaned or "\x00" in cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        return ""
+    if cleaned in {".", ".."} or cleaned.startswith("."):
+        return ""
+    return cleaned
+
+
+def _write_system_blueprint_task_artifacts(
+    files: dict[str, str],
+    items: Sequence[Mapping[str, Any]],
+) -> None:
+    """Ghi mỗi hồ sơ task duy nhất 1 lần vào `task-artifacts/<task_dir>/{task,plan,decisions,checklist}.md`."""
+    seen_dirs: set[str] = set()
+    file_pairs = (
+        ("task_md", "task.md"),
+        ("plan_md", "plan.md"),
+        ("decisions_md", "decisions.md"),
+        ("checklist_md", "checklist.md"),
+    )
+    for item in items:
+        if not is_task_artifact(item):
+            continue
+        meta = _as_mapping(item.get("meta"))
+        task_dir = _safe_task_dir(meta.get("task_dir"))
+        if not task_dir or task_dir in seen_dirs:
+            continue
+        seen_dirs.add(task_dir)
+
+        raw_files = _as_mapping(meta.get("task_files"))
+        for key, fname in file_pairs:
+            raw_text = str(raw_files.get(key) or "")
+            if key == "task_md" and not raw_text.strip():
+                raw_text = str(item.get("content_md") or "")
+            if not raw_text.strip():
+                continue
+            sanitized = sanitize_blueprint_text(raw_text).strip()
+            if sanitized:
+                _put_unique_file(files, f"task-artifacts/{task_dir}/{fname}", sanitized + "\n")
+
+
+def _collect_system_blueprint_screenshots(
+    screen_blueprints: Sequence[Mapping[str, Any]],
+    *,
+    repo_root: Path,
+) -> dict[str, bytes]:
+    """Đọc PNG nhị phân an toàn từ `docs/ai-playbook/screenshots/` theo `meta['screenshots']`."""
+    screenshots_dir = repo_root / "docs" / "ai-playbook" / "screenshots"
+    if not screenshots_dir.is_dir():
+        return {}
+    screenshots_root = screenshots_dir.resolve()
+    binary_files: dict[str, bytes] = {}
+
+    for item in screen_blueprints:
+        meta = _as_mapping(item.get("meta"))
+        raw_shots = meta.get("screenshots")
+        if not isinstance(raw_shots, Sequence) or isinstance(raw_shots, (str, bytes)):
+            continue
+        for shot in raw_shots:
+            rel_raw = (
+                shot.get("rel_path")
+                if isinstance(shot, Mapping)
+                else (shot if isinstance(shot, str) else None)
+            )
+            if not isinstance(rel_raw, str):
+                continue
+            rel_clean = rel_raw.strip().lstrip("/")
+            if not rel_clean or "\x00" in rel_clean or "\\" in rel_clean or ".." in rel_clean:
+                continue
+            rel_obj = Path(rel_clean)
+            if rel_obj.is_absolute() or ".." in rel_obj.parts:
+                continue
+            resolved = (screenshots_root / rel_obj).resolve()
+            try:
+                resolved.relative_to(screenshots_root)
+            except ValueError:
+                continue
+            if not resolved.is_file() or resolved.suffix.lower() != ".png":
+                continue
+            zip_rel = _normalize_zip_path(f"screenshots/{rel_obj.as_posix()}")
+            if zip_rel not in binary_files:
+                binary_files[zip_rel] = resolved.read_bytes()
+
+    return binary_files
+
+
+def _append_blueprint_cross_links(
+    prompt_md: str,
+    item: Mapping[str, Any],
+    *,
+    files: Mapping[str, str],
+    binary_files: Mapping[str, bytes],
+) -> str:
+    """Bổ sung liên kết tương đối tới `task-artifacts/`, `docs/PRD.md`, `docs/DESIGN_SYSTEM.md` và `screenshots/`."""
+    meta = _as_mapping(item.get("meta"))
+    lines: list[str] = ["## Tài liệu Liên kết & Ảnh Màn hình (System Blueprint)", ""]
+
+    doc_links: list[str] = []
+    if "docs/PRD.md" in files:
+        doc_links.append("[PRD](../docs/PRD.md)")
+    if "docs/DESIGN_SYSTEM.md" in files:
+        doc_links.append("[DESIGN_SYSTEM](../docs/DESIGN_SYSTEM.md)")
+    if doc_links:
+        lines.append(f"- **Tài liệu Hệ thống**: {' · '.join(doc_links)}")
+
+    raw_tasks = meta.get("related_tasks")
+    task_lines: list[str] = []
+    if isinstance(raw_tasks, Sequence) and not isinstance(raw_tasks, (str, bytes)):
+        seen_dirs: set[str] = set()
+        for entry in raw_tasks:
+            task_dir = _safe_task_dir(
+                entry.get("task_dir") if isinstance(entry, Mapping) else entry
+            )
+            if not task_dir or task_dir in seen_dirs:
+                continue
+            seen_dirs.add(task_dir)
+            links: list[str] = []
+            for fname in ("task.md", "plan.md", "decisions.md", "checklist.md"):
+                if f"task-artifacts/{task_dir}/{fname}" in files:
+                    links.append(f"[{fname}](../task-artifacts/{task_dir}/{fname})")
+            if links:
+                title = (
+                    str(entry.get("title") or "").strip()
+                    if isinstance(entry, Mapping)
+                    else ""
+                )
+                label = f"`{task_dir}` ({title})" if title else f"`{task_dir}`"
+                task_lines.append(f"  - {label}: {' · '.join(links)}")
+    if task_lines:
+        lines.append("- **Hồ sơ Task liên quan**:")
+        lines.extend(task_lines)
+
+    raw_shots = meta.get("screenshots")
+    shot_lines: list[str] = []
+    if isinstance(raw_shots, Sequence) and not isinstance(raw_shots, (str, bytes)):
+        seen_shots: set[str] = set()
+        for shot in raw_shots:
+            rel_raw = (
+                shot.get("rel_path")
+                if isinstance(shot, Mapping)
+                else (shot if isinstance(shot, str) else None)
+            )
+            if not isinstance(rel_raw, str):
+                continue
+            rel_clean = rel_raw.strip().lstrip("/")
+            if (
+                not rel_clean
+                or "\x00" in rel_clean
+                or "\\" in rel_clean
+                or ".." in rel_clean
+                or rel_clean in seen_shots
+            ):
+                continue
+            zip_rel = _normalize_zip_path(f"screenshots/{rel_clean}")
+            if zip_rel not in binary_files:
+                continue
+            seen_shots.add(rel_clean)
+            title = (
+                str(shot.get("title") or shot.get("filename") or rel_clean).strip()
+                if isinstance(shot, Mapping)
+                else rel_clean
+            )
+            safe_alt = title.replace("[", "(").replace("]", ")")
+            shot_lines.append(f"  - ![{safe_alt}](../{zip_rel})")
+    if shot_lines:
+        lines.append("- **Ảnh chụp màn hình**:")
+        lines.extend(shot_lines)
+
+    if len(lines) <= 2:
+        return prompt_md
+    return prompt_md.rstrip() + "\n\n" + "\n".join(lines).rstrip() + "\n"
+
+
 def _compile_starter_kit_internal(
     items: Sequence[Mapping[str, Any]],
     projects: Sequence[Mapping[str, Any]],
     options: Mapping[str, Any] | None = None,
-) -> tuple[dict[str, str], list[dict[str, Any]], list[str], str, str, str]:
+) -> tuple[dict[str, str], dict[str, bytes], list[dict[str, Any]], list[str], str, str, str]:
     """Biên dịch cây tệp ảo kèm metadata đã lọc cho 2 chế độ `NEW_PROJECT` & `SYSTEM_BLUEPRINT`."""
     opts: Mapping[str, Any] = options if options is not None else {}
     export_mode = _resolve_export_mode(opts)
@@ -3109,6 +3681,12 @@ def _compile_starter_kit_internal(
     ai_targets = _resolve_ai_targets(opts.get("ai_targets"))
     include_explorer_html = bool(opts.get("include_explorer_html", True))
     include_scaffold = bool(opts.get("include_scaffold", True))
+    include_task_artifacts = (
+        True if opts.get("include_task_artifacts") is None else bool(opts.get("include_task_artifacts"))
+    )
+    include_screenshots = (
+        True if opts.get("include_screenshots") is None else bool(opts.get("include_screenshots"))
+    )
     exported_at = str(
         opts.get("exported_at") or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     )
@@ -3125,6 +3703,7 @@ def _compile_starter_kit_internal(
         for it in filter_items_for_export(items, opts)
     ]
     files: dict[str, str] = {}
+    binary_files: dict[str, bytes] = {}
 
     core_rule_item = _build_core_rule_item(project_name, target_stack)
     has_skill_item = any(
@@ -3304,6 +3883,14 @@ def _compile_starter_kit_internal(
                 _put_unique_file(files, path, content)
 
     # 3. Hồ sơ màn hình tham chiếu (`screen-blueprints/<CODE>.md`) kèm 5 khối Deep Screen Anatomy
+    if export_mode == "SYSTEM_BLUEPRINT":
+        if include_task_artifacts:
+            _write_system_blueprint_task_artifacts(files, filtered_items)
+        if include_screenshots:
+            binary_files.update(
+                _collect_system_blueprint_screenshots(screen_blueprints, repo_root=repo_root)
+            )
+
     blueprint_vars: dict[str, str] = {"project_name": project_name}
     if raw_db_dialect:
         blueprint_vars["db_dialect"] = raw_db_dialect
@@ -3318,7 +3905,15 @@ def _compile_starter_kit_internal(
             include_business_pitfalls=True,
             include_tech_pitfalls=True,
         )
-        _put_unique_file(files, f"screen-blueprints/{safe_code}.md", compiled_bp["prompt_md"])
+        bp_md = compiled_bp["prompt_md"]
+        if export_mode == "SYSTEM_BLUEPRINT":
+            bp_md = _append_blueprint_cross_links(
+                bp_md,
+                item,
+                files=files,
+                binary_files=binary_files,
+            )
+        _put_unique_file(files, f"screen-blueprints/{safe_code}.md", bp_md)
 
     # 4. Tệp trao đổi liên dự án `kb-bundle.json` (chỉ kèm dự án liên quan)
     referenced_project_codes = {
@@ -3391,7 +3986,7 @@ def _compile_starter_kit_internal(
             ),
         )
 
-    return files, filtered_items, ai_targets, project_name, target_stack, export_mode
+    return files, binary_files, filtered_items, ai_targets, project_name, target_stack, export_mode
 
 
 def compile_starter_kit_files(
@@ -3400,7 +3995,7 @@ def compile_starter_kit_files(
     options: Mapping[str, Any] | None = None,
 ) -> dict[str, str]:
     """Biên dịch toàn bộ cây tệp ảo (`path -> utf-8 content`) cho Gói Starter Kit / System Blueprint."""
-    files, _filtered, _targets, _project_name, _target_stack, _mode = (
+    files, _binary_files, _filtered, _targets, _project_name, _target_stack, _mode = (
         _compile_starter_kit_internal(items, projects, options)
     )
     return files
@@ -3412,10 +4007,10 @@ def build_starter_kit_zip_bytes(
     options: Mapping[str, Any] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     """Nén toàn bộ Gói Starter Kit / System Blueprint thành bytes `.zip` xác định trong bộ nhớ."""
-    files, filtered_items, ai_targets, project_name, target_stack, export_mode = (
+    files, binary_files, filtered_items, ai_targets, project_name, target_stack, export_mode = (
         _compile_starter_kit_internal(items, projects, options)
     )
-    sorted_paths = sorted(files.keys())
+    sorted_paths = sorted(set(files.keys()) | set(binary_files.keys()))
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -3423,7 +4018,10 @@ def build_starter_kit_zip_bytes(
             info = zipfile.ZipInfo(filename=rel_path, date_time=(2026, 1, 1, 0, 0, 0))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.external_attr = 0o644 << 16
-            zf.writestr(info, files[rel_path].encode("utf-8"))
+            if rel_path in binary_files:
+                zf.writestr(info, binary_files[rel_path])
+            else:
+                zf.writestr(info, files[rel_path].encode("utf-8"))
 
     zip_bytes = buf.getvalue()
     manifest: dict[str, Any] = {

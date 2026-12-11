@@ -1317,3 +1317,195 @@ class TestDeepBlueprintAndDualModeExport:
         assert "on_approve_workflow" in map_md
         assert "flowchart LR" in map_md
 
+
+class TestTaskArtifactsAndScreenshotsExport:
+    def test_compile_prompt_and_filter_task_artifacts_modes(self) -> None:
+        from app.engine.kb_cross_ai_exporter import filter_items_for_export, is_task_artifact
+
+        bp = _sample_blueprint_item()
+        bp["meta"]["related_tasks"] = [
+            {"code": "TASK_05_TEMPLATES", "task_dir": "05-templates", "task_num": 5, "title": "Templates"}
+        ]
+        bp["meta"]["screenshots"] = [
+            {"screen_code": "SCR_APPROVAL_WORKFLOW", "rel_path": "SCR_APPROVAL_WORKFLOW/main.png", "title": "Main"}
+        ]
+        compiled = compile_prompt(bp)
+        assert "task-artifacts/05-templates/{task,plan,decisions,checklist}.md" in compiled["prompt_md"]
+        assert "screenshots/SCR_APPROVAL_WORKFLOW/main.png" in compiled["prompt_md"]
+
+        task_item: dict[str, Any] = {
+            "code": "TASK_05_TEMPLATES",
+            "project_code": "RECONHUB",
+            "title": "Task 05 Templates",
+            "category": "PRD_SPEC_ADR",
+            "scope_tier": "PROJECT_LOCAL",
+            "archetype_code": "TASK_ARTIFACT",
+            "summary": "Hồ sơ task 05",
+            "content_md": "Nội dung task 05",
+            "meta": {
+                "artifact_kind": "TASK_ARTIFACT",
+                "task_dir": "05-templates",
+                "task_num": 5,
+                "task_files": {"task_md": "# Task 05", "plan_md": "# Plan 05", "decisions_md": "", "checklist_md": ""},
+            },
+        }
+        assert is_task_artifact(task_item) is True
+        assert is_task_artifact(bp) is False
+
+        # Chế độ NEW_PROJECT chặn TASK_ARTIFACT kể cả khi bật PROJECT_LOCAL
+        new_proj_filtered = filter_items_for_export(
+            [bp, task_item],
+            {
+                "export_mode": "NEW_PROJECT",
+                "include_tiers": ["UNIVERSAL", "STACK_PACK", "PROJECT_LOCAL"],
+                "include_screen_blueprints": True,
+                "selected_project_codes": ["RECONHUB"],
+                "include_task_artifacts": True,
+            },
+        )
+        assert all(not is_task_artifact(it) for it in new_proj_filtered)
+
+        # Chế độ SYSTEM_BLUEPRINT giữ TASK_ARTIFACT khi include_task_artifacts=True và bỏ khi False
+        sys_with_tasks = filter_items_for_export(
+            [bp, task_item],
+            {"export_mode": "SYSTEM_BLUEPRINT", "include_task_artifacts": True},
+        )
+        assert any(it["code"] == "TASK_05_TEMPLATES" for it in sys_with_tasks)
+
+        sys_without_tasks = filter_items_for_export(
+            [bp, task_item],
+            {"export_mode": "SYSTEM_BLUEPRINT", "include_task_artifacts": False},
+        )
+        assert all(not is_task_artifact(it) for it in sys_without_tasks)
+
+    def test_system_blueprint_zip_bundles_task_artifacts_screenshots_and_links(
+        self, tmp_path: Path
+    ) -> None:
+        fake_root = tmp_path / "repo"
+        (fake_root / "docs").mkdir(parents=True, exist_ok=True)
+        (fake_root / "docs" / "PRD.md").write_text("# PRD ReconHub\n", encoding="utf-8")
+        (fake_root / "docs" / "DESIGN_SYSTEM.md").write_text("# Design System\n", encoding="utf-8")
+        shot_dir = fake_root / "docs" / "ai-playbook" / "screenshots" / "SCR_APPROVAL_WORKFLOW"
+        shot_dir.mkdir(parents=True, exist_ok=True)
+        png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-png-payload"
+        (shot_dir / "main.png").write_bytes(png_bytes)
+
+        bp = _sample_blueprint_item()
+        bp["meta"]["deep_anatomy"] = _sample_deep_anatomy()
+        bp["meta"]["related_tasks"] = [
+            {"code": "TASK_05_TEMPLATES", "task_dir": "05-templates", "task_num": 5, "title": "Task 05"}
+        ]
+        bp["meta"]["screenshots"] = [
+            {
+                "screen_code": "SCR_APPROVAL_WORKFLOW",
+                "rel_path": "SCR_APPROVAL_WORKFLOW/main.png",
+                "filename": "main.png",
+                "kind": "SCREEN",
+                "title": "Màn hình phê duyệt",
+            },
+            {
+                "screen_code": "SCR_APPROVAL_WORKFLOW",
+                "rel_path": "../secret.png",
+                "filename": "secret.png",
+                "kind": "SCREEN",
+                "title": "Path traversal",
+            },
+        ]
+
+        task_item: dict[str, Any] = {
+            "code": "TASK_05_TEMPLATES",
+            "project_code": "RECONHUB",
+            "title": "Task 05 Templates",
+            "category": "PRD_SPEC_ADR",
+            "scope_tier": "PROJECT_LOCAL",
+            "archetype_code": "TASK_ARTIFACT",
+            "summary": "Hồ sơ task 05",
+            "content_md": "# Task 05",
+            "meta": {
+                "artifact_kind": "TASK_ARTIFACT",
+                "task_dir": "05-templates",
+                "task_num": 5,
+                "task_files": {
+                    "task_md": "# Task 05\npassword: 'supersecret123'",
+                    "plan_md": "# Plan 05",
+                    "decisions_md": "# Decisions 05",
+                    "checklist_md": "# Checklist 05",
+                },
+            },
+        }
+        prd_item: dict[str, Any] = {
+            "code": "DOC_RECONHUB_PRD",
+            "project_code": "RECONHUB",
+            "title": "PRD ReconHub",
+            "category": "PRD_SPEC_ADR",
+            "scope_tier": "PROJECT_LOCAL",
+            "summary": "PRD",
+            "content_md": "# PRD ReconHub",
+            "meta": {"is_living_doc": True, "is_project_doc": True, "doc_role": "PRD", "doc_path": "docs/PRD.md"},
+            "source_ref": "docs/PRD.md",
+        }
+
+        zip_bytes, manifest = build_starter_kit_zip_bytes(
+            [bp, task_item, prd_item],
+            [{"code": "RECONHUB", "name": "ReconHub"}],
+            {
+                "export_mode": "SYSTEM_BLUEPRINT",
+                "project_name": "ReconHubNext",
+                "project_code": "RECONHUB",
+                "target_stack": "nextjs-ts-tailwind",
+                "repo_root": str(fake_root),
+                "exported_at": "2026-12-11T08:00:00Z",
+            },
+        )
+        assert "screenshots/SCR_APPROVAL_WORKFLOW/main.png" in manifest["files"]
+
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zf:
+            names = set(zf.namelist())
+            assert "task-artifacts/05-templates/task.md" in names
+            assert "task-artifacts/05-templates/plan.md" in names
+            assert "task-artifacts/05-templates/decisions.md" in names
+            assert "task-artifacts/05-templates/checklist.md" in names
+            assert "screenshots/SCR_APPROVAL_WORKFLOW/main.png" in names
+            assert not any("secret.png" in n for n in names)
+
+            assert zf.read("screenshots/SCR_APPROVAL_WORKFLOW/main.png") == png_bytes
+            task_md_body = zf.read("task-artifacts/05-templates/task.md").decode("utf-8")
+            assert "supersecret123" not in task_md_body
+
+            scr_md = zf.read("screen-blueprints/SCR_APPROVAL_WORKFLOW.md").decode("utf-8")
+            assert "../task-artifacts/05-templates/task.md" in scr_md
+            assert "../task-artifacts/05-templates/plan.md" in scr_md
+            assert "../docs/PRD.md" in scr_md
+            assert "../docs/DESIGN_SYSTEM.md" in scr_md
+            assert "![Màn hình phê duyệt](../screenshots/SCR_APPROVAL_WORKFLOW/main.png)" in scr_md
+
+            explorer_html = zf.read("kb-explorer.html").decode("utf-8")
+            assert "TASK_BY_DIR" in explorer_html
+            assert "renderTaskArtifactsCard" in explorer_html
+            assert "renderScreenshotsCard" in explorer_html
+            assert "openLightbox" in explorer_html
+            assert "findProjectQuickDocs" in explorer_html
+            assert 'loading = "lazy"' in explorer_html
+            assert ".innerhtml" not in explorer_html.lower()
+            assert "http://" not in explorer_html.lower()
+            assert "https://" not in explorer_html.lower()
+
+        # Tắt include_task_artifacts & include_screenshots -> không xuất 2 thư mục này
+        zip_min_bytes, _ = build_starter_kit_zip_bytes(
+            [bp, task_item, prd_item],
+            [{"code": "RECONHUB", "name": "ReconHub"}],
+            {
+                "export_mode": "SYSTEM_BLUEPRINT",
+                "project_name": "ReconHubNext",
+                "project_code": "RECONHUB",
+                "target_stack": "nextjs-ts-tailwind",
+                "repo_root": str(fake_root),
+                "include_task_artifacts": False,
+                "include_screenshots": False,
+            },
+        )
+        with zipfile.ZipFile(io.BytesIO(zip_min_bytes), mode="r") as zf_min:
+            min_names = zf_min.namelist()
+            assert not any(n.startswith("task-artifacts/") for n in min_names)
+            assert not any(n.startswith("screenshots/") for n in min_names)
+

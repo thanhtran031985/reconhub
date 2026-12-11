@@ -75,6 +75,8 @@ _AUTO_SCANNED_BLUEPRINT_META_KEYS: tuple[str, ...] = (
     "callback_count",
     "imported_components",
     "deep_anatomy",
+    "related_tasks",
+    "screenshots",
 )
 
 # ---------------------------------------------------------------------------
@@ -184,10 +186,26 @@ def _compute_screen_drift(
 
 
 def _needs_deep_catalog_backfill(conn: Connection) -> bool:
-    """Kiểm tra DB đã seed từ phiên bản cũ (Task 999) còn SCREEN_BLUEPRINT thiếu ``deep_anatomy`` không."""
+    """Kiểm tra DB đã seed từ phiên bản cũ còn SCREEN_BLUEPRINT thiếu ``deep_anatomy``, ``related_tasks`` hoặc ``screenshots``."""
     if kb_repo.get_project_by_code(conn, "RECONHUB") is None:
         return False
-    return kb_repo.has_reconhub_blueprint_missing_deep_anatomy(conn)
+    if kb_repo.has_reconhub_blueprint_missing_deep_anatomy(conn):
+        return True
+    blueprints = kb_repo.list_items(
+        conn,
+        project_code="RECONHUB",
+        category="SCREEN_BLUEPRINT",
+        only_active=False,
+        include_content=False,
+    )
+    if not blueprints:
+        return False
+    required_keys = ("deep_anatomy", "related_tasks", "screenshots")
+    return any(
+        not isinstance(bp.get("meta"), Mapping)
+        or any(k not in bp["meta"] for k in required_keys)
+        for bp in blueprints
+    )
 
 
 def _backfill_deep_catalog_in_tx(
@@ -1518,6 +1536,179 @@ def sync_from_reconhub_repo(
         "uncovered_business_pages": drift["uncovered_business_pages"],
         "drift": drift,
         "markdown_files_written": md_written,
+    }
+
+
+_SCREEN_CODE_SEGMENT_RE: re.Pattern[str] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
+_SCREENSHOT_FILENAME_RE: re.Pattern[str] = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}\.png$", re.IGNORECASE
+)
+
+
+def resolve_kb_screenshot_file(
+    screen_code: str,
+    filename: str,
+    *,
+    repo_root: Path | None = None,
+) -> Path:
+    """Xác thực đường dẫn ảnh PNG trong ``docs/ai-playbook/screenshots/`` chống path traversal."""
+    sc_clean = (screen_code or "").strip()
+    fn_clean = (filename or "").strip()
+    if (
+        not sc_clean
+        or not fn_clean
+        or ".." in sc_clean
+        or ".." in fn_clean
+        or not _SCREEN_CODE_SEGMENT_RE.match(sc_clean)
+        or not _SCREENSHOT_FILENAME_RE.match(fn_clean)
+    ):
+        raise ServiceError(
+            ErrorCode.VALIDATION_ERROR,
+            "Định danh màn hình hoặc tên tệp ảnh chụp không hợp lệ.",
+        )
+
+    root = repo_root if repo_root is not None else _DEFAULT_REPO_ROOT
+    base_dir = (root / "docs" / "ai-playbook" / "screenshots").resolve()
+    target = (base_dir / sc_clean / fn_clean).resolve()
+    try:
+        target.relative_to(base_dir)
+    except ValueError as exc:
+        raise ServiceError(
+            ErrorCode.VALIDATION_ERROR,
+            "Đường dẫn ảnh chụp nằm ngoài thư mục cho phép.",
+        ) from exc
+
+    if not target.is_file():
+        raise ServiceError(
+            ErrorCode.NOT_FOUND,
+            "Không tìm thấy ảnh chụp màn hình được yêu cầu.",
+        )
+    return target
+
+
+@service
+@requires_menu("ai_playbook")
+def get_kb_screen_context(ctx: Ctx, item_id: int) -> dict[str, Any]:
+    """Nạp lười ngữ cảnh liên kết của màn hình (`related_tasks`, `project_docs`, `screenshots`)."""
+    eng = get_recon_engine()
+    _ensure_seeded(eng, actor=ctx.username)
+
+    with eng.connect() as conn:
+        item = kb_repo.get_item_by_id(conn, int(item_id))
+        if item is None:
+            raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy mục tri thức.")
+
+        project_code = str(item.get("project_code") or "RECONHUB").strip().upper()
+        raw_item_meta = item.get("meta")
+        meta: Mapping[str, Any] = raw_item_meta if isinstance(raw_item_meta, Mapping) else {}
+
+        proj_items = kb_repo.list_items(
+            conn,
+            project_code=project_code,
+            only_active=True,
+            include_content=False,
+        )
+
+    task_by_code: dict[str, dict[str, Any]] = {}
+    task_by_dir: dict[str, dict[str, Any]] = {}
+    project_docs: list[dict[str, Any]] = []
+
+    for p_it in proj_items:
+        raw_p_meta = p_it.get("meta")
+        p_meta: Mapping[str, Any] = raw_p_meta if isinstance(raw_p_meta, Mapping) else {}
+        is_task = (
+            str(p_it.get("archetype_code") or "").strip().upper() == "TASK_ARTIFACT"
+            or str(p_meta.get("artifact_kind") or "").strip().upper() == "TASK_ARTIFACT"
+        )
+        if is_task:
+            t_code = str(p_it.get("code") or "").strip().upper()
+            t_dir = str(p_meta.get("task_dir") or "").strip()
+            if t_code:
+                task_by_code[t_code] = p_it
+            if t_dir:
+                task_by_dir[t_dir] = p_it
+            continue
+
+        doc_role = str(p_meta.get("doc_role") or "").strip().upper()
+        p_cat = str(p_it.get("category") or "").strip().upper()
+        if (
+            doc_role in {"PRD", "DESIGN_SYSTEM", "SPEC", "PROMPT"}
+            or p_cat == "PROMPT_TEMPLATE"
+            or bool(p_meta.get("is_living_doc"))
+            or bool(p_meta.get("is_project_doc"))
+        ):
+            project_docs.append(
+                {
+                    "id": int(p_it["id"]),
+                    "code": str(p_it["code"]),
+                    "title": str(p_it["title"]),
+                    "doc_role": doc_role or None,
+                    "category": p_cat,
+                }
+            )
+
+    related_tasks: list[dict[str, Any]] = []
+    seen_task_keys: set[str] = set()
+    raw_related = meta.get("related_tasks")
+    if isinstance(raw_related, list):
+        for entry in raw_related:
+            if isinstance(entry, Mapping):
+                req_code = str(entry.get("code") or "").strip().upper()
+                req_dir = str(entry.get("task_dir") or "").strip()
+            else:
+                req_code = ""
+                req_dir = str(entry or "").strip()
+            matched = (task_by_code.get(req_code) if req_code else None) or (
+                task_by_dir.get(req_dir) if req_dir else None
+            )
+            if matched is None:
+                continue
+            dedup_key = str(matched["code"]).upper()
+            if dedup_key in seen_task_keys:
+                continue
+            seen_task_keys.add(dedup_key)
+            raw_m_meta = matched.get("meta")
+            m_meta: Mapping[str, Any] = raw_m_meta if isinstance(raw_m_meta, Mapping) else {}
+            raw_files_obj = m_meta.get("task_files")
+            raw_files: Mapping[str, Any] = (
+                raw_files_obj if isinstance(raw_files_obj, Mapping) else {}
+            )
+            related_tasks.append(
+                {
+                    "id": int(matched["id"]),
+                    "code": str(matched["code"]),
+                    "task_dir": str(m_meta.get("task_dir") or req_dir),
+                    "task_num": m_meta.get("task_num"),
+                    "title": str(matched.get("title") or ""),
+                    "task_files": {
+                        "task_md": str(raw_files.get("task_md") or ""),
+                        "plan_md": str(raw_files.get("plan_md") or ""),
+                        "decisions_md": str(raw_files.get("decisions_md") or ""),
+                        "checklist_md": str(raw_files.get("checklist_md") or ""),
+                    },
+                }
+            )
+
+    screenshots: list[dict[str, Any]] = []
+    raw_shots = meta.get("screenshots")
+    if isinstance(raw_shots, list):
+        for shot in raw_shots:
+            if not isinstance(shot, Mapping):
+                continue
+            rel_path = str(shot.get("rel_path") or "").strip().lstrip("/")
+            if not rel_path or ".." in rel_path or "\\" in rel_path:
+                continue
+            shot_entry = dict(shot)
+            shot_entry["url"] = f"/download/kb-screenshot/{rel_path}"
+            screenshots.append(shot_entry)
+
+    return {
+        "item_id": int(item["id"]),
+        "code": str(item["code"]),
+        "project_code": project_code,
+        "related_tasks": related_tasks,
+        "project_docs": project_docs,
+        "screenshots": screenshots,
     }
 
 

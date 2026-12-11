@@ -64,7 +64,8 @@ def _index_by_id(root: Any) -> dict[Any, Any]:
     for comp in _walk_components(root):
         cid = getattr(comp, "id", None)
         if cid is not None:
-            out[cid] = comp
+            key = json.dumps(cid, sort_keys=True) if isinstance(cid, dict) else cid
+            out[key] = comp
     return out
 
 
@@ -742,3 +743,255 @@ class TestAiPlaybookCallbacksEndToEnd:
         assert res[0] is no_update
         assert res[9] == {}  # error bar visible
         assert "hết hạn" in str(res[10])
+
+
+class TestAiPlaybookStep4bScreenContextAndExport:
+    def test_export_url_and_modal_include_task_artifacts_and_screenshots(
+        self,
+        kb_ui_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(kb_page, "get_current_ctx", lambda: kb_ui_env["admin"])
+        root = kb_page.layout()
+        ids = _index_by_id(root)
+        assert "kb-exp-inc-tasks" in ids
+        assert "kb-exp-inc-screenshots" in ids
+        assert "kb-screen-context-store" in ids
+        assert "kb-project-docs-panel" in ids
+        assert "kb-task-artifacts-panel" in ids
+        assert "kb-screenshots-panel" in ids
+        assert "kb-shot-lightbox-modal" in ids
+
+        url_on = kb_page.build_starter_kit_download_url(
+            project_name="Demo",
+            project_code="DEMO",
+            target_stack="python-dash-mantine",
+            db_dialect="PostgreSQL",
+            tiers=["UNIVERSAL"],
+            stack_packs=[],
+            ai_targets=["antigravity"],
+            include_blueprints=True,
+            include_explorer=True,
+            include_task_artifacts=True,
+            include_screenshots=True,
+        )
+        qs_on = parse_qs(urlparse(url_on).query)
+        assert qs_on["include_task_artifacts"] == ["1"]
+        assert qs_on["include_screenshots"] == ["1"]
+
+        url_off = kb_page.build_starter_kit_download_url(
+            project_name="Demo",
+            project_code="DEMO",
+            target_stack="python-dash-mantine",
+            db_dialect="PostgreSQL",
+            tiers=["UNIVERSAL"],
+            stack_packs=[],
+            ai_targets=["antigravity"],
+            include_blueprints=False,
+            include_explorer=False,
+            include_task_artifacts=False,
+            include_screenshots=False,
+        )
+        qs_off = parse_qs(urlparse(url_off).query)
+        assert qs_off["include_task_artifacts"] == ["0"]
+        assert qs_off["include_screenshots"] == ["0"]
+
+        href_cb, *_ = kb_page.update_export_download_link_cb(
+            "Demo",
+            "DEMO",
+            "python-dash-mantine",
+            "PostgreSQL",
+            ["UNIVERSAL"],
+            [],
+            ["antigravity"],
+            True,
+            True,
+            "SYSTEM_BLUEPRINT",
+            False,
+            True,
+        )
+        qs_cb = parse_qs(urlparse(href_cb).query)
+        assert qs_cb["include_task_artifacts"] == ["0"]
+        assert qs_cb["include_screenshots"] == ["1"]
+
+    def test_screen_context_panels_jump_tasks_and_lightbox(
+        self,
+        kb_ui_env: dict[str, Any],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from app.services import ai_playbook as kb_svc_mod
+
+        monkeypatch.setattr(kb_page, "get_current_ctx", lambda: kb_ui_env["admin"])
+        # Create a real KB item so load_kb_detail_cb loads it cleanly
+        ov = kb_page.load_kb_overview_cb("ALL", "", "ALL", "ALL", "ALL", 0, 0, None, [])
+        item_id = int(ov[0][0]["id"])
+
+        mock_ctx_data = {
+            "project_docs": [
+                {"id": 101, "code": "DOC_PRD", "title": "PRD Tổng thể", "category": "PROJECT_DOC"},
+                {"id": 102, "code": "DOC_DS", "title": "Design System", "category": "PROJECT_DOC"},
+            ],
+            "related_tasks": [
+                {
+                    "id": 201,
+                    "code": "TASK_09_RECON_RUN",
+                    "task_dir": "09-recon-run",
+                    "title": "Chạy đối soát",
+                    "task_files": {
+                        "task_md": "# Task 09\nYêu cầu chạy đối soát.",
+                        "plan_md": "# Plan 09\nBước 1 tạo engine.",
+                        "decisions_md": "# Decisions 09\nDùng Decimal.",
+                        "checklist_md": "# Checklist 09\n- [x] Unit test",
+                    },
+                },
+                {
+                    "id": 202,
+                    "code": "TASK_10_RESULTS",
+                    "task_dir": "10-results",
+                    "title": "Kết quả đối soát",
+                    "task_files": {
+                        "task_md": "# Task 10\nXem kết quả.",
+                        "plan_md": "# Plan 10",
+                        "decisions_md": "",
+                        "checklist_md": "",
+                    },
+                },
+            ],
+            "screenshots": [
+                {
+                    "kind": "SCREEN",
+                    "title": "Màn hình chính",
+                    "caption": "Desktop 1440x900",
+                    "url": "/assets/shots/screen1.png",
+                },
+                {
+                    "kind": "FEATURE",
+                    "title": "Tab Chi tiết",
+                    "caption": "Bảng lọc",
+                    "url": "/assets/shots/feat1.png",
+                },
+                {
+                    "kind": "MODAL",
+                    "title": "Modal Tạo mới",
+                    "caption": "Form nhập liệu",
+                    "url": "/assets/shots/modal1.png",
+                },
+            ],
+        }
+        monkeypatch.setattr(
+            kb_svc_mod,
+            "get_kb_screen_context",
+            lambda _ctx, _item_id: SimpleNamespace(ok=True, data=mock_ctx_data),
+            raising=False,
+        )
+
+        det = kb_page.load_kb_detail_cb(item_id, 1)
+        screen_ctx = det[13]
+        docs_panel = det[14]
+        task_panel_style = det[15]
+        task_opts = det[16]
+        task_val = det[17]
+        task_preview = det[19]
+        open_full_disabled = det[20]
+        shot_cards = det[22]
+
+        assert len(screen_ctx["project_docs"]) == 2
+        assert task_panel_style == {}
+        assert len(task_opts) == 2
+        assert "Task 09" in task_preview
+        assert open_full_disabled is False
+        assert len(shot_cards) == 3
+
+        # Direct TASK_ARTIFACT fallback (category=PRD_SPEC_ADR + archetype_code=TASK_ARTIFACT)
+        direct_compacted = kb_page._compact_screen_context(
+            {"project_docs": [], "related_tasks": [], "screenshots": []},
+            {
+                "id": 301,
+                "code": "TASK_1000_DEMO",
+                "title": "Task 1000 Demo",
+                "category": "PRD_SPEC_ADR",
+                "archetype_code": "TASK_ARTIFACT",
+                "content_md": "# Task 1000",
+                "meta": {
+                    "artifact_kind": "TASK_ARTIFACT",
+                    "task_files": {
+                        "task_md": "# Task 1000",
+                        "plan_md": "# Plan 1000",
+                        "decisions_md": "# Decisions 1000",
+                        "checklist_md": "# Checklist 1000",
+                    },
+                },
+            },
+        )
+        assert len(direct_compacted["related_tasks"]) == 1
+        assert direct_compacted["related_tasks"][0]["files"]["plan.md"] == "# Plan 1000"
+        assert direct_compacted["related_tasks"][0]["files"]["checklist.md"] == "# Checklist 1000"
+
+        # 1. Jump project doc button
+        doc_ids = _index_by_id(docs_panel)
+        assert json.dumps({"type": "kb-jump-item", "item_id": 101}, sort_keys=True) in doc_ids
+        monkeypatch.setattr(
+            kb_page,
+            "dash_ctx",
+            SimpleNamespace(triggered_id={"type": "kb-jump-item", "item_id": 101}),
+        )
+        assert kb_page.jump_to_kb_item_cb([1, None], item_id) == 101
+        assert kb_page.jump_to_kb_item_cb([None, None], item_id) is no_update
+        assert kb_page.jump_to_kb_item_cb([1, None], 101) is no_update
+
+        # 2. Switch task file tab & task selector & open full task
+        plan_text, dis = kb_page.update_task_artifact_preview_cb(task_val, "plan.md", screen_ctx, item_id)
+        assert "Plan 09" in plan_text
+        assert dis is False
+
+        t2_key = task_opts[1]["value"]
+        t2_text, _ = kb_page.update_task_artifact_preview_cb(t2_key, "task.md", screen_ctx, item_id)
+        assert "Task 10" in t2_text
+        assert kb_page.open_full_task_item_cb(1, t2_key, screen_ctx, item_id) == 202
+
+        # 3. Filter screenshots & empty state
+        modal_cards = kb_page.filter_screenshots_cb("MODAL", screen_ctx)
+        assert len(modal_cards) == 1
+        empty_el = kb_page.render_screenshots_grid([], "ALL")
+        assert "Chưa có ảnh chụp" in str(getattr(empty_el, "children", ""))
+
+        # 4. Lightbox open -> next -> prev -> close
+        monkeypatch.setattr(
+            kb_page,
+            "dash_ctx",
+            SimpleNamespace(triggered_id={"type": "kb-open-shot", "index": 0}),
+        )
+        opened, idx, src, title, caption, prev_dis, next_dis = kb_page.control_shot_lightbox_cb(
+            [1, None, None], None, None, None, 0, "ALL", screen_ctx
+        )
+        assert opened is True
+        assert idx == 0
+        assert src == "/assets/shots/screen1.png"
+        assert title == "Màn hình chính"
+        assert "1/3" in caption
+        assert prev_dis is True
+        assert next_dis is False
+
+        monkeypatch.setattr(kb_page, "dash_ctx", SimpleNamespace(triggered_id="kb-shot-next"))
+        opened, idx, src, title, caption, prev_dis, next_dis = kb_page.control_shot_lightbox_cb(
+            [None, None, None], None, 1, None, idx, "ALL", screen_ctx
+        )
+        assert opened is True
+        assert idx == 1
+        assert src == "/assets/shots/feat1.png"
+        assert prev_dis is False
+        assert next_dis is False
+
+        monkeypatch.setattr(kb_page, "dash_ctx", SimpleNamespace(triggered_id="kb-shot-prev"))
+        opened, idx, src, title, caption, prev_dis, next_dis = kb_page.control_shot_lightbox_cb(
+            [None, None, None], 1, None, None, idx, "ALL", screen_ctx
+        )
+        assert idx == 0
+        assert prev_dis is True
+
+        monkeypatch.setattr(kb_page, "dash_ctx", SimpleNamespace(triggered_id="kb-shot-close"))
+        closed_res = kb_page.control_shot_lightbox_cb(
+            [None, None, None], None, None, 1, idx, "ALL", screen_ctx
+        )
+        assert closed_res[0] is False
+
