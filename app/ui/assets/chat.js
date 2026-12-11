@@ -24,6 +24,78 @@
     return node;
   }
 
+  const SAFE_LINK_RE = /(https?:\/\/[^\s<>"']+)|((?:^|[\s(\[])(\/(?!\/)[A-Za-z0-9_\-./?=&%#]+))/g;
+  const TRAILING_PUNCT_RE = /[.,;)\]!?]+$/;
+
+  function isSafeHref(url) {
+    if (!url || typeof url !== "string") return false;
+    if (url.startsWith("/")) {
+      return url.length > 1 && !url.startsWith("//");
+    }
+    if (/^https?:\/\//i.test(url)) {
+      const rest = url.slice(url.indexOf("://") + 3);
+      return rest.length > 0 && !rest.startsWith("/");
+    }
+    return false;
+  }
+
+  function appendTextWithSafeLinks(container, text) {
+    if (!container || text === undefined || text === null) return;
+    const str = String(text);
+    if (!str) return;
+
+    SAFE_LINK_RE.lastIndex = 0;
+    let lastIndex = 0;
+    let match;
+
+    while ((match = SAFE_LINK_RE.exec(str)) !== null) {
+      const externalRaw = match[1];
+      const internalFull = match[2];
+      const internalRaw = match[3];
+
+      let prefix = "";
+      let rawUrl = "";
+      if (externalRaw) {
+        rawUrl = externalRaw;
+      } else {
+        rawUrl = internalRaw;
+        prefix = internalFull.slice(0, internalFull.length - internalRaw.length);
+      }
+
+      const plainBefore = str.slice(lastIndex, match.index) + prefix;
+      if (plainBefore) {
+        container.appendChild(document.createTextNode(plainBefore));
+      }
+
+      const punctMatch = TRAILING_PUNCT_RE.exec(rawUrl);
+      const trailing = punctMatch ? punctMatch[0] : "";
+      const cleanUrl = trailing ? rawUrl.slice(0, -trailing.length) : rawUrl;
+
+      if (isSafeHref(cleanUrl)) {
+        const a = document.createElement("a");
+        a.className = "chat-msg-link";
+        a.href = cleanUrl;
+        a.textContent = cleanUrl;
+        if (/^https?:\/\//i.test(cleanUrl)) {
+          a.target = "_blank";
+          a.rel = "noopener noreferrer";
+        }
+        container.appendChild(a);
+        if (trailing) {
+          container.appendChild(document.createTextNode(trailing));
+        }
+      } else {
+        container.appendChild(document.createTextNode(rawUrl));
+      }
+
+      lastIndex = match.index + match[0].length;
+    }
+
+    if (lastIndex < str.length) {
+      container.appendChild(document.createTextNode(str.slice(lastIndex)));
+    }
+  }
+
   function createLucideSvg(kind) {
     const ns = "http://www.w3.org/2000/svg";
     const svg = document.createElementNS(ns, "svg");
@@ -715,7 +787,9 @@
         bubble.appendChild(el("div", "chat-msg-body chat-msg-deleted-text", "Tin nhắn đã được thu hồi"));
       } else {
         if (msg.body_text) {
-          bubble.appendChild(el("div", "chat-msg-body", msg.body_text));
+          const bodyEl = el("div", "chat-msg-body");
+          appendTextWithSafeLinks(bodyEl, msg.body_text);
+          bubble.appendChild(bodyEl);
         }
         if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
           const attWrap = el("div", "chat-msg-attachments");
@@ -1890,4 +1964,8 @@
   window.addEventListener("beforeunload", () => {
     if (activeController) activeController.destroy();
   });
+
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = { appendTextWithSafeLinks: appendTextWithSafeLinks };
+  }
 })();

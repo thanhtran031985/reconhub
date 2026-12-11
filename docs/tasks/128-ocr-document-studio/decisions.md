@@ -29,3 +29,5 @@
 
 ## Câu hỏi còn mở
 - Không có.
+
+- **2026-12-11 (Cập nhật chéo từ Task 1002)**: Bổ sung phân quyền dữ liệu chứng từ `/ocr-documents` theo user (`CREATED_BY` / người duyệt & ủy quyền liên quan / `ADMIN`) tại `app/repo/ocr.py`, `app/services/ocr_studio.py` và các route tải tệp `/download/ocr-doc/*`, `/download/ocr-export/*` (xem `docs/tasks/1002-ocr-row-auth-workflow-notif-tracklog-and-chat-links/`).

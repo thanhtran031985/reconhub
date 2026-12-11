@@ -72,7 +72,7 @@ from app.schemas.ocr import (
 )
 from app.services import service
 from app.services.dataset import ingest_records_or_df_to_dataset
-from app.services.perm import has_role, requires_menu
+from app.services.perm import has_role, is_admin, requires_menu
 
 logger = get_logger(__name__)
 
@@ -180,6 +180,21 @@ def _assert_ocr_doc_not_approval_locked(doc: dict[str, Any], *, action_label: st
             ErrorCode.APPROVAL_DOC_LOCKED,
             f"Chứng từ đã hoàn tất phê duyệt nhiều cấp, không thể {action_label}.",
         )
+
+
+def _assert_ocr_doc_access(conn: Connection, ctx: Ctx, doc: dict[str, Any]) -> None:
+    """Kiểm tra quyền truy cập cấp dòng đối với chứng từ OCR."""
+    if is_admin(ctx, engine=conn.engine):
+        return
+    if str(doc.get("created_by") or "").strip().lower() == ctx.username.strip().lower():
+        return
+    inst_id = doc.get("approval_instance_id")
+    if inst_id is not None:
+        from app.services.approval_workflow import can_user_access_approval_instance_in_conn
+
+        if can_user_access_approval_instance_in_conn(conn, ctx, int(inst_id)):
+            return
+    raise ServiceError(ErrorCode.FORBIDDEN, "Bạn không có quyền truy cập chứng từ OCR này.")
 
 
 def emit_ocr_doc_approved_webhook(
@@ -1876,6 +1891,18 @@ def list_ocr_docs(
         elif eff_filter == "IN_PROGRESS":
             approval_state_arg = "IN_PROGRESS"
 
+        created_by_owner: str | None = None
+        accessible_instance_ids: list[int] | None = None
+        if not is_admin(ctx, engine=eng):
+            from app.services.approval_workflow import list_accessible_instance_ids_for_user_in_conn
+
+            created_by_owner = ctx.username
+            accessible_instance_ids = list_accessible_instance_ids_for_user_in_conn(
+                conn,
+                ctx,
+                entity_type="OCR_DOC",
+            )
+
         return ocr_repo.list_docs(
             conn,
             batch_id=batch_id,
@@ -1883,6 +1910,8 @@ def list_ocr_docs(
             review_status=review_status,
             approval_state=approval_state_arg,
             doc_ids_filter=doc_ids_filter,
+            created_by_owner=created_by_owner,
+            accessible_approval_instance_ids=accessible_instance_ids,
             source_channel=source_channel,
             channel_id=channel_id,
             created_from=created_from,
@@ -1905,6 +1934,7 @@ def get_ocr_doc_detail(
         doc = ocr_repo.get_doc_by_id(conn, doc_id)
         if doc is None:
             raise ServiceError(ErrorCode.OCR_DOC_NOT_FOUND, f"Không tìm thấy chứng từ id={doc_id}.")
+        _assert_ocr_doc_access(conn, ctx, doc)
         lines = ocr_repo.get_doc_lines(conn, doc_id)
         doc_type = ocr_repo.get_doc_type_by_code(conn, doc["doc_type_code"])
         from app.services.approval_workflow import build_entity_approval_timeline_in_conn
@@ -1940,6 +1970,7 @@ def update_ocr_doc_review(
         existing = ocr_repo.get_doc_by_id(conn, doc_id)
         if existing is None:
             raise ServiceError(ErrorCode.OCR_DOC_NOT_FOUND, f"Không tìm thấy chứng từ id={doc_id}.")
+        _assert_ocr_doc_access(conn, ctx, existing)
         _assert_ocr_doc_not_approval_locked(existing, action_label="chỉnh sửa dữ liệu")
         target_type = (dto.doc_type_code or existing["doc_type_code"]).strip().upper()
         doc_type = ocr_repo.get_doc_type_by_code(conn, target_type)
@@ -2064,8 +2095,10 @@ def reprocess_ocr_doc(
     eng = engine if engine is not None else get_recon_engine()
     with eng.connect() as conn:
         existing = ocr_repo.get_doc_by_id(conn, doc_id)
-        if existing is not None:
-            _assert_ocr_doc_not_approval_locked(existing, action_label="quét lại")
+        if existing is None:
+            raise ServiceError(ErrorCode.OCR_DOC_NOT_FOUND, f"Không tìm thấy chứng từ id={doc_id}.")
+        _assert_ocr_doc_access(conn, ctx, existing)
+        _assert_ocr_doc_not_approval_locked(existing, action_label="quét lại")
     return _run_doc_extraction_pipeline(
         eng,
         doc_id,
@@ -2085,12 +2118,12 @@ def export_ocr_doc_excel(
     engine: Engine | None = None,
 ) -> dict[str, Any]:
     """Xuất chứng từ đã trích xuất ra file Excel 2 sheet bằng XlsxWriter."""
-    _ = ctx
     eng = engine if engine is not None else get_recon_engine()
     with eng.connect() as conn:
         doc = ocr_repo.get_doc_by_id(conn, doc_id)
         if doc is None:
             raise ServiceError(ErrorCode.OCR_DOC_NOT_FOUND, f"Không tìm thấy chứng từ id={doc_id}.")
+        _assert_ocr_doc_access(conn, ctx, doc)
         lines = ocr_repo.get_doc_lines(conn, doc_id)
 
     exports_dir = _get_ocr_storage_root() / "exports"
@@ -2179,6 +2212,7 @@ def push_ocr_doc_to_dataset(
         doc = ocr_repo.get_doc_by_id(conn, doc_id)
         if doc is None:
             raise ServiceError(ErrorCode.OCR_DOC_NOT_FOUND, f"Không tìm thấy chứng từ id={doc_id}.")
+        _assert_ocr_doc_access(conn, ctx, doc)
         lines = ocr_repo.get_doc_lines(conn, doc_id)
 
     header = doc.get("header") or {}
@@ -2268,6 +2302,7 @@ def purge_ocr_doc_file(
         doc = ocr_repo.get_doc_by_id(conn, doc_id)
         if doc is None:
             raise ServiceError(ErrorCode.OCR_DOC_NOT_FOUND, f"Không tìm thấy chứng từ id={doc_id}.")
+        _assert_ocr_doc_access(conn, ctx, doc)
         _assert_ocr_doc_not_approval_locked(doc, action_label="xóa tệp gốc")
         if doc["is_purged"]:
             return {

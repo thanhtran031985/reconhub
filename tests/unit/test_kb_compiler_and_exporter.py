@@ -1251,9 +1251,9 @@ class TestDeepBlueprintAndDualModeExport:
             assert "supersecret123" not in prd_content
             assert "mypass" not in prd_content
 
-            # Kiểm tra DATABASE_SCHEMA.md chứa đủ 94 bảng thật từ schema-manifest.json
+            # Kiểm tra DATABASE_SCHEMA.md chứa đủ 95 bảng thật từ schema-manifest.json
             db_schema_md = zf.read("system-blueprint/DATABASE_SCHEMA.md").decode("utf-8")
-            assert "**Tổng số bảng**: 94" in db_schema_md
+            assert "**Tổng số bảng**: 95" in db_schema_md
             assert "`RECON_USER`" in db_schema_md
             assert "`RECON_TEMPLATE`" in db_schema_md
             assert "`RECON_KB_ITEM`" in db_schema_md
@@ -1302,7 +1302,7 @@ class TestDeepBlueprintAndDualModeExport:
             target_stack="angular-dotnet-sqlserver",
             db_dialect="SQL Server",
         )
-        assert "**Tổng số bảng**: 94" in db_md
+        assert "**Tổng số bảng**: 95" in db_md
         assert "SQL Server" in db_md
         assert "`RECON_KB_ITEM`" in db_md
 

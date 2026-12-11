@@ -383,7 +383,7 @@ def test_3step_chain_with_middle_skip_and_final_webhook_only(wf_env: dict[str, A
 
     # Vượt rào duyệt 1 bước khi có quy trình khớp -> bị chặn
     direct_attempt = ocr_svc.update_ocr_doc_review(
-        rev1,
+        op1,
         doc_id,
         OcrDocReviewUpdateDTO(header={"doc_no": "HD-SKIP-01", "total_amount": "30000000"}, lines=[], review_status="APPROVED", row_version=1),
         engine=eng,
@@ -671,7 +671,7 @@ def test_recall_auto_push_dataset_and_backward_compat_1step(wf_env: dict[str, An
     rev1 = wf_env["ctxs"]["rev1"]
 
     # 1. Không có quy trình nào đang bật -> duyệt 1 bước trực tiếp vẫn hoạt động 100% tương thích ngược
-    doc_direct = _create_sample_invoice_doc(eng, doc_no="HD-1STEP", total_amount="10000000")
+    doc_direct = _create_sample_invoice_doc(eng, doc_no="HD-1STEP", total_amount="10000000", created_by="rev1")
     res_direct = ocr_svc.update_ocr_doc_review(
         rev1,
         doc_direct,

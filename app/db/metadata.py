@@ -2750,6 +2750,29 @@ recon_approval_delegation = Table(
     Index("ix_app_del_to_active", "TO_USER_ID", "IS_ACTIVE"),
 )
 
+recon_approval_notif_log = Table(
+    "RECON_APPROVAL_NOTIF_LOG",
+    metadata,
+    pk_id_column(),
+    Column(
+        "INSTANCE_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_APPROVAL_INSTANCE.ID", name="fk_app_notif_log_inst", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column("ROUND_NO", Integer, nullable=False, default=1, server_default="1"),
+    Column("STEP_NO", Integer, nullable=True),
+    Column("EVENT_TYPE", String(60), nullable=False),
+    Column("CHANNEL", String(20), nullable=False),
+    Column("RECIPIENT", String(120), nullable=False),
+    Column("STATUS", String(20), nullable=False),
+    Column("ERROR_DETAIL", String(500), nullable=True),
+    Column("SENT_AT", DateTime, nullable=False),
+    CheckConstraint("CHANNEL IN ('IN_APP', 'EMAIL', 'CHAT')", name="ck_app_notif_log_chan"),
+    CheckConstraint("STATUS IN ('SENT', 'FAILED', 'SKIPPED')", name="ck_app_notif_log_stat"),
+    Index("ix_app_notif_log_inst_sent", "INSTANCE_ID", "SENT_AT"),
+)
+
 
 # ---------------------------------------------------------------------------
 # Task 999: AI Engineering Playbook & Screen Knowledge Base (RECON_KB_*)

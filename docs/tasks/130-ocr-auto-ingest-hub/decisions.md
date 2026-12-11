@@ -17,3 +17,5 @@
 
 ## Câu hỏi còn mở
 - Không có.
+
+- **2026-12-11 (Cập nhật chéo từ Task 1002)**: Áp dụng phân quyền dòng dữ liệu chứng từ OCR theo user (`CREATED_BY` / người duyệt & ủy quyền / `ADMIN`) trên `list_ocr_docs`, `get_ocr_doc_detail`, `update_ocr_doc_review`, `export_ocr_doc_excel` và route download.

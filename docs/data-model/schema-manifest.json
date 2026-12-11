@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-10T15:05:05.263719+00:00",
+  "generated_at": "2026-12-11T09:29:14.111030+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -576,6 +576,131 @@
       ],
       "source": {
         "migration": "0037_approval_workflow_core",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": []
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_APPROVAL_INSTANCE.ID",
+          "name": "INSTANCE_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "ROUND_NO",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "STEP_NO",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "EVENT_TYPE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CHANNEL",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "RECIPIENT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(120)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "STATUS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ERROR_DETAIL",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SENT_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [
+        {
+          "column": "INSTANCE_ID",
+          "constraint_name": "fk_app_notif_log_inst",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_APPROVAL_INSTANCE"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "INSTANCE_ID",
+            "SENT_AT"
+          ],
+          "name": "ix_app_notif_log_inst_sent",
+          "unique": false
+        }
+      ],
+      "name": "RECON_APPROVAL_NOTIF_LOG",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0040_approval_notif_log",
         "model": "app/db/metadata.py"
       },
       "unique_constraints": []
@@ -15425,6 +15550,6 @@
       ]
     }
   ],
-  "version": "0039_ai_engineering_playbook",
+  "version": "0040_approval_notif_log",
   "warnings": []
 }

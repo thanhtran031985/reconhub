@@ -4760,6 +4760,19 @@ tr.menus-drop-into > td {
   line-height: 1.48;
 }
 
+.chat-msg-link {
+  color: var(--primary);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--primary) 45%, transparent);
+  text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+  word-break: break-all;
+}
+
+.chat-msg-link:hover {
+  text-decoration-color: var(--primary);
+}
+
 .chat-msg-deleted-text {
   font-style: italic;
   color: var(--ink-soft);

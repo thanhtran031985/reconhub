@@ -18,6 +18,7 @@ from app.db.helpers import chunked_ints, pk_from_insert
 from app.db.metadata import (
     recon_approval_delegation,
     recon_approval_instance,
+    recon_approval_notif_log,
     recon_approval_policy,
     recon_approval_policy_step,
     recon_approval_step_task,
@@ -1189,3 +1190,206 @@ def update_issue_approval_link(
         .values(**values)
     )
     return int(res.rowcount or 0)
+
+
+# ---------------------------------------------------------------------------
+# Notification Log & Actor Instance Access Helpers (Task 1002)
+# ---------------------------------------------------------------------------
+
+
+def serialize_notif_log(row: Any) -> dict[str, Any]:
+    return {
+        "id": int(row["ID"]),
+        "instance_id": int(row["INSTANCE_ID"]),
+        "round_no": int(row["ROUND_NO"] or 1),
+        "step_no": int(row["STEP_NO"]) if row["STEP_NO"] is not None else None,
+        "event_type": str(row["EVENT_TYPE"]),
+        "channel": str(row["CHANNEL"]),
+        "recipient": str(row["RECIPIENT"]),
+        "status": str(row["STATUS"]),
+        "error_detail": str(row["ERROR_DETAIL"]) if row["ERROR_DETAIL"] is not None else None,
+        "sent_at": to_iso(row["SENT_AT"]),
+    }
+
+
+def insert_notif_logs(conn: Connection, rows: Sequence[dict[str, Any]]) -> int:
+    """Ghi hàng loạt nhật ký gửi thông báo phê duyệt vào ``RECON_APPROVAL_NOTIF_LOG``."""
+    if not rows:
+        return 0
+    now = utc_now_naive()
+    payload: list[dict[str, Any]] = []
+    for row in rows:
+        err = row.get("error_detail")
+        err_text = str(err)[:500] if err is not None and str(err).strip() else None
+        step_val = row.get("step_no")
+        payload.append(
+            {
+                "INSTANCE_ID": int(row["instance_id"]),
+                "ROUND_NO": int(row.get("round_no") or 1),
+                "STEP_NO": int(step_val) if step_val is not None else None,
+                "EVENT_TYPE": str(row["event_type"])[:60],
+                "CHANNEL": str(row["channel"]).strip().upper()[:20],
+                "RECIPIENT": str(row["recipient"]).strip()[:120],
+                "STATUS": str(row["status"]).strip().upper()[:20],
+                "ERROR_DETAIL": err_text,
+                "SENT_AT": row.get("sent_at") or now,
+            }
+        )
+    res = conn.execute(recon_approval_notif_log.insert(), payload)
+    return int(res.rowcount or len(payload))
+
+
+def list_notif_logs_by_instance(conn: Connection, instance_id: int) -> list[dict[str, Any]]:
+    """Liệt kê nhật ký gửi thông báo đa kênh theo ``instance_id`` theo thứ tự thời gian tăng dần."""
+    stmt = (
+        select(recon_approval_notif_log)
+        .where(recon_approval_notif_log.c.INSTANCE_ID == int(instance_id))
+        .order_by(recon_approval_notif_log.c.SENT_AT.asc(), recon_approval_notif_log.c.ID.asc())
+    )
+    rows = conn.execute(stmt).mappings().fetchall()
+    return [serialize_notif_log(r) for r in rows]
+
+
+def _filter_linked_instance_ids(
+    conn: Connection,
+    username: str,
+    user_roles: Sequence[str],
+    *,
+    entity_type: str | None = None,
+    instance_id: int | None = None,
+) -> list[int]:
+    """Lọc danh sách ``instance_id`` mà ``username`` có liên kết (trình, duyệt, được gán, leo thang hoặc ủy quyền)."""
+    uname = str(username or "").strip()
+    if not uname:
+        return []
+    roles_upper = {str(r).strip().upper() for r in (user_roles or []) if str(r or "").strip()}
+    eff_entity = str(entity_type).strip().upper() if entity_type else None
+
+    inst_stmt = select(
+        recon_approval_instance.c.ID,
+        recon_approval_instance.c.ENTITY_TYPE,
+        recon_approval_instance.c.POLICY_ID,
+        recon_approval_instance.c.SUBMITTED_BY,
+    )
+    if instance_id is not None:
+        inst_stmt = inst_stmt.where(recon_approval_instance.c.ID == int(instance_id))
+    if eff_entity is not None:
+        inst_stmt = inst_stmt.where(recon_approval_instance.c.ENTITY_TYPE == eff_entity)
+    inst_stmt = inst_stmt.order_by(recon_approval_instance.c.ID.asc())
+
+    inst_rows = conn.execute(inst_stmt).mappings().fetchall()
+    if not inst_rows:
+        return []
+
+    now = utc_now_naive()
+    active_delegations = list_delegations(conn, only_active=True, active_at=now)
+    my_delegations = [d for d in active_delegations if str(d.get("to_username") or "") == uname]
+    user_roles_by_name: dict[str, set[str]] = {}
+    if my_delegations:
+        _, _, role_members_map = get_active_roles_and_users_map(conn)
+        for rc, members in role_members_map.items():
+            rc_up = str(rc).strip().upper()
+            for member in members:
+                user_roles_by_name.setdefault(str(member), set()).add(rc_up)
+
+    tasks_by_inst: dict[int, list[Any]] = {}
+    inst_ids = [int(r["ID"]) for r in inst_rows]
+    for id_chunk in chunked_ints(inst_ids):
+        t_stmt = select(
+            recon_approval_step_task.c.INSTANCE_ID,
+            recon_approval_step_task.c.ASSIGNED_TYPE,
+            recon_approval_step_task.c.ASSIGNED_REFS_JSON,
+            recon_approval_step_task.c.ESCALATED_TO_JSON,
+            recon_approval_step_task.c.APPROVALS_JSON,
+            recon_approval_step_task.c.ACTED_BY,
+        ).where(recon_approval_step_task.c.INSTANCE_ID.in_(id_chunk))
+        for tr in conn.execute(t_stmt).mappings().fetchall():
+            tasks_by_inst.setdefault(int(tr["INSTANCE_ID"]), []).append(tr)
+
+    matched_ids: list[int] = []
+    for ir in inst_rows:
+        iid = int(ir["ID"])
+        if str(ir["SUBMITTED_BY"] or "").strip() == uname:
+            matched_ids.append(iid)
+            continue
+
+        inst_entity = str(ir["ENTITY_TYPE"] or "").strip().upper()
+        inst_policy_id = int(ir["POLICY_ID"])
+        del_from_names: set[str] = set()
+        del_from_roles: set[str] = set()
+        for d in my_delegations:
+            d_ent = str(d.get("entity_type") or "*").strip().upper()
+            d_pol = d.get("policy_id")
+            if d_ent in ("*", inst_entity) and (d_pol is None or int(d_pol) == inst_policy_id):
+                from_u = str(d.get("from_username") or "").strip()
+                if from_u:
+                    del_from_names.add(from_u)
+                    del_from_roles.update(user_roles_by_name.get(from_u, set()))
+
+        linked = False
+        for tr in tasks_by_inst.get(iid, []):
+            if str(tr["ACTED_BY"] or "").strip() == uname:
+                linked = True
+                break
+            approvals = tr["APPROVALS_JSON"] if isinstance(tr["APPROVALS_JSON"], list) else []
+            if any(isinstance(a, dict) and str(a.get("username") or "").strip() == uname for a in approvals):
+                linked = True
+                break
+
+            a_type = str(tr["ASSIGNED_TYPE"] or "").strip().upper()
+            a_refs = [str(x).strip() for x in (tr["ASSIGNED_REFS_JSON"] or []) if str(x or "").strip()]
+            a_refs_set = set(a_refs)
+            a_refs_upper = {x.upper() for x in a_refs}
+            if a_type == "USERS" and (uname in a_refs_set or bool(del_from_names & a_refs_set)):
+                linked = True
+                break
+            if a_type == "ROLE" and (bool(roles_upper & a_refs_upper) or bool(del_from_roles & a_refs_upper)):
+                linked = True
+                break
+
+            esc_refs = _parse_json_list(tr["ESCALATED_TO_JSON"], default=[])
+            if esc_refs:
+                esc_set = set(esc_refs)
+                esc_upper = {x.upper() for x in esc_refs}
+                if (
+                    uname in esc_set
+                    or bool(roles_upper & esc_upper)
+                    or bool(del_from_names & esc_set)
+                    or bool(del_from_roles & esc_upper)
+                ):
+                    linked = True
+                    break
+
+        if linked:
+            matched_ids.append(iid)
+
+    return matched_ids
+
+
+def list_instance_ids_for_actor(
+    conn: Connection,
+    username: str,
+    user_roles: Sequence[str],
+    *,
+    entity_type: str | None = None,
+) -> list[int]:
+    """Liệt kê danh sách ``instance_id`` mà người dùng có quyền xem/tham gia."""
+    return _filter_linked_instance_ids(conn, username, user_roles, entity_type=entity_type)
+
+
+def is_actor_linked_to_instance(
+    conn: Connection,
+    instance_id: int,
+    username: str,
+    user_roles: Sequence[str],
+) -> bool:
+    """Kiểm tra ``username`` có liên kết với phiên phê duyệt ``instance_id`` hay không."""
+    return bool(_filter_linked_instance_ids(conn, username, user_roles, instance_id=int(instance_id)))
+
+
+def list_all_instance_ids(conn: Connection, *, entity_type: str | None = None) -> list[int]:
+    """Liệt kê toàn bộ ``instance_id`` (dành cho ADMIN)."""
+    stmt = select(recon_approval_instance.c.ID).order_by(recon_approval_instance.c.ID.asc())
+    if entity_type:
+        stmt = stmt.where(recon_approval_instance.c.ENTITY_TYPE == str(entity_type).strip().upper())
+    return [int(r["ID"]) for r in conn.execute(stmt).mappings().fetchall()]

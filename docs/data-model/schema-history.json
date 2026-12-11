@@ -1591,5 +1591,14 @@
     "migration_id": "0039_ai_engineering_playbook",
     "task_id": null,
     "timestamp": "2026-12-10T15:05:05.475120+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_APPROVAL_NOTIF_LOG",
+    "migration_id": "0040_approval_notif_log",
+    "task_id": null,
+    "timestamp": "2026-12-11T09:29:14.327959+00:00"
   }
 ]

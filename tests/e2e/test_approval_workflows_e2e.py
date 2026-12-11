@@ -658,6 +658,10 @@ def test_approval_workflows_and_ocr_multistep_e2e(live_approval_server: dict[str
         _login_as(page, base_url, "rev_e2e")
         page.goto(f"{base_url}/ocr-documents?doc_id={doc_id}", wait_until="domcontentloaded")
         page.locator("#ocr-pending-my-approval-badge").wait_for(state="visible", timeout=15000)
+        page.wait_for_function(
+            "() => ((document.getElementById('ocr-pending-my-approval-badge')?.textContent) || '').includes('(1)')",
+            timeout=15000,
+        )
         assert "(1)" in (page.locator("#ocr-pending-my-approval-badge").text_content() or "")
         page.locator("#ocr-pending-my-approval-badge").click()
         _assert_ui_responsive(page, "ocr:rev-filter-pending")

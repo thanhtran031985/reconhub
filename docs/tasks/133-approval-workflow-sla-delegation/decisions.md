@@ -7,3 +7,5 @@
 
 ## Câu hỏi còn mở
 - Khung giờ làm việc mặc định cho SLA `BUSINESS_HOURS` đặt là `08:00–17:30` (Thứ 2–Thứ 6, giờ Việt Nam), cho phép cấu hình qua biến môi trường / cài đặt hệ thống.
+
+- **2026-12-11 (Cập nhật chéo từ Task 1002)**: Nhật ký gửi Notification đa kênh (`RECON_APPROVAL_NOTIF_LOG`) và kiểm quyền instance theo ủy quyền (`RECON_APPROVAL_DELEGATION`) được nối đồng bộ vào `track_log` và phân quyền dòng chứng từ OCR.
