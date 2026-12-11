@@ -291,3 +291,157 @@ def test_sanitize_preserves_and_maps_date_filter_never_drops_silently() -> None:
             bundle=_sample_bundle(),
             max_corrections=0,
         )
+
+
+def test_sanitize_normalizes_llm_sort_field_id_and_display_chart_labels() -> None:
+    payload = {
+        "intent": {
+            "dimensions": [{"field_id": 11, "date_part": "DAY"}, {"field_id": 12, "date_part": "DAY"}],
+            "measures": [{"field_id": 14, "aggregation": "SUM"}],
+            "filters": [{"field_id": 11, "operator": "IN", "value": "HN"}, {"field_id": 12, "operator": "BETWEEN", "value": ["2026-10-10", "2026-10-10"]}],
+            "sorts": [{"field_id": 14, "direction": "DESC"}],
+            "visual_type": "TABLE",
+            "limit": 10,
+        },
+        "chart_spec": {
+            "chart_type": "table",
+            "title": "Top 10",
+            "x_field": "Ngày giao dịch",
+            "y_fields": ["Doanh thu"],
+        },
+        "summary": "Liệt kê 10 giao dịch cao nhất.",
+    }
+    client = _FakeOllamaClient([json.dumps(payload, ensure_ascii=False)])
+    plan = plan_question_with_ollama(
+        client,  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="liệt kê 10 giao dịch cao nhất ngày 10/10/2026",
+        bundle=_sample_bundle(),
+    )
+    assert plan.attempts == 1
+    assert plan.intent["dimensions"][0]["date_part"] is None
+    assert plan.intent["dimensions"][1]["date_part"] == "DAY"
+    assert plan.intent["filters"][0]["value"] == ["HN"]
+    assert plan.intent["sorts"] == [{"target_type": "MEASURE", "id": 14, "alias": None, "direction": "DESC"}]
+    assert plan.chart_spec.x_field == "TX_DATE"
+    assert plan.chart_spec.y_fields == ["AMOUNT"]
+
+
+def test_sanitize_dedups_redundant_dim_and_disambiguates_aliases() -> None:
+    # TC04: 2 ad-hoc measures trên cùng 1 field #14 + sort không có alias -> tự gán alias duy nhất & sort alias
+    payload_multi_m = {
+        "intent": {
+            "dimensions": [],
+            "measures": [
+                {"field_id": 14, "aggregation": "AVG"},
+                {"field_id": 14, "aggregation": "MAX"},
+            ],
+            "sorts": [{"target_type": "MEASURE", "id": 14, "direction": "DESC"}],
+            "visual_type": "KPI",
+        },
+        "chart_spec": {"chart_type": "kpi", "title": "AVG vs MAX"},
+        "summary": "AVG và MAX",
+    }
+    p1 = plan_question_with_ollama(
+        _FakeOllamaClient([json.dumps(payload_multi_m)]),  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Giá trị trung bình và cao nhất?",
+        bundle=_sample_bundle(),
+    )
+    assert p1.intent["measures"][0]["alias"] is None
+    assert p1.intent["measures"][1]["alias"] == "MAX_AMOUNT"
+    assert p1.intent["sorts"] == []
+
+    # TC10/TC13: dim trùng field với measure hoặc đưa nhầm NUMBER vào dim -> tự xử lý không trùng tên cột
+    payload_dup_dim = {
+        "intent": {
+            "dimensions": [{"field_id": 11}, {"field_id": 14}],
+            "measures": [{"field_id": 14, "aggregation": "SUM"}],
+            "visual_type": "TABLE",
+        },
+        "chart_spec": {"chart_type": "table", "title": "Doanh thu"},
+        "summary": "Doanh thu",
+    }
+    p2 = plan_question_with_ollama(
+        _FakeOllamaClient([json.dumps(payload_dup_dim)]),  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Doanh thu theo chi nhánh?",
+        bundle=_sample_bundle(),
+    )
+    assert [d["field_id"] for d in p2.intent["dimensions"]] == [11]
+
+    # Same STRING field in both dim and COUNT(field) -> measure tự đổi alias COUNT_BRANCH_NAME
+    payload_same_str = {
+        "intent": {
+            "dimensions": [{"field_id": 11}],
+            "measures": [{"field_id": 11, "aggregation": "COUNT"}],
+            "visual_type": "TABLE",
+        },
+        "chart_spec": {"chart_type": "table", "title": "Đếm"},
+        "summary": "Đếm",
+    }
+    p3 = plan_question_with_ollama(
+        _FakeOllamaClient([json.dumps(payload_same_str)]),  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Đếm theo chi nhánh?",
+        bundle=_sample_bundle(),
+    )
+    assert p3.intent["measures"][0]["alias"] == "COUNT_BRANCH_NAME"
+
+
+def test_semantic_sql_date_between_single_day_covers_full_day_timestamps() -> None:
+    import sqlite3
+    from datetime import datetime as dt
+
+    from app.engine.semantic_planner import resolve_semantic_plan
+    from app.engine.semantic_sql import compile_semantic_query
+    from app.schemas.semantic_query import SemanticQueryIntent
+
+    intent = SemanticQueryIntent(
+        model_version_id=100,
+        dimensions=[{"field_id": 11}],
+        measures=[{"field_id": 14, "aggregation": "SUM"}],
+        filters=[{"field_id": 12, "operator": "BETWEEN", "value": ["2026-10-08", "2026-10-08"]}],
+        visual_type="TABLE",
+    )
+    resolved = resolve_semantic_plan(intent, _sample_bundle())
+    plan_ora = compile_semantic_query(resolved, intent, username="admin", dialect="ORACLE")
+    assert ">=" in plan_ora.sql and "<" in plan_ora.sql
+    assert "BETWEEN" not in plan_ora.sql
+    vals = list(plan_ora.binds.values())
+    assert dt(2026, 10, 8, 0, 0) in vals
+    assert dt(2026, 10, 9, 0, 0) in vals
+
+    # Thực thi thật trên SQLite có dữ liệu kèm giờ 2026-10-08 14:35:00
+    plan_sq = compile_semantic_query(resolved, intent, username="admin", dialect="SQLITE")
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE FACT_SALES (BRANCH_NAME TEXT, TX_DATE TEXT, AMOUNT NUMBER)")
+    con.execute("INSERT INTO FACT_SALES VALUES ('BDP', '2026-10-08 14:35:00', 500)")
+    con.execute("INSERT INTO FACT_SALES VALUES ('BDP', '2026-10-09 00:00:00', 999)")
+    from app.services.semantic_query import _prepare_binds
+
+    rows = con.execute(plan_sq.sql, _prepare_binds("SQLITE", plan_sq.binds, plan_sq.bind_types)).fetchall()
+    assert rows == [("BDP", 500)]
+
+
+def test_sanitize_handles_sort_zero_id_and_single_list_scalar_filter() -> None:
+    payload = {
+        "intent": {
+            "dimensions": [{"field_id": 11}],
+            "measures": [{"field_id": 14, "aggregation": "COUNT"}],
+            "filters": [{"field_id": 12, "operator": ">=", "value": ["2026-01-01"]}],
+            "sorts": [{"target_type": "MEASURE", "id": 0, "direction": "DESC"}],
+            "visual_type": "TABLE",
+        },
+        "chart_spec": {"chart_type": "table", "title": "TC32/TC34"},
+        "summary": "Kiểm tra id=0 và >= list 1 phần tử.",
+    }
+    plan = plan_question_with_ollama(
+        _FakeOllamaClient([json.dumps(payload)]),  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Đếm theo chi nhánh từ 01/01/2026 trở đi",
+        bundle=_sample_bundle(),
+    )
+    assert plan.attempts == 1
+    assert plan.intent["filters"][0]["value"] == "2026-01-01"
+    assert plan.intent["sorts"] == [{"target_type": "MEASURE", "id": 14, "alias": None, "direction": "DESC"}]

@@ -290,10 +290,14 @@ def _enrich_column_labels(
                     alias_label_map[str(k).upper()] = disp
         elif m.field_id and int(m.field_id) in field_by_id:
             f = field_by_id[int(m.field_id)]
-            disp = str(f.get("display_name") or f.get("field_code") or f.get("source_column") or "")
-            for k in (m.alias, f.get("field_code"), f.get("source_column")):
-                if k:
-                    alias_label_map[str(k).upper()] = disp
+            base_disp = str(f.get("display_name") or f.get("field_code") or f.get("source_column") or "")
+            if m.alias:
+                agg_lbl = str(m.aggregation or "").upper()
+                alias_label_map[str(m.alias).upper()] = f"{base_disp} ({agg_lbl})" if agg_lbl else base_disp
+            else:
+                for k in (f.get("field_code"), f.get("source_column")):
+                    if k:
+                        alias_label_map[str(k).upper()] = base_disp
 
     enriched: list[dict[str, Any]] = []
     for col in columns:

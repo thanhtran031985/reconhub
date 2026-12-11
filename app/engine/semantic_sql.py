@@ -16,6 +16,7 @@ cho Oracle hoặc SQLite. Nguyên tắc bảo mật:
 
 from __future__ import annotations
 
+import re
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, NoReturn
 
@@ -36,6 +37,23 @@ from app.schemas.semantic_query import SemanticQueryIntent, SemanticQueryPlan
 # Múi giờ Việt Nam (UTC+7 cố định, tương thích cả Windows lẫn Linux không cần gói tzdata).
 _VN_TZ = timezone(timedelta(hours=7))
 _MAX_AST_DEPTH = 8
+
+
+_PURE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_pure_date(value: Any) -> date | None:
+    """Trả về date nếu giá trị là ngày thuần YYYY-MM-DD (không kèm giờ), dùng mở biên đến cuối ngày."""
+    if isinstance(value, date) and not isinstance(value, datetime):
+        return value
+    if isinstance(value, str):
+        s = value.strip()
+        if _PURE_DATE_RE.match(s):
+            try:
+                return date.fromisoformat(s)
+            except ValueError:
+                return None
+    return None
 
 
 def _fail(code: ErrorCode, message: str) -> NoReturn:
@@ -328,6 +346,13 @@ class _Compiler:
                 _fail(ErrorCode.VALIDATION_ERROR, "BETWEEN cần value là danh sách đúng 2 phần tử.")
             if value[0] is None or value[1] is None:
                 _fail(ErrorCode.VALIDATION_ERROR, "BETWEEN không chấp nhận đầu mút NULL.")
+            if dtype in ("DATE", "DATETIME"):
+                d_start = _parse_pure_date(value[0])
+                d_end = _parse_pure_date(value[1])
+                if d_start is not None and d_end is not None:
+                    start_dt = datetime.combine(d_start, time(0, 0))
+                    end_next_dt = datetime.combine(d_end + timedelta(days=1), time(0, 0))
+                    return f"{col} >= {self.binder.add(start_dt, bind_dtype)} AND {col} < {self.binder.add(end_next_dt, bind_dtype)}"
             return f"{col} BETWEEN {self.binder.add(value[0], bind_dtype)} AND {self.binder.add(value[1], bind_dtype)}"
         if op == "IN":
             if not isinstance(value, list) or not value:
@@ -345,6 +370,16 @@ class _Compiler:
         if op in ("=", ">=", "<="):
             if value is None or isinstance(value, (list, dict)):
                 _fail(ErrorCode.VALIDATION_ERROR, f"Toán tử {op} cần value là giá trị đơn.")
+            if dtype in ("DATE", "DATETIME"):
+                d_val = _parse_pure_date(value)
+                if d_val is not None:
+                    if op == "=":
+                        start_dt = datetime.combine(d_val, time(0, 0))
+                        end_next_dt = datetime.combine(d_val + timedelta(days=1), time(0, 0))
+                        return f"{col} >= {self.binder.add(start_dt, bind_dtype)} AND {col} < {self.binder.add(end_next_dt, bind_dtype)}"
+                    if op == "<=":
+                        end_next_dt = datetime.combine(d_val + timedelta(days=1), time(0, 0))
+                        return f"{col} < {self.binder.add(end_next_dt, bind_dtype)}"
             return f"{col} {op} {self.binder.add(value, bind_dtype)}"
         _fail(ErrorCode.SQL_NOT_ALLOWED, f"Toán tử lọc '{op}' không nằm trong danh sách cho phép.")
 

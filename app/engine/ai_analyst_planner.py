@@ -247,7 +247,7 @@ def _build_system_prompt(model_summary: dict[str, Any]) -> str:
         '    "dimensions": [{"field_id": <int>, "date_part": "DAY|MONTH|QUARTER|YEAR (chỉ dùng nếu cần nhóm theo ngày)"}],\n'
         f'    "measures": {measure_hint},\n'
         '    "filters": [{"field_id": <int>, "operator": "=|>=|<=|BETWEEN|IN|LIKE_PREFIX|IS_NULL|RELATIVE_DATE", "value": <val>}],\n'
-        '    "sorts": [],\n'
+        '    "sorts": [{"target_type": "MEASURE|FIELD", "id": <int>, "direction": "DESC|ASC"}],\n'
         '    "visual_type": "TABLE|BAR|LINE|PIE|KPI",\n'
         '    "limit": 10000\n'
         "  },\n"
@@ -256,6 +256,8 @@ def _build_system_prompt(model_summary: dict[str, Any]) -> str:
         "}\n"
         "Quy tắc: BETWEEN dùng value là mảng 2 phần tử [from, to] (vd ngày ['2026-12-01','2026-12-31']). "
         "CHỈ gắn date_part cho cột kiểu DATE/DATETIME (TUYỆT ĐỐI KHÔNG gắn cho cột NUMBER/STRING). "
+        "sorts dùng khóa target_type ('MEASURE' nếu theo chỉ số trong measures, 'FIELD' nếu theo chiều trong dimensions) và id (KHÔNG dùng khóa field_id trong sorts). "
+        "KHÔNG đưa cột số lượng/tiền đã nằm trong measures vào lại dimensions. "
         "Ưu tiên cột chính có nhãn tiếng Việt rõ nghĩa. Chỉ dùng field_id/measure_id có trong danh sách sau:\n"
         f"FIELDS (field_id|code|label|type|table):\n{fields_lines}\n"
         f"{measures_block}"
@@ -267,26 +269,35 @@ def _sanitize_intent_dict(intent_raw: dict[str, Any], bundle: dict[str, Any], ve
     out = dict(intent_raw)
     out["model_version_id"] = version_id
     valid_measure_ids = {int(m["id"]) for m in (bundle.get("measures") or [])}
+    measure_codes: dict[int, str] = {int(m["id"]): str(m.get("code") or "") for m in (bundle.get("measures") or [])}
     field_types: dict[int, str] = {}
+    field_codes: dict[int, str] = {}
     for tbl in bundle.get("tables") or []:
         for fld in tbl.get("fields") or []:
-            field_types[int(fld["id"])] = str(fld.get("data_type") or "STRING").upper()
+            fid_k = int(fld["id"])
+            field_types[fid_k] = str(fld.get("data_type") or "STRING").upper()
+            field_codes[fid_k] = str(fld.get("field_code") or fld.get("source_column") or f"F_{fid_k}")
 
     clean_dims: list[dict[str, Any]] = []
+    seen_dims: set[tuple[int, str | None]] = set()
     for d in out.get("dimensions") or []:
         if not isinstance(d, dict) or not d.get("field_id"):
             continue
         fid = int(d["field_id"])
-        item: dict[str, Any] = {"field_id": fid}
         dp = str(d.get("date_part") or "").strip().upper()
-        if dp in DATE_PARTS and field_types.get(fid, "") in ("DATE", "DATETIME"):
-            item["date_part"] = dp
+        dp_val = dp if (dp in DATE_PARTS and field_types.get(fid, "") in ("DATE", "DATETIME")) else None
+        if (fid, dp_val) in seen_dims:
+            continue
+        seen_dims.add((fid, dp_val))
+        item: dict[str, Any] = {"field_id": fid}
+        if dp_val:
+            item["date_part"] = dp_val
         if d.get("alias"):
             item["alias"] = str(d["alias"])
         clean_dims.append(item)
-    out["dimensions"] = clean_dims
 
     clean_measures: list[dict[str, Any]] = []
+    seen_measures: set[tuple[int | None, int | None, str | None]] = set()
     for m in out.get("measures") or []:
         if not isinstance(m, dict):
             continue
@@ -294,16 +305,71 @@ def _sanitize_intent_dict(intent_raw: dict[str, Any], bundle: dict[str, Any], ve
         m_fid = m.get("field_id")
         agg = str(m.get("aggregation") or "").strip().upper()
         if m_mid is not None and int(m_mid) in valid_measure_ids:
+            mkey: tuple[int | None, int | None, str | None] = (int(m_mid), None, None)
             clean_m: dict[str, Any] = {"measure_id": int(m_mid)}
         elif m_fid is not None:
-            clean_m = {"field_id": int(m_fid), "aggregation": agg if agg in AGGREGATIONS else "SUM"}
+            eff_agg = agg if agg in AGGREGATIONS else "SUM"
+            mkey = (None, int(m_fid), eff_agg)
+            clean_m = {"field_id": int(m_fid), "aggregation": eff_agg}
         elif m_mid is not None:
+            mkey = (int(m_mid), None, None)
             clean_m = {"measure_id": int(m_mid)}
         else:
             continue
+        if mkey in seen_measures:
+            continue
+        seen_measures.add(mkey)
         if m.get("alias"):
             clean_m["alias"] = str(m["alias"])
         clean_measures.append(clean_m)
+
+    # Nếu LLM đưa trùng cột NUMBER (đã tổng hợp trong measures) vào dimensions (vd GROUP BY TOTAL_AMOUNT_VND, ...) -> lọc bỏ để không gãy GROUP BY & trùng tên cột
+    measure_field_ids = {int(m["field_id"]) for m in clean_measures if m.get("field_id")}
+    if measure_field_ids and len(clean_dims) > 1:
+        filtered_dims = [
+            d
+            for d in clean_dims
+            if not (int(d["field_id"]) in measure_field_ids and not d.get("date_part") and field_types.get(int(d["field_id"]), "") == "NUMBER")
+        ]
+        if filtered_dims:
+            clean_dims = filtered_dims
+
+    # Tự gán alias duy nhất cho ad-hoc measure nếu trùng tên cột với dimension hoặc measure khác (tránh lỗi 'Tên cột đầu ra bị trùng')
+    used_aliases: set[str] = set()
+    for d in clean_dims:
+        base_code = field_codes.get(int(d["field_id"]), f"F_{d['field_id']}")
+        d_alias = str(d.get("alias") or (f"{base_code}_{d['date_part']}" if d.get("date_part") else base_code))
+        if d_alias.upper() in used_aliases:
+            seq = 2
+            while f"{d_alias}_{seq}".upper() in used_aliases:
+                seq += 1
+            d["alias"] = f"{d_alias}_{seq}"
+            d_alias = d["alias"]
+        used_aliases.add(d_alias.upper())
+
+    adhoc_aliases_by_field: dict[int, list[str]] = {}
+    for m in clean_measures:
+        if m.get("measure_id") is not None:
+            m_alias = str(m.get("alias") or measure_codes.get(int(m["measure_id"]), f"M_{m['measure_id']}"))
+            used_aliases.add(m_alias.upper())
+            continue
+        fid = int(m["field_id"])
+        base_code = field_codes.get(fid, f"F_{fid}")
+        agg_prefix = str(m.get("aggregation") or "SUM")
+        m_alias = str(m.get("alias") or base_code)
+        if m_alias.upper() in used_aliases:
+            candidate = f"{agg_prefix}_{base_code}"
+            if candidate.upper() in used_aliases:
+                seq = 2
+                while f"{candidate}_{seq}".upper() in used_aliases:
+                    seq += 1
+                candidate = f"{candidate}_{seq}"
+            m["alias"] = candidate
+            m_alias = candidate
+        used_aliases.add(m_alias.upper())
+        adhoc_aliases_by_field.setdefault(fid, []).append(m_alias)
+
+    out["dimensions"] = clean_dims
     out["measures"] = clean_measures
 
     clean_filters: list[dict[str, Any]] = []
@@ -321,8 +387,78 @@ def _sanitize_intent_dict(intent_raw: dict[str, Any], bundle: dict[str, Any], ve
             op = "LIKE_PREFIX"
         elif op == "=" and isinstance(val, list) and len(val) == 2:
             op = "BETWEEN"
+        elif op == "BETWEEN" and isinstance(val, str):
+            val = [val, val]
+        elif op == "IN" and val is not None and not isinstance(val, list):
+            val = [val]
+        if op in ("=", ">=", "<=") and isinstance(val, list):
+            if len(val) == 1:
+                val = val[0]
+            elif len(val) == 2:
+                op = "BETWEEN"
+            elif len(val) > 2 and op == "=":
+                op = "IN"
         clean_filters.append({"field_id": int(f["field_id"]), "operator": op, "value": val})
     out["filters"] = clean_filters
+
+    # Chuẩn hóa sorts: LLM nhỏ hay viết {"field_id": 584, "direction": "DESC"} thay vì target_type + id
+    sel_measure_ids = {int(m["measure_id"]) for m in clean_measures if m.get("measure_id")}
+    sel_measure_field_ids = {int(m["field_id"]) for m in clean_measures if m.get("field_id")}
+    sel_dim_field_ids = {int(d["field_id"]) for d in clean_dims}
+    clean_sorts: list[dict[str, Any]] = []
+    for s in out.get("sorts") or []:
+        if not isinstance(s, dict):
+            continue
+        dir_val = str(s.get("direction") or s.get("order") or "ASC").strip().upper()
+        if dir_val not in ("ASC", "DESC"):
+            dir_val = "DESC" if "DESC" in dir_val else "ASC"
+        tt = str(s.get("target_type") or "").strip().upper()
+        ref_raw = s.get("id") if s.get("id") is not None else (s.get("measure_id") if s.get("measure_id") is not None else s.get("field_id"))
+        ref_id = int(ref_raw) if ref_raw is not None and str(ref_raw).isdigit() else None
+        alias_val = str(s["alias"]).strip() if s.get("alias") else None
+
+        if tt not in ("FIELD", "MEASURE"):
+            if s.get("measure_id") is not None:
+                tt = "MEASURE"
+            elif ref_id is not None and ref_id in sel_measure_ids:
+                tt = "MEASURE"
+            elif ref_id is not None and ref_id in sel_measure_field_ids:
+                tt = "MEASURE"
+            elif ref_id is not None and ref_id in sel_dim_field_ids:
+                tt = "FIELD"
+            elif s.get("field_id") is not None:
+                tt = "FIELD"
+            else:
+                tt = "MEASURE" if sel_measure_ids or sel_measure_field_ids else "FIELD"
+
+        if ref_id is not None and ref_id <= 0:
+            # LLM đôi khi điền id=0 theo chỉ số mảng -> tự suy ra measure/dimension đầu tiên nếu có
+            ref_id = None
+            if not alias_val:
+                if tt == "MEASURE" and clean_measures:
+                    m0 = clean_measures[0]
+                    ref_id = int(m0["measure_id"]) if m0.get("measure_id") is not None else int(m0["field_id"])
+                elif tt == "FIELD" and clean_dims:
+                    ref_id = int(clean_dims[0]["field_id"])
+
+        if ref_id is None and not alias_val:
+            continue
+        # Nếu sắp xếp theo field có nhiều measure ad-hoc mà LLM chưa ghi alias -> tự chọn alias của measure phù hợp (tránh lỗi ambiguous)
+        if tt == "MEASURE" and ref_id is not None and not alias_val:
+            matches = adhoc_aliases_by_field.get(ref_id, [])
+            if len(matches) > 1:
+                if not clean_dims:
+                    # KPI tổng hợp 1 dòng duy nhất -> bỏ sort dư thừa
+                    continue
+                alias_val = matches[-1]
+        sort_item: dict[str, Any] = {"target_type": tt, "direction": dir_val}
+        if ref_id is not None:
+            sort_item["id"] = ref_id
+        if alias_val:
+            sort_item["alias"] = alias_val
+        clean_sorts.append(sort_item)
+    out["sorts"] = clean_sorts
+
     if not out.get("limit"):
         out["limit"] = 10000
     if not out.get("visual_type"):
@@ -355,12 +491,23 @@ def _normalize_chart_spec(
 
     field_code_by_id: dict[int, str] = {}
     measure_code_by_id: dict[int, str] = {}
+    code_by_label: dict[str, str] = {}
     if bundle:
         for tbl in bundle.get("tables") or []:
             for fld in tbl.get("fields") or []:
-                field_code_by_id[int(fld["id"])] = str(fld.get("field_code") or "")
+                fcode = str(fld.get("field_code") or "")
+                field_code_by_id[int(fld["id"])] = fcode
+                if fld.get("display_name") and fcode:
+                    code_by_label[str(fld["display_name"]).strip().lower()] = fcode
         for m in bundle.get("measures") or []:
-            measure_code_by_id[int(m["id"])] = str(m.get("code") or "")
+            mcode = str(m.get("code") or "")
+            measure_code_by_id[int(m["id"])] = mcode
+            if m.get("name") and mcode:
+                code_by_label[str(m["name"]).strip().lower()] = mcode
+
+    raw_x = str(spec_dict["x_field"]).strip() if spec_dict.get("x_field") else None
+    if raw_x and raw_x.lower() in code_by_label:
+        raw_x = code_by_label[raw_x.lower()]
 
     raw_y = spec_dict.get("y_fields")
     y_fields: list[str] = []
@@ -375,12 +522,14 @@ def _normalize_chart_spec(
                 ys = str(y).strip()
                 if ys.isdigit() and int(ys) in field_code_by_id:
                     y_fields.append(field_code_by_id[int(ys)])
+                elif ys.lower() in code_by_label:
+                    y_fields.append(code_by_label[ys.lower()])
                 else:
                     y_fields.append(ys[:128])
     return AiAnalystChartSpecDTO(
         chart_type=ctype,  # type: ignore[arg-type]
         title=str(spec_dict.get("title") or "")[:200],
-        x_field=str(spec_dict["x_field"])[:128] if spec_dict.get("x_field") else None,
+        x_field=raw_x[:128] if raw_x else None,
         y_fields=y_fields,
         series_field=str(spec_dict["series_field"])[:128] if spec_dict.get("series_field") else None,
     )
@@ -587,7 +736,18 @@ def plan_question_with_ollama(
                 llm_metrics=metrics_dict,
             )
         except ValidationError as exc:
-            err_msg = f"Lỗi cấu trúc SemanticQueryIntent: {exc.errors()[0].get('msg', str(exc))}"
+            errs = exc.errors()
+            if errs:
+                loc_str = ".".join(str(x) for x in errs[0].get("loc", ()))
+                msg_str = str(errs[0].get("msg") or exc)
+            else:
+                loc_str = ""
+                msg_str = str(exc)
+            err_msg = (
+                f"Lỗi cấu trúc SemanticQueryIntent ({loc_str}): {msg_str}"
+                if loc_str
+                else f"Lỗi cấu trúc SemanticQueryIntent: {msg_str}"
+            )
             last_err = ServiceError(ErrorCode.VALIDATION_ERROR, err_msg)
         except ServiceError as exc:
             last_err = exc
