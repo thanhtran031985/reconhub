@@ -32,6 +32,7 @@ from app.db.engine import get_recon_engine
 from app.engine.kb_cross_ai_exporter import (
     BUNDLE_SCHEMA_VERSION,
     build_starter_kit_zip_bytes,
+    find_secret_violations,
     list_ai_targets,
     preview_item_for_ai_target,
 )
@@ -72,68 +73,15 @@ _AUTO_SCANNED_BLUEPRINT_META_KEYS: tuple[str, ...] = (
     "services",
     "related_lessons",
     "callback_count",
+    "imported_components",
+    "deep_anatomy",
 )
 
 # ---------------------------------------------------------------------------
-# Bộ lọc chống lộ khóa bí mật / mật khẩu thực trong nội dung KB
+# Bộ lọc chống lộ khóa bí mật / mật khẩu thực trong nội dung KB (dùng chung engine)
 # ---------------------------------------------------------------------------
-
-_SECRET_HARD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("AWS Access Key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("Private Key PEM", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
-    ("GitHub Token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
-    ("API Secret Key", re.compile(r"\bsk-[A-Za-z0-9\-_]{20,}\b")),
-    ("Google API Key", re.compile(r"\bAIza[0-9A-Za-z\-_]{30,}\b")),
-)
-
-_PASSWORD_ASSIGN_RE: re.Pattern[str] = re.compile(
-    r"""(?i)\b(?:password|passwd|secret_key|api_secret|client_secret)\s*[:=]\s*['"]([^'"]{4,})['"]"""
-)
-
-_DB_URI_CRED_RE: re.Pattern[str] = re.compile(
-    r"(?i)(?:oracle|postgresql|postgres|mysql|mssql)://[^/\s:@<]+:([^@\s<>{]{3,})@"
-)
-
-_PLACEHOLDER_MARKERS: tuple[str, ...] = (
-    "***",
-    "xxx",
-    "placeholder",
-    "changeme",
-    "your_",
-    "your-",
-    "example",
-    "sample",
-    "dummy",
-    "replace_me",
-    "secret_here",
-    "<",
-    "{{",
-)
 
 _SAFE_FILENAME_RE: re.Pattern[str] = re.compile(r"[^A-Za-z0-9_\-]+")
-
-
-def _is_placeholder_secret(value: str) -> bool:
-    low = value.strip().lower()
-    if not low or set(low) <= {"*", "x", "."}:
-        return True
-    return any(marker in low for marker in _PLACEHOLDER_MARKERS)
-
-
-def _iter_text_values(obj: Any, prefix: str = "") -> list[tuple[str, str]]:
-    out: list[tuple[str, str]] = []
-    if isinstance(obj, str):
-        if obj:
-            out.append((prefix or "text", obj))
-    elif isinstance(obj, Mapping):
-        for k, v in obj.items():
-            sub_prefix = f"{prefix}.{k}" if prefix else str(k)
-            out.extend(_iter_text_values(v, sub_prefix))
-    elif isinstance(obj, (list, tuple)):
-        for idx, v in enumerate(obj):
-            sub_prefix = f"{prefix}[{idx}]"
-            out.extend(_iter_text_values(v, sub_prefix))
-    return out
 
 
 def _assert_no_secrets(payload: Mapping[str, Any]) -> None:
@@ -148,33 +96,14 @@ def _assert_no_secrets(payload: Mapping[str, Any]) -> None:
         "tech_pitfalls": payload.get("tech_pitfalls"),
         "meta": payload.get("meta"),
     }
-    for field_path, text in _iter_text_values(fields_to_scan):
-        for label, pattern in _SECRET_HARD_PATTERNS:
-            if pattern.search(text):
-                raise ServiceError(
-                    ErrorCode.VALIDATION_ERROR,
-                    f"Phát hiện chuỗi nghi ngờ là {label} tại trường {field_path}. "
-                    "Vui lòng xóa hoặc thay bằng placeholder trước khi lưu.",
-                    details={"field": field_path, "rule": label},
-                )
-        for match in _PASSWORD_ASSIGN_RE.finditer(text):
-            candidate = match.group(1)
-            if not _is_placeholder_secret(candidate):
-                raise ServiceError(
-                    ErrorCode.VALIDATION_ERROR,
-                    f"Phát hiện mật khẩu hoặc khóa bí mật gán cứng tại trường {field_path}. "
-                    "Vui lòng thay bằng placeholder trước khi lưu.",
-                    details={"field": field_path, "rule": "hardcoded_password"},
-                )
-        for match in _DB_URI_CRED_RE.finditer(text):
-            candidate = match.group(1)
-            if not _is_placeholder_secret(candidate):
-                raise ServiceError(
-                    ErrorCode.VALIDATION_ERROR,
-                    f"Phát hiện chuỗi kết nối CSDL chứa mật khẩu thực tại trường {field_path}. "
-                    "Vui lòng thay bằng placeholder trước khi lưu.",
-                    details={"field": field_path, "rule": "db_uri_credential"},
-                )
+    violations = find_secret_violations(fields_to_scan)
+    if violations:
+        first = violations[0]
+        raise ServiceError(
+            ErrorCode.VALIDATION_ERROR,
+            first["message"],
+            details={"field": first["field"], "rule": first["rule"]},
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -254,13 +183,123 @@ def _compute_screen_drift(
     return detect_screen_drift(scanned_pages, blueprints)
 
 
+def _needs_deep_catalog_backfill(conn: Connection) -> bool:
+    """Kiểm tra DB đã seed từ phiên bản cũ (Task 999) còn SCREEN_BLUEPRINT thiếu ``deep_anatomy`` không."""
+    if kb_repo.get_project_by_code(conn, "RECONHUB") is None:
+        return False
+    return kb_repo.has_reconhub_blueprint_missing_deep_anatomy(conn)
+
+
+def _backfill_deep_catalog_in_tx(
+    conn: Connection,
+    *,
+    actor: str = "system",
+    repo_root: Path | None = None,
+) -> bool:
+    """Nâng cấp không phá hủy cho DB hiện hữu: chèn Tài liệu Sống còn thiếu và bù meta deep_anatomy."""
+    if not _needs_deep_catalog_backfill(conn):
+        return False
+
+    root = repo_root if repo_root is not None else _DEFAULT_REPO_ROOT
+    catalog = build_full_seed_catalog(root)
+    now = utc_now_naive()
+
+    existing_all = kb_repo.list_items(conn, only_active=False)
+    existing_by_key: dict[tuple[str, str], dict[str, Any]] = {
+        (str(it["project_code"]).upper(), str(it["code"]).upper()): it
+        for it in existing_all
+    }
+
+    changed = False
+    for raw_item in catalog["items"]:
+        pcode = str(raw_item.get("project_code") or "GLOBAL").strip().upper()
+        code = str(raw_item["code"]).strip().upper()
+        key = (pcode, code)
+        cur = existing_by_key.get(key)
+
+        if cur is None:
+            item_values = {
+                "CODE": code,
+                "PROJECT_CODE": pcode,
+                "TITLE": str(raw_item["title"]).strip(),
+                "CATEGORY": str(raw_item["category"]).strip().upper(),
+                "SCOPE_TIER": str(raw_item["scope_tier"]).strip().upper(),
+                "STACK_PACK_CODE": raw_item.get("stack_pack_code"),
+                "ARCHETYPE_CODE": raw_item.get("archetype_code"),
+                "SUMMARY": raw_item.get("summary"),
+                "CONTENT_MD": str(raw_item["content_md"]),
+                "PROMPT_CORE_MD": raw_item.get("prompt_core_md"),
+                "BUSINESS_PITFALLS_JSON": raw_item.get("business_pitfalls") or [],
+                "TECH_PITFALLS_JSON": raw_item.get("tech_pitfalls") or [],
+                "META_JSON": raw_item.get("meta") or {},
+                "SOURCE_REF": raw_item.get("source_ref"),
+                "ITEM_VERSION": 1,
+                "IS_ACTIVE": "Y",
+                "CREATED_BY": actor,
+                "CREATED_AT": now,
+                "UPDATED_BY": actor,
+                "UPDATED_AT": now,
+                "ROW_VERSION": 1,
+            }
+            item_id = kb_repo.insert_item(conn, item_values)
+            created = kb_repo.get_item_by_id(conn, item_id)
+            if created is not None:
+                kb_repo.insert_revision(
+                    conn,
+                    {
+                        "ITEM_ID": item_id,
+                        "ITEM_VERSION": 1,
+                        "SNAPSHOT_JSON": _build_item_snapshot(created),
+                        "CHANGE_NOTE": "Nâng cấp tự động Tài liệu Sống và bài học mới từ ReconHub",
+                        "CREATED_BY": actor,
+                        "CREATED_AT": now,
+                    },
+                )
+            changed = True
+            continue
+
+        if str(cur["category"]).upper() == "SCREEN_BLUEPRINT":
+            seed_meta = dict(raw_item.get("meta") or {})
+            merged_meta = dict(cur.get("meta") or {})
+            for auto_key in _AUTO_SCANNED_BLUEPRINT_META_KEYS:
+                if auto_key in seed_meta:
+                    merged_meta[auto_key] = seed_meta[auto_key]
+            if merged_meta != dict(cur.get("meta") or {}):
+                upd_fields: dict[str, Any] = {
+                    "META_JSON": merged_meta,
+                    "UPDATED_BY": actor,
+                    "UPDATED_AT": now,
+                    "ROW_VERSION": int(cur["row_version"]) + 1,
+                }
+                if int(cur.get("item_version") or 1) == 1:
+                    upd_fields["CONTENT_MD"] = str(raw_item["content_md"])
+                affected = kb_repo.update_item(
+                    conn,
+                    int(cur["id"]),
+                    upd_fields,
+                    expected_row_version=int(cur["row_version"]),
+                )
+                if affected == 0:
+                    raise ServiceError(
+                        ErrorCode.STALE_DATA,
+                        "Dữ liệu mục tri thức vừa bị thay đổi đồng thời trong lúc nâng cấp. Vui lòng thử lại.",
+                    )
+                changed = True
+
+    return changed
+
+
 def _ensure_seeded(engine: Engine, *, actor: str = "system", repo_root: Path | None = None) -> bool:
     with engine.connect() as conn:
-        if kb_repo.count_items(conn) > 0:
+        has_items = kb_repo.count_items(conn) > 0
+        needs_backfill = _needs_deep_catalog_backfill(conn) if has_items else False
+        if has_items and not needs_backfill:
             return False
     try:
         with engine.begin() as conn:
-            return ensure_seeded_in_tx(conn, actor=actor, repo_root=repo_root)
+            if kb_repo.count_items(conn) == 0:
+                return ensure_seeded_in_tx(conn, actor=actor, repo_root=repo_root)
+            return _backfill_deep_catalog_in_tx(conn, actor=actor, repo_root=repo_root)
     except IntegrityError:
         with engine.connect() as conn:
             if kb_repo.count_items(conn) > 0:
@@ -500,7 +539,6 @@ def list_kb_overview(
 
     with eng.connect() as conn:
         projects = kb_repo.list_projects(conn)
-        all_active_items = kb_repo.list_items(conn, only_active=True)
         if has_filters:
             items = kb_repo.list_items(
                 conn,
@@ -511,19 +549,22 @@ def list_kb_overview(
                 stack_pack_code=stack_pack_code,
                 only_active=not include_inactive,
                 view_mode=view_mode,
+                include_content=False,
             )
+            stats, drift_items = kb_repo.list_overview_stats_and_blueprints(conn)
         else:
-            items = all_active_items
+            items = kb_repo.list_items(conn, only_active=True, include_content=False)
+            stats = {
+                "total": len(items),
+                "universal": sum(1 for it in items if it["scope_tier"] == "UNIVERSAL"),
+                "stack_pack": sum(1 for it in items if it["scope_tier"] == "STACK_PACK"),
+                "project_local": sum(1 for it in items if it["scope_tier"] == "PROJECT_LOCAL"),
+                "blueprints": sum(1 for it in items if it["category"] == "SCREEN_BLUEPRINT"),
+                "standards": sum(1 for it in items if it["category"] != "SCREEN_BLUEPRINT"),
+            }
+            drift_items = items
 
-    stats = {
-        "total": len(all_active_items),
-        "universal": sum(1 for it in all_active_items if it["scope_tier"] == "UNIVERSAL"),
-        "stack_pack": sum(1 for it in all_active_items if it["scope_tier"] == "STACK_PACK"),
-        "project_local": sum(1 for it in all_active_items if it["scope_tier"] == "PROJECT_LOCAL"),
-        "blueprints": sum(1 for it in all_active_items if it["category"] == "SCREEN_BLUEPRINT"),
-        "standards": sum(1 for it in all_active_items if it["category"] != "SCREEN_BLUEPRINT"),
-    }
-    drift = _compute_screen_drift(all_active_items)
+    drift = _compute_screen_drift(drift_items)
 
     return {
         "projects": projects,
@@ -1376,6 +1417,62 @@ def sync_from_reconhub_repo(
                     updated_meta += 1
                 continue
 
+            # Tài liệu Sống từ docs/*.md và docs/specs/*.md: đồng bộ khi chưa bị tùy chỉnh thủ công (v1)
+            if bool((seed_item.get("meta") or {}).get("is_living_doc")):
+                seed_content = str(seed_item["content_md"])
+                seed_title = str(seed_item["title"]).strip()
+                seed_summary = str(seed_item.get("summary") or "")
+                seed_meta = dict(seed_item.get("meta") or {})
+                seed_ref = seed_item.get("source_ref")
+                if int(cur.get("item_version") or 1) > 1:
+                    skipped_customized += 1
+                    continue
+                changed_doc = (
+                    str(cur.get("content_md") or "") != seed_content
+                    or str(cur.get("title") or "") != seed_title
+                    or str(cur.get("summary") or "") != seed_summary
+                    or dict(cur.get("meta") or {}) != seed_meta
+                    or cur.get("source_ref") != seed_ref
+                )
+                if changed_doc:
+                    next_ver = int(cur["item_version"]) + 1
+                    affected = kb_repo.update_item(
+                        conn,
+                        int(cur["id"]),
+                        {
+                            "TITLE": seed_title,
+                            "SUMMARY": seed_summary,
+                            "CONTENT_MD": seed_content,
+                            "META_JSON": seed_meta,
+                            "SOURCE_REF": seed_ref,
+                            "ITEM_VERSION": next_ver,
+                            "UPDATED_BY": ctx.username,
+                            "UPDATED_AT": now,
+                            "ROW_VERSION": int(cur["row_version"]) + 1,
+                        },
+                        expected_row_version=int(cur["row_version"]),
+                    )
+                    if affected == 0:
+                        raise ServiceError(
+                            ErrorCode.STALE_DATA,
+                            "Dữ liệu mục tri thức vừa bị thay đổi đồng thời. Vui lòng tải lại.",
+                        )
+                    refreshed = kb_repo.get_item_by_id(conn, int(cur["id"]))
+                    assert refreshed is not None
+                    kb_repo.insert_revision(
+                        conn,
+                        {
+                            "ITEM_ID": int(cur["id"]),
+                            "ITEM_VERSION": next_ver,
+                            "SNAPSHOT_JSON": _build_item_snapshot(refreshed),
+                            "CHANGE_NOTE": "Đồng bộ Tài liệu Sống từ docs/",
+                            "CREATED_BY": ctx.username,
+                            "CREATED_AT": now,
+                        },
+                    )
+                    updated_meta += 1
+                continue
+
             # Các danh mục chuẩn khác: bảo toàn chỉnh sửa của người dùng, chỉ cập nhật meta nếu có khóa mới
             is_customized = (
                 str(cur.get("content_md") or "").strip()
@@ -1446,7 +1543,8 @@ def export_starter_kit_zip(
     options_dict = validated.model_dump()
     zip_bytes, manifest = build_starter_kit_zip_bytes(items, projects, options=options_dict)
     safe_slug = _safe_file_slug(validated.project_code.lower(), fallback="starter_kit")
-    filename = f"{safe_slug}_starter_kit.zip"
+    suffix = "system_blueprint" if validated.export_mode == "SYSTEM_BLUEPRINT" else "starter_kit"
+    filename = f"{safe_slug}_{suffix}.zip"
 
     return {
         "filename": filename,

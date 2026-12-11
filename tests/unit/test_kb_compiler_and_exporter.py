@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import zipfile
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -15,7 +16,9 @@ import pytest
 from app.engine.kb_cross_ai_exporter import (
     AI_TARGET_ADAPTERS,
     BUNDLE_SCHEMA_VERSION,
+    build_database_schema_blueprint_md,
     build_kb_explorer_html,
+    build_screen_interaction_map_md,
     build_starter_kit_zip_bytes,
     compile_starter_kit_files,
     filter_items_for_export,
@@ -28,6 +31,7 @@ from app.engine.kb_prompt_compiler import (
     TECH_PITFALLS_HEADING,
     compile_prompt,
     extract_template_vars,
+    format_deep_anatomy_markdown,
     get_stack_profile,
     list_stack_profiles,
     render_template_vars,
@@ -819,3 +823,497 @@ class TestCrossAiExporter:
             rendered = proc.stdout.strip()
             assert "native code" not in rendered.lower()
             assert rendered == "{{constructor}} {{toString}} DemoApp"
+
+
+def _sample_deep_anatomy() -> dict[str, Any]:
+    """Hợp đồng 5 khối Deep Screen Anatomy mẫu đầy đủ theo Task 1000."""
+    return {
+        "layout_and_components": {
+            "regions": ["header", "toolbar", "master_grid", "detail_panel"],
+            "toolbar_groups": [
+                ["btn-sync", "btn-new"],
+                ["btn-export", "btn-import"],
+            ],
+            "filters": [
+                {"id": "filter-search", "kind": "TextInput", "label": "Tìm kiếm"},
+                {"id": "filter-status", "kind": "Select", "label": "Trạng thái"},
+            ],
+            "tabs": [
+                {"value": "overview", "label": "Tổng quan"},
+                {"value": "prompt", "label": "Biên dịch Prompt"},
+            ],
+            "grids": [
+                {
+                    "id": "kb-master-grid",
+                    "engine": "Tabulator",
+                    "columns": ["code", "title", "category", "scope_tier", "item_version"],
+                }
+            ],
+            "modals_and_drawers": [
+                {
+                    "id": "modal-export",
+                    "kind": "Modal",
+                    "title": "Đóng gói Starter Kit",
+                    "fields": ["export_mode", "target_stack", "db_dialect"],
+                    "actions": ["btn-download-zip", "btn-cancel"],
+                }
+            ],
+            "form_fields": [
+                {
+                    "id": "project_name",
+                    "widget": "TextInput",
+                    "label": "Tên dự án đích",
+                    "validation": "Bắt buộc, tối đa 200 ký tự",
+                }
+            ],
+        },
+        "interaction_matrix": [
+            {
+                "callback_fn": "on_approve_workflow",
+                "kind": "callback",
+                "triggers": ["btn-approve.n_clicks"],
+                "states": ["active-item-store.data", "row-version-input.value"],
+                "service_calls": ["app.services.approval.approve_step"],
+                "outputs": ["detail-status-badge.children", "toast-container.children"],
+                "side_effects": ["Cập nhật trạng thái DB", "Ghi RECON_AUDIT_LOG"],
+            }
+        ],
+        "api_rbac_audit_contract": {
+            "menu_codes": ["approval_workflows"],
+            "allowed_roles": ["ADMIN", "TEMPLATE_OWNER"],
+            "write_guard": "Chặn actor_id == created_by và kiểm tra expected_row_version tại tầng Service.",
+            "dtos": [
+                {
+                    "name": "ApprovalStepActionDTO",
+                    "module": "app.schemas.approval",
+                    "fields": [
+                        {"name": "workflow_id", "type": "int", "constraints": "ge=1"},
+                        {"name": "expected_row_version", "type": "int", "constraints": "ge=1"},
+                    ],
+                }
+            ],
+            "service_functions": [
+                {
+                    "name": "approve_step",
+                    "module": "app.services.approval",
+                    "decorators": ["@service", "@requires_menu('approval_workflows')"],
+                    "writes_audit": True,
+                    "audit_entities": ["RECON_APPROVAL_WORKFLOW", "RECON_APPROVAL_STEP"],
+                }
+            ],
+            "audit_entities": ["RECON_APPROVAL_WORKFLOW", "RECON_APPROVAL_STEP"],
+        },
+        "database_schema": [
+            {
+                "table_name": "RECON_APPROVAL_WORKFLOW",
+                "domain": "Quản trị quy trình",
+                "description": "Bảng lưu cấu hình quy trình phê duyệt nhiều bước",
+                "primary_key": ["ID"],
+                "columns": [
+                    {
+                        "name": "ID",
+                        "type": "INTEGER",
+                        "nullable": False,
+                        "primary_key": True,
+                        "unique": False,
+                        "default": None,
+                        "foreign_key": None,
+                    },
+                    {
+                        "name": "STATUS",
+                        "type": "VARCHAR(30)",
+                        "nullable": False,
+                        "primary_key": False,
+                        "unique": False,
+                        "default": "DRAFT",
+                        "foreign_key": None,
+                    },
+                    {
+                        "name": "TEMPLATE_ID",
+                        "type": "INTEGER",
+                        "nullable": True,
+                        "primary_key": False,
+                        "unique": False,
+                        "default": None,
+                        "foreign_key": "RECON_TEMPLATE.ID",
+                    },
+                ],
+                "foreign_keys": [
+                    {
+                        "column": "TEMPLATE_ID",
+                        "references_table": "RECON_TEMPLATE",
+                        "references_column": "ID",
+                        "constraint_name": "fk_wf_template",
+                        "on_delete": "SET NULL",
+                    }
+                ],
+                "indexes": [
+                    {"name": "ix_wf_status", "columns": ["STATUS"], "unique": False}
+                ],
+                "check_constraints": [
+                    {"name": "ck_wf_status", "sqltext": "STATUS IN ('DRAFT', 'PENDING', 'APPROVED')"}
+                ],
+            }
+        ],
+        "state_machine": {
+            "entity": "RECON_APPROVAL_WORKFLOW",
+            "states": ["DRAFT", "PENDING", "APPROVED", "REJECTED"],
+            "transitions": [
+                {
+                    "from_state": "DRAFT",
+                    "event": "SUBMIT",
+                    "to_state": "PENDING",
+                    "guard": "Có ít nhất 1 bước phê duyệt hợp lệ",
+                },
+                {
+                    "from_state": "PENDING",
+                    "event": "APPROVE",
+                    "to_state": "APPROVED",
+                    "guard": "actor_id != created_by",
+                },
+            ],
+            "mermaid": "stateDiagram-v2\n    DRAFT --> PENDING: SUBMIT\n    PENDING --> APPROVED: APPROVE",
+        },
+    }
+
+
+class TestDeepBlueprintAndDualModeExport:
+    def test_compile_prompt_embeds_5_deep_anatomy_blocks_across_all_stacks(self) -> None:
+        item = _sample_blueprint_item()
+        assert compile_prompt(item)["has_deep_anatomy"] is False
+        assert format_deep_anatomy_markdown(None) == ""
+        assert format_deep_anatomy_markdown({}) == ""
+
+        item["meta"]["deep_anatomy"] = _sample_deep_anatomy()
+        variables = {"project_name": "FinCore", "entity_name": "Phiếu đối soát"}
+
+        res_dash = compile_prompt(item, target_stack="python-dash-mantine", variables=variables)
+        res_next = compile_prompt(item, target_stack="nextjs-ts-tailwind", variables=variables)
+        res_dotnet = compile_prompt(
+            item, target_stack="angular-dotnet-sqlserver", variables=variables
+        )
+
+        for res in (res_dash, res_next, res_dotnet):
+            assert res["has_deep_anatomy"] is True
+            md = res["prompt_md"]
+            assert "## 3. Giải phẫu Màn hình Sâu (Deep Screen Anatomy — Độc lập Ngôn ngữ)" in md
+            assert "### 3.1 Sơ đồ Bố cục & Danh mục Component" in md
+            assert "### 3.2 Ma trận Sự kiện & Luồng Tương tác" in md
+            assert "### 3.3 Hợp đồng DTO / API, Phân quyền RBAC & Audit Log" in md
+            assert "### 3.4 Schema CSDL Chi tiết của Màn hình" in md
+            assert "### 3.5 Sơ đồ Chuyển Trạng thái (State Machine)" in md
+            assert "`btn-sync`, `btn-new` | `btn-export`, `btn-import`" in md
+            assert "`on_approve_workflow`" in md
+            assert "ApprovalStepActionDTO" in md
+            assert "RECON_APPROVAL_WORKFLOW" in md
+            assert "stateDiagram-v2" in md
+            assert "E2E-001" in md
+            assert "scrollTop > 0" in md
+            assert "scrollLeft > 0" in md
+            # Đảm bảo Phần 3 đứng sau Phần 2 và trước Cảnh báo Lỗi Nghiệp vụ
+            idx_sec2 = md.index("## 2. Khung Kiến trúc")
+            idx_sec3 = md.index("## 3. Giải phẫu Màn hình Sâu")
+            idx_biz = md.index(BUSINESS_PITFALLS_HEADING)
+            assert idx_sec2 < idx_sec3 < idx_biz
+
+    def test_kb_explorer_html_deep_anatomy_node_check_and_xss_safe(
+        self, tmp_path: Path
+    ) -> None:
+        item = _sample_blueprint_item()
+        anatomy = _sample_deep_anatomy()
+        # Nhúng payload XSS vào bên trong deep_anatomy để kiểm chứng thoát HTML an toàn
+        anatomy["layout_and_components"]["modals_and_drawers"][0]["title"] = (
+            "</script><script>alert('anatomy-xss')</script>"
+        )
+        item["meta"]["deep_anatomy"] = anatomy
+
+        html_out = build_kb_explorer_html(
+            [item],
+            project_name="BlueprintExplorer",
+            default_stack="nextjs-ts-tailwind",
+        )
+
+        assert "http://" not in html_out.lower()
+        assert "https://" not in html_out.lower()
+        assert "<script src=" not in html_out.lower()
+        assert "<link " not in html_out.lower()
+        assert ".innerhtml" not in html_out.lower()
+        assert ".outerhtml" not in html_out.lower()
+        assert "document.write" not in html_out.lower()
+        assert "insertadjacenthtml" not in html_out.lower()
+        assert "</script><script>alert('anatomy-xss')" not in html_out
+
+        # Giải mã JSON nhúng phải bảo toàn nguyên vẹn deep_anatomy
+        match = re.search(
+            r'<script type="application/json" id="kb-data">(.*?)</script>',
+            html_out,
+            re.DOTALL,
+        )
+        assert match is not None
+        parsed = json.loads(match.group(1))
+        assert parsed["items"][0]["meta"]["deep_anatomy"]["state_machine"]["entity"] == "RECON_APPROVAL_WORKFLOW"
+
+        # Kiểm tra cú pháp JS inline bằng `node --check` và chạy thử `compilePromptJs`
+        script_blocks = re.findall(r"<script>(.*?)</script>", html_out, re.DOTALL)
+        assert len(script_blocks) == 1
+        inline_js = script_blocks[0]
+
+        node_bin = shutil.which("node")
+        if node_bin is not None:
+            js_file = tmp_path / "kb_explorer_check.js"
+            js_file.write_text(inline_js, encoding="utf-8")
+            subprocess.run([node_bin, "--check", str(js_file)], check=True)
+
+            # Kiểm chứng formatDeepAnatomyJs thực thi thật bằng Node.js
+            fn_match = re.search(
+                r"(function joinTokens\(.*?\n  function formatDeepAnatomyJs\(anatomy\) \{.*?\n  \})",
+                inline_js,
+                re.DOTALL,
+            )
+            assert fn_match is not None
+            js_probe = (
+                fn_match.group(1)
+                + "\nconst a = "
+                + json.dumps(_sample_deep_anatomy(), ensure_ascii=False)
+                + ";\nconsole.log(formatDeepAnatomyJs(a));"
+            )
+            proc = subprocess.run(
+                [node_bin, "-e", js_probe],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            assert "### 3.1" in proc.stdout
+            assert "### 3.5" in proc.stdout
+            assert "RECON_APPROVAL_WORKFLOW" in proc.stdout
+            assert "stateDiagram-v2" in proc.stdout
+
+    def test_new_project_mode_scaffold_and_no_living_doc_leak(self) -> None:
+        items, projects = _sample_catalog()
+        items.append(
+            {
+                "code": "LIVING_DOC_PRD",
+                "project_code": "RECONHUB",
+                "title": "PRD Sống ReconHub",
+                "category": "PRD_SPEC_ADR",
+                "scope_tier": "PROJECT_LOCAL",
+                "stack_pack_code": None,
+                "archetype_code": None,
+                "summary": "Tài liệu sống đặc thù ReconHub",
+                "content_md": "RECONHUB_LIVING_DOC_DO_NOT_LEAK_NEW_PROJECT",
+                "prompt_core_md": "",
+                "business_pitfalls": [],
+                "tech_pitfalls": [],
+                "meta": {"is_living_doc": True, "doc_path": "docs/PRD.md"},
+                "source_ref": "docs/PRD.md",
+                "item_version": 1,
+            }
+        )
+
+        # Ngay cả khi truyền include_tiers=["UNIVERSAL", "STACK_PACK", "PROJECT_LOCAL"] ở chế độ NEW_PROJECT,
+        # tài liệu sống is_living_doc của RECONHUB tuyệt đối KHÔNG được rò rỉ!
+        filtered = filter_items_for_export(
+            items,
+            {
+                "export_mode": "NEW_PROJECT",
+                "include_tiers": ["UNIVERSAL", "STACK_PACK", "PROJECT_LOCAL"],
+                "stack_packs": ["nextjs-ts-tailwind"],
+                "include_screen_blueprints": False,
+            },
+        )
+        assert "LIVING_DOC_PRD" not in {it["code"] for it in filtered}
+
+        zip_bytes, manifest = build_starter_kit_zip_bytes(
+            items,
+            projects,
+            {
+                "export_mode": "NEW_PROJECT",
+                "project_name": "FreshCommerce",
+                "project_code": "FRESH_COMMERCE",
+                "target_stack": "nextjs-ts-tailwind",
+                "db_dialect": "PostgreSQL",
+                "include_tiers": ["UNIVERSAL", "STACK_PACK", "PROJECT_LOCAL"],
+                "stack_packs": ["nextjs-ts-tailwind"],
+                "include_screen_blueprints": False,
+                "exported_at": "2026-12-11T08:00:00Z",
+            },
+        )
+        assert manifest["export_mode"] == "NEW_PROJECT"
+
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zf:
+            names = set(zf.namelist())
+            expected_paths = {
+                "00_BOOTSTRAP_NEW_PROJECT.md",
+                "docs/PRD.template.md",
+                "docs/PRD.md",
+                "docs/DESIGN_SYSTEM.md",
+                "designs/tokens.json",
+                "docs/specs/00_overview.md",
+                "docs/specs/01_architecture_adr.md",
+                "docs/specs/02_database_schema.md",
+                "docs/specs/03_domain_engine_rules.md",
+                "docs/specs/04_execution_and_worker.md",
+                "docs/specs/05_services_and_pages.md",
+                "docs/specs/06_security_and_ops.md",
+                "docs/specs/07_test_and_e2e_strategy.md",
+                "docs/tasks/README.md",
+                "docs/tasks/_template/task.md",
+                "docs/tasks/_template/checklist.md",
+                "docs/ai-memory/README.md",
+                "AGENTS.md",
+                "CLAUDE.md",
+                ".github/copilot-instructions.md",
+                "kb-bundle.json",
+                "kb-explorer.html",
+                "README_STARTER_KIT.md",
+            }
+            assert expected_paths.issubset(names)
+            assert any(n.startswith(".cursor/rules/") and n.endswith(".mdc") for n in names)
+            assert any(n.startswith(".windsurf/rules/") and n.endswith(".md") for n in names)
+            assert "system-blueprint/DATABASE_SCHEMA.md" not in names
+
+            bootstrap = zf.read("00_BOOTSTRAP_NEW_PROJECT.md").decode("utf-8")
+            assert "Pha 1" in bootstrap
+            assert "Pha 2" in bootstrap
+            assert "Pha 3" in bootstrap
+            assert "Pha 4" in bootstrap
+            assert "E2E-001" in bootstrap
+            assert "FreshCommerce" in bootstrap
+
+            for fname in names:
+                assert "RECONHUB_LIVING_DOC_DO_NOT_LEAK_NEW_PROJECT" not in zf.read(fname).decode("utf-8")
+
+    def test_system_blueprint_mode_exports_94_tables_living_docs_and_deep_screens(self) -> None:
+        items, projects = _sample_catalog()
+        bp = next(it for it in items if it["code"] == "SCR_APPROVAL_WORKFLOW")
+        bp["meta"]["deep_anatomy"] = _sample_deep_anatomy()
+        items.append(
+            {
+                "code": "LIVING_DOC_PRD",
+                "project_code": "RECONHUB",
+                "title": "PRD Sống Hệ thống",
+                "category": "PRD_SPEC_ADR",
+                "scope_tier": "PROJECT_LOCAL",
+                "stack_pack_code": None,
+                "archetype_code": None,
+                "summary": "PRD đầy đủ từ repository",
+                "content_md": "# PRD Sống\nSECRET_TOKEN_SAMPLE: password=\"supersecret123\" db=postgresql://u:mypass@db:5432/app",
+                "prompt_core_md": "",
+                "business_pitfalls": [],
+                "tech_pitfalls": [],
+                "meta": {"is_living_doc": True, "doc_path": "docs/PRD.md"},
+                "source_ref": "docs/PRD.md",
+                "item_version": 1,
+            }
+        )
+
+        zip_bytes, manifest = build_starter_kit_zip_bytes(
+            items,
+            projects,
+            {
+                "export_mode": "SYSTEM_BLUEPRINT",
+                "project_name": "ReconHubNext",
+                "project_code": "RECONHUB_NEXT",
+                "target_stack": "nextjs-ts-tailwind",
+                "db_dialect": "PostgreSQL",
+                "include_tiers": ["UNIVERSAL", "STACK_PACK"],
+                "stack_packs": ["nextjs-ts-tailwind"],
+                "include_screen_blueprints": True,
+                "exported_at": "2026-12-11T08:00:00Z",
+            },
+        )
+        assert manifest["export_mode"] == "SYSTEM_BLUEPRINT"
+
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), mode="r") as zf:
+            names = set(zf.namelist())
+            for expected in (
+                "AGENTS.md",
+                "CLAUDE.md",
+                ".github/copilot-instructions.md",
+                "docs/PRD.md",
+                "docs/DESIGN_SYSTEM.md",
+                "designs/tokens.json",
+                "docs/specs/00_overview.md",
+                "docs/specs/01_architecture_adr.md",
+                "docs/specs/11_menu_permission_tables.md",
+                "system-blueprint/DATABASE_SCHEMA.md",
+                "system-blueprint/SCREEN_INTERACTION_MAP.md",
+                "screen-blueprints/SCR_APPROVAL_WORKFLOW.md",
+                "screen-blueprints/SCR_UNSELECTED_PRIVATE.md",
+                "kb-bundle.json",
+                "kb-explorer.html",
+                "README_SYSTEM_BLUEPRINT.md",
+            ):
+                assert expected in names
+
+            # Kiểm tra khử secret trong tài liệu sống
+            prd_content = zf.read("docs/PRD.md").decode("utf-8")
+            assert "supersecret123" not in prd_content
+            assert "mypass" not in prd_content
+
+            # Kiểm tra DATABASE_SCHEMA.md chứa đủ 94 bảng thật từ schema-manifest.json
+            db_schema_md = zf.read("system-blueprint/DATABASE_SCHEMA.md").decode("utf-8")
+            assert "**Tổng số bảng**: 94" in db_schema_md
+            assert "`RECON_USER`" in db_schema_md
+            assert "`RECON_TEMPLATE`" in db_schema_md
+            assert "`RECON_KB_ITEM`" in db_schema_md
+
+            # Kiểm tra SCREEN_INTERACTION_MAP.md & Screen Blueprint chứa 5 khối Deep Anatomy cho stack đích
+            imap_md = zf.read("system-blueprint/SCREEN_INTERACTION_MAP.md").decode("utf-8")
+            assert "SCR_APPROVAL_WORKFLOW" in imap_md
+            assert "flowchart LR" in imap_md
+
+            scr_md = zf.read("screen-blueprints/SCR_APPROVAL_WORKFLOW.md").decode("utf-8")
+            assert "Next.js App Router" in scr_md
+            assert "## 3. Giải phẫu Màn hình Sâu" in scr_md
+            assert "### 3.2 Ma trận Sự kiện & Luồng Tương tác" in scr_md
+            assert "stateDiagram-v2" in scr_md
+
+            # Bảo đảm bí mật được khử sạch trên TOÀN BỘ các tệp xuất (cả rule, bundle JSON, explorer HTML)
+            for fname in names:
+                body = zf.read(fname).decode("utf-8", errors="ignore")
+                assert "supersecret123" not in body, f"Lộ password trong {fname}"
+                assert "mypass" not in body, f"Lộ db credential trong {fname}"
+
+        # Đưa cả PROJECT_LOCAL vào export để ép item có secret đi qua AI rules + bundle JSON + explorer HTML
+        zip_full_bytes, _ = build_starter_kit_zip_bytes(
+            items,
+            projects,
+            {
+                "export_mode": "SYSTEM_BLUEPRINT",
+                "project_name": "ReconHubNext",
+                "project_code": "RECONHUB_NEXT",
+                "target_stack": "nextjs-ts-tailwind",
+                "db_dialect": "PostgreSQL",
+                "include_tiers": ["UNIVERSAL", "STACK_PACK", "PROJECT_LOCAL"],
+                "stack_packs": ["nextjs-ts-tailwind"],
+                "include_screen_blueprints": True,
+                "exported_at": "2026-12-11T08:00:00Z",
+            },
+        )
+        with zipfile.ZipFile(io.BytesIO(zip_full_bytes), mode="r") as zf_full:
+            for fname in zf_full.namelist():
+                body = zf_full.read(fname).decode("utf-8", errors="ignore")
+                assert "supersecret123" not in body, f"Lộ password khi bật PROJECT_LOCAL trong {fname}"
+                assert "mypass" not in body, f"Lộ db credential khi bật PROJECT_LOCAL trong {fname}"
+
+    def test_helper_functions_schema_and_interaction_map_standalone(self) -> None:
+        db_md = build_database_schema_blueprint_md(
+            target_stack="angular-dotnet-sqlserver",
+            db_dialect="SQL Server",
+        )
+        assert "**Tổng số bảng**: 94" in db_md
+        assert "SQL Server" in db_md
+        assert "`RECON_KB_ITEM`" in db_md
+
+        bp = _sample_blueprint_item()
+        bp["meta"]["deep_anatomy"] = _sample_deep_anatomy()
+        map_md = build_screen_interaction_map_md(
+            [bp],
+            target_stack="nextjs-ts-tailwind",
+            project_name="DemoPort",
+        )
+        assert "SCR_APPROVAL_WORKFLOW" in map_md
+        assert "on_approve_workflow" in map_md
+        assert "flowchart LR" in map_md
+

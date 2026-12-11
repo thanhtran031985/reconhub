@@ -6605,34 +6605,37 @@ tr.menus-drop-into > td {
    ========================================================================= */
 
 .kb-page-root {
-  height: 100%;
-  max-height: calc(100vh - var(--size-header) - var(--space-20));
+  height: calc(100vh - var(--size-header) - var(--space-24));
+  max-height: calc(100vh - var(--size-header) - var(--space-24));
   min-height: 0;
   min-width: 0;
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
-  gap: var(--space-8);
+  gap: var(--space-6);
   overflow: hidden;
+  box-sizing: border-box;
 }
 
 .kb-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: var(--space-6);
-  padding: var(--space-6) var(--space-10);
+  padding: var(--space-4) var(--space-8);
   border: 1px solid var(--line);
   border-radius: var(--radius-card);
   background-color: var(--surface);
   min-width: 0;
+  box-sizing: border-box;
 }
 
 .kb-toolbar-group {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: var(--space-6);
+  flex-wrap: nowrap;
+  gap: var(--space-4);
+  flex: 1 1 auto;
   min-width: 0;
 }
 
@@ -6640,7 +6643,41 @@ tr.menus-drop-into > td {
   display: flex;
   align-items: center;
   flex-wrap: nowrap;
-  gap: var(--space-6);
+  gap: var(--space-4);
+  flex-shrink: 0;
+}
+
+.kb-toolbar .mantine-SegmentedControl-root {
+  flex-shrink: 0;
+}
+
+.kb-toolbar .mantine-SegmentedControl-label {
+  padding: var(--space-2) var(--space-6);
+  font-size: var(--type-body-sm-size);
+}
+
+.kb-toolbar .mantine-InputWrapper-root {
+  flex: 0 1 auto;
+  min-width: 78px;
+}
+
+.kb-toolbar .mantine-Input-input {
+  min-height: var(--size-control-sm);
+  height: var(--size-control-sm);
+  font-size: var(--type-body-sm-size);
+}
+
+.kb-toolbar .mantine-Button-root {
+  padding-inline: var(--space-8);
+  height: var(--size-control-sm);
+  font-size: var(--type-body-sm-size);
+}
+
+.kb-toolbar .mantine-Button-section {
+  margin-inline-end: var(--space-4);
+}
+
+.kb-toolbar .mantine-Badge-root {
   flex-shrink: 0;
 }
 
@@ -6654,9 +6691,10 @@ tr.menus-drop-into > td {
 
 .kb-workspace {
   display: grid;
-  grid-template-columns: minmax(400px, 42%) minmax(0, 1fr);
+  grid-template-columns: minmax(430px, 44%) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   gap: var(--space-8);
+  height: 100%;
   min-height: 0;
   min-width: 0;
   overflow: hidden;
@@ -6666,12 +6704,14 @@ tr.menus-drop-into > td {
 .kb-detail-pane {
   display: flex;
   flex-direction: column;
+  height: 100%;
   min-height: 0;
   min-width: 0;
   overflow: hidden;
   border: 1px solid var(--line);
   border-radius: var(--radius-card);
   background-color: var(--surface);
+  box-sizing: border-box;
 }
 
 .kb-pane-header {
@@ -6732,6 +6772,7 @@ tr.menus-drop-into > td {
 
 .kb-master-grid-wrap {
   flex: 1 1 0%;
+  height: 100%;
   min-height: 0;
   min-width: 0;
   display: flex;
@@ -6739,17 +6780,18 @@ tr.menus-drop-into > td {
   overflow: hidden;
 }
 
-.kb-master-grid-wrap > div {
-  flex: 1 1 0%;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-}
-
 .kb-tabulator-host {
   flex: 1 1 0%;
+  height: 100%;
   min-height: 0;
+  min-width: 0;
   width: 100%;
+}
+
+.kb-tabulator-host .tabulator {
+  height: 100%;
+  min-height: 0;
+  border: none;
 }
 
 .kb-master-empty,
@@ -6765,6 +6807,7 @@ tr.menus-drop-into > td {
 
 .kb-detail-tabs-shell {
   flex: 1 1 0%;
+  height: 100%;
   min-height: 0;
   min-width: 0;
   display: flex;
@@ -6774,11 +6817,16 @@ tr.menus-drop-into > td {
 
 .kb-tabs-root {
   flex: 1 1 0%;
+  height: 100%;
   min-height: 0;
   min-width: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.kb-tabs-root .mantine-Tabs-list {
+  flex-shrink: 0;
 }
 
 .kb-tab-panel {
@@ -6790,17 +6838,23 @@ tr.menus-drop-into > td {
 }
 
 .kb-tab-scroll {
+  flex: 1 1 0%;
   height: 100%;
   min-height: 0;
   min-width: 0;
   overflow-y: auto;
-  overflow-x: hidden;
-  padding: var(--space-10) var(--space-12);
+  overflow-x: auto;
+  padding: var(--space-10) var(--space-12) var(--space-16);
   display: flex;
   flex-direction: column;
   gap: var(--space-10);
   box-sizing: border-box;
   overscroll-behavior: contain;
+}
+
+.kb-tab-scroll > * {
+  flex-shrink: 0;
+  min-width: 0;
 }
 
 .kb-tab-flex {
@@ -6810,7 +6864,7 @@ tr.menus-drop-into > td {
   display: flex;
   flex-direction: column;
   gap: var(--space-8);
-  padding: var(--space-10) var(--space-12);
+  padding: var(--space-10) var(--space-12) var(--space-12);
   overflow: hidden;
   box-sizing: border-box;
 }
@@ -6972,7 +7026,7 @@ tr.menus-drop-into > td {
 
 .kb-code-preview {
   flex: 1 1 0%;
-  min-height: 180px;
+  min-height: 0;
   margin: 0;
   padding: var(--space-10) var(--space-12);
   border: 1px solid var(--line);
@@ -7147,6 +7201,146 @@ tr.menus-drop-into > td {
   vertical-align: middle;
 }
 
+/* Deep Screen Anatomy (5 khoi doc lap ngon ngu) */
+.kb-anatomy-shell {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  padding: var(--space-10);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--primary);
+  border-radius: var(--radius-card);
+  background-color: var(--surface);
+  min-width: 0;
+}
+
+.kb-anatomy-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-6);
+}
+
+.kb-anatomy-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  padding: var(--space-8) var(--space-10);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background-color: var(--surface-2);
+  min-width: 0;
+}
+
+.kb-anatomy-block-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-6);
+}
+
+.kb-anatomy-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: var(--space-6);
+  min-width: 0;
+}
+
+.kb-anatomy-table-wrap {
+  width: 100%;
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: auto;
+  max-height: 280px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background-color: var(--surface);
+}
+
+.kb-anatomy-table {
+  width: 100%;
+  min-width: 620px;
+  border-collapse: collapse;
+  font-size: var(--type-body-sm-size);
+  color: var(--ink);
+}
+
+.kb-anatomy-table th,
+.kb-anatomy-table td {
+  padding: var(--space-4) var(--space-8);
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+  line-height: 1.4;
+}
+
+.kb-anatomy-table th {
+  position: sticky;
+  top: 0;
+  background-color: var(--surface-2);
+  color: var(--ink-soft);
+  font-size: var(--type-caption-size);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.kb-anatomy-table tr:last-child td {
+  border-bottom: none;
+}
+
+.kb-anatomy-subtable {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  padding: var(--space-8);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background-color: var(--surface);
+  min-width: 0;
+}
+
+.kb-anatomy-mermaid {
+  margin: 0;
+  padding: var(--space-8) var(--space-10);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background-color: var(--code-bg);
+  color: var(--code-ink);
+  font-family: var(--font-mono);
+  font-size: var(--type-code-size);
+  line-height: 1.45;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre;
+}
+
+.kb-mode-card {
+  padding: var(--space-8) var(--space-10);
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--info);
+  border-radius: var(--radius-control);
+  background-color: var(--info-soft);
+  color: var(--ink);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.kb-mode-card.is-blueprint {
+  border-left-color: var(--purple);
+  background-color: var(--purple-soft);
+}
+
+@media (max-width: 1199px) {
+  .kb-toolbar,
+  .kb-toolbar-group,
+  .kb-toolbar-actions {
+    flex-wrap: wrap;
+  }
+}
+
 @media (max-width: 1180px) {
   .kb-pitfall-grid {
     grid-template-columns: minmax(0, 1fr);
@@ -7163,6 +7357,7 @@ tr.menus-drop-into > td {
   .kb-workspace {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto;
+    height: auto;
     overflow: visible;
   }
 }

@@ -55,6 +55,7 @@ Mẫu đối chiếu: designs/reference/preview-fluent.html (CHỈ ĐỌC). Mọ
 
 ### Nghiệm thu giao diện (bổ sung cho mục kiểm tra ở trên)
 - Playwright e2e ở 1366×768 và 1440×900: document.documentElement.scrollHeight <= innerHeight và không có cuộn ngang, với mọi page trong task.
+- **Kiểm thử cuộn 2D nội bộ thực tế (bắt buộc)**: mọi bài Playwright E2E (ở cả `1440×900` và `1366×768` khi mở sidebar trái) không chỉ đo `documentElement`, mà phải nạp đủ dữ liệu và kiểm thử cuộn dọc (`scrollTop` tới dòng/phần tử cuối) lẫn cuộn ngang/cột cuối (`scrollLeft` hoặc không tràn, không cắt đáy hay thanh scrollbar ngang) trên từng vùng cuộn nội bộ (`.tabulator-tableholder`, bảng chi tiết, `<pre>`, vùng cuộn tab) theo bài học `E2E-001` (`docs/ai-memory/lessons/E2E-001-playwright-2d-inner-scroll-and-explicit-viewport-height.md`).
 - **Kiểm thử E2E đủ 100% component có action (bắt buộc với mọi task UI mới)**:
   - Lập bảng kiểm kê mọi component có action trên màn hình trong `checklist.md` (nút header/toolbar, ô tìm kiếm, dropdown/select, tab, nút trên từng dòng & toàn bộ mục trong context menu 3 chấm, nút mở/lọc/lưu/đóng trong Modal & Drawer, nút ở trạng thái trống/lỗi, click/dblclick tương tác trên canvas/grid).
   - Trong Playwright E2E, phải bấm thử nghiệm **toàn bộ 100% action đã kiểm kê** trên trình duyệt thật (không chỉ mở trang hay test 1–2 nút mẫu).

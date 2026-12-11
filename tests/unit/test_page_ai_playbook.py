@@ -284,6 +284,7 @@ class TestAiPlaybookLayoutAndRbac:
             "kb-btn-open-delete",
             "kb-detail-tabs",
             "kb-detail-meta-panel",
+            "kb-detail-anatomy-panel",
             "kb-detail-pitfalls-panel",
             "kb-detail-content-panel",
             "kb-prompt-stack",
@@ -331,6 +332,8 @@ class TestAiPlaybookLayoutAndRbac:
             "kb-import-cancel",
             "kb-import-confirm",
             "kb-export-modal",
+            "kb-exp-mode",
+            "kb-exp-mode-banner",
             "kb-exp-project-name",
             "kb-exp-project-code",
             "kb-exp-target-stack",
@@ -354,6 +357,121 @@ class TestAiPlaybookLayoutAndRbac:
         assert (ids["kb-btn-new-item"].style or {}).get("display") != "none"
         # 0 drift ban đầu -> ẩn badge drift (UI-014)
         assert (ids["kb-drift-badge"].style or {}).get("display") == "none"
+
+        # Scroll Guard: #kb-master-grid la con truc tiep cua #kb-master-grid-wrap (khong boc dcc.Loading)
+        master_wrap = ids["kb-master-grid-wrap"]
+        assert getattr(master_wrap.children, "id", None) == "kb-master-grid"
+
+    def test_scroll_guard_css_rules_and_deep_anatomy_renderer(self) -> None:
+        css_src = CUSTOM_CSS.read_text(encoding="utf-8")
+        kb_css = css_src.split("Task 999: AI Engineering Playbook & Screen Knowledge Base (.kb-*)", 1)[1]
+        assert "height: calc(100vh - var(--size-header) - var(--space-24));" in kb_css
+        assert "max-height: calc(100vh - var(--size-header) - var(--space-24));" in kb_css
+        assert ".kb-anatomy-table-wrap" in kb_css
+        assert "overflow-x: auto;" in kb_css
+
+        # Khong co deep_anatomy -> tra ve None (UI-014)
+        assert kb_page.render_detail_deep_anatomy_panel(None) is None
+        assert kb_page.render_detail_deep_anatomy_panel({"code": "STD_TEST", "meta": {}}) is None
+
+        # Co deep_anatomy -> render du 5 khoi
+        sample_item = {
+            "code": "SCR_TEST_DEEP",
+            "meta": {
+                "deep_anatomy": {
+                    "layout_and_components": {
+                        "regions": ["toolbar", "master-pane", "detail-pane"],
+                        "toolbar_groups": ["view-mode", "filters", "actions"],
+                        "filters": ["kb-search", "kb-filter-tier"],
+                        "tabs": ["overview", "prompt", "cross_ai"],
+                        "grids": ["kb-master-grid"],
+                        "modals_and_drawers": ["kb-editor-modal", "kb-export-modal"],
+                        "form_fields": ["kb-ed-code", "kb-ed-title"],
+                    },
+                    "interaction_matrix": [
+                        {
+                            "callback_fn": "load_kb_overview_cb",
+                            "kind": "server",
+                            "triggers": ["kb-search.value", "kb-filter-tier.value"],
+                            "states": ["kb-items-store.data"],
+                            "service_calls": ["list_kb_overview"],
+                            "outputs": ["kb-items-store.data", "kb-master-count.children"],
+                            "side_effects": ["cap nhat bang master"],
+                        }
+                    ],
+                    "api_rbac_audit_contract": {
+                        "menu_codes": ["ai_playbook"],
+                        "allowed_roles": ["ADMIN", "TEMPLATE_OWNER"],
+                        "write_guard": ["_require_admin(ctx)"],
+                        "dtos": ["KbItemCreateDTO", "KbBundleExportOptionsDTO"],
+                        "service_functions": ["list_kb_overview", "export_starter_kit_zip"],
+                        "audit_entities": ["KB_ITEM", "KB_SYNC"],
+                    },
+                    "database_schema": [
+                        {
+                            "table_name": "RECON_KB_ITEM",
+                            "domain": "AI_PLAYBOOK",
+                            "description": "Bang luu muc tri thuc",
+                            "primary_key": ["ID"],
+                            "columns": [
+                                {"name": "ID", "type": "INTEGER", "nullable": False, "description": "PK"},
+                                {"name": "CODE", "type": "VARCHAR(80)", "nullable": False, "description": "Ma duy nhat"},
+                            ],
+                            "foreign_keys": ["PROJECT_CODE -> RECON_KB_PROJECT.CODE"],
+                            "indexes": ["IX_KB_ITEM_CAT"],
+                            "check_constraints": ["CK_KB_TIER"],
+                        }
+                    ],
+                    "state_machine": {
+                        "entity": "KbItem",
+                        "states": ["DRAFT", "PROJECT_LOCAL", "STACK_PACK", "UNIVERSAL"],
+                        "transitions": [
+                            {"from": "PROJECT_LOCAL", "to": "UNIVERSAL", "trigger": "promote_kb_item_tier", "guard": "ADMIN"}
+                        ],
+                        "mermaid": "stateDiagram-v2\n  PROJECT_LOCAL --> UNIVERSAL : promote",
+                    },
+                }
+            },
+        }
+        panel = kb_page.render_detail_deep_anatomy_panel(sample_item)
+        assert panel is not None
+        rendered_texts = [
+            str(getattr(c, "children", ""))
+            for c in _walk_components(panel)
+            if isinstance(getattr(c, "children", None), str)
+        ]
+        joined = "\n".join(rendered_texts)
+        assert "1. Bố cục và Thành phần UI" in joined
+        assert "2. Ma trận Tương tác và Luồng Callback" in joined
+        assert "3. Hợp đồng API, Phân quyền RBAC và Audit" in joined
+        assert "4. Schema Cơ sở dữ liệu (CSDL)" in joined
+        assert "5. Máy trạng thái (State Machine)" in joined
+        assert "load_kb_overview_cb" in joined
+        assert "RECON_KB_ITEM" in joined
+        assert "stateDiagram-v2" in joined
+
+    def test_deep_anatomy_panel_renders_real_ast_blueprints_cleanly(self) -> None:
+        from pathlib import Path
+
+        from app.engine.kb_seed_catalog import build_reconhub_screen_blueprints
+
+        repo_root = Path(__file__).resolve().parents[2]
+        blueprints = {bp["code"]: bp for bp in build_reconhub_screen_blueprints(repo_root)}
+        for code in ("SCR_AI_PLAYBOOK", "SCR_APPROVAL_WORKFLOWS"):
+            item = blueprints[code]
+            panel = kb_page.render_detail_deep_anatomy_panel(item)
+            assert panel is not None
+            texts = [
+                str(getattr(c, "children", ""))
+                for c in _walk_components(panel)
+                if isinstance(getattr(c, "children", None), str)
+            ]
+            joined = "\n".join(texts)
+            assert "['" not in joined, f"{code} render repr list thô trong UI"
+            if item["meta"]["deep_anatomy"]["state_machine"].get("transitions"):
+                first_tr = item["meta"]["deep_anatomy"]["state_machine"]["transitions"][0]
+                assert str(first_tr["from_state"]) in joined
+                assert str(first_tr["to_state"]) in joined
 
     def test_template_owner_layout_hides_write_buttons_keeps_export(
         self,
@@ -528,8 +646,8 @@ class TestAiPlaybookCallbacksEndToEnd:
         assert sync_seq == 6
         assert sync_toast and "Đồng bộ" in sync_toast[0]["title"]
 
-        # 8. Export URL builder
-        href, exp_summary = kb_page.update_export_download_link_cb(
+        # 8. Export URL builder (ca 2 che do NEW_PROJECT & SYSTEM_BLUEPRINT)
+        href, exp_summary, banner_new, btn_new = kb_page.update_export_download_link_cb(
             "KhoVanV2",
             "WMS_V2",
             "react-fastapi-postgres",
@@ -539,10 +657,12 @@ class TestAiPlaybookCallbacksEndToEnd:
             ["antigravity", "claude", "cursor"],
             True,
             True,
+            "NEW_PROJECT",
         )
         parsed = urlparse(href)
         qs = parse_qs(parsed.query)
         assert parsed.path == "/download/ai-playbook-kit"
+        assert qs["export_mode"] == ["NEW_PROJECT"]
         assert qs["project_name"] == ["KhoVanV2"]
         assert qs["project_code"] == ["WMS_V2"]
         assert qs["target_stack"] == ["react-fastapi-postgres"]
@@ -551,6 +671,26 @@ class TestAiPlaybookCallbacksEndToEnd:
         assert qs["include_blueprints"] == ["1"]
         assert qs["include_explorer"] == ["1"]
         assert "3 chuẩn AI" in exp_summary
+        assert "Starter Kit" in btn_new
+        assert banner_new is not None
+
+        href_bp, exp_summary_bp, banner_bp, btn_bp = kb_page.update_export_download_link_cb(
+            "KhoVanV2",
+            "WMS_V2",
+            "nextjs-ts-tailwind",
+            "PostgreSQL",
+            ["UNIVERSAL", "STACK_PACK", "PROJECT_LOCAL"],
+            ["python-dash-mantine"],
+            ["antigravity", "claude"],
+            True,
+            True,
+            "SYSTEM_BLUEPRINT",
+        )
+        qs_bp = parse_qs(urlparse(href_bp).query)
+        assert qs_bp["export_mode"] == ["SYSTEM_BLUEPRINT"]
+        assert "Full Blueprint" in exp_summary_bp
+        assert "Full System Blueprint" in btn_bp
+        assert "is-blueprint" in getattr(banner_bp, "className", "")
 
         # 9. Import bundle via upload + confirm
         bundle_obj = {

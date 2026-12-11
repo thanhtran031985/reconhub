@@ -118,8 +118,11 @@ def _extract_export_options() -> KbBundleExportOptionsDTO:
             else body.get("include_explorer")
         )
         include_explorer = _parse_bool(raw_explorer, default=True)
+        raw_mode = body.get("export_mode") if "export_mode" in body else body.get("mode")
+        export_mode = str(raw_mode or "NEW_PROJECT").strip().upper() or "NEW_PROJECT"
 
         return KbBundleExportOptionsDTO(
+            export_mode=export_mode,  # type: ignore[arg-type]
             project_name=project_name,
             project_code=project_code,
             target_stack=str(body.get("target_stack") or "python-dash-mantine").strip(),
@@ -160,8 +163,11 @@ def _extract_export_options() -> KbBundleExportOptionsDTO:
     if raw_explorer is None:
         raw_explorer = args.get("include_explorer_html")
     include_explorer = _parse_bool(raw_explorer, default=True)
+    raw_mode = args.get("export_mode") or args.get("mode")
+    export_mode = str(raw_mode or "NEW_PROJECT").strip().upper() or "NEW_PROJECT"
 
     return KbBundleExportOptionsDTO(
+        export_mode=export_mode,  # type: ignore[arg-type]
         project_name=project_name,
         project_code=project_code,
         target_stack=target_stack,

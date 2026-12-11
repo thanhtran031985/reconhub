@@ -17,6 +17,8 @@ from app.schemas.ai_playbook import (
     KB_AI_TARGETS,
     KB_CATEGORIES,
     KB_CATEGORY_LABELS,
+    KB_EXPORT_MODE_LABELS,
+    KB_EXPORT_MODES,
     KB_SCOPE_TIER_LABELS,
     KB_SCOPE_TIERS,
     KbBundleExportOptionsDTO,
@@ -128,7 +130,13 @@ def test_kb_constants_and_labels() -> None:
         "PROJECT_LOCAL": "Riêng dự án",
     }
     assert KB_AI_TARGETS == ("antigravity", "claude", "cursor", "copilot", "windsurf")
-    for label in list(KB_CATEGORY_LABELS.values()) + list(KB_SCOPE_TIER_LABELS.values()):
+    assert KB_EXPORT_MODES == ("NEW_PROJECT", "SYSTEM_BLUEPRINT")
+    assert set(KB_EXPORT_MODE_LABELS.keys()) == set(KB_EXPORT_MODES)
+    for label in (
+        list(KB_CATEGORY_LABELS.values())
+        + list(KB_SCOPE_TIER_LABELS.values())
+        + list(KB_EXPORT_MODE_LABELS.values())
+    ):
         assert label.strip()
         assert "!" not in label
 
@@ -203,11 +211,25 @@ def test_kb_dtos_validation() -> None:
         stack_packs=["python-dash-mantine", "python-dash-mantine"],
         ai_targets=["ANTIGRAVITY", "claude"],
     )
+    assert export_opt.export_mode == "NEW_PROJECT"
     assert export_opt.project_code == "WMS_V2"
     assert export_opt.include_tiers == ["UNIVERSAL", "STACK_PACK"]
     assert export_opt.stack_packs == ["python-dash-mantine"]
     assert export_opt.ai_targets == ["antigravity", "claude"]
 
+    bp_opt = KbBundleExportOptionsDTO(
+        export_mode="system_blueprint",  # type: ignore[arg-type]
+        project_name="ReconHub Next",
+        project_code="reconhub_next",
+    )
+    assert bp_opt.export_mode == "SYSTEM_BLUEPRINT"
+
+    with pytest.raises(ValidationError):
+        KbBundleExportOptionsDTO(
+            export_mode="UNKNOWN_MODE",  # type: ignore[arg-type]
+            project_name="WMS",
+            project_code="WMS_V2",
+        )
     with pytest.raises(ValidationError):
         KbBundleExportOptionsDTO(project_name="WMS", project_code="WMS_V2", include_tiers=["INVALID"])
     with pytest.raises(ValidationError):

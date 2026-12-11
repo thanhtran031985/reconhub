@@ -402,6 +402,521 @@ def _format_meta_list(value: Any) -> str:
     return ""
 
 
+def _md_cell(value: Any, *, fallback: str = "—") -> str:
+    """Chuẩn hóa nội dung ô bảng Markdown trên một dòng và escape dấu `|`."""
+    if value is None:
+        return fallback
+    text = " ".join(str(value).replace("\r\n", "\n").splitlines()).strip()
+    if not text:
+        return fallback
+    return text.replace("|", "\\|")
+
+
+def _format_code_tokens(values: Any, *, fallback: str = "—") -> str:
+    """Định dạng danh sách giá trị thành chuỗi token inline code."""
+    if isinstance(values, str):
+        cleaned = values.strip()
+        return f"`{cleaned}`" if cleaned else fallback
+    if not isinstance(values, Sequence) or isinstance(values, (str, bytes)):
+        return fallback
+    tokens: list[str] = []
+    for entry in values:
+        if isinstance(entry, Mapping):
+            label = str(
+                entry.get("name")
+                or entry.get("field")
+                or entry.get("id")
+                or entry.get("header")
+                or entry.get("title")
+                or ""
+            ).strip()
+        else:
+            label = str(entry or "").strip()
+        if label:
+            tokens.append(f"`{label}`")
+    return ", ".join(tokens) if tokens else fallback
+
+
+def _has_deep_anatomy_content(deep_anatomy: Mapping[str, Any]) -> bool:
+    """Kiểm tra `deep_anatomy` có ít nhất 1 khối mang dữ liệu thực chất hay không."""
+    layout = deep_anatomy.get("layout_and_components")
+    if isinstance(layout, Mapping) and any(
+        bool(layout.get(k))
+        for k in (
+            "regions",
+            "toolbar_groups",
+            "filters",
+            "tabs",
+            "grids",
+            "modals_and_drawers",
+            "form_fields",
+        )
+    ):
+        return True
+
+    matrix = deep_anatomy.get("interaction_matrix")
+    if isinstance(matrix, Sequence) and not isinstance(matrix, (str, bytes)) and len(matrix) > 0:
+        return True
+
+    contract = deep_anatomy.get("api_rbac_audit_contract")
+    if isinstance(contract, Mapping) and any(
+        bool(contract.get(k))
+        for k in (
+            "menu_codes",
+            "allowed_roles",
+            "write_guard",
+            "dtos",
+            "service_functions",
+            "audit_entities",
+        )
+    ):
+        return True
+
+    db_schema = deep_anatomy.get("database_schema")
+    if isinstance(db_schema, Sequence) and not isinstance(db_schema, (str, bytes)) and len(db_schema) > 0:
+        return True
+
+    sm = deep_anatomy.get("state_machine")
+    if isinstance(sm, Mapping) and any(
+        bool(sm.get(k)) for k in ("entity", "states", "transitions", "mermaid")
+    ):
+        return True
+
+    return False
+
+
+def _format_layout_and_components_md(layout: Mapping[str, Any] | None) -> list[str]:
+    """Định dạng khối 3.1 — Sơ đồ Bố cục & Danh mục Component."""
+    lines: list[str] = [
+        "### 3.1 Sơ đồ Bố cục & Danh mục Component (UI Layout & Component Inventory)",
+        "",
+    ]
+    if not isinstance(layout, Mapping):
+        lines.append("_Không khai báo chi tiết bố cục và thành phần UI._")
+        return lines
+
+    regions = layout.get("regions")
+    toolbar_groups = layout.get("toolbar_groups")
+    filters = layout.get("filters")
+    tabs = layout.get("tabs")
+    grids = layout.get("grids")
+    modals = layout.get("modals_and_drawers")
+    form_fields = layout.get("form_fields")
+
+    has_any = False
+
+    if isinstance(regions, Sequence) and not isinstance(regions, (str, bytes)) and regions:
+        has_any = True
+        lines.append(f"- **Vùng bố cục (Regions)**: {_format_code_tokens(regions)}")
+
+    if isinstance(toolbar_groups, Sequence) and not isinstance(toolbar_groups, (str, bytes)):
+        group_strs: list[str] = []
+        for grp in toolbar_groups:
+            if isinstance(grp, Sequence) and not isinstance(grp, (str, bytes)):
+                btns = [str(b).strip() for b in grp if str(b).strip()]
+                if btns:
+                    group_strs.append(", ".join(f"`{b}`" for b in btns))
+            elif isinstance(grp, str) and grp.strip():
+                group_strs.append(f"`{grp.strip()}`")
+        if group_strs:
+            has_any = True
+            lines.append(f"- **Cụm nút Toolbar**: {' | '.join(group_strs)}")
+
+    if isinstance(filters, Sequence) and not isinstance(filters, (str, bytes)) and filters:
+        has_any = True
+        filter_parts: list[str] = []
+        for f in filters:
+            if isinstance(f, Mapping):
+                fid = str(f.get("id") or "").strip()
+                fkind = str(f.get("kind") or "").strip()
+                flabel = str(f.get("label") or "").strip()
+                desc = " · ".join(p for p in (fkind, flabel) if p)
+                filter_parts.append(f"`{fid}` ({desc})" if fid and desc else f"`{fid or desc}`")
+            elif str(f or "").strip():
+                filter_parts.append(f"`{str(f).strip()}`")
+        if filter_parts:
+            lines.append(f"- **Bộ lọc (Filters)**: {', '.join(filter_parts)}")
+
+    if isinstance(tabs, Sequence) and not isinstance(tabs, (str, bytes)) and tabs:
+        has_any = True
+        tab_parts: list[str] = []
+        for t in tabs:
+            if isinstance(t, Mapping):
+                tval = str(t.get("value") or "").strip()
+                tlbl = str(t.get("label") or "").strip()
+                tab_parts.append(f"`{tval}` ({tlbl})" if tval and tlbl else f"`{tval or tlbl}`")
+            elif str(t or "").strip():
+                tab_parts.append(f"`{str(t).strip()}`")
+        if tab_parts:
+            lines.append(f"- **Tabs**: {', '.join(tab_parts)}")
+
+    if isinstance(grids, Sequence) and not isinstance(grids, (str, bytes)) and grids:
+        has_any = True
+        lines.append("- **Bảng dữ liệu (Grids)**:")
+        for g in grids:
+            if isinstance(g, Mapping):
+                gid = str(g.get("id") or "grid").strip()
+                gengine = str(g.get("engine") or "DataGrid").strip()
+                cols = _format_code_tokens(g.get("columns"))
+                lines.append(f"  - `{gid}` (`{gengine}`): {cols}")
+            elif str(g or "").strip():
+                lines.append(f"  - `{str(g).strip()}`")
+
+    if isinstance(modals, Sequence) and not isinstance(modals, (str, bytes)) and modals:
+        has_any = True
+        lines.append("- **Modals & Drawers**:")
+        for m in modals:
+            if isinstance(m, Mapping):
+                mid = str(m.get("id") or "modal").strip()
+                mkind = str(m.get("kind") or "Modal").strip()
+                mtitle = str(m.get("title") or "").strip()
+                mfields = _format_code_tokens(m.get("fields"))
+                mactions = _format_code_tokens(m.get("actions"))
+                title_part = f' "{mtitle}"' if mtitle else ""
+                lines.append(
+                    f"  - `{mid}` (`{mkind}`){title_part} — Trường: {mfields} · Hành động: {mactions}"
+                )
+            elif str(m or "").strip():
+                lines.append(f"  - `{str(m).strip()}`")
+
+    if isinstance(form_fields, Sequence) and not isinstance(form_fields, (str, bytes)) and form_fields:
+        has_any = True
+        lines.extend(
+            [
+                "",
+                "| ID trường | Widget | Nhãn | Ràng buộc (Validation) |",
+                "|---|---|---|---|",
+            ]
+        )
+        for fld in form_fields:
+            if isinstance(fld, Mapping):
+                lines.append(
+                    "| "
+                    + " | ".join(
+                        [
+                            f"`{_md_cell(fld.get('id'))}`",
+                            _md_cell(fld.get("widget")),
+                            _md_cell(fld.get("label")),
+                            _md_cell(fld.get("validation")),
+                        ]
+                    )
+                    + " |"
+                )
+
+    if not has_any:
+        lines.append("_Không khai báo chi tiết bố cục và thành phần UI._")
+
+    return lines
+
+
+def _format_interaction_matrix_md(matrix: Any) -> list[str]:
+    """Định dạng khối 3.2 — Ma trận Sự kiện & Luồng Tương tác."""
+    lines: list[str] = [
+        "### 3.2 Ma trận Sự kiện & Luồng Tương tác (Trigger -> Input/State -> Service -> Outputs & Side Effects)",
+        "",
+    ]
+    if not isinstance(matrix, Sequence) or isinstance(matrix, (str, bytes)) or not matrix:
+        lines.append("_Không có sự kiện tương tác được khai báo._")
+        return lines
+
+    lines.extend(
+        [
+            "| Hàm xử lý | Loại | Trigger (Input) | State đầu vào | Service Call | Outputs | Side Effects |",
+            "|---|---|---|---|---|---|---|",
+        ]
+    )
+    for row in matrix:
+        if not isinstance(row, Mapping):
+            continue
+        lines.append(
+            "| "
+            + " | ".join(
+                [
+                    f"`{_md_cell(row.get('callback_fn'))}`",
+                    _md_cell(row.get("kind")),
+                    _md_cell(_format_code_tokens(row.get("triggers")), fallback="—"),
+                    _md_cell(_format_code_tokens(row.get("states")), fallback="—"),
+                    _md_cell(_format_code_tokens(row.get("service_calls")), fallback="—"),
+                    _md_cell(_format_code_tokens(row.get("outputs")), fallback="—"),
+                    _md_cell(_format_code_tokens(row.get("side_effects")), fallback="—"),
+                ]
+            )
+            + " |"
+        )
+    return lines
+
+
+def _format_api_rbac_audit_md(contract: Mapping[str, Any] | None) -> list[str]:
+    """Định dạng khối 3.3 — Hợp đồng DTO / API, Phân quyền RBAC & Audit Log."""
+    lines: list[str] = [
+        "### 3.3 Hợp đồng DTO / API, Phân quyền RBAC & Audit Log",
+        "",
+    ]
+    if not isinstance(contract, Mapping):
+        lines.append("_Không khai báo hợp đồng API/RBAC/Audit._")
+        return lines
+
+    menu_codes = _format_code_tokens(contract.get("menu_codes"))
+    allowed_roles = _format_code_tokens(contract.get("allowed_roles"))
+    write_guard = str(contract.get("write_guard") or "").strip() or "Kiểm quyền server-side theo vai trò"
+    audit_entities = _format_code_tokens(contract.get("audit_entities"))
+
+    lines.extend(
+        [
+            f"- **Menu Codes**: {menu_codes}",
+            f"- **Vai trò được phép (Allowed Roles)**: {allowed_roles}",
+            f"- **Quy tắc khóa ghi server-side (Write Guard)**: {write_guard}",
+            f"- **Thực thể ghi Audit Log**: {audit_entities}",
+        ]
+    )
+
+    dtos = contract.get("dtos")
+    if isinstance(dtos, Sequence) and not isinstance(dtos, (str, bytes)) and dtos:
+        for dto in dtos:
+            if not isinstance(dto, Mapping):
+                continue
+            dname = str(dto.get("name") or "DTO").strip()
+            dmod = str(dto.get("module") or "").strip()
+            mod_suffix = f" (`{dmod}`)" if dmod else ""
+            lines.extend(["", f"#### DTO `{dname}`{mod_suffix}", ""])
+            fields = dto.get("fields")
+            if isinstance(fields, Sequence) and not isinstance(fields, (str, bytes)) and fields:
+                lines.extend(["| Trường | Kiểu | Ràng buộc |", "|---|---|---|"])
+                for fld in fields:
+                    if isinstance(fld, Mapping):
+                        lines.append(
+                            f"| `{_md_cell(fld.get('name'))}` | `{_md_cell(fld.get('type'))}` | {_md_cell(fld.get('constraints'))} |"
+                        )
+            else:
+                lines.append("_Không có trường khai báo._")
+
+    services = contract.get("service_functions")
+    if isinstance(services, Sequence) and not isinstance(services, (str, bytes)) and services:
+        lines.extend(
+            [
+                "",
+                "| Hàm Service | Module | Decorators | Ghi Audit | Thực thể Audit |",
+                "|---|---|---|---|---|",
+            ]
+        )
+        for fn in services:
+            if not isinstance(fn, Mapping):
+                continue
+            writes_audit = "Có" if bool(fn.get("writes_audit")) else "Không"
+            lines.append(
+                "| "
+                + " | ".join(
+                    [
+                        f"`{_md_cell(fn.get('name'))}`",
+                        f"`{_md_cell(fn.get('module'))}`",
+                        _md_cell(_format_code_tokens(fn.get("decorators")), fallback="—"),
+                        writes_audit,
+                        _md_cell(_format_code_tokens(fn.get("audit_entities")), fallback="—"),
+                    ]
+                )
+                + " |"
+            )
+
+    return lines
+
+
+def _format_database_schema_md(tables: Any) -> list[str]:
+    """Định dạng khối 3.4 — Schema CSDL Chi tiết của Màn hình."""
+    lines: list[str] = [
+        "### 3.4 Schema CSDL Chi tiết của Màn hình",
+        "",
+    ]
+    if not isinstance(tables, Sequence) or isinstance(tables, (str, bytes)) or not tables:
+        lines.append("_Màn hình không gắn bảng CSDL trực tiếp._")
+        return lines
+
+    for tbl in tables:
+        if not isinstance(tbl, Mapping):
+            continue
+        tname = str(tbl.get("table_name") or tbl.get("name") or "TABLE").strip()
+        domain = str(tbl.get("domain") or "").strip()
+        desc = str(tbl.get("description") or "").strip()
+        pk_cols = _format_code_tokens(tbl.get("primary_key"))
+
+        domain_suffix = f" ({domain})" if domain else ""
+        lines.append(f"#### Bảng `{tname}`{domain_suffix}")
+        lines.append("")
+        if desc:
+            lines.append(f"- **Mô tả**: {desc}")
+        lines.append(f"- **Primary Key**: {pk_cols}")
+
+        cols = tbl.get("columns")
+        if isinstance(cols, Sequence) and not isinstance(cols, (str, bytes)) and cols:
+            lines.extend(
+                [
+                    "",
+                    "| Cột | Kiểu | Nullable | PK/UQ/FK | Mặc định |",
+                    "|---|---|---|---|---|",
+                ]
+            )
+            for col in cols:
+                if not isinstance(col, Mapping):
+                    continue
+                flags: list[str] = []
+                if col.get("primary_key"):
+                    flags.append("PK")
+                if col.get("unique"):
+                    flags.append("UQ")
+                fk_ref = str(col.get("foreign_key") or "").strip()
+                if fk_ref:
+                    flags.append(f"FK -> `{fk_ref}`")
+                flag_str = ", ".join(flags) if flags else "—"
+                nullable_str = "NULL" if bool(col.get("nullable", True)) else "NOT NULL"
+                default_val = col.get("default")
+                default_str = f"`{_md_cell(default_val)}`" if default_val is not None and str(default_val).strip() else "—"
+                lines.append(
+                    f"| `{_md_cell(col.get('name'))}` | `{_md_cell(col.get('type'))}` | {nullable_str} | {flag_str} | {default_str} |"
+                )
+
+        fks = tbl.get("foreign_keys")
+        if isinstance(fks, Sequence) and not isinstance(fks, (str, bytes)) and fks:
+            lines.append("")
+            lines.append("- **Foreign Keys**:")
+            for fk in fks:
+                if isinstance(fk, Mapping):
+                    col = str(fk.get("column") or "").strip()
+                    ref_t = str(fk.get("references_table") or "").strip()
+                    ref_c = str(fk.get("references_column") or "").strip()
+                    cname = str(fk.get("constraint_name") or "").strip()
+                    on_del = str(fk.get("on_delete") or "").strip()
+                    extra = ", ".join(p for p in (cname, f"ON DELETE {on_del}" if on_del else "") if p)
+                    suffix = f" ({extra})" if extra else ""
+                    lines.append(f"  - `{col}` -> `{ref_t}({ref_c})`{suffix}")
+
+        idxs = tbl.get("indexes")
+        if isinstance(idxs, Sequence) and not isinstance(idxs, (str, bytes)) and idxs:
+            lines.append("- **Indexes**:")
+            for idx in idxs:
+                if isinstance(idx, Mapping):
+                    iname = str(idx.get("name") or "index").strip()
+                    uflag = " [UNIQUE]" if idx.get("unique") else ""
+                    icols = _format_code_tokens(idx.get("columns"))
+                    lines.append(f"  - `{iname}`{uflag}: {icols}")
+
+        checks = tbl.get("check_constraints")
+        if isinstance(checks, Sequence) and not isinstance(checks, (str, bytes)) and checks:
+            lines.append("- **Check Constraints**:")
+            for chk in checks:
+                if isinstance(chk, Mapping):
+                    cname = str(chk.get("name") or "check").strip()
+                    expr = str(chk.get("sqltext") or chk.get("expression") or chk.get("rule") or "").strip()
+                    lines.append(f"  - `{cname}`: `{expr}`" if expr else f"  - `{cname}`")
+                elif str(chk or "").strip():
+                    lines.append(f"  - `{str(chk).strip()}`")
+
+        lines.append("")
+
+    return lines
+
+
+def _format_state_machine_md(sm: Mapping[str, Any] | None) -> list[str]:
+    """Định dạng khối 3.5 — Sơ đồ Chuyển Trạng thái (State Machine)."""
+    lines: list[str] = [
+        "### 3.5 Sơ đồ Chuyển Trạng thái (State Machine)",
+        "",
+    ]
+    if not isinstance(sm, Mapping):
+        lines.append("_Màn hình không có State Machine chuyển trạng thái riêng._")
+        return lines
+
+    entity = str(sm.get("entity") or "").strip()
+    states = sm.get("states")
+    transitions = sm.get("transitions")
+    mermaid_src = str(sm.get("mermaid") or "").strip()
+
+    has_any = bool(entity or states or transitions or mermaid_src)
+    if not has_any:
+        lines.append("_Màn hình không có State Machine chuyển trạng thái riêng._")
+        return lines
+
+    if entity:
+        lines.append(f"- **Thực thể**: `{entity}`")
+    if isinstance(states, Sequence) and not isinstance(states, (str, bytes)) and states:
+        lines.append(f"- **Tập trạng thái**: {_format_code_tokens(states)}")
+
+    if isinstance(transitions, Sequence) and not isinstance(transitions, (str, bytes)) and transitions:
+        lines.extend(
+            [
+                "",
+                "| Từ trạng thái | Sự kiện | Sang trạng thái | Điều kiện chắn (Guard) |",
+                "|---|---|---|---|",
+            ]
+        )
+        for tr in transitions:
+            if not isinstance(tr, Mapping):
+                continue
+            lines.append(
+                "| "
+                + " | ".join(
+                    [
+                        f"`{_md_cell(tr.get('from_state'))}`",
+                        f"`{_md_cell(tr.get('event'))}`",
+                        f"`{_md_cell(tr.get('to_state'))}`",
+                        _md_cell(tr.get("guard")),
+                    ]
+                )
+                + " |"
+            )
+
+    if not mermaid_src and isinstance(transitions, Sequence) and not isinstance(transitions, (str, bytes)) and transitions:
+        m_lines = ["stateDiagram-v2"]
+        for tr in transitions:
+            if isinstance(tr, Mapping):
+                fs = str(tr.get("from_state") or "[*]").strip() or "[*]"
+                ts = str(tr.get("to_state") or "[*]").strip() or "[*]"
+                ev = str(tr.get("event") or "").strip()
+                m_lines.append(f"    {fs} --> {ts}" + (f": {ev}" if ev else ""))
+        mermaid_src = "\n".join(m_lines)
+
+    if mermaid_src:
+        if not mermaid_src.lstrip().startswith("stateDiagram"):
+            mermaid_src = "stateDiagram-v2\n" + mermaid_src
+        lines.extend(["", "```mermaid", mermaid_src, "```"])
+
+    return lines
+
+
+def format_deep_anatomy_markdown(deep_anatomy: Mapping[str, Any] | None) -> str:
+    """Định dạng 5 khối Giải phẫu Màn hình Sâu (`deep_anatomy`) sang Markdown độc lập ngôn ngữ."""
+    if not isinstance(deep_anatomy, Mapping) or not _has_deep_anatomy_content(deep_anatomy):
+        return ""
+
+    blocks: list[str] = [
+        "## 3. Giải phẫu Màn hình Sâu (Deep Screen Anatomy — Độc lập Ngôn ngữ)",
+        "",
+        "Các hợp đồng cấu trúc, luồng sự kiện, phân quyền, schema dữ liệu và máy trạng thái dưới đây "
+        "độc lập với framework và cần được ánh xạ đầy đủ 100% sang Tech Stack đích.",
+        "",
+        *_format_layout_and_components_md(
+            deep_anatomy.get("layout_and_components")
+            if isinstance(deep_anatomy.get("layout_and_components"), Mapping)
+            else None
+        ),
+        "",
+        *_format_interaction_matrix_md(deep_anatomy.get("interaction_matrix")),
+        "",
+        *_format_api_rbac_audit_md(
+            deep_anatomy.get("api_rbac_audit_contract")
+            if isinstance(deep_anatomy.get("api_rbac_audit_contract"), Mapping)
+            else None
+        ),
+        "",
+        *_format_database_schema_md(deep_anatomy.get("database_schema")),
+        "",
+        *_format_state_machine_md(
+            deep_anatomy.get("state_machine")
+            if isinstance(deep_anatomy.get("state_machine"), Mapping)
+            else None
+        ),
+    ]
+    return "\n".join(blocks).strip()
+
+
 def compile_prompt(
     item: Mapping[str, Any],
     *,
@@ -414,7 +929,7 @@ def compile_prompt(
 
     Trả về dict gồm:
     `prompt_md`, `target_stack`, `stack_name`, `business_pitfall_count`,
-    `tech_pitfall_count`, `char_count`.
+    `tech_pitfall_count`, `char_count`, `has_deep_anatomy`.
     """
     profile = get_stack_profile(target_stack)
     resolved_stack_code = str(profile["code"])
@@ -539,6 +1054,15 @@ def compile_prompt(
         "\n".join(section_2_lines),
     ]
 
+    # Phần 3: Giải phẫu Màn hình Sâu (nếu có trong meta.deep_anatomy)
+    raw_anatomy = meta.get("deep_anatomy")
+    anatomy_md = format_deep_anatomy_markdown(
+        raw_anatomy if isinstance(raw_anatomy, Mapping) else None
+    )
+    has_deep_anatomy = bool(anatomy_md)
+    if anatomy_md:
+        sections.append(render_template_vars(anatomy_md, merged_vars))
+
     # Phần Cảnh báo Lỗi Nghiệp vụ (độc lập Tech Stack — bảo toàn 100%)
     biz_pitfalls = _normalize_pitfalls(item.get("business_pitfalls"))
     biz_count = 0
@@ -577,7 +1101,7 @@ def compile_prompt(
             "1. **Unit & Integration Tests**: viết test hành vi trước (red -> green) cho toàn bộ hàm nghiệp vụ thuần, biên dữ liệu và các cạm bẫy nghiệp vụ đã liệt kê ở trên.",
             "2. **Bảo mật & Phân quyền RBAC server-side**: mọi thao tác ghi/sửa/xóa/duyệt bắt buộc kiểm quyền tại tầng Service, có test phủ cả trường hợp từ chối quyền (403) và ghi Audit Log trong cùng transaction.",
             "3. **Đủ 4 trạng thái giao diện (Sáng & Tối)**: kiểm chứng đầy đủ trạng thái đang tải, trống, lỗi (giữ nguyên dữ liệu cũ kèm nút Thử lại) và có dữ liệu ở độ phân giải 1440x900 và 1366x768.",
-            "4. **Kiểm thử E2E full-action**: kiểm kê và bấm thử 100% thành phần có hành động trên màn hình, đo độ trễ phản hồi main thread (`requestAnimationFrame < 1500 ms`) và đảm bảo không còn spinner treo trước khi kết thúc.",
+            "4. **Kiểm thử E2E full-action & Cuộn 2 chiều (`E2E-001`)**: kiểm kê và bấm thử 100% thành phần có hành động trên màn hình, đo độ trễ phản hồi main thread (`requestAnimationFrame < 1500 ms`) và không còn spinner treo; kiểm chứng trên mọi vùng cuộn nội bộ ở `1440x900` và `1366x768`: `rect.bottom <= innerHeight`, `rect.right <= innerWidth`, kéo cuộn dọc `scrollTop > 0` tới dòng cuối và hiển thị đủ cột cuối / kéo `scrollLeft > 0` không bị thanh cuộn ngang che khuất.",
         ]
     )
     sections.append(qa_section)
@@ -590,6 +1114,7 @@ def compile_prompt(
         "business_pitfall_count": biz_count,
         "tech_pitfall_count": tech_count,
         "char_count": len(prompt_md),
+        "has_deep_anatomy": has_deep_anatomy,
     }
 
 

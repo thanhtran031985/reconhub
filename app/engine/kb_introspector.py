@@ -7,8 +7,11 @@ frontmatter an toàn (không import Dash, không SQLAlchemy, không `eval`).
 from __future__ import annotations
 
 import ast
+import copy
 import fnmatch
+import json
 import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +35,7 @@ AUTH_UTILITY_MODULES: frozenset[str] = frozenset(
 UNIVERSAL_LESSON_IDS: frozenset[str] = frozenset(
     {
         "API-001",
+        "E2E-001",
         "SEC-001",
         "UI-007",
         "UI-013",
@@ -66,6 +70,81 @@ RULE_STACK_CLASSIFICATION: dict[str, tuple[str, str | None]] = {
 }
 
 _HEADING_RE = re.compile(r"^#{1,6}\s+")
+
+_EMOJI_STRIP_RE = re.compile(
+    "["
+    "\U0001f300-\U0001f5ff"
+    "\U0001f600-\U0001f64f"
+    "\U0001f680-\U0001f6ff"
+    "\U0001f700-\U0001f77f"
+    "\U0001f900-\U0001f9ff"
+    "\U0001fa00-\U0001faff"
+    "\u2600-\u26ff"
+    "\u2700-\u27bf"
+    "\ufe0f\u200d"
+    "]+",
+    flags=re.UNICODE,
+)
+
+_SYMBOL_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+    ("✅", "[x]"),
+    ("✔", "[x]"),
+    ("✓", "[x]"),
+    ("❌", "[-]"),
+    ("✖", "[-]"),
+    ("⬜", "[ ]"),
+    ("⚠️", "[WARN]"),
+    ("⚠", "[WARN]"),
+    ("🔄", "[IN_PROGRESS]"),
+    ("❓", "[?]"),
+)
+
+
+def sanitize_kb_text(text: str | None) -> str:
+    """Làm sạch emoji trang trí và dấu chấm than để tuân thủ chuẩn vệ sinh KB."""
+    if not text:
+        return ""
+    cleaned = str(text)
+    for src, dst in _SYMBOL_REPLACEMENTS:
+        if src in cleaned:
+            cleaned = cleaned.replace(src, dst)
+    cleaned = _EMOJI_STRIP_RE.sub("", cleaned)
+    cleaned = cleaned.replace("!==", "<>")
+    cleaned = cleaned.replace("!=", "<>")
+    cleaned = cleaned.replace("!important", "important")
+    cleaned = cleaned.replace("!", ".")
+    return cleaned
+
+
+# Cache trong bộ nhớ theo (đường dẫn chuẩn hóa / repo_root, chữ ký mtime)
+_FILE_AST_CACHE: dict[tuple[str, int, int], ast.Module] = {}
+_DASH_PAGES_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], list[dict[str, Any]]]] = {}
+_LESSONS_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], list[dict[str, Any]]]] = {}
+_LIVING_DOCS_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], list[dict[str, Any]]]] = {}
+_METADATA_CHECKS_CACHE: dict[str, tuple[tuple[int, int], dict[str, list[dict[str, str]]]]] = {}
+_MANIFEST_CACHE: dict[str, tuple[tuple[int, int], dict[str, dict[str, Any]]]] = {}
+_JS_GRIDS_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], dict[str, Any]]] = {}
+_SCHEMA_MOD_CACHE: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
+_SERVICE_MOD_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_PAGE_DEEP_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_DEEP_ANATOMY_REPO_CACHE: dict[str, tuple[tuple[Any, ...], str]] = {}
+
+
+def _file_sig(path: Path) -> tuple[int, int]:
+    st = path.stat()
+    return (int(st.st_mtime_ns), int(st.st_size))
+
+
+def _parse_python_ast_cached(path: Path) -> ast.Module:
+    resolved = str(path.resolve())
+    mtime_ns, size = _file_sig(path)
+    key = (resolved, mtime_ns, size)
+    cached = _FILE_AST_CACHE.get(key)
+    if cached is not None:
+        return cached
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    _FILE_AST_CACHE[key] = tree
+    return tree
 
 
 def _to_posix(path: Path, root: Path) -> str:
@@ -203,13 +282,16 @@ def scan_dash_pages(repo_root: Path) -> list[dict[str, Any]]:
     if not pages_dir.is_dir():
         raise FileNotFoundError(f"Không tìm thấy thư mục trang Dash: {pages_dir}")
 
-    results: list[dict[str, Any]] = []
-    for path in sorted(pages_dir.glob("*.py")):
-        if path.name == "__init__.py":
-            continue
+    page_paths = [p for p in sorted(pages_dir.glob("*.py")) if p.name != "__init__.py"]
+    root_key = str(repo_root.resolve())
+    sig = tuple((p.name, *_file_sig(p)) for p in page_paths)
+    cached = _DASH_PAGES_CACHE.get(root_key)
+    if cached is not None and cached[0] == sig:
+        return [dict(item) for item in cached[1]]
 
-        source = path.read_text(encoding="utf-8")
-        tree = ast.parse(source, filename=str(path))
+    results: list[dict[str, Any]] = []
+    for path in page_paths:
+        tree = _parse_python_ast_cached(path)
 
         module_name = path.stem
         page_file = _to_posix(path, repo_root)
@@ -282,7 +364,8 @@ def scan_dash_pages(repo_root: Path) -> list[dict[str, Any]]:
             }
         )
 
-    return results
+    _DASH_PAGES_CACHE[root_key] = (sig, results)
+    return [dict(item) for item in results]
 
 
 def scan_menus(repo_root: Path) -> dict[str, dict[str, Any]]:
@@ -291,7 +374,7 @@ def scan_menus(repo_root: Path) -> dict[str, dict[str, Any]]:
     if not menus_path.is_file():
         return {}
 
-    tree = ast.parse(menus_path.read_text(encoding="utf-8"), filename=str(menus_path))
+    tree = _parse_python_ast_cached(menus_path)
     menus_map: dict[str, dict[str, Any]] = {}
     role_menus: dict[str, list[str]] = {}
 
@@ -392,11 +475,21 @@ def scan_ai_memory_lessons(repo_root: Path) -> list[dict[str, Any]]:
         ("candidate_dir", memory_root / "candidates"),
     )
 
-    records: list[dict[str, Any]] = []
+    all_files: list[tuple[str, Path]] = []
     for folder_kind, folder_path in folders:
         if not folder_path.is_dir():
             continue
         for md_path in sorted(folder_path.glob("*.md")):
+            all_files.append((folder_kind, md_path))
+
+    root_key = str(repo_root.resolve())
+    sig = tuple((f"{fk}:{p.name}", *_file_sig(p)) for fk, p in all_files)
+    cached = _LESSONS_CACHE.get(root_key)
+    if cached is not None and cached[0] == sig:
+        return [dict(item) for item in cached[1]]
+
+    records: list[dict[str, Any]] = []
+    for folder_kind, md_path in all_files:
             raw_text = md_path.read_text(encoding="utf-8")
             meta, body = parse_frontmatter_safe(raw_text)
 
@@ -442,7 +535,8 @@ def scan_ai_memory_lessons(repo_root: Path) -> list[dict[str, Any]]:
                 }
             )
 
-    return records
+    _LESSONS_CACHE[root_key] = (sig, records)
+    return [dict(item) for item in records]
 
 
 def scan_agent_rules_and_skills(repo_root: Path) -> dict[str, list[dict[str, Any]]]:
@@ -581,12 +675,125 @@ def detect_screen_drift(
     }
 
 
+def _extract_living_doc_headings(text: str) -> list[str]:
+    headings: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if _HEADING_RE.match(stripped):
+            clean_h = sanitize_kb_text(_HEADING_RE.sub("", stripped).strip())
+            if clean_h:
+                headings.append(clean_h)
+    return headings
+
+
+def _extract_living_doc_summary(headings: list[str], body: str, fallback_title: str) -> str:
+    for line in body.splitlines():
+        stripped = line.strip()
+        if not stripped or _HEADING_RE.match(stripped) or stripped.startswith(("|", "```", "---", ">")):
+            continue
+        cleaned = re.sub(r"^[-*]\s+", "", stripped)
+        cleaned = sanitize_kb_text(cleaned).strip()
+        if len(cleaned) >= 15:
+            return cleaned[:450]
+    joined = sanitize_kb_text(" · ".join(headings[:4])).strip()
+    if len(joined) >= 15:
+        return joined[:450]
+    return sanitize_kb_text(fallback_title)[:450]
+
+
+def scan_living_docs(repo_root: Path) -> list[dict[str, Any]]:
+    """Quét và đồng bộ 16 Tài liệu Sống (`docs/PRD.md`, `docs/DESIGN_SYSTEM.md`, `docs/specs/*.md`)."""
+    docs_dir = repo_root / "docs"
+    if not docs_dir.is_dir():
+        return []
+
+    candidate_specs: list[tuple[Path, str, str, str | None]] = []
+    prd_path = docs_dir / "PRD.md"
+    if prd_path.is_file():
+        candidate_specs.append(
+            (
+                prd_path,
+                "DOC_RECONHUB_PRD",
+                "PRD_SPEC_ADR",
+                "Tài liệu PRD Tổng thể Hệ thống ReconHub (Living PRD)",
+            )
+        )
+    ds_path = docs_dir / "DESIGN_SYSTEM.md"
+    if ds_path.is_file():
+        candidate_specs.append(
+            (
+                ds_path,
+                "DOC_RECONHUB_DESIGN_SYSTEM",
+                "DESIGN_SYSTEM",
+                "Hệ thống Thiết kế Fluent Compact & Design Tokens (Living Design System)",
+            )
+        )
+    specs_dir = docs_dir / "specs"
+    if specs_dir.is_dir():
+        for spec_path in sorted(specs_dir.glob("*.md")):
+            candidate_specs.append(
+                (
+                    spec_path,
+                    f"DOC_SPEC_{spec_path.stem.upper()}",
+                    "PRD_SPEC_ADR",
+                    None,
+                )
+            )
+
+    if not candidate_specs:
+        return []
+
+    root_key = str(repo_root.resolve())
+    sig = tuple((_to_posix(p, repo_root), *_file_sig(p)) for p, _, _, _ in candidate_specs)
+    cached = _LIVING_DOCS_CACHE.get(root_key)
+    if cached is not None and cached[0] == sig:
+        return copy.deepcopy(cached[1])
+
+    records: list[dict[str, Any]] = []
+    for doc_path, code, category, fixed_title in candidate_specs:
+        raw_text = doc_path.read_text(encoding="utf-8").replace("\r\n", "\n").lstrip("\ufeff")
+        sanitized_md = sanitize_kb_text(raw_text).strip()
+        headings = _extract_living_doc_headings(sanitized_md)
+        title = sanitize_kb_text(fixed_title) if fixed_title else (headings[0] if headings else f"Tài liệu {doc_path.stem}")
+        summary = _extract_living_doc_summary(headings, sanitized_md, title)
+        rel_path = _to_posix(doc_path, repo_root)
+        line_count = len(sanitized_md.splitlines()) if sanitized_md else 0
+
+        records.append(
+            {
+                "code": code,
+                "project_code": "RECONHUB",
+                "title": title,
+                "category": category,
+                "scope_tier": "PROJECT_LOCAL",
+                "stack_pack_code": None,
+                "archetype_code": None,
+                "summary": summary,
+                "content_md": sanitized_md,
+                "prompt_core_md": None,
+                "business_pitfalls": [],
+                "tech_pitfalls": [],
+                "source_ref": rel_path,
+                "meta": {
+                    "is_living_doc": True,
+                    "doc_path": rel_path,
+                    "headings": headings,
+                    "line_count": line_count,
+                },
+            }
+        )
+
+    _LIVING_DOCS_CACHE[root_key] = (sig, records)
+    return copy.deepcopy(records)
+
+
 def introspect_reconhub_repo(repo_root: Path) -> dict[str, Any]:
     """Tổng hợp toàn bộ metadata tĩnh của repository ReconHub thành một snapshot deterministic."""
     pages = scan_dash_pages(repo_root)
     menus = scan_menus(repo_root)
     lessons = scan_ai_memory_lessons(repo_root)
     rules_and_skills = scan_agent_rules_and_skills(repo_root)
+    living_docs = scan_living_docs(repo_root)
 
     enriched_pages: list[dict[str, Any]] = []
     for page in pages:
@@ -603,6 +810,7 @@ def introspect_reconhub_repo(repo_root: Path) -> dict[str, Any]:
         "lessons": lessons,
         "rules": rules_and_skills["rules"],
         "skills": rules_and_skills["skills"],
+        "living_docs": living_docs,
         "summary": {
             "total_pages": len(enriched_pages),
             "business_pages": sum(1 for p in enriched_pages if not p["is_auth_utility"]),
@@ -612,5 +820,1784 @@ def introspect_reconhub_repo(repo_root: Path) -> dict[str, Any]:
             "candidate_lessons": sum(1 for item in lessons if item["status"] == "candidate"),
             "total_rules": len(rules_and_skills["rules"]),
             "total_skills": len(rules_and_skills["skills"]),
+            "total_living_docs": len(living_docs),
         },
     }
+
+
+
+# ---------------------------------------------------------------------------
+# Deep Screen Anatomy (5 khối giải phẫu màn hình từ Pure Python AST + Manifest)
+# ---------------------------------------------------------------------------
+
+_FORM_WIDGET_NAMES: frozenset[str] = frozenset(
+    {
+        "TextInput",
+        "PasswordInput",
+        "Textarea",
+        "NumberInput",
+        "Select",
+        "MultiSelect",
+        "Autocomplete",
+        "Switch",
+        "Checkbox",
+        "DateTimePicker",
+        "DatePickerInput",
+        "SegmentedControl",
+        "RadioGroup",
+        "FileInput",
+        "Upload",
+    }
+)
+
+_FILTER_WIDGET_NAMES: frozenset[str] = frozenset(
+    {
+        "SegmentedControl",
+        "Select",
+        "MultiSelect",
+        "DateTimePicker",
+        "DatePickerInput",
+    }
+)
+
+_BUTTON_CALL_NAMES: frozenset[str] = frozenset(
+    {
+        "Button",
+        "ActionIcon",
+        "button_primary",
+        "button_danger",
+        "button_subtle",
+    }
+)
+
+_REGION_CLASS_KEYWORDS: tuple[str, ...] = (
+    "page-root",
+    "toolbar",
+    "master-pane",
+    "detail-pane",
+    "workspace",
+    "header",
+    "footer",
+    "wizard",
+    "stepper",
+    "split",
+    "canvas",
+    "tab-panel",
+    "tabs-root",
+    "sidebar",
+    "kpi",
+    "empty",
+    "error-bar",
+    "pane",
+)
+
+
+def _const_str_or_concat(node: ast.AST | None) -> str | None:
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _const_str_or_concat(node.left)
+        right = _const_str_or_concat(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _kw_map(call: ast.Call) -> dict[str, ast.AST]:
+    return {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
+
+
+def _format_dash_id(node: ast.AST | None) -> str:
+    if node is None:
+        return ""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Dict):
+        parts: dict[str, str] = {}
+        for k_node, v_node in zip(node.keys, node.values, strict=False):
+            k_str = _const_str(k_node)
+            if not k_str:
+                continue
+            if isinstance(v_node, ast.Constant):
+                parts[k_str] = str(v_node.value)
+            elif isinstance(v_node, ast.Name):
+                parts[k_str] = v_node.id
+            else:
+                parts[k_str] = "dynamic"
+        if "type" in parts:
+            suffix = ",".join(f"{k}={v}" for k, v in parts.items() if k != "type")
+            return f"{parts['type']}[{suffix}]" if suffix else parts["type"]
+        return "{" + ", ".join(f"{k}:{v}" for k, v in parts.items()) + "}"
+    if isinstance(node, ast.JoinedStr):
+        try:
+            return sanitize_kb_text(ast.unparse(node))
+        except Exception:
+            return "dynamic-id"
+    if isinstance(node, ast.Name):
+        return node.id
+    return ""
+
+
+def _extract_label_from_call(call: ast.Call, kw: dict[str, ast.AST]) -> str:
+    for key in ("label", "title", "aria-label", "placeholder"):
+        if key in kw:
+            s = _const_str_or_concat(kw[key])
+            if s:
+                return sanitize_kb_text(s).strip()
+    # Positional arg 0 for dmc.Button("Label", ...), button_primary("Label", ...)
+    if call.args:
+        s = _const_str_or_concat(call.args[0])
+        if s:
+            return sanitize_kb_text(s).strip()
+    if "children" in kw:
+        s = _const_str_or_concat(kw["children"])
+        if s:
+            return sanitize_kb_text(s).strip()
+    return ""
+
+
+def _extract_kw_str(kw: dict[str, ast.AST], key: str) -> str:
+    node = kw.get(key)
+    if node is None:
+        return ""
+    s = _const_str_or_concat(node)
+    if s is not None:
+        return sanitize_kb_text(s).strip()
+    return ""
+
+
+def _is_truthy_const(node: ast.AST | None) -> bool:
+    return isinstance(node, ast.Constant) and node.value is True
+
+
+def _is_falsy_const(node: ast.AST | None) -> bool:
+    return isinstance(node, ast.Constant) and node.value is False
+
+
+def _infer_widget_validation(widget: str, kw: dict[str, ast.AST]) -> str:
+    rules: list[str] = []
+    if _is_truthy_const(kw.get("withAsterisk")) or _is_truthy_const(kw.get("required")):
+        rules.append("required")
+    if _is_falsy_const(kw.get("allowDeselect")):
+        rules.append("non-empty")
+    for k in ("minLength", "maxLength", "min", "max", "accept"):
+        val_node = kw.get(k)
+        if isinstance(val_node, ast.Constant) and isinstance(val_node.value, (str, int, float, bool)):
+            rules.append(f"{k}={val_node.value}")
+    if not rules:
+        return "optional" if widget not in {"Select", "SegmentedControl"} else "choice"
+    return ", ".join(rules)
+
+
+def _extract_toolbar_groups_from_nodes(
+    items: list[ast.AST],
+    func_defs: dict[str, ast.FunctionDef],
+    depth: int = 0,
+) -> list[list[str]]:
+    groups: list[list[str]] = []
+    current: list[str] = []
+
+    def _flush() -> None:
+        nonlocal current
+        if current:
+            groups.append(current)
+            current = []
+
+    for elt in items:
+        if isinstance(elt, ast.Starred):
+            elt = elt.value
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, str) and elt.value.strip() == "|":
+            _flush()
+            continue
+        if not isinstance(elt, ast.Call):
+            continue
+        cname = _call_name(elt)
+        kw = _kw_map(elt)
+        if cname == "_toolbar_sep":
+            _flush()
+            continue
+        if cname == "Divider" and _extract_kw_str(kw, "orientation") == "vertical":
+            _flush()
+            continue
+        if cname == "Span":
+            txt = _const_str_or_concat(elt.args[0]) if elt.args else _extract_kw_str(kw, "children")
+            if txt and txt.strip() == "|":
+                _flush()
+                continue
+        if cname in _BUTTON_CALL_NAMES:
+            lbl = _extract_label_from_call(elt, kw) or _format_dash_id(kw.get("id"))
+            if lbl and lbl not in current:
+                current.append(lbl)
+            continue
+        # Handle html.A(..., children=dmc.Button(...)) or Group(children=[...])
+        sub_children = kw.get("children")
+        if isinstance(sub_children, ast.Call) and _call_name(sub_children) in _BUTTON_CALL_NAMES:
+            sub_kw = _kw_map(sub_children)
+            lbl = _extract_label_from_call(sub_children, sub_kw) or _format_dash_id(sub_kw.get("id"))
+            if lbl and lbl not in current:
+                current.append(lbl)
+        elif isinstance(sub_children, (ast.List, ast.Tuple)) and depth < 3:
+            sub_groups = _extract_toolbar_groups_from_nodes(list(sub_children.elts), func_defs, depth + 1)
+            for sg in sub_groups:
+                if len(sub_groups) > 1:
+                    _flush()
+                current.extend(x for x in sg if x not in current)
+        elif isinstance(sub_children, ast.Call) and depth < 3:
+            sub_name = _call_name(sub_children)
+            if sub_name in func_defs:
+                # inline simple helper returning button
+                pass
+    _flush()
+    return groups
+
+
+def _extract_modal_or_drawer_details(
+    call: ast.Call,
+    kind: str,
+    func_defs: dict[str, ast.FunctionDef],
+) -> dict[str, Any]:
+    kw = _kw_map(call)
+    comp_id = _format_dash_id(kw.get("id")) or f"unnamed-{kind.lower()}"
+    title = _extract_kw_str(kw, "title") or comp_id
+
+    fields: list[dict[str, str]] = []
+    actions: list[str] = []
+    seen_fields: set[tuple[str, str]] = set()
+    seen_actions: set[str] = set()
+
+    to_visit: list[ast.AST] = []
+    if "children" in kw:
+        to_visit.append(kw["children"])
+    for a in call.args:
+        to_visit.append(a)
+
+    visited_funcs: set[str] = set()
+    while to_visit:
+        root_node = to_visit.pop(0)
+        for sub in ast.walk(root_node):
+            if not isinstance(sub, ast.Call):
+                continue
+            cname = _call_name(sub)
+            skw = _kw_map(sub)
+            if cname in _FORM_WIDGET_NAMES:
+                fid = _format_dash_id(skw.get("id")) or cname
+                flabel = _extract_label_from_call(sub, skw) or fid
+                fkey = (fid, cname)
+                if fkey not in seen_fields:
+                    seen_fields.add(fkey)
+                    fields.append({"id": fid, "widget": cname, "label": flabel})
+            elif cname in _BUTTON_CALL_NAMES:
+                albl = _extract_label_from_call(sub, skw) or _format_dash_id(skw.get("id"))
+                if albl and albl not in seen_actions:
+                    seen_actions.add(albl)
+                    actions.append(albl)
+            elif cname in func_defs and cname not in visited_funcs:
+                visited_funcs.add(cname)
+                to_visit.append(func_defs[cname])
+
+    return {
+        "id": comp_id,
+        "kind": kind,
+        "title": title,
+        "fields": fields,
+        "actions": actions,
+    }
+
+
+def _collect_dep_specs(node: ast.AST, dep_kind: str) -> list[str]:
+    """Trích xuất danh sách `component_id.prop` cho Input/Output/State từ AST node."""
+    results: list[str] = []
+    if isinstance(node, ast.Call):
+        cname = _call_name(node)
+        if cname == dep_kind:
+            kw = _kw_map(node)
+            cid_node = node.args[0] if len(node.args) >= 1 else kw.get("component_id")
+            prop_node = node.args[1] if len(node.args) >= 2 else kw.get("component_property")
+            cid = _format_dash_id(cid_node)
+            prop = _const_str(prop_node) or ""
+            if cid and prop:
+                results.append(f"{cid}.{prop}")
+            elif cid:
+                results.append(cid)
+            return results
+    for child in ast.iter_child_nodes(node):
+        results.extend(_collect_dep_specs(child, dep_kind))
+    return results
+
+
+def _parse_callback_decorator_deps(dec: ast.Call) -> tuple[list[str], list[str], list[str], bool]:
+    outputs: list[str] = []
+    inputs: list[str] = []
+    states: list[str] = []
+    has_running = False
+
+    for arg in dec.args:
+        outputs.extend(_collect_dep_specs(arg, "Output"))
+        inputs.extend(_collect_dep_specs(arg, "Input"))
+        states.extend(_collect_dep_specs(arg, "State"))
+    for kw in dec.keywords:
+        if kw.arg in ("output", "outputs"):
+            outputs.extend(_collect_dep_specs(kw.value, "Output"))
+        elif kw.arg in ("input", "inputs"):
+            inputs.extend(_collect_dep_specs(kw.value, "Input"))
+        elif kw.arg in ("state", "states"):
+            states.extend(_collect_dep_specs(kw.value, "State"))
+        elif kw.arg == "running":
+            has_running = True
+    return (
+        list(dict.fromkeys(inputs)),
+        list(dict.fromkeys(states)),
+        list(dict.fromkeys(outputs)),
+        has_running,
+    )
+
+
+def _infer_side_effects(
+    fn_node: ast.AST | None,
+    outputs: list[str],
+    *,
+    has_running: bool = False,
+    kind: str = "server",
+    js_hint: str = "",
+) -> list[str]:
+    effects: list[str] = []
+    if has_running:
+        effects.append("loading_indicator")
+    if any(out.endswith(".opened") for out in outputs):
+        effects.append("modal_toggle")
+    if any(out.endswith(".data") for out in outputs):
+        effects.append("store_sync")
+    if any(out.endswith((".href", ".pathname")) for out in outputs):
+        effects.append("navigation")
+
+    if kind == "clientside":
+        low = js_hint.lower()
+        if "copy" in low or "clipboard" in low:
+            effects.append("clipboard_copy")
+        if "grid" in low or "tabulator" in low or "table" in low:
+            effects.append("tabulator_render")
+        if "mermaid" in low:
+            effects.append("diagram_render")
+        return list(dict.fromkeys(effects or ["dom_sync"]))
+
+    if fn_node is not None:
+        for sub in ast.walk(fn_node):
+            if not isinstance(sub, ast.Call):
+                continue
+            cname = _call_name(sub)
+            if cname in {"toast_success", "toast_error", "toast_warning", "notify_success", "notify_error", "notify_warning"}:
+                effects.append("toast_notification")
+            elif cname in {"send_bytes", "send_file", "Download"}:
+                effects.append("download")
+            elif cname == "build_starter_kit_download_url":
+                effects.append("download")
+            elif cname in {"Loading", "Skeleton"}:
+                effects.append("loading_indicator")
+
+    return list(dict.fromkeys(effects))
+
+
+def _scan_js_tabulator_grids(repo_root: Path) -> dict[str, Any]:
+    """Quét toàn bộ `app/ui/assets/*.js` để trích xuất cấu trúc cột Tabulator."""
+    assets_dir = repo_root / "app" / "ui" / "assets"
+    if not assets_dir.is_dir():
+        return {"by_grid_id": {}, "by_namespace": {}, "all_files": {}}
+
+    js_files = sorted(assets_dir.glob("*.js"))
+    root_key = str(repo_root.resolve())
+    sig = tuple((p.name, *_file_sig(p)) for p in js_files)
+    cached = _JS_GRIDS_CACHE.get(root_key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+
+    by_grid_id: dict[str, list[str]] = {}
+    by_namespace: dict[str, list[dict[str, Any]]] = {}
+    all_files: dict[str, dict[str, Any]] = {}
+
+    title_field_block_re = re.compile(
+        r"\{[^{}]*?\btitle\s*:\s*([\"'])(?P<title>[^\"']+)\1[^{}]*?\bfield\s*:\s*([\"'])(?P<field>[^\"']+)\3"
+        r"|\{[^{}]*?\bfield\s*:\s*([\"'])(?P<field2>[^\"']+)\5[^{}]*?\btitle\s*:\s*([\"'])(?P<title2>[^\"']+)\7",
+        re.DOTALL,
+    )
+    tab_call_re = re.compile(r"new\s+(?:window\.)?Tabulator\s*\(\s*([^,\s\)]+)")
+    get_el_re = re.compile(r"""getElementById\s*\(\s*["']([a-zA-Z0-9_-]+)["']\s*\)""")
+    hash_grid_re = re.compile(r"""#([a-zA-Z0-9_-]*(?:grid|tabulator|table)[a-zA-Z0-9_-]*)""")
+    window_ns_re = re.compile(r"""window\.([a-zA-Z0-9_]+)\s*=\s*""")
+    dash_ns_re = re.compile(r"""dash_clientside\.([a-zA-Z0-9_]+)\s*=\s*""")
+
+    for js_path in js_files:
+        txt = js_path.read_text(encoding="utf-8")
+        if "Tabulator" not in txt:
+            continue
+
+        cols_global: list[str] = []
+        for m in title_field_block_re.finditer(txt):
+            t_val = sanitize_kb_text(m.group("title") or m.group("title2") or "").strip()
+            f_val = (m.group("field") or m.group("field2") or "").strip()
+            col_str = f"{t_val} ({f_val})" if (t_val and f_val) else (f_val or t_val)
+            if col_str and col_str not in cols_global:
+                cols_global.append(col_str)
+
+        # Find explicit Tabulator calls and localize columns per call when possible
+        tab_matches = list(tab_call_re.finditer(txt))
+        grid_entries: list[dict[str, Any]] = []
+        for idx, tm in enumerate(tab_matches):
+            arg = tm.group(1).strip().strip("\"'")
+            grid_id = ""
+            pre_slice = txt[max(0, tm.start() - 3000) : tm.start()]
+            # Match closest preceding `var <arg> = document.getElementById("...")` or any `getElementById`
+            var_assign_re = re.compile(
+                rf"""(?:var|let|const)\s+{re.escape(arg)}\s*=\s*document\.getElementById\(\s*["']([^"']+)["']\s*\)"""
+            )
+            vm = list(var_assign_re.finditer(pre_slice))
+            if vm:
+                grid_id = vm[-1].group(1)
+            elif arg and arg not in {"container", "host", "el", "target"} and not arg.startswith("{"):
+                grid_id = arg.lstrip("#")
+            if not grid_id:
+                id_hits = get_el_re.findall(pre_slice) + hash_grid_re.findall(pre_slice)
+                grid_id = id_hits[-1] if id_hits else js_path.stem
+
+            next_fn_m = re.search(r"\n\s*function\s+[a-zA-Z0-9_]+\s*\(", txt[tm.end() :])
+            next_fn_pos = (tm.end() + next_fn_m.start()) if next_fn_m else len(txt)
+            next_tab_pos = tab_matches[idx + 1].start() if idx + 1 < len(tab_matches) else len(txt)
+            end_pos = min(next_fn_pos, next_tab_pos, tm.end() + 12000)
+            local_slice = txt[tm.start() : end_pos]
+            local_cols: list[str] = []
+            for m in title_field_block_re.finditer(local_slice):
+                t_val = sanitize_kb_text(m.group("title") or m.group("title2") or "").strip()
+                f_val = (m.group("field") or m.group("field2") or "").strip()
+                col_str = f"{t_val} ({f_val})" if (t_val and f_val) else (f_val or t_val)
+                if col_str and col_str not in local_cols:
+                    local_cols.append(col_str)
+
+            # Handle `columns: buildLinesColumns(...)` helper functions
+            if not local_cols:
+                helper_m = re.search(r"columns\s*:\s*([a-zA-Z0-9_]+)\s*\(", local_slice)
+                if helper_m:
+                    hname = helper_m.group(1)
+                    fn_m = re.search(rf"function\s+{re.escape(hname)}\s*\(", txt)
+                    if fn_m:
+                        fn_slice = txt[fn_m.start() : min(len(txt), fn_m.start() + 3500)]
+                        for m in title_field_block_re.finditer(fn_slice):
+                            t_val = sanitize_kb_text(m.group("title") or m.group("title2") or "").strip()
+                            f_val = (m.group("field") or m.group("field2") or "").strip()
+                            col_str = f"{t_val} ({f_val})" if (t_val and f_val) else (f_val or t_val)
+                            if col_str and col_str not in local_cols:
+                                local_cols.append(col_str)
+
+            cols = local_cols or cols_global
+            if grid_id not in by_grid_id or len(cols) > len(by_grid_id[grid_id]):
+                by_grid_id[grid_id] = cols
+            grid_entries.append({"id": grid_id, "engine": "tabulator", "columns": cols})
+
+        # Also index hash IDs in header comments (e.g. #ig-dataset-tabulator)
+        for hid in hash_grid_re.findall(txt[:1000]):
+            if hid not in by_grid_id and cols_global:
+                by_grid_id[hid] = cols_global
+
+        namespaces = [
+            n
+            for n in (window_ns_re.findall(txt) + dash_ns_re.findall(txt))
+            if n not in {"dash_clientside", "Tabulator", "set_props", "no_update"}
+        ]
+        for ns in namespaces:
+            if not grid_entries and cols_global:
+                by_namespace[ns] = [{"id": js_path.stem, "engine": "tabulator", "columns": cols_global}]
+            else:
+                by_namespace[ns] = grid_entries
+
+        all_files[js_path.name] = {
+            "namespaces": namespaces,
+            "grids": grid_entries,
+            "columns": cols_global,
+        }
+
+    result = {"by_grid_id": by_grid_id, "by_namespace": by_namespace, "all_files": all_files}
+    _JS_GRIDS_CACHE[root_key] = (sig, result)
+    return result
+
+
+def _scan_page_deep_ast_cached(repo_root: Path, page_path: Path, js_index: dict[str, Any]) -> dict[str, Any]:
+    """Quét AST chuyên sâu cho 1 file trang Dash (có cache theo path + mtime + size)."""
+    resolved = str(page_path.resolve())
+    mtime_ns, size = _file_sig(page_path)
+    cache_key = (resolved, mtime_ns, size)
+    cached = _PAGE_DEEP_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    tree = _parse_python_ast_cached(page_path)
+    source_text = page_path.read_text(encoding="utf-8")
+
+    func_defs: dict[str, ast.FunctionDef] = {
+        n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)
+    }
+
+    imported_service_syms: dict[str, str] = {}  # local_alias -> "app.services.mod.fn"
+    imported_service_mods: set[str] = set()
+    imported_schema_syms: dict[str, set[str]] = {}  # "app.schemas.mod" -> {ClassName, ...}
+    imported_schema_mods: set[str] = set()
+    js_namespaces: set[str] = set()
+
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.startswith("app.services"):
+                imported_service_mods.add(node.module)
+                for alias in node.names:
+                    local = alias.asname or alias.name
+                    imported_service_syms[local] = f"{node.module}.{alias.name}"
+            elif node.module.startswith("app.schemas"):
+                imported_schema_mods.add(node.module)
+                sym_set = imported_schema_syms.setdefault(node.module, set())
+                for alias in node.names:
+                    sym_set.add(alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("app.services"):
+                    imported_service_mods.add(alias.name)
+                elif alias.name.startswith("app.schemas"):
+                    imported_schema_mods.add(alias.name)
+
+    # Detect window.<ns> references in clientside callbacks
+    for m in re.finditer(r"window\.([a-zA-Z0-9_]+)", source_text):
+        ns = m.group(1)
+        if ns != "dash_clientside":
+            js_namespaces.add(ns)
+
+    regions: list[str] = []
+    toolbar_groups: list[list[str]] = []
+    filters: list[dict[str, str]] = []
+    tabs: list[dict[str, str]] = []
+    grids: list[dict[str, Any]] = []
+    modals_and_drawers: list[dict[str, Any]] = []
+    form_fields: list[dict[str, str]] = []
+    interaction_matrix: list[dict[str, Any]] = []
+    page_gate_menus: list[str] = []
+    has_is_admin_check = False
+
+    seen_regions: set[str] = set()
+    seen_filters: set[str] = set()
+    seen_tabs: set[tuple[str, str]] = set()
+    seen_modals: set[str] = set()
+    seen_fields: set[tuple[str, str]] = set()
+    seen_grids: set[str] = set()
+
+    # Collect IDs of Modals/Drawers + helper funcs exclusively building modals/drawers
+    modal_func_names = {
+        fname for fname in func_defs if "modal" in fname.lower() or "drawer" in fname.lower()
+    }
+
+    # First pass: inspect every top-level function & module statements for structural components
+    for walked in ast.walk(tree):
+        if isinstance(walked, ast.Call):
+            cname = _call_name(walked)
+            kw = _kw_map(walked)
+
+            if cname == "page_gate" and len(walked.args) >= 2:
+                m_arg = _const_str(walked.args[1])
+                if m_arg and m_arg not in page_gate_menus:
+                    page_gate_menus.append(m_arg)
+            elif cname in {"is_admin", "has_role"}:
+                has_is_admin_check = True
+            elif cname == "ClientsideFunction":
+                ns = _extract_kw_str(kw, "namespace")
+                if ns:
+                    js_namespaces.add(ns)
+
+            # Regions via className
+            cls_val = _extract_kw_str(kw, "className")
+            if cls_val:
+                for tok in cls_val.split():
+                    if any(k in tok for k in _REGION_CLASS_KEYWORDS):
+                        if tok not in seen_regions:
+                            seen_regions.add(tok)
+                            regions.append(tok)
+
+            if cname in {"Stepper", "AppShell"} and cname not in seen_regions:
+                seen_regions.add(cname)
+                regions.append(cname)
+
+            # Tabs
+            if cname in {"TabsTab", "Tab"}:
+                lbl = _extract_label_from_call(walked, kw)
+                val = _extract_kw_str(kw, "value")
+                if (val or lbl) and (val, lbl) not in seen_tabs:
+                    seen_tabs.add((val, lbl))
+                    tabs.append({"value": val or lbl, "label": lbl or val})
+
+            # Modals & Drawers
+            if cname in {"Modal", "Drawer"}:
+                md = _extract_modal_or_drawer_details(walked, cname, func_defs)
+                if md["id"] not in seen_modals:
+                    seen_modals.add(md["id"])
+                    modals_and_drawers.append(md)
+            elif cname == "render_delegation_drawer":
+                prefix = _extract_kw_str(kw, "prefix") or "delegation"
+                did = f"{prefix}-delegation-drawer"
+                if did not in seen_modals:
+                    seen_modals.add(did)
+                    modals_and_drawers.append(
+                        {
+                            "id": did,
+                            "kind": "Drawer",
+                            "title": "Ủy quyền phê duyệt khi vắng mặt",
+                            "fields": [
+                                {"id": f"{prefix}-dlg-delegate", "widget": "Select", "label": "Người nhận ủy quyền"},
+                                {"id": f"{prefix}-dlg-from", "widget": "TextInput", "label": "Từ thời điểm"},
+                                {"id": f"{prefix}-dlg-to", "widget": "TextInput", "label": "Đến thời điểm"},
+                                {"id": f"{prefix}-dlg-reason", "widget": "Textarea", "label": "Lý do ủy quyền"},
+                            ],
+                            "actions": ["Lưu ủy quyền", "Hủy ủy quyền"],
+                        }
+                    )
+
+            # AgGrid
+            if cname == "AgGrid":
+                gid = _format_dash_id(kw.get("id")) or "ag-grid"
+                cols: list[str] = []
+                col_defs_node = kw.get("columnDefs")
+                if isinstance(col_defs_node, ast.List):
+                    for col_el in col_defs_node.elts:
+                        if isinstance(col_el, ast.Dict):
+                            h_name = ""
+                            f_name = ""
+                            for ck, cv in zip(col_el.keys, col_el.values, strict=False):
+                                k_str = _const_str(ck)
+                                v_str = _const_str(cv)
+                                if k_str == "headerName" and v_str:
+                                    h_name = sanitize_kb_text(v_str)
+                                elif k_str == "field" and v_str:
+                                    f_name = v_str
+                            col_label = f"{h_name} ({f_name})" if (h_name and f_name) else (f_name or h_name)
+                            if col_label:
+                                cols.append(col_label)
+                if gid not in seen_grids:
+                    seen_grids.add(gid)
+                    grids.append({"id": gid, "engine": "ag-grid", "columns": cols})
+
+            # Tabulator host divs declared in page
+            if cname == "Div":
+                did = _format_dash_id(kw.get("id"))
+                if did and (
+                    did in js_index["by_grid_id"]
+                    or ("tabulator-host" in cls_val)
+                    or (did.endswith(("-grid", "-tabulator")) and "wrap" not in did and "sink" not in did)
+                ):
+                    js_cols = list(js_index["by_grid_id"].get(did) or [])
+                    if did not in seen_grids and (js_cols or "tabulator" in cls_val or "tabulator" in did):
+                        seen_grids.add(did)
+                        grids.append({"id": did, "engine": "tabulator", "columns": js_cols})
+
+            # Form fields (all across page)
+            if cname in _FORM_WIDGET_NAMES:
+                fid = _format_dash_id(kw.get("id")) or cname
+                flabel = _extract_label_from_call(walked, kw) or fid
+                validation = _infer_widget_validation(cname, kw)
+                if (fid, cname) not in seen_fields:
+                    seen_fields.add((fid, cname))
+                    form_fields.append(
+                        {
+                            "id": fid,
+                            "widget": cname,
+                            "label": flabel,
+                            "validation": validation,
+                        }
+                    )
+
+            # page_header(actions=[...]) inline list
+            if cname == "page_header" and "actions" in kw and isinstance(kw["actions"], (ast.List, ast.Tuple)):
+                ph_groups = _extract_toolbar_groups_from_nodes(list(kw["actions"].elts), func_defs)
+                for pg in ph_groups:
+                    if pg and pg not in toolbar_groups:
+                        toolbar_groups.append(pg)
+
+    # Second pass: Toolbar groups & Filters from layout & non-modal/drawer builders
+    for fname, fnode in func_defs.items():
+        if fname in modal_func_names:
+            continue
+        local_lists: dict[str, list[ast.AST]] = {}
+        for stmt in ast.walk(fnode):
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                if isinstance(stmt.value, (ast.List, ast.Tuple)):
+                    local_lists[stmt.targets[0].id] = list(stmt.value.elts)
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                if isinstance(stmt.value, (ast.List, ast.Tuple)):
+                    local_lists[stmt.target.id] = list(stmt.value.elts)
+
+        for sub in ast.walk(fnode):
+            if not isinstance(sub, ast.Call):
+                continue
+            cname = _call_name(sub)
+            kw = _kw_map(sub)
+            cls_val = _extract_kw_str(kw, "className")
+
+            if cname == "page_header" and "actions" in kw and isinstance(kw["actions"], ast.Name):
+                elts = local_lists.get(kw["actions"].id)
+                if elts:
+                    ph_groups = _extract_toolbar_groups_from_nodes(elts, func_defs)
+                    for pg in ph_groups:
+                        if pg and pg not in toolbar_groups:
+                            toolbar_groups.append(pg)
+
+            # Toolbar containers
+            ch_node = kw.get("children")
+            ch_elts: list[ast.AST] = list(ch_node.elts) if isinstance(ch_node, (ast.List, ast.Tuple)) else []
+            if cname in {"Div", "Group"} and (
+                any(k in cls_val for k in ("toolbar", "header-actions", "action-bar", "command-bar"))
+                or any(isinstance(c, ast.Call) and _call_name(c) == "_toolbar_sep" for c in ch_elts)
+            ):
+                elts_list: list[ast.AST] | None = ch_elts if ch_elts else None
+                if elts_list is None and isinstance(ch_node, ast.Name) and ch_node.id in local_lists:
+                    elts_list = local_lists[ch_node.id]
+                if elts_list:
+                    tgroups = _extract_toolbar_groups_from_nodes(elts_list, func_defs)
+                    for tg in tgroups:
+                        if tg and tg not in toolbar_groups:
+                            toolbar_groups.append(tg)
+
+            # Filters in layout/filter regions (not modal/editor inputs)
+            if cname in _FILTER_WIDGET_NAMES or (
+                cname == "TextInput"
+                and (
+                    "search" in _format_dash_id(kw.get("id")).lower()
+                    or "filter" in _format_dash_id(kw.get("id")).lower()
+                    or "tìm" in _extract_label_from_call(sub, kw).lower()
+                )
+            ):
+                fid = _format_dash_id(kw.get("id"))
+                low_id = fid.lower()
+                if fid and not any(tok in low_id for tok in ("-ed-", "-prom-", "-exp-", "-imp-", "-modal-")):
+                    if (
+                        "filter" in low_id
+                        or "search" in low_id
+                        or "view-mode" in low_id
+                        or fname == "layout"
+                        or "_tab" in fname
+                    ):
+                        if fid not in seen_filters:
+                            seen_filters.add(fid)
+                            filters.append(
+                                {
+                                    "id": fid,
+                                    "kind": "SearchInput" if cname == "TextInput" else cname,
+                                    "label": _extract_label_from_call(sub, kw) or fid,
+                                }
+                            )
+
+    # Enrich grids from referenced JS namespaces if not already captured by DOM div ID
+    for ns in sorted(js_namespaces):
+        for g in js_index["by_namespace"].get(ns, []):
+            gid = str(g.get("id") or "")
+            if gid and gid not in seen_grids:
+                seen_grids.add(gid)
+                grids.append(
+                    {
+                        "id": gid,
+                        "engine": "tabulator",
+                        "columns": list(g.get("columns") or []),
+                    }
+                )
+
+    # Third pass: Interaction Matrix (@callback + clientside_callback)
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            cb_dec: ast.Call | None = None
+            for dec in node.decorator_list:
+                if isinstance(dec, ast.Call) and _call_name(dec) == "callback":
+                    cb_dec = dec
+                    break
+            if cb_dec is None:
+                continue
+            triggers, states, outputs, has_running = _parse_callback_decorator_deps(cb_dec)
+            svc_calls: list[str] = []
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call):
+                    cn = _call_name(sub)
+                    if cn in imported_service_syms and cn not in svc_calls:
+                        svc_calls.append(imported_service_syms[cn])
+            side_effects = _infer_side_effects(node, outputs, has_running=has_running, kind="server")
+            interaction_matrix.append(
+                {
+                    "callback_fn": node.name,
+                    "kind": "server",
+                    "triggers": triggers,
+                    "states": states,
+                    "service_calls": svc_calls,
+                    "outputs": outputs,
+                    "side_effects": side_effects,
+                }
+            )
+        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
+            if _call_name(node.value) == "clientside_callback":
+                call = node.value
+                js_fn = call.args[0] if call.args else _kw_map(call).get("clientside_function")
+                cb_name = "clientside_inline"
+                js_hint = ""
+                if isinstance(js_fn, ast.Call) and _call_name(js_fn) == "ClientsideFunction":
+                    fkw = _kw_map(js_fn)
+                    ns = _extract_kw_str(fkw, "namespace")
+                    fn_s = _extract_kw_str(fkw, "function_name")
+                    cb_name = f"{ns}.{fn_s}" if ns and fn_s else (fn_s or cb_name)
+                    js_hint = cb_name
+                elif js_fn is not None:
+                    raw_js = _const_str_or_concat(js_fn) or ""
+                    js_hint = raw_js
+                    wm = re.search(r"window\.([a-zA-Z0-9_]+\.[a-zA-Z0-9_]+)", raw_js)
+                    if wm:
+                        cb_name = wm.group(1)
+
+                dep_call = ast.Call(func=call.func, args=call.args[1:], keywords=call.keywords)
+                triggers, states, outputs, has_running = _parse_callback_decorator_deps(dep_call)
+                side_effects = _infer_side_effects(None, outputs, has_running=has_running, kind="clientside", js_hint=js_hint)
+                interaction_matrix.append(
+                    {
+                        "callback_fn": cb_name,
+                        "kind": "clientside",
+                        "triggers": triggers,
+                        "states": states,
+                        "service_calls": [],
+                        "outputs": outputs,
+                        "side_effects": side_effects,
+                    }
+                )
+
+    result = {
+        "regions": regions,
+        "toolbar_groups": toolbar_groups,
+        "filters": filters,
+        "tabs": tabs,
+        "grids": grids,
+        "modals_and_drawers": modals_and_drawers,
+        "form_fields": form_fields,
+        "interaction_matrix": interaction_matrix,
+        "imported_service_mods": sorted(imported_service_mods),
+        "imported_service_syms": imported_service_syms,
+        "imported_schema_mods": sorted(imported_schema_mods),
+        "imported_schema_syms": {k: sorted(v) for k, v in imported_schema_syms.items()},
+        "page_gate_menus": page_gate_menus,
+        "has_is_admin_check": has_is_admin_check,
+    }
+    _PAGE_DEEP_CACHE[cache_key] = result
+    return result
+
+
+def _extract_field_constraints(value_node: ast.AST | None) -> str:
+    if value_node is None:
+        return "required"
+    if isinstance(value_node, ast.Call) and _call_name(value_node) == "Field":
+        parts: list[str] = []
+        if value_node.args and isinstance(value_node.args[0], ast.Constant) and value_node.args[0].value is Ellipsis:
+            parts.append("required")
+        for kw in value_node.keywords:
+            if kw.arg in {"min_length", "max_length", "ge", "le", "gt", "lt", "pattern"}:
+                try:
+                    parts.append(f"{kw.arg}={sanitize_kb_text(ast.unparse(kw.value))}")
+                except Exception:
+                    pass
+            elif kw.arg == "default":
+                if isinstance(kw.value, ast.Constant) and kw.value.value is Ellipsis:
+                    parts.append("required")
+                else:
+                    try:
+                        parts.append(f"default={sanitize_kb_text(ast.unparse(kw.value))}")
+                    except Exception:
+                        pass
+            elif kw.arg == "default_factory":
+                parts.append("default_factory")
+        return ", ".join(parts) if parts else "validated"
+    try:
+        return f"default={sanitize_kb_text(ast.unparse(value_node))}"
+    except Exception:
+        return "optional"
+
+
+def _scan_schema_module_cached(repo_root: Path, mod_name: str) -> list[dict[str, Any]]:
+    """Quét AST `app/schemas/<mod>.py` trích xuất Pydantic BaseModel DTO và trường/ràng buộc."""
+    rel = mod_name.replace(".", "/") + ".py"
+    schema_path = repo_root / rel
+    if not schema_path.is_file():
+        return []
+    resolved = str(schema_path.resolve())
+    mtime_ns, size = _file_sig(schema_path)
+    cache_key = (resolved, mtime_ns, size)
+    cached = _SCHEMA_MOD_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    tree = _parse_python_ast_cached(schema_path)
+    dtos: list[dict[str, Any]] = []
+    for node in tree.body:
+        if not isinstance(node, ast.ClassDef):
+            continue
+        base_names = [_call_name(ast.Call(func=b, args=[], keywords=[])) if not isinstance(b, ast.Call) else "" for b in node.bases]
+        raw_bases = [ast.unparse(b) for b in node.bases]
+        if not any("BaseModel" in rb or "DTO" in rb for rb in raw_bases + base_names):
+            continue
+        fields: list[dict[str, str]] = []
+        for stmt in node.body:
+            if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                fname = stmt.target.id
+                if fname == "model_config" or fname.startswith("_"):
+                    continue
+                try:
+                    ftype = sanitize_kb_text(ast.unparse(stmt.annotation))
+                except Exception:
+                    ftype = "Any"
+                if ftype.startswith("ClassVar"):
+                    continue
+                constraints = _extract_field_constraints(stmt.value)
+                fields.append(
+                    {
+                        "name": fname,
+                        "type": ftype,
+                        "constraints": constraints,
+                    }
+                )
+        dtos.append(
+            {
+                "name": node.name,
+                "module": mod_name,
+                "fields": fields,
+            }
+        )
+
+    _SCHEMA_MOD_CACHE[cache_key] = dtos
+    return dtos
+
+
+def _extract_audit_entities_from_node(node: ast.AST) -> list[str]:
+    entities: list[str] = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call) and _call_name(sub) == "write_audit_log":
+            kw = _kw_map(sub)
+            ent_node = kw.get("entity") if "entity" in kw else (sub.args[1] if len(sub.args) >= 2 else None)
+            ent = _const_str(ent_node)
+            if ent and ent not in entities:
+                entities.append(ent)
+    return entities
+
+
+def _scan_service_module_cached(repo_root: Path, mod_name: str) -> dict[str, Any]:
+    """Quét AST `app/services/<mod>.py` trích xuất hàm @service, RBAC decorator, audit và schema imports."""
+    rel = mod_name.replace(".", "/") + ".py"
+    svc_path = repo_root / rel
+    if not svc_path.is_file():
+        return {"functions": [], "imported_schemas": {}, "has_is_admin": False}
+
+    resolved = str(svc_path.resolve())
+    mtime_ns, size = _file_sig(svc_path)
+    cache_key = (resolved, mtime_ns, size)
+    cached = _SERVICE_MOD_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    tree = _parse_python_ast_cached(svc_path)
+    imported_schemas: dict[str, set[str]] = {}
+    internal_audits: dict[str, list[str]] = {}
+    functions: list[dict[str, Any]] = []
+    has_is_admin = False
+
+    for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("app.schemas"):
+            sym_set = imported_schemas.setdefault(node.module, set())
+            for alias in node.names:
+                sym_set.add(alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("app.schemas"):
+                    imported_schemas.setdefault(alias.name, set())
+        elif isinstance(node, ast.FunctionDef) and node.name.startswith("_"):
+            ents = _extract_audit_entities_from_node(node)
+            if ents:
+                internal_audits[node.name] = ents
+
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef) or node.name.startswith("_"):
+            continue
+        decorators: list[str] = []
+        for dec in node.decorator_list:
+            try:
+                decorators.append(sanitize_kb_text(ast.unparse(dec)))
+            except Exception:
+                pass
+        direct_audits = _extract_audit_entities_from_node(node)
+        helper_audits: list[str] = []
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Call):
+                cn = _call_name(sub)
+                if cn in internal_audits:
+                    helper_audits.extend(internal_audits[cn])
+                elif cn in {"is_admin", "require_role", "has_role"}:
+                    has_is_admin = True
+        all_audits = sorted(set(direct_audits + helper_audits))
+        functions.append(
+            {
+                "name": node.name,
+                "module": mod_name,
+                "decorators": decorators,
+                "writes_audit": bool(all_audits) or ("write_audit_log" in ast.dump(node)),
+                "audit_entities": all_audits,
+            }
+        )
+
+    result = {
+        "functions": functions,
+        "imported_schemas": {k: sorted(v) for k, v in imported_schemas.items()},
+        "has_is_admin": has_is_admin,
+    }
+    _SERVICE_MOD_CACHE[cache_key] = result
+    return result
+
+
+def _scan_metadata_check_constraints(repo_root: Path) -> dict[str, list[dict[str, str]]]:
+    """Quét AST `app/db/metadata.py` trích xuất toàn bộ `CheckConstraint` theo tên bảng."""
+    meta_path = repo_root / "app" / "db" / "metadata.py"
+    if not meta_path.is_file():
+        return {}
+
+    root_key = str(repo_root.resolve())
+    sig = _file_sig(meta_path)
+    cached = _METADATA_CHECKS_CACHE.get(root_key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+
+    tree = _parse_python_ast_cached(meta_path)
+    checks_by_table: dict[str, list[dict[str, str]]] = {}
+
+    for node in tree.body:
+        val_node: ast.AST | None = None
+        if isinstance(node, ast.Assign):
+            val_node = node.value
+        elif isinstance(node, ast.AnnAssign):
+            val_node = node.value
+        if not isinstance(val_node, ast.Call) or _call_name(val_node) != "Table":
+            continue
+        if not val_node.args:
+            continue
+        table_name = _const_str(val_node.args[0])
+        if not table_name:
+            continue
+
+        table_checks: list[dict[str, str]] = []
+        for arg in val_node.args[2:]:
+            if isinstance(arg, ast.Call) and _call_name(arg) == "CheckConstraint":
+                ck_kw = _kw_map(arg)
+                sql_node = arg.args[0] if arg.args else ck_kw.get("sqltext")
+                name_node = ck_kw.get("name") or (arg.args[1] if len(arg.args) >= 2 else None)
+                sqltext = _const_str_or_concat(sql_node)
+                if sqltext is None and sql_node is not None:
+                    try:
+                        sqltext = ast.unparse(sql_node)
+                    except Exception:
+                        sqltext = ""
+                ck_name = _const_str(name_node) or f"ck_{table_name.lower()}_{len(table_checks) + 1}"
+                if sqltext:
+                    table_checks.append(
+                        {
+                            "name": sanitize_kb_text(ck_name),
+                            "sqltext": sanitize_kb_text(sqltext),
+                        }
+                    )
+        if table_checks:
+            checks_by_table[table_name.upper()] = table_checks
+
+    _METADATA_CHECKS_CACHE[root_key] = (sig, checks_by_table)
+    return checks_by_table
+
+
+def _load_schema_manifest_cached(repo_root: Path) -> dict[str, dict[str, Any]]:
+    """Đọc `docs/data-model/schema-manifest.json` có cache theo mtime + size."""
+    manifest_path = repo_root / "docs" / "data-model" / "schema-manifest.json"
+    if not manifest_path.is_file():
+        return {}
+
+    root_key = str(repo_root.resolve())
+    sig = _file_sig(manifest_path)
+    cached = _MANIFEST_CACHE.get(root_key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    by_name: dict[str, dict[str, Any]] = {}
+    for tbl in raw.get("tables") or []:
+        tname = str(tbl.get("name") or "").upper()
+        if tname:
+            by_name[tname] = tbl
+
+    _MANIFEST_CACHE[root_key] = (sig, by_name)
+    return by_name
+
+
+def _build_mermaid_state_diagram(
+    entity: str,
+    states: list[str],
+    transitions: list[dict[str, str]],
+) -> str:
+    lines = ["stateDiagram-v2"]
+    if states:
+        lines.append(f"    [*] --> {states[0]}")
+    for tr in transitions:
+        frm = tr["from_state"]
+        to_st = tr["to_state"]
+        evt = sanitize_kb_text(tr["event"])
+        guard = sanitize_kb_text(tr["guard"])
+        label = f"{evt} [{guard}]" if guard else evt
+        lines.append(f"    {frm} --> {to_st} : {label}")
+    return sanitize_kb_text("\n".join(lines))
+
+
+def _sm(entity: str, states: list[str], transitions: list[tuple[str, str, str, str]]) -> dict[str, Any]:
+    trans_dicts = [
+        {
+            "from_state": f,
+            "event": sanitize_kb_text(e),
+            "to_state": t,
+            "guard": sanitize_kb_text(g),
+        }
+        for f, e, t, g in transitions
+    ]
+    return {
+        "entity": entity,
+        "states": list(states),
+        "transitions": trans_dicts,
+        "mermaid": _build_mermaid_state_diagram(entity, states, trans_dicts),
+    }
+
+
+_SCREEN_STATE_MACHINES: dict[str, dict[str, Any]] = {
+    "SCR_DASHBOARD": _sm(
+        "RECON_DASHBOARD_VIEW",
+        ["LOADING", "READY", "EMPTY", "ERROR"],
+        [
+            ("LOADING", "load_summary_ok", "READY", "has_runs"),
+            ("LOADING", "load_summary_empty", "EMPTY", "total_runs == 0"),
+            ("LOADING", "load_summary_fail", "ERROR", "keep_previous_kpi"),
+            ("ERROR", "retry_click", "LOADING", "manual_refresh"),
+            ("READY", "filter_period", "LOADING", "tz_vn_to_utc"),
+        ],
+    ),
+    "SCR_TEMPLATES_CATALOG": _sm(
+        "RECON_TEMPLATE_VERSION",
+        ["DRAFT", "ACTIVE", "ARCHIVED"],
+        [
+            ("DRAFT", "activate_version", "ACTIVE", "dry_run_passed and role_owner_or_admin"),
+            ("ACTIVE", "clone_new_version", "DRAFT", "preserve_done_runs"),
+            ("ACTIVE", "archive_template", "ARCHIVED", "confirm_archive_sec_001"),
+            ("DRAFT", "archive_draft", "ARCHIVED", "unused_version"),
+        ],
+    ),
+    "SCR_TEMPLATE_WIZARD": _sm(
+        "TEMPLATE_WIZARD_STEP",
+        ["STEP_1_SAMPLE", "STEP_2_FIELDS", "STEP_3_SOURCE", "STEP_4_PROFILE", "STEP_5_DRY_RUN", "ACTIVE"],
+        [
+            ("STEP_1_SAMPLE", "next_step_1", "STEP_2_FIELDS", "valid_excel_header"),
+            ("STEP_2_FIELDS", "next_step_2", "STEP_3_SOURCE", "unique_logic_fields"),
+            ("STEP_3_SOURCE", "next_step_3", "STEP_4_PROFILE", "sql_guard_or_table_mapped"),
+            ("STEP_4_PROFILE", "next_step_4", "STEP_5_DRY_RUN", "group_by_and_measure_mapped"),
+            ("STEP_5_DRY_RUN", "save_and_activate", "ACTIVE", "dry_run_ok and decimal_balanced"),
+        ],
+    ),
+    "SCR_NEW_RUN": _sm(
+        "RECON_RUN_QUEUE",
+        ["DRAFT_PARAMS", "PRECHECKED", "QUEUED", "RUNNING", "DONE", "FAILED"],
+        [
+            ("DRAFT_PARAMS", "run_precheck", "PRECHECKED", "p_from_le_p_to and file_under_50mb"),
+            ("PRECHECKED", "submit_run", "QUEUED", "active_template_and_prod_confirmed"),
+            ("QUEUED", "worker_claim", "RUNNING", "worker_heartbeat_alive"),
+            ("RUNNING", "recon_complete", "DONE", "summary_persisted"),
+            ("RUNNING", "recon_error", "FAILED", "error_code_logged"),
+        ],
+    ),
+    "SCR_RUN_RESULT": _sm(
+        "RECON_RUN_REVIEW",
+        ["RUNNING", "UNREVIEWED", "REVIEWED_TEMP_KEPT", "REVIEWED_TEMP_PURGED", "FAILED"],
+        [
+            ("RUNNING", "worker_finish", "UNREVIEWED", "result_rows_committed"),
+            ("RUNNING", "worker_abort", "FAILED", "error_recorded"),
+            ("UNREVIEWED", "mark_reviewed_keep", "REVIEWED_TEMP_KEPT", "purge_checked=False"),
+            ("UNREVIEWED", "mark_reviewed_purge", "REVIEWED_TEMP_PURGED", "explicit_confirm_audit"),
+            ("REVIEWED_TEMP_KEPT", "purge_temp_later", "REVIEWED_TEMP_PURGED", "user_explicit_delete"),
+        ],
+    ),
+    "SCR_RUN_HISTORY": _sm(
+        "RECON_TEMP_DATA",
+        ["TEMP_AVAILABLE", "REVIEWED", "TEMP_PURGED"],
+        [
+            ("TEMP_AVAILABLE", "mark_checked", "REVIEWED", "role_operator_or_above"),
+            ("TEMP_AVAILABLE", "bulk_purge_temp", "TEMP_PURGED", "admin_typed_XOA_and_audit"),
+            ("REVIEWED", "purge_temp", "TEMP_PURGED", "user_confirm_audit"),
+        ],
+    ),
+    "SCR_BATCH_DEFINITIONS": _sm(
+        "RECON_BATCH_DEF",
+        ["DRAFT", "ACTIVE", "ARCHIVED"],
+        [
+            ("DRAFT", "activate_batch_def", "ACTIVE", "non_empty_and_all_templates_active"),
+            ("ACTIVE", "create_draft_copy", "DRAFT", "sec_001_immutable_active"),
+            ("ACTIVE", "archive_batch_def", "ARCHIVED", "row_version_match"),
+        ],
+    ),
+    "SCR_BATCH_RUN_STUDIO": _sm(
+        "RECON_BATCH_RUN",
+        ["DRAFT", "RUNNING", "DONE", "PARTIAL", "CANCELLED"],
+        [
+            ("DRAFT", "start_batch", "RUNNING", "required_files_matched"),
+            ("RUNNING", "all_items_done", "DONE", "all_child_runs_done"),
+            ("RUNNING", "some_items_failed", "PARTIAL", "partial_failure_logged"),
+            ("PARTIAL", "retry_failed_items", "RUNNING", "retry_only_failed"),
+            ("RUNNING", "cancel_batch", "CANCELLED", "explicit_user_cancel"),
+        ],
+    ),
+    "SCR_ISSUE_HANDLING": _sm(
+        "RECON_ISSUE",
+        ["OPEN", "IN_PROGRESS", "PENDING_APPROVAL", "CLOSED", "WAIVED"],
+        [
+            ("OPEN", "assign_and_tag", "IN_PROGRESS", "valid_lookup_reason"),
+            ("IN_PROGRESS", "submit_approval", "PENDING_APPROVAL", "maker_checker_enforced"),
+            ("PENDING_APPROVAL", "approve_issue", "CLOSED", "approver_not_maker"),
+            ("PENDING_APPROVAL", "reject_issue", "IN_PROGRESS", "reason_required"),
+            ("IN_PROGRESS", "waive_issue", "WAIVED", "role_owner_or_admin"),
+        ],
+    ),
+    "SCR_DATA_SOURCES_MIGRATION": _sm(
+        "RECON_DATA_SOURCE",
+        ["CREATED", "TESTED_OK", "TEST_FAILED", "ACTIVE_IN_USE", "MIGRATED_ORACLE"],
+        [
+            ("CREATED", "test_connection", "TESTED_OK", "read_only_oracle_thin_ok"),
+            ("CREATED", "test_connection_fail", "TEST_FAILED", "timeout_or_auth_err"),
+            ("TESTED_OK", "bind_template", "ACTIVE_IN_USE", "delete_locked_sec_001"),
+            ("ACTIVE_IN_USE", "migrate_metadata", "MIGRATED_ORACLE", "vacuum_backup_and_row_count_match"),
+        ],
+    ),
+    "SCR_DATASET_CORE": _sm(
+        "RECON_INGEST_BATCH",
+        ["STAGING", "VALIDATED", "COMMITTED", "FAILED", "ROLLED_BACK"],
+        [
+            ("STAGING", "validate_schema", "VALIDATED", "columns_match_dataset_col"),
+            ("STAGING", "schema_mismatch", "FAILED", "missing_or_bad_column"),
+            ("VALIDATED", "commit_batch", "COMMITTED", "replace_or_append_ok"),
+            ("COMMITTED", "rollback_batch", "ROLLED_BACK", "no_downstream_lock"),
+        ],
+    ),
+    "SCR_INTEGRATIONS_WEBHOOKS": _sm(
+        "RECON_WEBHOOK_OUTBOX",
+        ["PENDING", "SENDING", "DELIVERED", "DEAD_LETTER"],
+        [
+            ("PENDING", "worker_dispatch", "SENDING", "ssrf_guard_passed"),
+            ("SENDING", "http_2xx", "DELIVERED", "ack_received"),
+            ("SENDING", "retry_exhausted", "DEAD_LETTER", "max_attempts_reached"),
+            ("DEAD_LETTER", "manual_replay", "PENDING", "admin_requeue_audit"),
+        ],
+    ),
+    "SCR_APPROVAL_WORKFLOWS": _sm(
+        "RECON_APPROVAL_INSTANCE",
+        ["DRAFT_POLICY", "ACTIVE_POLICY", "IN_PROGRESS", "SENT_BACK", "APPROVED", "REJECTED", "RECALLED"],
+        [
+            ("DRAFT_POLICY", "activate_policy", "ACTIVE_POLICY", "lint_passed_and_sec_001_locked"),
+            ("ACTIVE_POLICY", "submit_instance", "IN_PROGRESS", "snapshot_steps_frozen"),
+            ("IN_PROGRESS", "approve_final_step", "APPROVED", "quorum_met_and_maker_checker_ok"),
+            ("IN_PROGRESS", "send_back", "SENT_BACK", "comment_required"),
+            ("SENT_BACK", "resubmit", "IN_PROGRESS", "creator_resubmits"),
+            ("IN_PROGRESS", "reject", "REJECTED", "reason_required"),
+            ("IN_PROGRESS", "recall", "RECALLED", "maker_before_final_step"),
+        ],
+    ),
+    "SCR_OCR_DOCUMENT_STUDIO": _sm(
+        "RECON_OCR_DOC",
+        ["PENDING", "PROCESSING", "AUTO_OK", "NEEDS_REVIEW", "APPROVED", "REJECTED", "FAILED"],
+        [
+            ("PENDING", "start_ocr_scan", "PROCESSING", "magic_bytes_and_sha256_checked"),
+            ("PROCESSING", "confidence_high_balanced", "AUTO_OK", "decimal_totals_balanced"),
+            ("PROCESSING", "confidence_low_or_unbalanced", "NEEDS_REVIEW", "human_review_required"),
+            ("PROCESSING", "ocr_error", "FAILED", "error_trace_saved"),
+            ("NEEDS_REVIEW", "submit_and_approve", "APPROVED", "approval_flow_ok_and_locked"),
+            ("NEEDS_REVIEW", "reject_doc", "REJECTED", "reject_reason_required"),
+        ],
+    ),
+    "SCR_MAIL_TEMPLATE_STUDIO": _sm(
+        "RECON_MAIL_TEMPLATE",
+        ["DRAFT", "PREVIEW_TESTED", "PUBLISHED", "ARCHIVED"],
+        [
+            ("DRAFT", "compile_preview", "PREVIEW_TESTED", "whitelist_tokens_only"),
+            ("PREVIEW_TESTED", "publish_version", "PUBLISHED", "immutable_version_created"),
+            ("PUBLISHED", "create_draft_version", "DRAFT", "sec_001_no_inplace_edit"),
+            ("PUBLISHED", "archive_template", "ARCHIVED", "admin_audit"),
+        ],
+    ),
+    "SCR_INTERNAL_CHAT": _sm(
+        "RECON_CHAT_MESSAGE",
+        ["COMPOSING", "SENT", "DELIVERED", "READ", "EDITED", "DELETED"],
+        [
+            ("COMPOSING", "send_message", "SENT", "room_member_verified"),
+            ("SENT", "persist_and_broadcast", "DELIVERED", "attachments_validated"),
+            ("DELIVERED", "mark_room_read", "READ", "last_read_seq_updated"),
+            ("READ", "edit_message", "EDITED", "author_only"),
+            ("READ", "soft_delete_message", "DELETED", "author_or_admin"),
+        ],
+    ),
+    "SCR_SEMANTIC_MODEL_STUDIO": _sm(
+        "RECON_RPT_MODEL",
+        ["DRAFT", "VALIDATED_JOINS", "PUBLISHED", "ARCHIVED"],
+        [
+            ("DRAFT", "validate_graph", "VALIDATED_JOINS", "acyclic_joins_and_rls_ok"),
+            ("VALIDATED_JOINS", "publish_model", "PUBLISHED", "immutable_model_version"),
+            ("PUBLISHED", "fork_draft", "DRAFT", "sec_001_active_locked"),
+            ("PUBLISHED", "archive_model", "ARCHIVED", "no_active_reports"),
+        ],
+    ),
+    "SCR_REPORT_STUDIO": _sm(
+        "RECON_REPORT_STUDIO",
+        ["DRAFT", "PREVIEW_OK", "PUBLISHED", "ARCHIVED"],
+        [
+            ("DRAFT", "run_preview_query", "PREVIEW_OK", "semantic_model_published"),
+            ("PREVIEW_OK", "publish_report", "PUBLISHED", "version_snapshot_saved"),
+            ("PUBLISHED", "edit_new_draft", "DRAFT", "preserve_published_version"),
+            ("PUBLISHED", "archive_report", "ARCHIVED", "admin_or_owner"),
+        ],
+    ),
+    "SCR_REPORT_CENTER_VIEWER": _sm(
+        "RECON_REPORT_RUN",
+        ["PARAM_READY", "RUNNING", "DONE", "FAILED", "EXPORTED"],
+        [
+            ("PARAM_READY", "execute_report", "RUNNING", "required_params_valid_and_rls"),
+            ("RUNNING", "query_complete", "DONE", "within_timeout_sec"),
+            ("RUNNING", "query_timeout_or_error", "FAILED", "safe_error_message"),
+            ("DONE", "export_xlsx", "EXPORTED", "retention_file_recorded"),
+        ],
+    ),
+    "SCR_REPORT_ADMIN_LOV": _sm(
+        "RECON_RPT_SHARED_LOV",
+        ["DRAFT", "SQL_GUARD_PASSED", "ACTIVE", "CACHE_STALE"],
+        [
+            ("DRAFT", "validate_lov_sql", "SQL_GUARD_PASSED", "select_only_and_bind_params"),
+            ("SQL_GUARD_PASSED", "activate_lov", "ACTIVE", "admin_only"),
+            ("ACTIVE", "ttl_expired", "CACHE_STALE", "ttl_sec_elapsed"),
+            ("CACHE_STALE", "refresh_lov_cache", "ACTIVE", "manual_or_auto_reload"),
+        ],
+    ),
+    "SCR_LOOKUPS_CATALOG": _sm(
+        "RECON_LOOKUP_CODE",
+        ["ACTIVE", "INACTIVE", "SYSTEM_LOCKED"],
+        [
+            ("ACTIVE", "soft_deactivate", "INACTIVE", "not_is_system_and_preserve_history"),
+            ("INACTIVE", "reactivate", "ACTIVE", "admin_audit"),
+            ("SYSTEM_LOCKED", "protect_system_type", "SYSTEM_LOCKED", "is_system_eq_Y_cannot_delete"),
+        ],
+    ),
+    "SCR_DYNAMIC_FORM_DESIGNER": _sm(
+        "RECON_DF_FIELD",
+        ["DRAFT_LAYOUT", "PUBLISHED", "EXT_IN_USE", "HIDDEN"],
+        [
+            ("DRAFT_LAYOUT", "publish_layout", "PUBLISHED", "safe_field_key_regex"),
+            ("PUBLISHED", "record_saved_with_ext", "EXT_IN_USE", "data_type_locked"),
+            ("EXT_IN_USE", "hide_ext_field", "HIDDEN", "preserve_historical_json"),
+        ],
+    ),
+    "SCR_DATA_MODEL_EXPLORER": _sm(
+        "SCHEMA_DRIFT_CHECK",
+        ["MANIFEST_LOADED", "CHECKING_LIVE_DB", "ZERO_DRIFT", "DRIFT_DETECTED"],
+        [
+            ("MANIFEST_LOADED", "sync_check_click", "CHECKING_LIVE_DB", "read_only_admin_only"),
+            ("CHECKING_LIVE_DB", "all_tables_match", "ZERO_DRIFT", "no_ddl_executed"),
+            ("CHECKING_LIVE_DB", "diff_found", "DRIFT_DETECTED", "report_missing_or_extra_cols"),
+        ],
+    ),
+    "SCR_USERS_ROLES_MENUS_SSO": _sm(
+        "RECON_USER_ACCOUNT",
+        ["ACTIVE", "LOCKED", "DISABLED"],
+        [
+            ("ACTIVE", "exceed_login_fails", "LOCKED", "failed_count_ge_max"),
+            ("ACTIVE", "admin_disable", "DISABLED", "not_last_active_admin_bump_session_ver"),
+            ("LOCKED", "admin_unlock", "ACTIVE", "reset_failed_count_and_audit"),
+            ("DISABLED", "admin_enable", "ACTIVE", "audit_logged"),
+        ],
+    ),
+    "SCR_SYSTEM_SETTINGS_NOTIF_QUEUE": _sm(
+        "WORKER_QUEUE_HEALTH",
+        ["HEALTHY", "LAG_WARNING", "STALE_OFFLINE"],
+        [
+            ("HEALTHY", "heartbeat_delayed", "LAG_WARNING", "lag_gt_warn_threshold"),
+            ("LAG_WARNING", "heartbeat_lost", "STALE_OFFLINE", "lag_gt_crit_threshold"),
+            ("STALE_OFFLINE", "worker_recovered", "HEALTHY", "fresh_heartbeat_recorded"),
+        ],
+    ),
+    "SCR_AUTH_SESSION_FLOW": _sm(
+        "AUTH_SESSION",
+        ["ANONYMOUS", "AUTHENTICATING", "MUST_CHANGE_PW", "AUTHENTICATED", "SUSPENDED"],
+        [
+            ("ANONYMOUS", "submit_login", "AUTHENTICATING", "argon2id_or_sso_verified"),
+            ("AUTHENTICATING", "pw_expired_or_first_login", "MUST_CHANGE_PW", "must_change_pw_eq_Y"),
+            ("AUTHENTICATING", "login_ok", "AUTHENTICATED", "session_cookie_httponly"),
+            ("AUTHENTICATING", "account_locked", "SUSPENDED", "locked_or_inactive"),
+            ("MUST_CHANGE_PW", "change_pw_ok", "AUTHENTICATED", "session_version_incremented"),
+        ],
+    ),
+    "SCR_AI_PLAYBOOK": _sm(
+        "RECON_KB_ITEM",
+        ["PROJECT_LOCAL", "STACK_PACK", "UNIVERSAL", "REVISION_RESTORED"],
+        [
+            ("PROJECT_LOCAL", "promote_to_stack", "STACK_PACK", "admin_and_stack_pack_code_set"),
+            ("PROJECT_LOCAL", "promote_to_universal", "UNIVERSAL", "admin_and_zero_secrets"),
+            ("STACK_PACK", "promote_to_universal", "UNIVERSAL", "admin_and_zero_secrets"),
+            ("UNIVERSAL", "restore_revision", "REVISION_RESTORED", "row_version_match_and_new_rev"),
+        ],
+    ),
+}
+
+
+def _build_state_machine_for_spec(spec: Mapping[str, Any]) -> dict[str, Any]:
+    code = str(spec.get("code") or "").upper()
+    if code in _SCREEN_STATE_MACHINES:
+        return copy.deepcopy(_SCREEN_STATE_MACHINES[code])
+    archetype = str(spec.get("archetype_code") or "SCREEN_ENTITY").upper()
+    return _sm(
+        archetype,
+        ["INITIAL", "LOADING", "READY", "ERROR"],
+        [
+            ("INITIAL", "mount_screen", "LOADING", "menu_permission_ok"),
+            ("LOADING", "data_loaded", "READY", "service_ok"),
+            ("LOADING", "load_failed", "ERROR", "keep_previous_state"),
+            ("ERROR", "retry", "LOADING", "user_retry"),
+        ],
+    )
+
+
+def build_static_deep_anatomy(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Dựng khung `deep_anatomy` hợp lệ từ metadata tĩnh của `spec` khi không có `repo_root`."""
+    tables = [str(t) for t in (spec.get("tables") or [])]
+    services = [str(s) for s in (spec.get("services") or [])]
+    menu_codes = [str(m) for m in (spec.get("menu_codes") or [])]
+    roles = [str(r) for r in (spec.get("roles") or [])]
+    ux_pattern = sanitize_kb_text(str(spec.get("ux_pattern") or ""))
+
+    return {
+        "layout_and_components": {
+            "regions": [p.strip() for p in ux_pattern.split("+") if p.strip()] or ["Master-Detail Workspace"],
+            "toolbar_groups": [],
+            "filters": [],
+            "tabs": [],
+            "grids": [],
+            "modals_and_drawers": [],
+            "form_fields": [],
+        },
+        "interaction_matrix": [],
+        "api_rbac_audit_contract": {
+            "menu_codes": menu_codes,
+            "allowed_roles": roles,
+            "write_guard": (
+                f"page_gate(ctx, {menu_codes[0]}) + kiểm quyền server-side ở Service"
+                if menu_codes
+                else "Kiểm quyền server-side theo phiên và trạng thái tài khoản"
+            ),
+            "dtos": [],
+            "service_functions": [
+                {
+                    "name": svc.split(".")[-1],
+                    "module": svc,
+                    "decorators": [],
+                    "writes_audit": True,
+                    "audit_entities": [],
+                }
+                for svc in services
+                if svc != "app.services.perm"
+            ],
+            "audit_entities": [],
+        },
+        "database_schema": [
+            {
+                "table_name": tname,
+                "domain": "recon",
+                "description": "",
+                "primary_key": ["ID"],
+                "columns": [],
+                "foreign_keys": [],
+                "indexes": [],
+                "check_constraints": [],
+            }
+            for tname in tables
+        ],
+        "state_machine": _build_state_machine_for_spec(spec),
+    }
+
+
+def _compute_anatomy_repo_sig(repo_root: Path) -> tuple[Any, ...]:
+    """Chữ ký mtime + size chi tiết từng file theo thư mục để phát hiện mọi thay đổi tại chỗ."""
+    dirs_to_watch = (
+        repo_root / "app" / "ui" / "pages",
+        repo_root / "app" / "ui" / "assets",
+        repo_root / "app" / "services",
+        repo_root / "app" / "schemas",
+    )
+    files_to_watch = (
+        repo_root / "app" / "db" / "metadata.py",
+        repo_root / "docs" / "data-model" / "schema-manifest.json",
+    )
+    dir_sigs = tuple(
+        (
+            str(d),
+            tuple(sorted((f.name, *_file_sig(f)) for f in d.iterdir() if f.is_file())),
+        )
+        if d.is_dir()
+        else (str(d), ())
+        for d in dirs_to_watch
+    )
+    file_sigs = tuple(
+        (str(f), *_file_sig(f)) if f.is_file() else (str(f), 0, 0)
+        for f in files_to_watch
+    )
+    return (dir_sigs, file_sigs)
+
+
+def extract_screen_deep_anatomy(
+    repo_root: Path,
+    spec: Mapping[str, Any],
+    *,
+    page_snapshots: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Trích xuất 5 khối Deep Screen Anatomy từ AST thật + JS + schemas + services + metadata + manifest."""
+    js_index = _scan_js_tabulator_grids(repo_root)
+    manifest_tables = _load_schema_manifest_cached(repo_root)
+    metadata_checks = _scan_metadata_check_constraints(repo_root)
+
+    page_files = [str(pf) for pf in (spec.get("page_files") or [])]
+    regions: list[str] = []
+    toolbar_groups: list[list[str]] = []
+    filters: list[dict[str, str]] = []
+    tabs: list[dict[str, str]] = []
+    grids: list[dict[str, Any]] = []
+    modals_and_drawers: list[dict[str, Any]] = []
+    form_fields: list[dict[str, str]] = []
+    interaction_matrix: list[dict[str, Any]] = []
+
+    seen_regions: set[str] = set()
+    seen_filters: set[str] = set()
+    seen_tabs: set[tuple[str, str]] = set()
+    seen_grids: set[str] = set()
+    seen_modals: set[str] = set()
+    seen_fields: set[tuple[str, str]] = set()
+
+    all_service_mods: set[str] = set(str(s) for s in (spec.get("services") or []))
+    page_service_syms: dict[str, set[str]] = {}
+    all_schema_syms: dict[str, set[str]] = {}
+    all_schema_mods: set[str] = set()
+    page_gate_menus: list[str] = []
+    has_is_admin = False
+
+    for pf in page_files:
+        snap = page_snapshots.get(pf) if page_snapshots else None
+        if snap:
+            all_service_mods.update(str(s) for s in (snap.get("imported_services") or []))
+        ppath = repo_root / pf
+        if not ppath.is_file():
+            continue
+        pdata = _scan_page_deep_ast_cached(repo_root, ppath, js_index)
+        all_service_mods.update(pdata["imported_service_mods"])
+        for full_sym in pdata["imported_service_syms"].values():
+            mod_part, _, fn_part = full_sym.rpartition(".")
+            if mod_part and fn_part:
+                page_service_syms.setdefault(mod_part, set()).add(fn_part)
+
+        all_schema_mods.update(pdata["imported_schema_mods"])
+        for smod, syms in pdata["imported_schema_syms"].items():
+            all_schema_syms.setdefault(smod, set()).update(syms)
+
+        for mg in pdata["page_gate_menus"]:
+            if mg not in page_gate_menus:
+                page_gate_menus.append(mg)
+        if pdata["has_is_admin_check"]:
+            has_is_admin = True
+
+        for r in pdata["regions"]:
+            if r not in seen_regions:
+                seen_regions.add(r)
+                regions.append(r)
+        for tg in pdata["toolbar_groups"]:
+            if tg and tg not in toolbar_groups:
+                toolbar_groups.append(tg)
+        for flt in pdata["filters"]:
+            if flt["id"] not in seen_filters:
+                seen_filters.add(flt["id"])
+                filters.append(flt)
+        for tb in pdata["tabs"]:
+            tkey = (tb["value"], tb["label"])
+            if tkey not in seen_tabs:
+                seen_tabs.add(tkey)
+                tabs.append(tb)
+        for gr in pdata["grids"]:
+            if gr["id"] not in seen_grids:
+                seen_grids.add(gr["id"])
+                grids.append(gr)
+        for md in pdata["modals_and_drawers"]:
+            if md["id"] not in seen_modals:
+                seen_modals.add(md["id"])
+                modals_and_drawers.append(md)
+        for ff in pdata["form_fields"]:
+            fkey = (ff["id"], ff["widget"])
+            if fkey not in seen_fields:
+                seen_fields.add(fkey)
+                form_fields.append(ff)
+        interaction_matrix.extend(pdata["interaction_matrix"])
+
+    if not regions:
+        ux_pattern = sanitize_kb_text(str(spec.get("ux_pattern") or ""))
+        regions = [p.strip() for p in ux_pattern.split("+") if p.strip()]
+
+    # Khối 3: API, RBAC & Audit Contract
+    spec_primary_services = {str(s) for s in (spec.get("services") or [])}
+    service_functions: list[dict[str, Any]] = []
+    seen_svc_fns: set[tuple[str, str]] = set()
+    audit_entities_set: set[str] = set()
+    rbac_decorators_seen: set[str] = set()
+
+    for smod in sorted(all_service_mods):
+        sdata = _scan_service_module_cached(repo_root, smod)
+        if sdata["has_is_admin"]:
+            has_is_admin = True
+        for sch_mod, sch_syms in sdata["imported_schemas"].items():
+            all_schema_mods.add(sch_mod)
+            all_schema_syms.setdefault(sch_mod, set()).update(sch_syms)
+
+        is_primary = smod in spec_primary_services and smod != "app.services.perm"
+        selected_syms = page_service_syms.get(smod)
+        for fn_info in sdata["functions"]:
+            if not is_primary and selected_syms is not None and fn_info["name"] not in selected_syms:
+                continue
+            key = (fn_info["module"], fn_info["name"])
+            if key not in seen_svc_fns:
+                seen_svc_fns.add(key)
+                service_functions.append(fn_info)
+                audit_entities_set.update(fn_info["audit_entities"])
+                for dec in fn_info["decorators"]:
+                    if dec.startswith(("requires_menu", "requires_role")):
+                        rbac_decorators_seen.add(f"@{dec}")
+
+    dtos: list[dict[str, Any]] = []
+    seen_dtos: set[tuple[str, str]] = set()
+    for sch_mod in sorted(all_schema_mods):
+        if sch_mod == "app.schemas.errors":
+            continue
+        mod_dtos = _scan_schema_module_cached(repo_root, sch_mod)
+        wanted_names = all_schema_syms.get(sch_mod) or set()
+        matched_wanted = [d for d in mod_dtos if d["name"] in wanted_names]
+        chosen = matched_wanted if matched_wanted else mod_dtos
+        for dto in chosen:
+            dkey = (dto["module"], dto["name"])
+            if dkey not in seen_dtos:
+                seen_dtos.add(dkey)
+                dtos.append(dto)
+
+    menu_codes = [str(m) for m in (spec.get("menu_codes") or [])] or page_gate_menus
+    allowed_roles = [str(r) for r in (spec.get("roles") or [])]
+    guard_parts: list[str] = []
+    if page_gate_menus:
+        guard_parts.append(f"page_gate(ctx, {', '.join(page_gate_menus)})")
+    if rbac_decorators_seen:
+        guard_parts.extend(sorted(rbac_decorators_seen)[:3])
+    if has_is_admin:
+        guard_parts.append("is_admin/has_role check")
+    write_guard = " + ".join(guard_parts) if guard_parts else (
+        f"Server-side RBAC cho vai trò {', '.join(allowed_roles)}" if allowed_roles else "Public / Session check"
+    )
+
+    # Khối 4: Database Schema từ schema-manifest.json + metadata.py CheckConstraints
+    database_schema: list[dict[str, Any]] = []
+    for raw_tname in spec.get("tables") or []:
+        tname = str(raw_tname).upper()
+        manifest_entry = manifest_tables.get(tname) or {}
+        cols_out: list[dict[str, Any]] = []
+        for col in manifest_entry.get("columns") or []:
+            raw_def = col.get("default")
+            cols_out.append(
+                {
+                    "name": str(col.get("name") or ""),
+                    "type": sanitize_kb_text(str(col.get("type") or "")),
+                    "nullable": bool(col.get("nullable", True)),
+                    "primary_key": bool(col.get("primary_key", False)),
+                    "unique": bool(col.get("unique", False)),
+                    "default": sanitize_kb_text(str(raw_def)) if raw_def is not None else None,
+                    "foreign_key": str(col.get("foreign_key")) if col.get("foreign_key") else None,
+                }
+            )
+        database_schema.append(
+            {
+                "table_name": tname,
+                "domain": str(manifest_entry.get("domain") or "recon"),
+                "description": sanitize_kb_text(str(manifest_entry.get("description") or "")),
+                "primary_key": [str(x) for x in (manifest_entry.get("primary_key") or [])],
+                "columns": cols_out,
+                "foreign_keys": copy.deepcopy(list(manifest_entry.get("foreign_keys") or [])),
+                "indexes": copy.deepcopy(list(manifest_entry.get("indexes") or [])),
+                "check_constraints": copy.deepcopy(list(metadata_checks.get(tname) or [])),
+            }
+        )
+
+    return {
+        "layout_and_components": {
+            "regions": regions,
+            "toolbar_groups": toolbar_groups,
+            "filters": filters,
+            "tabs": tabs,
+            "grids": grids,
+            "modals_and_drawers": modals_and_drawers,
+            "form_fields": form_fields,
+        },
+        "interaction_matrix": interaction_matrix,
+        "api_rbac_audit_contract": {
+            "menu_codes": menu_codes,
+            "allowed_roles": allowed_roles,
+            "write_guard": sanitize_kb_text(write_guard),
+            "dtos": dtos,
+            "service_functions": service_functions,
+            "audit_entities": sorted(audit_entities_set),
+        },
+        "database_schema": database_schema,
+        "state_machine": _build_state_machine_for_spec(spec),
+    }
+
+
+def extract_all_screen_deep_anatomies(
+    repo_root: Path,
+    specs: Sequence[Mapping[str, Any]],
+    *,
+    page_snapshots: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Quét và cache `deep_anatomy` cho toàn bộ 27 Screen Blueprint theo `repo_root` + file mtime."""
+    root_key = str(repo_root.resolve())
+    specs_sig = tuple(
+        (str(spec.get("code") or ""), tuple(str(pf) for pf in (spec.get("page_files") or ())))
+        for spec in specs
+    )
+    snap_sig = (
+        tuple(
+            (
+                str(k),
+                str(v.get("route") or ""),
+                int(v.get("callback_count") or 0),
+                tuple(str(s) for s in (v.get("services") or ())),
+            )
+            for k, v in sorted(page_snapshots.items())
+        )
+        if page_snapshots is not None
+        else None
+    )
+    sig = (_compute_anatomy_repo_sig(repo_root), specs_sig, snap_sig)
+    cached = _DEEP_ANATOMY_REPO_CACHE.get(root_key)
+    if cached is not None and cached[0] == sig:
+        loaded: dict[str, dict[str, Any]] = json.loads(cached[1])
+        return loaded
+
+    out: dict[str, dict[str, Any]] = {}
+    for spec in specs:
+        code = str(spec.get("code") or "")
+        if code:
+            out[code] = extract_screen_deep_anatomy(
+                repo_root,
+                spec,
+                page_snapshots=page_snapshots,
+            )
+
+    _DEEP_ANATOMY_REPO_CACHE[root_key] = (sig, json.dumps(out, ensure_ascii=False))
+    return out

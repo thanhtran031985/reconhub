@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import json
+from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import urlencode
 
@@ -47,6 +48,8 @@ from app.schemas.ai_playbook import (
     KB_AI_TARGETS,
     KB_CATEGORIES,
     KB_CATEGORY_LABELS,
+    KB_EXPORT_MODE_LABELS,
+    KB_EXPORT_MODES,
     KB_SCOPE_TIER_LABELS,
     KB_SCOPE_TIERS,
     KbBundlePayloadDTO,
@@ -123,6 +126,11 @@ AI_TARGET_SEGMENT_OPTIONS: list[dict[str, str]] = [
 
 AI_TARGET_MULTI_OPTIONS: list[dict[str, str]] = [
     {"value": code, "label": KB_AI_TARGET_LABELS[code]} for code in KB_AI_TARGETS
+]
+
+EXPORT_MODE_SEGMENT_OPTIONS: list[dict[str, str]] = [
+    {"value": "NEW_PROJECT", "label": "1. Khởi tạo Dự án Mới (Starter Kit)"},
+    {"value": "SYSTEM_BLUEPRINT", "label": "2. Chuyển đổi Hệ thống sang AI & Stack Khác (Full Blueprint)"},
 ]
 
 KNOWN_STACK_PACKS: list[dict[str, str]] = [
@@ -271,6 +279,7 @@ def build_master_grid_rows(items: list[dict[str, Any]] | None) -> list[dict[str,
 
 def build_starter_kit_download_url(
     *,
+    export_mode: str | None = "NEW_PROJECT",
     project_name: str | None,
     project_code: str | None,
     target_stack: str | None,
@@ -282,6 +291,9 @@ def build_starter_kit_download_url(
     include_explorer: bool | None,
 ) -> str:
     """Dựng URL GET `/download/ai-playbook-kit?...` tương thích hoàn toàn với `app/routes/kb_routes.py`."""
+    eff_mode = str(export_mode or "NEW_PROJECT").strip().upper() or "NEW_PROJECT"
+    if eff_mode not in KB_EXPORT_MODES:
+        eff_mode = "NEW_PROJECT"
     eff_name = str(project_name or "NewProject").strip() or "NewProject"
     eff_code = str(project_code or "NEW_PROJECT").strip().upper() or "NEW_PROJECT"
     eff_stack = str(target_stack or "python-dash-mantine").strip() or "python-dash-mantine"
@@ -296,6 +308,7 @@ def build_starter_kit_download_url(
     )
 
     params: dict[str, str] = {
+        "export_mode": eff_mode,
         "project_name": eff_name,
         "project_code": eff_code,
         "target_stack": eff_stack,
@@ -308,6 +321,48 @@ def build_starter_kit_download_url(
     if eff_packs:
         params["stack_packs"] = ",".join(eff_packs)
     return f"/download/ai-playbook-kit?{urlencode(params)}"
+
+
+def render_export_mode_banner(export_mode: str | None) -> Any:
+    """Hiển thị thẻ tóm tắt thành phần gói xuất theo từng chế độ đóng gói."""
+    eff_mode = str(export_mode or "NEW_PROJECT").strip().upper() or "NEW_PROJECT"
+    if eff_mode not in KB_EXPORT_MODES:
+        eff_mode = "NEW_PROJECT"
+    mode_label = KB_EXPORT_MODE_LABELS.get(eff_mode, eff_mode)
+    if eff_mode == "SYSTEM_BLUEPRINT":
+        desc = (
+            "Xuất 5 chuẩn AI + trọn bộ docs/PRD.md, docs/DESIGN_SYSTEM.md, docs/specs/00..11 "
+            "+ system-blueprint/DATABASE_SCHEMA.md (94 bảng) + system-blueprint/SCREEN_INTERACTION_MAP.md "
+            "+ trọn bộ 27 screen-blueprints/<CODE>.md kèm Deep Screen Anatomy biên dịch sang Tech Stack đích "
+            "+ kb-explorer.html."
+        )
+        cls = "kb-mode-card is-blueprint"
+        badge_color = "purple"
+        badge_text = "Full Blueprint"
+    else:
+        desc = (
+            "Xuất 5 chuẩn AI + docs/DESIGN_SYSTEM.md Fluent Compact + designs/tokens.json "
+            "+ khuôn docs/PRD.template.md và docs/specs/00..07 + 00_BOOTSTRAP_NEW_PROJECT.md "
+            "+ kb-explorer.html."
+        )
+        cls = "kb-mode-card"
+        badge_color = "info"
+        badge_text = "Starter Kit"
+    return html.Div(
+        className=cls,
+        children=[
+            dmc.Group(
+                justify="space-between",
+                align="center",
+                gap="xs",
+                children=[
+                    dmc.Text(mode_label, size="xs", fw=600, c="var(--ink)"),
+                    dmc.Badge(badge_text, color=badge_color, variant="light", size="xs"),
+                ],
+            ),
+            dmc.Text(desc, size="xs", c="dimmed"),
+        ],
+    )
 
 
 def _render_master_stats_chips(stats: dict[str, Any] | None) -> list[Any]:
@@ -538,6 +593,474 @@ def render_detail_pitfalls_panel(item: dict[str, Any] | None) -> Any:
                 tone_cls="is-tech",
                 pitfalls=tech,
             ),
+        ],
+    )
+
+
+def _format_anatomy_entry(entry: Any) -> str:
+    if entry is None:
+        return ""
+    if isinstance(entry, str):
+        return entry.strip()
+    if isinstance(entry, Mapping):
+        primary = (
+            entry.get("id")
+            or entry.get("name")
+            or entry.get("code")
+            or entry.get("field")
+            or entry.get("column_name")
+            or entry.get("title")
+            or entry.get("label")
+            or entry.get("entity")
+        )
+        secondary = entry.get("type") or entry.get("kind") or entry.get("datatype") or entry.get("role")
+        if primary and secondary:
+            return f"{primary} ({secondary})"
+        if primary:
+            return str(primary).strip()
+        parts = [f"{k}: {v}" for k, v in entry.items() if v not in (None, "", [], {})]
+        return ", ".join(parts[:4])
+    if isinstance(entry, Sequence):
+        parts = [_format_anatomy_entry(part) for part in entry]
+        return ", ".join(p for p in parts if p)
+    return str(entry).strip()
+
+
+def _anatomy_str_list(val: Any) -> list[str]:
+    if val is None:
+        return []
+    if isinstance(val, str):
+        s = val.strip()
+        return [s] if s else []
+    if isinstance(val, Mapping):
+        txt = _format_anatomy_entry(val)
+        return [txt] if txt else []
+    if isinstance(val, Sequence):
+        out: list[str] = []
+        for entry in val:
+            txt = _format_anatomy_entry(entry)
+            if txt:
+                out.append(txt)
+        return out
+    s = str(val).strip()
+    return [s] if s else []
+
+
+def _anatomy_kv_cell(label: str, raw_val: Any, *, max_chips: int = 16) -> html.Div | None:
+    values = _anatomy_str_list(raw_val)
+    if not values:
+        return None
+    visible = values[:max_chips]
+    chips = [html.Span(v, className="kb-chip-mono", title=v) for v in visible]
+    if len(values) > max_chips:
+        chips.append(
+            html.Span(
+                f"+{len(values) - max_chips} mục",
+                className="kb-chip-mono",
+                title=", ".join(values[max_chips:]),
+            )
+        )
+    return html.Div(
+        className="kb-meta-cell",
+        children=[
+            html.Span(label, className="kb-meta-label"),
+            html.Div(className="kb-meta-chips", children=chips),
+        ],
+    )
+
+
+def _anatomy_join_cell(val: Any) -> str:
+    items = _anatomy_str_list(val)
+    return ", ".join(items) if items else "—"
+
+
+def _anatomy_block_shell(
+    num: int,
+    title: str,
+    badge_text: str,
+    icon: str,
+    body_children: list[Any],
+) -> html.Div:
+    return html.Div(
+        className="kb-anatomy-block",
+        children=[
+            html.Div(
+                className="kb-anatomy-block-head",
+                children=[
+                    dmc.Group(
+                        gap=6,
+                        align="center",
+                        children=[
+                            DashIconify(icon=icon, width=14),
+                            dmc.Text(f"{num}. {title}", size="xs", fw=600, c="var(--ink)"),
+                        ],
+                    ),
+                    dmc.Badge(badge_text, color="gray", variant="light", size="xs"),
+                ],
+            ),
+            *body_children,
+        ],
+    )
+
+
+def _render_anatomy_layout_block(layout_raw: Any) -> html.Div:
+    layout_map: Mapping[str, Any] = layout_raw if isinstance(layout_raw, Mapping) else {}
+    field_specs = [
+        ("Vùng bố cục (Regions)", layout_map.get("regions")),
+        ("Nhóm thanh công cụ (Toolbar)", layout_map.get("toolbar_groups")),
+        ("Bộ lọc (Filters)", layout_map.get("filters")),
+        ("Thẻ nội dung (Tabs)", layout_map.get("tabs")),
+        ("Bảng dữ liệu (Grids)", layout_map.get("grids")),
+        ("Modal và Drawer", layout_map.get("modals_and_drawers")),
+        ("Trường nhập liệu (Form Fields)", layout_map.get("form_fields")),
+    ]
+    cells = [c for c in (_anatomy_kv_cell(lbl, raw) for lbl, raw in field_specs) if c is not None]
+    total_parts = sum(len(_anatomy_str_list(raw)) for _, raw in field_specs)
+    body: list[Any] = (
+        [html.Div(className="kb-anatomy-kv-grid", children=cells)]
+        if cells
+        else [dmc.Text("Chưa có thông số bố cục và thành phần UI.", size="xs", c="dimmed")]
+    )
+    return _anatomy_block_shell(
+        1,
+        "Bố cục và Thành phần UI",
+        f"{total_parts} thành phần",
+        "lucide:layout-template",
+        body,
+    )
+
+
+def _render_anatomy_interaction_block(raw_im: Any) -> html.Div:
+    rows_raw: list[Any] = []
+    if isinstance(raw_im, Mapping):
+        candidate = raw_im.get("rows") or raw_im.get("callbacks") or raw_im.get("items") or []
+        if isinstance(candidate, Sequence) and not isinstance(candidate, str):
+            rows_raw = list(candidate)
+    elif isinstance(raw_im, Sequence) and not isinstance(raw_im, str):
+        rows_raw = list(raw_im)
+
+    table_rows: list[Any] = []
+    for entry in rows_raw:
+        if not isinstance(entry, Mapping):
+            continue
+        fn_name = str(entry.get("callback_fn") or entry.get("name") or "callback").strip()
+        kind = str(entry.get("kind") or "server").strip()
+        table_rows.append(
+            html.Tr(
+                children=[
+                    html.Td(html.Span(fn_name, className="kb-mono")),
+                    html.Td(kind),
+                    html.Td(_anatomy_join_cell(entry.get("triggers"))),
+                    html.Td(_anatomy_join_cell(entry.get("states"))),
+                    html.Td(_anatomy_join_cell(entry.get("service_calls"))),
+                    html.Td(_anatomy_join_cell(entry.get("outputs"))),
+                    html.Td(_anatomy_join_cell(entry.get("side_effects"))),
+                ]
+            )
+        )
+
+    if table_rows:
+        body: list[Any] = [
+            html.Div(
+                className="kb-anatomy-table-wrap",
+                children=html.Table(
+                    className="kb-anatomy-table",
+                    children=[
+                        html.Thead(
+                            html.Tr(
+                                children=[
+                                    html.Th("Hàm Callback"),
+                                    html.Th("Loại"),
+                                    html.Th("Triggers (Input)"),
+                                    html.Th("States"),
+                                    html.Th("Service Calls"),
+                                    html.Th("Outputs"),
+                                    html.Th("Tác dụng phụ (Side Effects)"),
+                                ]
+                            )
+                        ),
+                        html.Tbody(children=table_rows),
+                    ],
+                ),
+            )
+        ]
+    else:
+        body = [dmc.Text("Chưa có dữ liệu ma trận tương tác callback.", size="xs", c="dimmed")]
+
+    return _anatomy_block_shell(
+        2,
+        "Ma trận Tương tác và Luồng Callback",
+        f"{len(table_rows)} luồng",
+        "lucide:git-branch",
+        body,
+    )
+
+
+def _render_anatomy_rbac_block(raw_api: Any) -> html.Div:
+    api_map: Mapping[str, Any] = raw_api if isinstance(raw_api, Mapping) else {}
+    specs = [
+        ("Mã Menu (menu_codes)", api_map.get("menu_codes")),
+        ("Vai trò được phép (allowed_roles)", api_map.get("allowed_roles")),
+        ("Chốt chặn ghi (write_guard)", api_map.get("write_guard")),
+        ("DTOs / Schemas (dtos)", api_map.get("dtos")),
+        ("Hàm Service (service_functions)", api_map.get("service_functions")),
+        ("Thực thể Audit (audit_entities)", api_map.get("audit_entities")),
+    ]
+    cells = [c for c in (_anatomy_kv_cell(lbl, raw) for lbl, raw in specs) if c is not None]
+    total = sum(len(_anatomy_str_list(raw)) for _, raw in specs)
+    body: list[Any] = (
+        [html.Div(className="kb-anatomy-kv-grid", children=cells)]
+        if cells
+        else [dmc.Text("Chưa có thông số hợp đồng API, RBAC và Audit.", size="xs", c="dimmed")]
+    )
+    return _anatomy_block_shell(
+        3,
+        "Hợp đồng API, Phân quyền RBAC và Audit",
+        f"{total} mục",
+        "lucide:shield-check",
+        body,
+    )
+
+
+def _render_anatomy_db_block(raw_db: Any) -> html.Div:
+    tables_list: list[Mapping[str, Any]] = []
+    if isinstance(raw_db, Mapping):
+        if "table_name" in raw_db or "columns" in raw_db:
+            tables_list = [raw_db]
+        elif isinstance(raw_db.get("tables"), Sequence) and not isinstance(raw_db.get("tables"), str):
+            tables_list = [t for t in raw_db["tables"] if isinstance(t, Mapping)]
+        else:
+            for k, v in raw_db.items():
+                if isinstance(v, Mapping):
+                    merged = {"table_name": k, **v}
+                    tables_list.append(merged)
+    elif isinstance(raw_db, Sequence) and not isinstance(raw_db, str):
+        tables_list = [t for t in raw_db if isinstance(t, Mapping)]
+
+    subtables_ui: list[Any] = []
+    for tbl in tables_list:
+        tname = str(tbl.get("table_name") or "TABLE").strip()
+        domain = str(tbl.get("domain") or "").strip()
+        desc = str(tbl.get("description") or "").strip()
+        pk_text = _anatomy_join_cell(tbl.get("primary_key"))
+
+        head_badges: list[Any] = [
+            dmc.Badge(tname, color="primary", variant="outline", size="xs", className="kb-mono"),
+        ]
+        if domain:
+            head_badges.append(dmc.Badge(domain, color="info", variant="light", size="xs"))
+        if pk_text != "—":
+            head_badges.append(html.Span(f"PK: {pk_text}", className="kb-chip-mono"))
+
+        tbl_children: list[Any] = [dmc.Group(gap=6, wrap="wrap", children=head_badges)]
+        if desc:
+            tbl_children.append(dmc.Text(desc, size="xs", c="dimmed"))
+
+        cols_raw = tbl.get("columns")
+        if isinstance(cols_raw, Sequence) and not isinstance(cols_raw, str) and cols_raw:
+            if isinstance(cols_raw[0], Mapping):
+                col_rows: list[Any] = []
+                for col in cols_raw:
+                    if not isinstance(col, Mapping):
+                        continue
+                    cname = str(col.get("name") or col.get("column_name") or "").strip()
+                    ctype = str(col.get("type") or col.get("datatype") or col.get("sql_type") or "").strip()
+                    nullable = col.get("nullable")
+                    null_txt = "NULL" if nullable is True else ("NOT NULL" if nullable is False else str(nullable or "—"))
+                    note = str(col.get("description") or col.get("note") or col.get("default") or "—").strip()
+                    col_rows.append(
+                        html.Tr(
+                            children=[
+                                html.Td(html.Span(cname or "—", className="kb-mono")),
+                                html.Td(html.Span(ctype or "—", className="kb-mono")),
+                                html.Td(null_txt),
+                                html.Td(note),
+                            ]
+                        )
+                    )
+                tbl_children.append(
+                    html.Div(
+                        className="kb-anatomy-table-wrap",
+                        children=html.Table(
+                            className="kb-anatomy-table",
+                            children=[
+                                html.Thead(
+                                    html.Tr(
+                                        children=[
+                                            html.Th("Tên cột"),
+                                            html.Th("Kiểu dữ liệu"),
+                                            html.Th("Nullable"),
+                                            html.Th("Mô tả / Mặc định"),
+                                        ]
+                                    )
+                                ),
+                                html.Tbody(children=col_rows),
+                            ],
+                        ),
+                    )
+                )
+            else:
+                col_cell = _anatomy_kv_cell("Danh sách cột", cols_raw, max_chips=24)
+                if col_cell is not None:
+                    tbl_children.append(col_cell)
+
+        extra_cells = [
+            c
+            for c in [
+                _anatomy_kv_cell("Khóa ngoại (Foreign Keys)", tbl.get("foreign_keys")),
+                _anatomy_kv_cell("Chỉ mục (Indexes)", tbl.get("indexes")),
+                _anatomy_kv_cell("Ràng buộc (Check Constraints)", tbl.get("check_constraints")),
+            ]
+            if c is not None
+        ]
+        if extra_cells:
+            tbl_children.append(html.Div(className="kb-anatomy-kv-grid", children=extra_cells))
+
+        subtables_ui.append(html.Div(className="kb-anatomy-subtable", children=tbl_children))
+
+    body: list[Any] = (
+        subtables_ui
+        if subtables_ui
+        else [dmc.Text("Màn hình này không sử dụng bảng CSDL riêng.", size="xs", c="dimmed")]
+    )
+    return _anatomy_block_shell(
+        4,
+        "Schema Cơ sở dữ liệu (CSDL)",
+        f"{len(tables_list)} bảng",
+        "lucide:database",
+        body,
+    )
+
+
+def _render_anatomy_state_machine_block(raw_sm: Any) -> html.Div:
+    machines: list[Mapping[str, Any]] = []
+    if isinstance(raw_sm, Mapping):
+        if any(k in raw_sm for k in ("entity", "states", "transitions", "mermaid")):
+            machines = [raw_sm]
+    elif isinstance(raw_sm, Sequence) and not isinstance(raw_sm, str):
+        machines = [m for m in raw_sm if isinstance(m, Mapping)]
+
+    parts: list[Any] = []
+    for sm in machines:
+        entity = str(sm.get("entity") or "Entity").strip()
+        states_list = _anatomy_str_list(sm.get("states"))
+        trans_raw = sm.get("transitions")
+        mermaid_src = str(sm.get("mermaid") or "").strip()
+
+        sub_children: list[Any] = [
+            dmc.Group(
+                gap=6,
+                wrap="wrap",
+                children=[
+                    dmc.Badge(entity, color="primary", variant="outline", size="xs", className="kb-mono"),
+                    *[html.Span(st, className="kb-chip-mono") for st in states_list[:16]],
+                ],
+            )
+        ]
+
+        if isinstance(trans_raw, Sequence) and not isinstance(trans_raw, str) and trans_raw:
+            if isinstance(trans_raw[0], Mapping):
+                t_rows: list[Any] = []
+                for tr in trans_raw:
+                    if not isinstance(tr, Mapping):
+                        continue
+                    src = str(tr.get("from_state") or tr.get("from") or tr.get("source") or "—")
+                    dst = str(tr.get("to_state") or tr.get("to") or tr.get("target") or "—")
+                    ev = str(tr.get("event") or tr.get("trigger") or tr.get("action") or "—")
+                    gd = str(tr.get("guard") or tr.get("condition") or "—")
+                    t_rows.append(
+                        html.Tr(
+                            children=[
+                                html.Td(html.Span(src, className="kb-mono")),
+                                html.Td(html.Span(dst, className="kb-mono")),
+                                html.Td(ev),
+                                html.Td(gd),
+                            ]
+                        )
+                    )
+                sub_children.append(
+                    html.Div(
+                        className="kb-anatomy-table-wrap",
+                        children=html.Table(
+                            className="kb-anatomy-table",
+                            children=[
+                                html.Thead(
+                                    html.Tr(
+                                        children=[
+                                            html.Th("Từ trạng thái"),
+                                            html.Th("Sang trạng thái"),
+                                            html.Th("Sự kiện / Hành động"),
+                                            html.Th("Điều kiện bảo vệ"),
+                                        ]
+                                    )
+                                ),
+                                html.Tbody(children=t_rows),
+                            ],
+                        ),
+                    )
+                )
+            else:
+                tr_cell = _anatomy_kv_cell("Chuyển trạng thái", trans_raw)
+                if tr_cell is not None:
+                    sub_children.append(tr_cell)
+
+        if mermaid_src:
+            sub_children.append(html.Pre(mermaid_src, className="kb-anatomy-mermaid"))
+
+        parts.append(html.Div(className="kb-anatomy-subtable", children=sub_children))
+
+    body: list[Any] = (
+        parts
+        if parts
+        else [dmc.Text("Màn hình này không có máy trạng thái phức tạp.", size="xs", c="dimmed")]
+    )
+    return _anatomy_block_shell(
+        5,
+        "Máy trạng thái (State Machine)",
+        f"{len(machines)} luồng",
+        "lucide:workflow",
+        body,
+    )
+
+
+def render_detail_deep_anatomy_panel(item: dict[str, Any] | None) -> Any:
+    """Hiển thị 5 khối Giải phẫu Màn hình Sâu từ `item['meta']['deep_anatomy']` (trả None khi không có)."""
+    if not item:
+        return None
+    meta = item.get("meta")
+    if not isinstance(meta, Mapping):
+        return None
+    deep = meta.get("deep_anatomy")
+    if not isinstance(deep, Mapping) or not deep:
+        return None
+
+    return html.Div(
+        className="kb-anatomy-shell",
+        children=[
+            html.Div(
+                className="kb-anatomy-header",
+                children=[
+                    dmc.Group(
+                        gap=6,
+                        align="center",
+                        children=[
+                            DashIconify(icon="lucide:cpu", width=16),
+                            dmc.Text(
+                                "Giải phẫu Màn hình Sâu (5 khối độc lập ngôn ngữ)",
+                                size="sm",
+                                fw=600,
+                                c="var(--ink)",
+                            ),
+                        ],
+                    ),
+                    dmc.Badge("Deep Screen Anatomy", color="primary", variant="light", size="xs"),
+                ],
+            ),
+            _render_anatomy_layout_block(deep.get("layout_and_components")),
+            _render_anatomy_interaction_block(deep.get("interaction_matrix")),
+            _render_anatomy_rbac_block(deep.get("api_rbac_audit_contract")),
+            _render_anatomy_db_block(deep.get("database_schema")),
+            _render_anatomy_state_machine_block(deep.get("state_machine")),
         ],
     )
 
@@ -942,6 +1465,7 @@ def _build_import_modal() -> dmc.Modal:
 
 def _build_export_modal(stack_options: list[dict[str, str]]) -> dmc.Modal:
     default_href = build_starter_kit_download_url(
+        export_mode="NEW_PROJECT",
         project_name="NewProject",
         project_code="NEW_PROJECT",
         target_stack="python-dash-mantine",
@@ -954,7 +1478,7 @@ def _build_export_modal(stack_options: list[dict[str, str]]) -> dmc.Modal:
     )
     return dmc.Modal(
         id="kb-export-modal",
-        title="Đóng gói Starter Kit cho Dự án mới",
+        title="Đóng gói Tri thức & Blueprint Đa-AI (.zip)",
         size="lg",
         centered=True,
         opened=False,
@@ -962,6 +1486,17 @@ def _build_export_modal(stack_options: list[dict[str, str]]) -> dmc.Modal:
             id="kb-exp-content",
             gap="xs",
             children=[
+                dmc.SegmentedControl(
+                    id="kb-exp-mode",
+                    fullWidth=True,
+                    size="xs",
+                    value="NEW_PROJECT",
+                    data=EXPORT_MODE_SEGMENT_OPTIONS,
+                ),
+                html.Div(
+                    id="kb-exp-mode-banner",
+                    children=render_export_mode_banner("NEW_PROJECT"),
+                ),
                 dmc.SimpleGrid(
                     cols=2,
                     spacing="xs",
@@ -1240,7 +1775,7 @@ def layout(**_: Any) -> Any:
                                 placeholder="Tìm mã, tiêu đề, tuyến, bảng...",
                                 leftSection=DashIconify(icon="lucide:search", width=14),
                                 size="xs",
-                                w=200,
+                                w=156,
                                 debounce=250,
                                 **{"aria-label": "Tìm kiếm mục tri thức"},
                             ),
@@ -1250,7 +1785,7 @@ def layout(**_: Any) -> Any:
                                 value="ALL",
                                 allowDeselect=False,
                                 size="xs",
-                                w=142,
+                                w=118,
                                 **{"aria-label": "Lọc theo tầng tri thức"},
                             ),
                             dmc.Select(
@@ -1259,7 +1794,7 @@ def layout(**_: Any) -> Any:
                                 value="ALL",
                                 allowDeselect=False,
                                 size="xs",
-                                w=156,
+                                w=134,
                                 **{"aria-label": "Lọc theo danh mục"},
                             ),
                             dmc.Select(
@@ -1268,7 +1803,7 @@ def layout(**_: Any) -> Any:
                                 value="ALL",
                                 allowDeselect=False,
                                 size="xs",
-                                w=128,
+                                w=108,
                                 **{"aria-label": "Lọc theo dự án"},
                             ),
                         ],
@@ -1399,14 +1934,9 @@ def layout(**_: Any) -> Any:
                                 id="kb-master-grid-wrap",
                                 className="kb-master-grid-wrap",
                                 style={} if grid_rows else {"display": "none"},
-                                children=dcc.Loading(
-                                    type="circle",
-                                    color="var(--primary)",
-                                    delay_show=250,
-                                    children=html.Div(
-                                        id="kb-master-grid",
-                                        className="kb-tabulator-host",
-                                    ),
+                                children=html.Div(
+                                    id="kb-master-grid",
+                                    className="kb-tabulator-host",
                                 ),
                             ),
                         ],
@@ -1508,6 +2038,10 @@ def layout(**_: Any) -> Any:
                                                     html.Div(
                                                         id="kb-detail-meta-panel",
                                                         children=render_detail_meta_panel(initial_item),
+                                                    ),
+                                                    html.Div(
+                                                        id="kb-detail-anatomy-panel",
+                                                        children=render_detail_deep_anatomy_panel(initial_item),
                                                     ),
                                                     html.Div(
                                                         id="kb-detail-pitfalls-panel",
@@ -1771,6 +2305,7 @@ clientside_callback(
     Input("kb-btn-retry", "n_clicks"),
     State("kb-selected-item-id", "data"),
     State("kb-items-store", "data"),
+    State("kb-projects-store", "data"),
     prevent_initial_call=True,
 )
 def load_kb_overview_cb(
@@ -1783,6 +2318,7 @@ def load_kb_overview_cb(
     _retry_clicks: int | None,
     current_selected_id: int | None,
     previous_rows: list[dict[str, Any]] | None,
+    previous_projects: list[dict[str, Any]] | None = None,
 ) -> tuple[Any, ...]:
     ctx = get_current_ctx()
     if ctx is None:
@@ -1849,13 +2385,14 @@ def load_kb_overview_cb(
 
     drift_text, drift_style = _render_drift_chip_props(data.get("drift"))
     has_rows = bool(rows)
+    projects_unchanged = previous_projects is not None and projects == previous_projects
 
     return (
         rows,
-        projects,
-        build_project_filter_options(projects),
-        build_project_select_options(projects),
-        next_selected,
+        no_update if projects_unchanged else projects,
+        no_update if projects_unchanged else build_project_filter_options(projects),
+        no_update if projects_unchanged else build_project_select_options(projects),
+        no_update if next_selected == current_selected_id else next_selected,
         f"{len(rows)} mục",
         _render_master_stats_chips(data.get("stats")),
         drift_text,
@@ -1880,6 +2417,7 @@ def load_kb_overview_cb(
     Output("kb-btn-open-promote-sep", "style"),
     Output("kb-btn-edit-item", "disabled"),
     Output("kb-btn-open-delete", "disabled"),
+    Output("kb-detail-anatomy-panel", "children"),
     Input("kb-selected-item-id", "data"),
     Input("kb-refresh-seq", "data"),
     prevent_initial_call=True,
@@ -1904,6 +2442,7 @@ def load_kb_detail_cb(
             {"display": "none"},
             True,
             True,
+            None,
         )
 
     res = get_kb_item_detail(ctx, int(selected_item_id))
@@ -1921,6 +2460,7 @@ def load_kb_detail_cb(
             {"display": "none"},
             True,
             True,
+            None,
         )
 
     item = dict(res.data.get("item") or {})
@@ -1946,6 +2486,7 @@ def load_kb_detail_cb(
         promote_style,
         not eff_can_edit,
         not eff_can_edit,
+        render_detail_deep_anatomy_panel(item),
     )
 
 
@@ -2574,6 +3115,8 @@ def toggle_export_modal_cb(
 @callback(
     Output("kb-exp-download-link", "href"),
     Output("kb-exp-summary", "children"),
+    Output("kb-exp-mode-banner", "children"),
+    Output("kb-exp-download-btn", "children"),
     Input("kb-exp-project-name", "value"),
     Input("kb-exp-project-code", "value"),
     Input("kb-exp-target-stack", "value"),
@@ -2583,6 +3126,7 @@ def toggle_export_modal_cb(
     Input("kb-exp-ai-targets", "value"),
     Input("kb-exp-inc-blueprints", "checked"),
     Input("kb-exp-inc-explorer", "checked"),
+    Input("kb-exp-mode", "value"),
     running=[(Output("kb-exp-download-btn", "loading"), True, False)],
 )
 def update_export_download_link_cb(
@@ -2595,8 +3139,14 @@ def update_export_download_link_cb(
     ai_targets: list[str] | None,
     include_blueprints: bool | None,
     include_explorer: bool | None,
-) -> tuple[str, str]:
+    export_mode: str | None = "NEW_PROJECT",
+) -> tuple[str, str, Any, str]:
+    eff_mode = str(export_mode or "NEW_PROJECT").strip().upper() or "NEW_PROJECT"
+    if eff_mode not in KB_EXPORT_MODES:
+        eff_mode = "NEW_PROJECT"
+
     href = build_starter_kit_download_url(
+        export_mode=eff_mode,
         project_name=project_name,
         project_code=project_code,
         target_stack=target_stack,
@@ -2609,10 +3159,16 @@ def update_export_download_link_cb(
     )
     eff_ai = ai_targets or list(KB_AI_TARGETS)
     eff_tiers = tiers or ["UNIVERSAL", "STACK_PACK"]
+    mode_tag = "Full Blueprint" if eff_mode == "SYSTEM_BLUEPRINT" else "Starter Kit"
+    btn_label = (
+        "Tải Full System Blueprint (.zip)"
+        if eff_mode == "SYSTEM_BLUEPRINT"
+        else "Tải gói Starter Kit (.zip)"
+    )
     summary = (
-        f"Sẵn sàng đóng gói {len(eff_ai)} chuẩn AI · "
+        f"Chế độ {mode_tag} · {len(eff_ai)} chuẩn AI · "
         f"{len(eff_tiers)} tầng tri thức · "
         f"Stack đích: {target_stack or 'python-dash-mantine'} · "
         f"CSDL: {db_dialect or 'PostgreSQL'}."
     )
-    return href, summary
+    return href, summary, render_export_mode_banner(eff_mode), btn_label
