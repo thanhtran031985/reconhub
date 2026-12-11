@@ -269,19 +269,37 @@ def analyst_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, An
 
 
 def test_ai_analyst_service_flow_anti_idor_and_audit(analyst_env: dict[str, Any]) -> None:
-    from app.schemas.ai_analyst import AiAnalystAskDTO, AiAnalystRetestDTO, AiAnalystSessionCreateDTO
+    from app.schemas.ai_analyst import (
+        AiAnalystAskDTO,
+        AiAnalystModelFieldCfgDTO,
+        AiAnalystRetestDTO,
+        AiAnalystSessionCreateDTO,
+    )
     from app.services.ai_analyst import (
         ask_question,
         create_session,
         delete_session,
+        get_message_table_page,
+        get_model_ai_fields_config,
         get_session_detail,
+        list_sessions,
         prepare_export_file,
         retest_message,
+        save_model_ai_fields_config,
+        switch_message_chart_view,
     )
 
     op1 = analyst_env["op1"]
     op2 = analyst_env["op2"]
     eng = analyst_env["engine"]
+
+    # Phương án B: cấu hình field gửi LLM theo MODEL_ID
+    cfg0 = get_model_ai_fields_config(op1, 10, 100)
+    assert cfg0.ok and cfg0.data["total_fields"] == 2
+    save_cfg = save_model_ai_fields_config(op1, AiAnalystModelFieldCfgDTO(model_id=10, field_codes=["BRANCH_NAME", "AMOUNT"]))
+    assert save_cfg.ok
+    cfg1 = get_model_ai_fields_config(op1, 10, 100)
+    assert cfg1.data["selected_codes"] == ["BRANCH_NAME", "AMOUNT"]
 
     sess_res = create_session(
         op1,
@@ -311,6 +329,41 @@ def test_ai_analyst_service_flow_anti_idor_and_audit(analyst_env: dict[str, Any]
     msg_id = int(asst_msg["id"])
     assert asst_msg["row_count"] == 2
     assert "SELECT" in asst_msg["compiled_sql"].upper()
+    assert len(asst_msg["trace"]["steps"]) >= 4
+    assert "FACT_SALES_DEMO" in asst_msg["trace"]["sql_explanation"]
+    # Title cột bảng phải dùng display_name tiếng Việt từ Semantic Model, không lấy tên cột DB thô
+    col_labels = [c["label"] for c in (ask_res.data["query_result"].get("columns") or [])]
+    assert "Chi nhánh" in col_labels
+    assert "Tổng doanh thu" in col_labels
+
+    # Kiểm tra phân trang bảng page_size=20 qua get_message_table_page
+    pg_res = get_message_table_page(op1, msg_id, page=1, page_size=20)
+    assert pg_res.ok and pg_res.data["total"] == 2
+    assert [c["label"] for c in pg_res.data["columns"]] == col_labels
+
+    # Tạo 2 phiên trùng tiêu đề mặc định -> tự đánh số tránh trùng tên & tự đổi theo câu hỏi đầu
+    s_dup1 = create_session(
+        op1,
+        AiAnalystSessionCreateDTO(title="Phân tích dữ liệu mới", model_id=10, model_version_id=100, ollama_model="qwen2.5:7b"),
+    )
+    s_dup2 = create_session(
+        op1,
+        AiAnalystSessionCreateDTO(title="Phân tích dữ liệu mới", model_id=10, model_version_id=100, ollama_model="qwen2.5:7b"),
+    )
+    assert s_dup1.ok and s_dup2.ok
+    assert s_dup1.data["title"] != s_dup2.data["title"]
+    listed = list_sessions(op1)
+    assert listed.ok and len(listed.data) >= 3
+    ask_rename = ask_question(
+        op1,
+        AiAnalystAskDTO(session_id=int(s_dup1.data["id"]), question="Doanh số chi nhánh Hà Nội"),
+        ollama_client=_FakeOllamaClient(fake_reply),  # type: ignore[arg-type]
+    )
+    assert ask_rename.ok
+    det_renamed = get_session_detail(op1, int(s_dup1.data["id"]))
+    assert det_renamed.ok and det_renamed.data["session"]["title"] == "Doanh số chi nhánh Hà Nội"
+    delete_session(op1, int(s_dup1.data["id"]))
+    delete_session(op1, int(s_dup2.data["id"]))
 
     # Anti-IDOR: op2 không được xem phiên của op1
     idor_detail = get_session_detail(op2, sess_id)
@@ -330,6 +383,10 @@ def test_ai_analyst_service_flow_anti_idor_and_audit(analyst_env: dict[str, Any]
     docx_res = prepare_export_file(op1, msg_id, "docx")
     assert docx_res.ok, docx_res.message
     assert Path(docx_res.data["file_path"]).exists()
+
+    # Đổi kiểu hiển thị inline mà không cần chạy lại SQL
+    sw_res = switch_message_chart_view(op1, msg_id, "table")
+    assert sw_res.ok and sw_res.data["chart_spec"]["chart_type"] == "table"
 
     # Chạy lại Test SQL (retest)
     retest_res = retest_message(op1, AiAnalystRetestDTO(msg_id=msg_id, chart_type="line", limit=10))
@@ -352,3 +409,58 @@ def test_ai_analyst_service_flow_anti_idor_and_audit(analyst_env: dict[str, Any]
     # op1 xóa phiên thành công
     del_res = delete_session(op1, sess_id)
     assert del_res.ok
+
+
+def test_resolve_ollama_runtime_config_dynamic_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.services.ai_analyst import resolve_ollama_runtime_config
+
+    monkeypatch.delenv("OLLAMA_TIMEOUT_SEC", raising=False)
+    cfg_default = resolve_ollama_runtime_config()
+    assert cfg_default["timeout_sec"] >= 300
+
+    monkeypatch.setenv("OLLAMA_TIMEOUT_SEC", "420")
+    cfg_env = resolve_ollama_runtime_config()
+    assert cfg_env["timeout_sec"] == 420
+
+    cfg_override = resolve_ollama_runtime_config(timeout_override=900)
+    assert cfg_override["timeout_sec"] == 900
+
+
+def test_stale_orphaned_running_message_auto_recovered(analyst_env: dict[str, Any]) -> None:
+    import json
+
+    from app.core.time import utc_now_naive
+    from app.repo.ai_analyst_repo import insert_message
+    from app.schemas.ai_analyst import AiAnalystSessionCreateDTO
+    from app.services.ai_analyst import create_session, delete_session, get_session_detail
+
+    op1 = analyst_env["op1"]
+    eng = analyst_env["engine"]
+    sres = create_session(
+        op1,
+        AiAnalystSessionCreateDTO(title="Phiên gián đoạn", model_id=10, model_version_id=100, ollama_model="qwen2.5:7b"),
+    )
+    assert sres.ok
+    sid = int(sres.data["id"])
+    with eng.begin() as conn:
+        insert_message(
+            conn,
+            session_id=sid,
+            role="ASSISTANT",
+            content="Đang xử lý...",
+            created_by="op1",
+            now=utc_now_naive(),
+            trace_json=json.dumps(
+                {
+                    "started_at_ms": 1700000000000,
+                    "steps": [{"step": 2, "title": "Chờ LLM", "status": "RUNNING", "started_at_ms": 1700000000000}],
+                }
+            ),
+            status="RUNNING",
+        )
+    det = get_session_detail(op1, sid)
+    assert det.ok
+    msg = det.data["messages"][0]
+    assert msg["status"] == "ERROR"
+    assert msg["trace"]["steps"][0]["status"] == "ERROR"
+    delete_session(op1, sid)

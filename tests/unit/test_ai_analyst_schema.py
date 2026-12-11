@@ -12,7 +12,7 @@ from sqlalchemy import create_engine, inspect
 from sqlalchemy.dialects import oracle, sqlite
 from sqlalchemy.schema import CreateTable
 
-from app.db.metadata import recon_ai_analyst_msg, recon_ai_analyst_session
+from app.db.metadata import recon_ai_analyst_model_cfg, recon_ai_analyst_msg, recon_ai_analyst_session
 from app.schemas.ai_analyst import (
     VALID_ANALYST_CHART_TYPES,
     VALID_ANALYST_MSG_ROLES,
@@ -28,11 +28,14 @@ from app.ui.menus import MENU_BY_CODE, ROLE_MENUS_SEED
 
 
 def test_ai_analyst_tables_compile_sqlite_and_oracle() -> None:
-    for tbl in (recon_ai_analyst_session, recon_ai_analyst_msg):
+    for tbl in (recon_ai_analyst_session, recon_ai_analyst_msg, recon_ai_analyst_model_cfg):
         ddl_sqlite = str(CreateTable(tbl).compile(dialect=sqlite.dialect()))
         ddl_oracle = str(CreateTable(tbl).compile(dialect=oracle.dialect()))
         assert tbl.name in ddl_sqlite
         assert tbl.name in ddl_oracle
+
+    cfg_cols = {c.name for c in recon_ai_analyst_model_cfg.columns}
+    assert {"MODEL_ID", "ALLOWED_FIELD_CODES_JSON", "UPDATED_BY", "UPDATED_AT"}.issubset(cfg_cols)
 
     sess_cols = {c.name for c in recon_ai_analyst_session.columns}
     assert {
@@ -56,6 +59,7 @@ def test_ai_analyst_tables_compile_sqlite_and_oracle() -> None:
         "CHART_SPEC_JSON",
         "COMPILED_SQL",
         "BINDS_JSON",
+        "TRACE_JSON",
         "ROW_COUNT",
         "DURATION_MS",
         "STATUS",
@@ -78,10 +82,13 @@ def test_ai_analyst_migration_roundtrip_and_zero_drift(tmp_path: Path) -> None:
     insp = inspect(eng)
     assert "RECON_AI_ANALYST_SESSION" in insp.get_table_names()
     assert "RECON_AI_ANALYST_MSG" in insp.get_table_names()
+    assert "RECON_AI_ANALYST_MODEL_CFG" in insp.get_table_names()
 
     drift = check_live_drift(eng)
     ai_drifts = [
-        d for d in drift["drifts"] if d.get("table") in ("RECON_AI_ANALYST_SESSION", "RECON_AI_ANALYST_MSG")
+        d
+        for d in drift["drifts"]
+        if d.get("table") in ("RECON_AI_ANALYST_SESSION", "RECON_AI_ANALYST_MSG", "RECON_AI_ANALYST_MODEL_CFG")
     ]
     assert ai_drifts == [], f"Schema drift found on AI Analyst tables: {ai_drifts}"
 
@@ -91,6 +98,7 @@ def test_ai_analyst_migration_roundtrip_and_zero_drift(tmp_path: Path) -> None:
     insp2 = inspect(eng2)
     assert "RECON_AI_ANALYST_SESSION" not in insp2.get_table_names()
     assert "RECON_AI_ANALYST_MSG" not in insp2.get_table_names()
+    assert "RECON_AI_ANALYST_MODEL_CFG" not in insp2.get_table_names()
     eng2.dispose()
 
     command.upgrade(cfg, "head")
@@ -98,6 +106,7 @@ def test_ai_analyst_migration_roundtrip_and_zero_drift(tmp_path: Path) -> None:
     insp3 = inspect(eng3)
     assert "RECON_AI_ANALYST_SESSION" in insp3.get_table_names()
     assert "RECON_AI_ANALYST_MSG" in insp3.get_table_names()
+    assert "RECON_AI_ANALYST_MODEL_CFG" in insp3.get_table_names()
     eng3.dispose()
 
 

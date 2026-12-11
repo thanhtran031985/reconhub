@@ -2904,6 +2904,7 @@ recon_ai_analyst_msg = Table(
     Column("CHART_SPEC_JSON", Text, nullable=True),
     Column("COMPILED_SQL", Text, nullable=True),
     Column("BINDS_JSON", Text, nullable=True),
+    Column("TRACE_JSON", Text, nullable=True),
     Column("ROW_COUNT", Integer, nullable=True),
     Column("DURATION_MS", Integer, nullable=True),
     Column("STATUS", String(20), nullable=False, default="OK", server_default="OK"),
@@ -2914,4 +2915,18 @@ recon_ai_analyst_msg = Table(
     CheckConstraint("ROLE IN ('USER', 'ASSISTANT')", name="ck_ai_analyst_msg_role"),
     CheckConstraint("STATUS IN ('OK', 'ERROR', 'RUNNING')", name="ck_ai_analyst_msg_status"),
     Index("ix_ai_analyst_msg_sess_at", "SESSION_ID", "CREATED_AT"),
+)
+
+recon_ai_analyst_model_cfg = Table(
+    "RECON_AI_ANALYST_MODEL_CFG",
+    metadata,
+    Column(
+        "MODEL_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_RPT_MODEL.ID", name="fk_ai_analyst_mcfg_model", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    Column("ALLOWED_FIELD_CODES_JSON", Text, nullable=False),
+    Column("UPDATED_BY", String(60), nullable=False),
+    Column("UPDATED_AT", DateTime, nullable=False),
 )

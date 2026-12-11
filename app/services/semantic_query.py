@@ -403,7 +403,7 @@ def execute_semantic_preview(
 
 
 @service
-@requires_menu("report_center")
+@requires_menu("report_center", "ai_analyst", any_of=True)
 def execute_semantic_query_for_run(
     ctx: Ctx,
     model_version_id: int,

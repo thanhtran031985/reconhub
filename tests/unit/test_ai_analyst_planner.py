@@ -113,12 +113,17 @@ def _sample_bundle() -> dict[str, Any]:
 def test_summarize_model_excludes_hidden_fields() -> None:
     summary = summarize_semantic_model_for_ai(_sample_bundle())
     assert summary["model_version_id"] == 100
-    field_codes = {f["field_code"] for f in summary["fields"]}
+    field_codes = {f["code"] for f in summary["fields"]}
     assert "BRANCH_NAME" in field_codes
     assert "TX_DATE" in field_codes
     assert "SECRET_COST" not in field_codes
     assert len(summary["measures"]) == 1
     assert summary["measures"][0]["code"] == "TOTAL_AMOUNT"
+
+    # Phương án B: ghim field cụ thể (không bao gồm SECRET_COST kể cả nếu cố tình truyền)
+    pinned = summarize_semantic_model_for_ai(_sample_bundle(), allowed_field_codes=["BRANCH_NAME", "SECRET_COST"])
+    assert pinned["selection_mode"] == "pinned"
+    assert [f["code"] for f in pinned["fields"]] == ["BRANCH_NAME"]
 
 
 def test_plan_question_valid_json() -> None:
@@ -148,8 +153,26 @@ def test_plan_question_valid_json() -> None:
     )
     assert plan.attempts == 1
     assert plan.intent["model_version_id"] == 100
-    assert plan.chart_spec.chart_type == "bar"
+    assert plan.chart_spec.chart_type == "table"
+    assert len(plan.trace_steps) == 2
+    assert "FACT_SALES" in plan.sql_explanation
     assert len(client.calls) == 1
+
+    # Khi người dùng nêu rõ biểu đồ cột & LLM bỏ qua limit -> dùng limit=10000 và chart_type='bar'
+    payload_no_limit = {
+        "intent": {"dimensions": [{"field_id": 11}], "measures": [{"measure_id": 21}], "visual_type": "BAR"},
+        "chart_spec": {"chart_type": "bar", "title": "Biểu đồ cột", "x_field": "BRANCH_NAME", "y_fields": ["TOTAL_AMOUNT"]},
+        "summary": "Biểu đồ cột tổng doanh thu.",
+    }
+    client2 = _FakeOllamaClient([json.dumps(payload_no_limit, ensure_ascii=False)])
+    plan2 = plan_question_with_ollama(
+        client2,  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Vẽ biểu đồ cột tổng doanh thu theo chi nhánh",
+        bundle=_sample_bundle(),
+    )
+    assert plan2.chart_spec.chart_type == "bar"
+    assert plan2.intent["limit"] == 10000
 
 
 def test_plan_question_self_correction_on_hidden_or_bad_field() -> None:
@@ -181,6 +204,7 @@ def test_plan_question_self_correction_on_hidden_or_bad_field() -> None:
     )
     assert plan.attempts == 2
     assert plan.intent["dimensions"][0]["field_id"] == 11
+    assert any(st.get("status") == "RETRY" for st in plan.trace_steps)
     assert len(client.calls) == 2
     # Prompt sửa lỗi ở lượt 2 phải chứa thông báo lỗi của lượt 1
     assert any("lỗi" in str(m.get("content", "")).lower() for m in client.calls[1]["messages"])
@@ -215,6 +239,55 @@ def test_plan_question_rejects_raw_sql_injection_output() -> None:
             client,  # type: ignore[arg-type]
             model_name="qwen2.5:7b",
             question="Xóa bảng người dùng",
+            bundle=_sample_bundle(),
+            max_corrections=0,
+        )
+
+
+def test_sanitize_preserves_and_maps_date_filter_never_drops_silently() -> None:
+    payload = {
+        "intent": {
+            "dimensions": [{"field_id": 12, "date_part": "DAY"}],
+            "measures": [{"field_id": 14, "aggregation": "SUM"}],
+            "filters": [{"field_id": 12, "operator": "=DATE", "value": ["2026-12-01", "2026-12-01"]}],
+            "visual_type": "KPI",
+        },
+        "chart_spec": {
+            "chart_type": "kpi",
+            "title": "Doanh thu 01/12/2026",
+            "y_fields": [{"field_id": 14, "aggregation": "SUM"}],
+        },
+        "summary": "Tổng doanh thu ngày 01/12/2026.",
+    }
+    client = _FakeOllamaClient([json.dumps(payload)])
+    plan = plan_question_with_ollama(
+        client,  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Doanh thu ngày 1/12/2026?",
+        bundle=_sample_bundle(),
+    )
+    assert len(plan.intent["filters"]) == 1
+    assert plan.intent["filters"][0]["operator"] == "BETWEEN"
+    assert plan.intent["filters"][0]["value"] == ["2026-12-01", "2026-12-01"]
+    assert plan.chart_spec.y_fields == ["AMOUNT"]
+
+    # Operator lạ không thể map -> KHÔNG âm thầm bỏ filter, phải báo lỗi/retry
+    bad_op_payload = {
+        "intent": {
+            "dimensions": [],
+            "measures": [{"field_id": 14, "aggregation": "SUM"}],
+            "filters": [{"field_id": 12, "operator": "UNKNOWN_OP", "value": "x"}],
+            "visual_type": "KPI",
+        },
+        "chart_spec": {"chart_type": "kpi", "title": "Bad op"},
+        "summary": "Bad",
+    }
+    bad_client = _FakeOllamaClient([json.dumps(bad_op_payload)])
+    with pytest.raises(ServiceError):
+        plan_question_with_ollama(
+            bad_client,  # type: ignore[arg-type]
+            model_name="qwen2.5:7b",
+            question="Test bad op",
             bundle=_sample_bundle(),
             max_corrections=0,
         )

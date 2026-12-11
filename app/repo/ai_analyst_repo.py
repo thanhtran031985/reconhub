@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import Connection, delete, select, update
+from sqlalchemy import Connection, delete, func, select, update
 
 from app.db.helpers import pk_from_insert
-from app.db.metadata import recon_ai_analyst_msg, recon_ai_analyst_session
+from app.db.metadata import recon_ai_analyst_model_cfg, recon_ai_analyst_msg, recon_ai_analyst_session
 
 
 def list_sessions_by_owner(conn: Connection, owner_username: str | None = None, *, limit: int = 50) -> list[dict[str, Any]]:
-    stmt = select(recon_ai_analyst_session).order_by(
+    msg_count_sub = (
+        select(func.count(recon_ai_analyst_msg.c.ID))
+        .where(recon_ai_analyst_msg.c.SESSION_ID == recon_ai_analyst_session.c.ID)
+        .correlate(recon_ai_analyst_session)
+        .scalar_subquery()
+        .label("msg_count")
+    )
+    stmt = select(recon_ai_analyst_session, msg_count_sub).order_by(
         recon_ai_analyst_session.c.UPDATED_AT.desc(),
         recon_ai_analyst_session.c.ID.desc(),
     )
@@ -55,10 +63,19 @@ def insert_session(
     return pk_from_insert(res)
 
 
-def touch_session(conn: Connection, session_id: int, *, now: datetime, ollama_model: str | None = None) -> None:
+def touch_session(
+    conn: Connection,
+    session_id: int,
+    *,
+    now: datetime,
+    ollama_model: str | None = None,
+    title: str | None = None,
+) -> None:
     vals: dict[str, Any] = {"UPDATED_AT": now}
     if ollama_model:
         vals["OLLAMA_MODEL"] = ollama_model
+    if title is not None and title.strip():
+        vals["TITLE"] = title.strip()[:120]
     conn.execute(update(recon_ai_analyst_session).where(recon_ai_analyst_session.c.ID == int(session_id)).values(**vals))
 
 
@@ -101,6 +118,7 @@ def insert_message(
     chart_spec_json: str | None = None,
     compiled_sql: str | None = None,
     binds_json: str | None = None,
+    trace_json: str | None = None,
     row_count: int | None = None,
     duration_ms: int | None = None,
     status: str = "OK",
@@ -116,6 +134,7 @@ def insert_message(
             CHART_SPEC_JSON=chart_spec_json,
             COMPILED_SQL=compiled_sql,
             BINDS_JSON=binds_json,
+            TRACE_JSON=trace_json,
             ROW_COUNT=row_count,
             DURATION_MS=duration_ms,
             STATUS=status,
@@ -136,6 +155,7 @@ def update_message_retest(
     chart_spec_json: str,
     compiled_sql: str,
     binds_json: str,
+    trace_json: str | None = None,
     row_count: int,
     duration_ms: int,
     status: str = "OK",
@@ -148,6 +168,7 @@ def update_message_retest(
             CHART_SPEC_JSON=chart_spec_json,
             COMPILED_SQL=compiled_sql,
             BINDS_JSON=binds_json,
+            TRACE_JSON=trace_json,
             ROW_COUNT=row_count,
             DURATION_MS=duration_ms,
             STATUS=status,
@@ -155,3 +176,105 @@ def update_message_retest(
             ERROR_MESSAGE=None,
         )
     )
+
+
+def update_message_execution(
+    conn: Connection,
+    msg_id: int,
+    *,
+    content: str | None = None,
+    intent_json: str | None = None,
+    chart_spec_json: str | None = None,
+    compiled_sql: str | None = None,
+    binds_json: str | None = None,
+    trace_json: str | None = None,
+    row_count: int | None = None,
+    duration_ms: int | None = None,
+    status: str | None = None,
+    error_code: str | None = None,
+    error_message: str | None = None,
+) -> None:
+    vals: dict[str, Any] = {}
+    if content is not None:
+        vals["CONTENT"] = content
+    if intent_json is not None:
+        vals["INTENT_JSON"] = intent_json
+    if chart_spec_json is not None:
+        vals["CHART_SPEC_JSON"] = chart_spec_json
+    if compiled_sql is not None:
+        vals["COMPILED_SQL"] = compiled_sql
+    if binds_json is not None:
+        vals["BINDS_JSON"] = binds_json
+    if trace_json is not None:
+        vals["TRACE_JSON"] = trace_json
+    if row_count is not None:
+        vals["ROW_COUNT"] = row_count
+    if duration_ms is not None:
+        vals["DURATION_MS"] = duration_ms
+    if status is not None:
+        vals["STATUS"] = status
+        if status == "OK":
+            vals["ERROR_CODE"] = None
+            vals["ERROR_MESSAGE"] = None
+    if error_code is not None:
+        vals["ERROR_CODE"] = error_code
+    if error_message is not None:
+        vals["ERROR_MESSAGE"] = error_message
+    if vals:
+        conn.execute(update(recon_ai_analyst_msg).where(recon_ai_analyst_msg.c.ID == int(msg_id)).values(**vals))
+
+
+def get_model_field_cfg(conn: Connection, model_id: int) -> list[str] | None:
+    row = (
+        conn.execute(
+            select(recon_ai_analyst_model_cfg.c.ALLOWED_FIELD_CODES_JSON).where(
+                recon_ai_analyst_model_cfg.c.MODEL_ID == int(model_id)
+            )
+        )
+        .mappings()
+        .first()
+    )
+    if row is None or not row["ALLOWED_FIELD_CODES_JSON"]:
+        return None
+    try:
+        data = json.loads(str(row["ALLOWED_FIELD_CODES_JSON"]))
+        return [str(c) for c in data if c] if isinstance(data, list) else None
+    except Exception:
+        return None
+
+
+def upsert_model_field_cfg(
+    conn: Connection,
+    *,
+    model_id: int,
+    field_codes: list[str],
+    updated_by: str,
+    now: datetime,
+) -> None:
+    clean_codes = [str(c).strip() for c in field_codes if str(c).strip()]
+    if not clean_codes:
+        conn.execute(
+            delete(recon_ai_analyst_model_cfg).where(recon_ai_analyst_model_cfg.c.MODEL_ID == int(model_id))
+        )
+        return
+    payload = json.dumps(clean_codes, ensure_ascii=False)
+    existing = get_model_field_cfg(conn, model_id)
+    if existing is None:
+        conn.execute(
+            recon_ai_analyst_model_cfg.insert().values(
+                MODEL_ID=int(model_id),
+                ALLOWED_FIELD_CODES_JSON=payload,
+                UPDATED_BY=updated_by,
+                UPDATED_AT=now,
+            )
+        )
+    else:
+        conn.execute(
+            update(recon_ai_analyst_model_cfg)
+            .where(recon_ai_analyst_model_cfg.c.MODEL_ID == int(model_id))
+            .values(
+                ALLOWED_FIELD_CODES_JSON=payload,
+                UPDATED_BY=updated_by,
+                UPDATED_AT=now,
+            )
+        )

@@ -35,6 +35,7 @@ from app.services.menu_sync import sync_from_code
 
 _CONSOLE_NOISE = (
     "ERR_TUNNEL_CONNECTION_FAILED",
+    "ERR_CONNECTION_ABORTED",
     "api.iconify.design",
     "api.simplesvg.com",
     "api.unisvg.com",
@@ -343,40 +344,117 @@ def test_ai_analyst_full_e2e_and_2d_scroll(e2e_analyst_env: dict[str, str]) -> N
         page.goto(f"{base_url}/ai-analyst", wait_until="domcontentloaded")
         page.locator("#ai-analyst-page-root").wait_for(state="visible", timeout=15000)
         _assert_ui_responsive(page, "initial_load")
+        # Slider Kiểm chứng & SQL mặc định ẩn
+        assert page.locator("#ai-analyst-sql-slider.ai-analyst-slider-closed").count() == 1
 
-        # 3. Tạo phiên mới
+        # 2b. Phương án B: mở modal Tree Chọn trường gửi LLM, kiểm tra bộ đếm realtime & lưu
+        page.locator("#ai-analyst-btn-open-fields").click()
+        page.locator("#ai-analyst-btn-fields-save").wait_for(state="visible", timeout=10000)
+        _assert_ui_responsive(page, "open_fields_modal")
+        assert "Đã chọn: 0 / 2 trường" in (page.locator("#ai-analyst-fields-count-badge").text_content() or "")
+        page.locator('[id*="ai-analyst-tree-toggle-tbl"]').first.click()
+        _assert_ui_responsive(page, "toggle_table_tree")
+        assert "Đã chọn: 2 / 2 trường" in (page.locator("#ai-analyst-fields-count-badge").text_content() or "")
+        page.locator("#ai-analyst-btn-fields-save").click()
+        _assert_ui_responsive(page, "save_fields_cfg")
+        assert "Trường LLM (2/2)" in page.locator("#ai-analyst-btn-open-fields").inner_text()
+
+        # 3. Bấm Cuộc trò chuyện mới (Gemini/Claude style) -> KHÔNG tạo phiên rỗng 'Phân tích dữ liệu mới'
         page.locator("#ai-analyst-btn-new-session").click()
-        _assert_ui_responsive(page, "new_session")
+        _assert_ui_responsive(page, "new_session_1")
+        page.locator("#ai-analyst-btn-new-session").click()
+        _assert_ui_responsive(page, "new_session_2")
+        sidebar_text = page.locator("#ai-analyst-session-list-wrap").inner_text()
+        assert "Phân tích dữ liệu mới" not in sidebar_text
+        pane_empty_text = page.locator("#ai-analyst-messages-pane").inner_text()
+        assert "Xin chào Admin E2E" in pane_empty_text
+        assert "Tôi là Trợ lý AI Dữ liệu, tôi có thể giúp gì cho bạn?" in pane_empty_text
+        assert "Sẵn sàng hỏi đáp dữ liệu" not in pane_empty_text
 
-        # 4. Bấm chip câu hỏi mẫu & gửi câu hỏi
+        # Bấm được ngay các icon chế độ xem ngay cả khi ở màn hình nháp (không bị khóa disabled)
+        page.locator("#ai-analyst-tb-view-bar").click()
+        _assert_ui_responsive(page, "draft_switch_bar")
+        assert "ai-analyst-rail-btn-active" in (page.locator("#ai-analyst-tb-view-bar").get_attribute("class") or "")
+        page.locator("#ai-analyst-tb-view-table").click()
+        _assert_ui_responsive(page, "draft_switch_table")
+        assert "ai-analyst-rail-btn-active" in (page.locator("#ai-analyst-tb-view-table").get_attribute("class") or "")
+
+        # 4. Bấm chip câu hỏi mẫu & gửi -> Tự tạo phiên theo câu hỏi, mặc định hiển thị dmc.Table (20 dòng/trang)
         page.locator('[id*="ai-analyst-sample-chip"]').first.click()
         _assert_ui_responsive(page, "sample_chip")
-        assert page.locator("#ai-analyst-question-input").input_value() != ""
+        q_chip = page.locator("#ai-analyst-question-input").input_value()
+        assert q_chip != ""
         page.locator("#ai-analyst-btn-send").click()
         _assert_ui_responsive(page, "send_question")
 
-        page.locator("#ai-analyst-chart-graph").wait_for(state="visible", timeout=15000)
-        assert "Tổng doanh thu được tổng hợp" in page.locator("#ai-analyst-messages-pane").inner_text()
+        page.locator(".ai-analyst-chat-table-wrap table").first.wait_for(state="visible", timeout=15000)
+        assert page.locator(".ag-root").count() == 0
+        # Tiêu đề cột bảng phải dùng display_name tiếng Việt
+        tbl_head_text = page.locator(".ai-analyst-chat-table-wrap thead").first.inner_text()
+        assert "Chi nhánh" in tbl_head_text
+        assert "Tổng doanh thu" in tbl_head_text
+        # Trang 1 hiển thị đúng 20 dòng trên tổng 25 dòng
+        assert page.locator(".ai-analyst-chat-table-wrap tbody tr").count() == 20
+        assert "Trang 1/2" in page.locator(".ai-analyst-table-pager").first.inner_text()
+        # Chuyển sang Trang 2 thấy 5 dòng còn lại
+        page.locator('.ai-analyst-table-pager button:has-text("Sau")').first.click()
+        page.locator(".ai-analyst-table-pager", has_text="Trang 2/2").first.wait_for(state="visible", timeout=10000)
+        _assert_ui_responsive(page, "table_page_2")
+        assert "Trang 2/2" in page.locator(".ai-analyst-table-pager").first.inner_text()
+        assert page.locator(".ai-analyst-chat-table-wrap tbody tr").count() == 5
 
-        # 5. Đổi loại biểu đồ sang Line -> Pie -> KPI -> Bar
-        for label in ("Biểu đồ Đường (Line)", "Biểu đồ Tròn (Pie)", "Thẻ KPI", "Biểu đồ Cột (Bar)"):
-            page.locator("#ai-analyst-chart-type-select").click()
-            page.locator(".mantine-Select-option:visible", has_text=label).first.click()
-            _assert_ui_responsive(page, f"switch_chart_{label}")
+        msg_pane_text = page.locator("#ai-analyst-messages-pane").inner_text()
+        assert "Tổng doanh thu được tổng hợp" in msg_pane_text
+        assert "Quá trình xử lý" in msg_pane_text
+        assert "SELECT" in page.locator(".ai-analyst-sql-compiled").first.inner_text().upper()
+        # Phiên mới tạo trong sidebar mang tên câu hỏi chứ không phải 'Phân tích dữ liệu mới'
+        assert q_chip[:30] in page.locator("#ai-analyst-session-list-wrap").inner_text()
+        # Icon Xuất Excel & Xuất Word khác biệt rõ ràng và toolbar rail có padding nổi khối
+        xlsx_icon = page.locator("#ai-analyst-btn-export-xlsx svg, #ai-analyst-btn-export-xlsx span").first.get_attribute("data-icon") or ""
+        docx_icon = page.locator("#ai-analyst-btn-export-docx svg, #ai-analyst-btn-export-docx span").first.get_attribute("data-icon") or ""
+        if xlsx_icon and docx_icon:
+            assert xlsx_icon != docx_icon
+        rail_margin = page.evaluate(
+            """() => {
+                const r = document.querySelector('#ai-analyst-top-toolbar-host');
+                const p = r.parentElement;
+                const rr = r.getBoundingClientRect();
+                const pr = p.getBoundingClientRect();
+                return { topGap: rr.top - pr.top, leftGap: rr.left - pr.left, bottomGap: pr.bottom - rr.bottom, rad: getComputedStyle(r).borderRadius };
+            }"""
+        )
+        assert rail_margin["topGap"] >= 10 and rail_margin["leftGap"] >= 10 and rail_margin["bottomGap"] >= 10
+        assert "18px" in rail_margin["rad"]
+        # Mở xem Dữ liệu gửi vào LLM
+        page.locator(".ai-analyst-sub-summary", has_text="Dữ liệu gửi vào LLM").first.click()
+        assert "Doanh thu E2E" in page.locator(".ai-analyst-sub-details pre").first.inner_text()
 
-        # 6. Chuyển Tab Bảng dữ liệu & kiểm tra E2E-001 2D layout
-        page.get_by_role("tab", name="Bảng dữ liệu").click()
-        _assert_ui_responsive(page, "tab_table")
-        page.locator("#ai-analyst-result-grid").wait_for(state="visible", timeout=10000)
+        # 5. Đổi dạng xem từ thanh Toolbar icon dọc bên trái (Cột -> KPI -> Bảng) & kiểm tra tooltip hover
+        page.locator("#ai-analyst-tb-view-bar").hover()
+        page.locator("#ai-analyst-tb-view-bar").click()
+        _assert_ui_responsive(page, "rail_switch_bar")
+        page.locator(".ai-analyst-result-card .js-plotly-plot").first.wait_for(state="visible", timeout=15000)
 
-        # 7. Chuyển Tab Kiểm chứng & SQL (Test) + bấm Chạy lại Test
-        page.get_by_role("tab", name="Kiểm chứng & SQL (Test)").click()
-        _assert_ui_responsive(page, "tab_sql")
+        page.locator("#ai-analyst-tb-view-kpi").click()
+        _assert_ui_responsive(page, "rail_switch_kpi")
+        page.locator("#ai-analyst-tb-view-table").click()
+        _assert_ui_responsive(page, "rail_switch_table")
+        page.locator(".ai-analyst-chat-table-wrap table").first.wait_for(state="visible", timeout=10000)
+
+        # 6. Mở Slider Kiểm chứng & SQL từ nút trên thanh icon rail trái -> bấm Chạy lại Test -> đóng Slider
+        page.locator("#ai-analyst-btn-toggle-sql-slider").click()
+        page.locator("#ai-analyst-sql-slider:not(.ai-analyst-slider-closed)").wait_for(state="visible", timeout=10000)
+        _assert_ui_responsive(page, "open_sql_slider")
+        assert page.locator("#ai-analyst-sql-slider.ai-analyst-slider-closed").count() == 0
         assert "SELECT" in page.locator("#ai-analyst-panel-sql").inner_text().upper()
         page.locator("#ai-analyst-btn-retest").click()
         _assert_ui_responsive(page, "retest_sql")
+        page.locator("#ai-analyst-btn-close-sql-slider").click()
+        page.locator("#ai-analyst-sql-slider.ai-analyst-slider-closed").wait_for(state="attached", timeout=10000)
+        _assert_ui_responsive(page, "close_sql_slider")
+        assert page.locator("#ai-analyst-sql-slider.ai-analyst-slider-closed").count() == 1
 
-        # 8. Kiểm tra tải Excel & Word
+        # 7. Kiểm tra tải Excel & Word từ thanh icon rail trái
         xlsx_href = page.locator("#ai-analyst-link-export-xlsx").get_attribute("href") or ""
         docx_href = page.locator("#ai-analyst-link-export-docx").get_attribute("href") or ""
         assert "/download/ai-analyst-export/" in xlsx_href
@@ -388,13 +466,20 @@ def test_ai_analyst_full_e2e_and_2d_scroll(e2e_analyst_env: dict[str, str]) -> N
         assert resp_docx.status == 200
         assert len(resp_docx.body()) > 500
 
-        # 9. F5 Reload xác nhận dữ liệu bền vững (UI-011)
+        # 8. F5 Reload xác nhận dữ liệu bền vững & hiện ngay dmc.Table (UI-011)
         page.reload(wait_until="domcontentloaded")
         page.locator("#ai-analyst-page-root").wait_for(state="visible", timeout=15000)
         _assert_ui_responsive(page, "reload_persist")
+        page.locator(".ai-analyst-chat-table-wrap table").first.wait_for(state="visible", timeout=10000)
         assert "Tổng doanh thu" in page.locator("#ai-analyst-messages-pane").inner_text()
 
-        # 10. Kiểm tra E2E-001 viewport 1366x768 & 1440x900
+        # 9. Kiểm tra thu gọn/mở rộng Sidebar trái + E2E-001 viewport 1366x768 & 1440x900
+        page.locator("#ai-analyst-btn-toggle-sidebar").click()
+        _assert_ui_responsive(page, "collapse_sidebar")
+        assert page.locator("#ai-analyst-sidebar.ai-analyst-sidebar-closed").count() == 1
+        page.locator("#ai-analyst-btn-toggle-sidebar").click()
+        _assert_ui_responsive(page, "expand_sidebar")
+
         for vw, vh in ((1440, 900), (1366, 768)):
             page.set_viewport_size({"width": vw, "height": vh})
             page.wait_for_timeout(150)
@@ -408,8 +493,8 @@ def test_ai_analyst_full_e2e_and_2d_scroll(e2e_analyst_env: dict[str, str]) -> N
             assert box["bottom"] <= box["ih"] + 2, f"Tràn dọc ở {vw}x{vh}: {box}"
             assert box["sw"] <= box["iw"] + 2, f"Tràn ngang ở {vw}x{vh}: {box}"
 
-        # 11. Xóa phiên vừa tạo
-        page.locator("#ai-analyst-btn-delete-session").click()
+        # 10. Xóa phiên trên Sidebar trái
+        page.locator('[id*="ai-analyst-del-session"]').first.click()
         _assert_ui_responsive(page, "delete_session")
 
         assert console_errors == [], f"Console errors: {console_errors}"

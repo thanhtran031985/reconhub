@@ -34,6 +34,7 @@ class AiAnalystAskDTO(BaseModel):
     session_id: int = Field(gt=0)
     question: str = Field(min_length=1, max_length=4000)
     ollama_model: str | None = Field(default=None, max_length=120)
+    timeout_sec: int | None = Field(default=None, ge=15, le=1800)
 
     @field_validator("question")
     @classmethod
@@ -61,6 +62,11 @@ class AiAnalystQueryPlanDTO(BaseModel):
     chart_spec: AiAnalystChartSpecDTO
     summary: str = Field(default="", max_length=4000)
     attempts: int = Field(default=1, ge=1, le=2)
+    trace_steps: list[dict[str, Any]] = Field(default_factory=list)
+    sql_explanation: str = Field(default="", max_length=2000)
+    llm_input_preview: str = Field(default="", max_length=12000)
+    llm_raw_output: str = Field(default="", max_length=8000)
+    llm_metrics: dict[str, Any] = Field(default_factory=dict)
 
 
 class AiAnalystRetestDTO(BaseModel):
@@ -69,3 +75,10 @@ class AiAnalystRetestDTO(BaseModel):
     msg_id: int = Field(gt=0)
     chart_type: Literal["bar", "line", "pie", "kpi", "table"] | None = None
     limit: int | None = Field(default=None, ge=1, le=10000)
+
+
+class AiAnalystModelFieldCfgDTO(BaseModel):
+    """Cấu hình danh sách trường được phép gửi vào LLM cho một Semantic Model (Phương án B)."""
+
+    model_id: int = Field(gt=0)
+    field_codes: list[str] = Field(default_factory=list, max_length=120)
