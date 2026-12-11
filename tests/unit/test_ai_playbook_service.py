@@ -1130,3 +1130,82 @@ class TestFlaskDownloadRoutes:
         assert ov_bp.ok
         assert ov_bp.data["stats"]["blueprints"] == 27
         assert ov_bp.data["stats"]["total"] == ov_after.data["stats"]["total"]
+
+    def test_get_kb_screen_context_and_screenshot_route(
+        self, kb_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        admin: Ctx = kb_env["admin"]
+        operator: Ctx = kb_env["operator"]
+        eng: Engine = kb_env["engine"]
+        kb_svc.list_kb_overview(admin)
+
+        with eng.begin() as conn:
+            bp = kb_repo.get_item_by_project_code(conn, "RECONHUB", "SCR_APPROVAL_WORKFLOWS")
+            assert bp is not None
+            bp_id = int(bp["id"])
+            bp_meta = dict(bp.get("meta") or {})
+            bp_meta["screenshots"] = [
+                {
+                    "screen_code": "SCR_APPROVAL_WORKFLOWS",
+                    "rel_path": "SCR_APPROVAL_WORKFLOWS/main.png",
+                    "filename": "main.png",
+                    "kind": "SCREEN",
+                    "title": "Main View",
+                }
+            ]
+            kb_repo.update_item(conn, bp_id, {"META_JSON": bp_meta})
+
+        # Operator không có quyền ai_playbook -> FORBIDDEN
+        op_ctx = kb_svc.get_kb_screen_context(operator, bp_id)
+        assert not op_ctx.ok
+        assert op_ctx.code in (ErrorCode.FORBIDDEN, ErrorCode.MENU_HIDDEN, ErrorCode.MENU_REMOVED)
+
+        # Admin lấy screen context thành công
+        ctx_res = kb_svc.get_kb_screen_context(admin, bp_id)
+        assert ctx_res.ok, ctx_res.message
+        assert ctx_res.data["code"] == "SCR_APPROVAL_WORKFLOWS"
+        doc_roles = {d.get("doc_role") for d in ctx_res.data["project_docs"]}
+        assert "PRD" in doc_roles
+        assert "DESIGN_SYSTEM" in doc_roles
+        assert len(ctx_res.data["screenshots"]) == 1
+        assert ctx_res.data["screenshots"][0]["url"] == "/download/kb-screenshot/SCR_APPROVAL_WORKFLOWS/main.png"
+        if ctx_res.data["related_tasks"]:
+            first_task = ctx_res.data["related_tasks"][0]
+            assert "task_files" in first_task
+            assert "task_md" in first_task["task_files"]
+
+        # Item không tồn tại -> NOT_FOUND
+        missing_res = kb_svc.get_kb_screen_context(admin, 9999999)
+        assert not missing_res.ok
+        assert missing_res.code == ErrorCode.NOT_FOUND
+
+        # Test Flask route /download/kb-screenshot/<screen_code>/<filename>
+        fake_root: Path = kb_env["tmp_path"] / "shots_repo"
+        shot_dir = fake_root / "docs" / "ai-playbook" / "screenshots" / "SCR_APPROVAL_WORKFLOWS"
+        shot_dir.mkdir(parents=True, exist_ok=True)
+        png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRtest-png"
+        (shot_dir / "main.png").write_bytes(png_bytes)
+        monkeypatch.setattr(kb_svc, "_DEFAULT_REPO_ROOT", fake_root)
+
+        client = self._make_client()
+
+        # 401 chưa đăng nhập
+        assert client.get("/download/kb-screenshot/SCR_APPROVAL_WORKFLOWS/main.png").status_code == 401
+
+        # 403 không có quyền
+        self._login(client, operator)
+        assert client.get("/download/kb-screenshot/SCR_APPROVAL_WORKFLOWS/main.png").status_code == 403
+
+        # 400 path traversal / tên file không hợp lệ
+        self._login(client, admin)
+        assert client.get("/download/kb-screenshot/..etc/main.png").status_code == 400
+        assert client.get("/download/kb-screenshot/SCR_APPROVAL_WORKFLOWS/main.txt").status_code == 400
+
+        # 404 không tồn tại
+        assert client.get("/download/kb-screenshot/SCR_APPROVAL_WORKFLOWS/missing.png").status_code == 404
+
+        # 200 trả PNG
+        ok_resp = client.get("/download/kb-screenshot/SCR_APPROVAL_WORKFLOWS/main.png")
+        assert ok_resp.status_code == 200
+        assert ok_resp.mimetype == "image/png"
+        assert ok_resp.data == png_bytes

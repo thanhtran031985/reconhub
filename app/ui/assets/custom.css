@@ -7333,6 +7333,78 @@ tr.menus-drop-into > td {
   background-color: var(--purple-soft);
 }
 
+/* Bước 4b (Task 1001): Project Docs Jump Bar, Task Artifacts Box, Screenshot Gallery & Lightbox */
+.kb-project-jump-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  padding: var(--space-6) var(--space-10);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background-color: var(--surface-2);
+  min-width: 0;
+}
+
+.kb-task-artifacts-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  padding: var(--space-8) var(--space-10);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background-color: var(--surface);
+  min-width: 0;
+}
+
+.kb-shot-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: var(--space-6);
+  min-width: 0;
+}
+
+.kb-shot-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-4);
+  padding: var(--space-6);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background-color: var(--surface-2);
+  color: var(--ink);
+  cursor: pointer;
+  text-align: left;
+  min-width: 0;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.kb-shot-card:hover {
+  border-color: var(--primary);
+  background-color: var(--surface);
+}
+
+.kb-shot-thumb {
+  width: 100%;
+  height: 118px;
+  object-fit: cover;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--line);
+  background-color: var(--surface);
+  display: block;
+}
+
+.kb-lightbox-img {
+  width: 100%;
+  max-height: 68vh;
+  object-fit: contain;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--line);
+  background-color: var(--surface-2);
+  display: block;
+}
+
 @media (max-width: 1199px) {
   .kb-toolbar,
   .kb-toolbar-group,

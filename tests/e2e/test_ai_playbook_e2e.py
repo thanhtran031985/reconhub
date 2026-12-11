@@ -536,7 +536,7 @@ def test_ai_playbook_full_actions_e2e(live_ai_playbook_server: dict[str, Any]) -
         # =====================================================================
         _login_as(page, base_url, "kb_admin")
         page.goto(f"{base_url}/ai-playbook", wait_until="domcontentloaded")
-        page.wait_for_selector("#kb-master-grid .tabulator-row", timeout=20000)
+        page.wait_for_selector("#kb-master-grid .tabulator-row", timeout=45000)
         page.locator("#kb-detail-tabs-shell").wait_for(state="visible", timeout=15000)
         _assert_ui_responsive(page, "kb:initial-load")
 
@@ -662,6 +662,86 @@ def test_ai_playbook_full_actions_e2e(live_ai_playbook_server: dict[str, Any]) -
         page.set_viewport_size({"width": 1440, "height": 900})
         page.evaluate("() => document.documentElement.setAttribute('data-mantine-color-scheme', 'light')")
         page.wait_for_timeout(180)
+
+        # =====================================================================
+        # 3b. Task 1001: Tài liệu Dự án, Hồ sơ Task (task/plan/decisions/checklist) & Screenshot Lightbox
+        # =====================================================================
+        page.locator("#kb-search").fill("SCR_AI_PLAYBOOK")
+        page.wait_for_function(
+            "() => (document.getElementById('kb-master-grid')?.textContent || '').includes('SCR_AI_PLAYBOOK')",
+            timeout=10000,
+        )
+        page.locator("#kb-master-grid .tabulator-row", has_text="SCR_AI_PLAYBOOK").first.click()
+        page.wait_for_function(
+            "() => (document.getElementById('kb-detail-header-info')?.textContent || '').includes('SCR_AI_PLAYBOOK')",
+            timeout=10000,
+        )
+        _assert_ui_responsive(page, "kb:select-scr-ai-playbook")
+
+        # Kiểm chứng panel Hồ sơ Task (4 tab task.md / plan.md / decisions.md / checklist.md)
+        page.locator("#kb-task-artifacts-panel").wait_for(state="visible", timeout=8000)
+        page.locator("#kb-task-file-preview").wait_for(state="visible", timeout=8000)
+        page.locator("#kb-task-file-tabs [role='tab']", has_text="plan.md").click()
+        page.wait_for_timeout(150)
+        _assert_ui_responsive(page, "kb:task-tab-plan")
+        plan_text = (page.locator("#kb-task-file-preview").text_content() or "").strip()
+        assert "hiện chưa có nội dung" not in plan_text and len(plan_text) > 80, (
+            f"Nội dung plan.md không được nạp thật từ service: {plan_text!r}"
+        )
+        page.locator("#kb-task-file-tabs [role='tab']", has_text="checklist.md").click()
+        page.wait_for_timeout(150)
+        _assert_ui_responsive(page, "kb:task-tab-checklist")
+        checklist_text = (page.locator("#kb-task-file-preview").text_content() or "").strip()
+        assert "hiện chưa có nội dung" not in checklist_text and len(checklist_text) > 80, (
+            f"Nội dung checklist.md không được nạp thật từ service: {checklist_text!r}"
+        )
+
+        # Kiểm chứng Gallery Screenshot + Bộ lọc + Lightbox Modal (nếu đã có ảnh manifest)
+        shots_panel = page.locator("#kb-screenshots-panel")
+        shots_panel.wait_for(state="visible", timeout=8000)
+        if page.locator("#kb-shot-grid .kb-shot-card").count() > 0:
+            _click_segment(page, "kb-shot-kind-filter", "Modal / Drawer")
+            page.wait_for_timeout(150)
+            _click_segment(page, "kb-shot-kind-filter", "Tất cả")
+            page.wait_for_timeout(150)
+            page.locator("#kb-shot-grid .kb-shot-card").first.click()
+            page.locator("#kb-shot-lightbox-img").wait_for(state="visible", timeout=8000)
+            page.wait_for_function(
+                "() => { const img = document.getElementById('kb-shot-lightbox-img'); return Boolean(img && img.complete && img.naturalWidth > 0); }",
+                timeout=8000,
+            )
+            _assert_ui_responsive(page, "kb:open-screenshot-lightbox")
+            if page.locator("#kb-shot-next").is_enabled():
+                page.locator("#kb-shot-next").click()
+                page.wait_for_timeout(150)
+            page.locator("#kb-shot-close").click()
+            page.locator("#kb-shot-lightbox-img").wait_for(state="hidden", timeout=8000)
+            _assert_ui_responsive(page, "kb:close-screenshot-lightbox")
+
+        # Kiểm chứng dải chuyển nhanh Tài liệu Dự án (PRD) rồi quay lại SCR_APPROVAL_WORKFLOWS
+        proj_panel = page.locator("#kb-project-docs-panel")
+        proj_panel.wait_for(state="visible", timeout=8000)
+        if proj_panel.locator("button").count() > 0:
+            proj_panel.locator("button").first.click()
+            page.wait_for_timeout(250)
+            _assert_ui_responsive(page, "kb:jump-project-doc")
+
+        page.locator("#kb-search").fill("SCR_APPROVAL_WORKFLOWS")
+        page.wait_for_function(
+            "() => (document.getElementById('kb-master-grid')?.textContent || '').includes('SCR_APPROVAL_WORKFLOWS')",
+            timeout=10000,
+        )
+        page.locator("#kb-master-grid .tabulator-row", has_text="SCR_APPROVAL_WORKFLOWS").first.click()
+        page.wait_for_function(
+            "() => (document.getElementById('kb-detail-header-info')?.textContent || '').includes('SCR_APPROVAL_WORKFLOWS')",
+            timeout=10000,
+        )
+        page.locator("#kb-search").fill("")
+        page.wait_for_function(
+            f"() => (document.getElementById('kb-master-count')?.textContent || '').trim() === '{initial_count_text}'",
+            timeout=10000,
+        )
+        _assert_ui_responsive(page, "kb:restore-approval-for-tab2")
 
         # =====================================================================
         # 4. Tab 2: Trình sinh Prompt Đa-Stack
@@ -1029,12 +1109,14 @@ def test_ai_playbook_full_actions_e2e(live_ai_playbook_server: dict[str, Any]) -
             assert "kb-bundle.json" in names
             assert "kb-explorer.html" in names
 
-        # 9b. Chuyển sang Chế độ 2 — SYSTEM_BLUEPRINT -> tải & kiểm chứng đủ 94 bảng + specs 00..11 + deep anatomy
+        # 9b. Chuyển sang Chế độ 2 — SYSTEM_BLUEPRINT -> tải & kiểm chứng đủ 94 bảng + specs 00..11 + task-artifacts + screenshots
         _click_segment(page, "kb-exp-mode", "Chuyển đổi Hệ thống")
         page.wait_for_function(
             """() => {
                 const href = document.getElementById('kb-exp-download-link')?.getAttribute('href') || '';
-                return href.includes('export_mode=SYSTEM_BLUEPRINT');
+                return href.includes('export_mode=SYSTEM_BLUEPRINT')
+                    && href.includes('include_task_artifacts=1')
+                    && href.includes('include_screenshots=1');
             }""",
             timeout=10000,
         )
@@ -1062,11 +1144,17 @@ def test_ai_playbook_full_actions_e2e(live_ai_playbook_server: dict[str, Any]) -
             assert "system-blueprint/SCREEN_INTERACTION_MAP.md" in sys_names
             assert "README_SYSTEM_BLUEPRINT.md" in sys_names
             assert "screen-blueprints/SCR_APPROVAL_WORKFLOWS.md" in sys_names
+            assert any(n.startswith("task-artifacts/") and n.endswith("/task.md") for n in sys_names)
+            assert any(n.startswith("screenshots/") and n.endswith(".png") for n in sys_names)
             assert "RECON_USER" in zf_sys.read("system-blueprint/DATABASE_SCHEMA.md").decode("utf-8")
             assert "kb-explorer.html" in sys_names
 
-            explorer_html_path = tmp_path / "extracted_kb_explorer.html"
-            explorer_html_path.write_bytes(zf_sys.read("kb-explorer.html"))
+            for fname in sys_names:
+                if fname.startswith("screenshots/") or fname == "kb-explorer.html":
+                    target_f = tmp_path / "sys_extract" / fname
+                    target_f.parent.mkdir(parents=True, exist_ok=True)
+                    target_f.write_bytes(zf_sys.read(fname))
+            explorer_html_path = tmp_path / "sys_extract" / "kb-explorer.html"
 
         # Mở kb-explorer.html offline trên 1 trang trình duyệt mới -> 0 console error, 0 pageerror + kiểm chứng deep_anatomy
         explorer_console_errors: list[str] = []

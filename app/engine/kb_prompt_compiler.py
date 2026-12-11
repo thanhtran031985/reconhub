@@ -402,6 +402,44 @@ def _format_meta_list(value: Any) -> str:
     return ""
 
 
+def _format_task_artifact_refs(raw_tasks: Any) -> str:
+    """Định dạng danh sách `related_tasks` thành tham chiếu `task-artifacts/<task_dir>/{task,plan,decisions,checklist}.md`."""
+    if not isinstance(raw_tasks, Sequence) or isinstance(raw_tasks, (str, bytes)):
+        return ""
+    refs: list[str] = []
+    seen: set[str] = set()
+    for entry in raw_tasks:
+        task_dir = (
+            str(entry.get("task_dir") or "").strip()
+            if isinstance(entry, Mapping)
+            else str(entry or "").strip()
+        )
+        if not task_dir or task_dir in seen:
+            continue
+        seen.add(task_dir)
+        refs.append(f"`task-artifacts/{task_dir}/{{task,plan,decisions,checklist}}.md`")
+    return ", ".join(refs)
+
+
+def _format_screenshot_refs(raw_shots: Any) -> str:
+    """Định dạng danh sách `screenshots` thành tham chiếu `screenshots/<rel_path>`."""
+    if not isinstance(raw_shots, Sequence) or isinstance(raw_shots, (str, bytes)):
+        return ""
+    refs: list[str] = []
+    seen: set[str] = set()
+    for entry in raw_shots:
+        rel_path = (
+            str(entry.get("rel_path") or "").strip().lstrip("/")
+            if isinstance(entry, Mapping)
+            else str(entry or "").strip().lstrip("/")
+        )
+        if not rel_path or rel_path in seen:
+            continue
+        seen.add(rel_path)
+        refs.append(f"`screenshots/{rel_path}`")
+    return ", ".join(refs)
+
+
 def _md_cell(value: Any, *, fallback: str = "—") -> str:
     """Chuẩn hóa nội dung ô bảng Markdown trên một dòng và escape dấu `|`."""
     if value is None:
@@ -1008,6 +1046,12 @@ def compile_prompt(
         header_lines.append(f"- **Thực thể / Bảng dữ liệu tham chiếu**: {tables_str}")
     if lessons_str:
         header_lines.append(f"- **Bài học liên kết**: {lessons_str}")
+    task_refs_str = _format_task_artifact_refs(meta.get("related_tasks"))
+    shot_refs_str = _format_screenshot_refs(meta.get("screenshots"))
+    if task_refs_str:
+        header_lines.append(f"- **Hồ sơ Task liên quan**: {task_refs_str}")
+    if shot_refs_str:
+        header_lines.append(f"- **Ảnh màn hình tham chiếu**: {shot_refs_str}")
 
     # Phần 1: Bối cảnh & Mục tiêu nghiệp vụ
     core_source = str(item.get("prompt_core_md") or "").strip()

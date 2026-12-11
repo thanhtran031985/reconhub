@@ -22,6 +22,8 @@ from app.engine.kb_introspector import (
     scan_ai_memory_lessons,
     scan_dash_pages,
     scan_living_docs,
+    scan_screen_screenshots_manifest,
+    scan_task_artifacts,
 )
 
 VALID_CATEGORIES: frozenset[str] = frozenset(
@@ -1054,6 +1056,84 @@ def _build_living_doc_items(
     return items
 
 
+def _build_project_prompt_items() -> list[dict[str, Any]]:
+    """Các mẫu Prompt chuyên biệt của dự án RECONHUB để chuyển đổi hoặc nhân bản màn hình."""
+    return [
+        _make_item(
+            code="PROMPT_RECONHUB_SCREEN_PORT",
+            project_code="RECONHUB",
+            title="Mẫu Prompt Chuyển đổi Màn hình ReconHub sang Dự án và Tech Stack Mới",
+            category="PROMPT_TEMPLATE",
+            scope_tier="PROJECT_LOCAL",
+            stack_pack_code=None,
+            archetype_code="PROJECT_PROMPT",
+            summary=(
+                "Prompt chuẩn của dự án ReconHub dùng để tái tạo bất kỳ màn hình nghiệp vụ nào sang "
+                "dự án đích và Tech Stack mới dựa trên Screen Blueprint, Deep Anatomy và Hồ sơ Task."
+            ),
+            content_md=(
+                "## Mục đích sử dụng\n"
+                "Dùng khi cần chuyển đổi một màn hình của `RECONHUB` (ví dụ `SCR_AI_PLAYBOOK`, "
+                "`SCR_APPROVAL_WORKFLOWS`, `SCR_OCR_DOCUMENT_STUDIO`) sang dự án mới với Tech Stack khác.\n\n"
+                "## Đầu vào bắt buộc khi chạy Prompt\n"
+                "1. Hồ sơ màn hình (`SCREEN_BLUEPRINT`) kèm khối `deep_anatomy` 5 phần.\n"
+                "2. Danh sách `related_tasks` và nội dung `task.md` / `decisions.md` liên quan.\n"
+                "3. Tài liệu nền dự án (`DOC_RECONHUB_PRD`, `DOC_RECONHUB_DESIGN_SYSTEM`, `DOC_SPEC_*`)."
+            ),
+            prompt_core_md=(
+                "# Yêu cầu Chuyển đổi Màn hình Nghiệp vụ từ ReconHub\n\n"
+                "- Dự án đích: `{{project_name}}`\n"
+                "- Đối tượng nghiệp vụ chính: `{{entity_name}}`\n"
+                "- Hệ quản trị CSDL đích: `{{db_dialect}}`\n\n"
+                "## Quy trình thực hiện bắt buộc\n"
+                "1. Đọc kỹ `SCREEN_BLUEPRINT` và 5 khối `deep_anatomy` (bố cục, ma trận tương tác, "
+                "hợp đồng Service/RBAC/Audit, schema CSDL, máy trạng thái).\n"
+                "2. Đối chiếu các `TASK_ARTIFACT` liên quan để giữ nguyên biên dữ liệu và quyết định kiến trúc.\n"
+                "3. Triển khai theo kiến trúc phân tầng một chiều, đủ 4 trạng thái UI (Đang tải, Trống, Lỗi, Có dữ liệu), "
+                "không cuộn toàn trang ở 1440x900 và 1366x768.\n"
+                "4. Viết unit test RBAC/Service và kiểm thử E2E xác minh 100 phần trăm thao tác người dùng."
+            ),
+            meta={"doc_role": "PROMPT", "is_project_doc": True},
+            source_ref="app/engine/kb_seed_catalog.py",
+        )
+    ]
+
+
+def _build_task_artifact_items(
+    repo_root: Path | None,
+    *,
+    specs: Sequence[Mapping[str, Any]],
+    scanned_tasks: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Chuyển đổi các hồ sơ `docs/tasks/NN-slug/` thành danh sách `TASK_ARTIFACT` items."""
+    if scanned_tasks is None:
+        if repo_root is None or not (repo_root / "docs" / "tasks").is_dir():
+            return []
+        scanned_tasks = scan_task_artifacts(repo_root, specs)
+
+    items: list[dict[str, Any]] = []
+    for raw in scanned_tasks.get("task_items") or []:
+        items.append(
+            _make_item(
+                code=str(raw["code"]),
+                project_code=str(raw.get("project_code") or "RECONHUB"),
+                title=sanitize_kb_text(str(raw["title"])),
+                category=str(raw.get("category") or "PRD_SPEC_ADR"),
+                scope_tier=str(raw.get("scope_tier") or "PROJECT_LOCAL"),
+                stack_pack_code=raw.get("stack_pack_code"),
+                archetype_code=str(raw.get("archetype_code") or "TASK_ARTIFACT"),
+                summary=sanitize_kb_text(str(raw["summary"])),
+                content_md=sanitize_kb_text(str(raw["content_md"])),
+                prompt_core_md=None,
+                business_pitfalls=[],
+                tech_pitfalls=[],
+                meta=dict(raw.get("meta") or {}),
+                source_ref=raw.get("source_ref"),
+            )
+        )
+    return items
+
+
 def build_standard_framework_items(
     repo_root: Path | None = None,
     *,
@@ -1069,6 +1149,7 @@ def build_standard_framework_items(
             scanned_docs = repo_snapshot["living_docs"]
     return (
         _build_static_framework_items()
+        + _build_project_prompt_items()
         + _build_lesson_items(repo_root, scanned_lessons=scanned_lessons)
         + _build_living_doc_items(repo_root, scanned_docs=scanned_docs)
     )
@@ -2858,6 +2939,21 @@ def build_reconhub_screen_blueprints(
             page_snapshots=scanned_by_file,
         )
 
+    tasks_by_screen: dict[str, list[dict[str, Any]]] = {}
+    if repo_snapshot is not None and "tasks_by_screen" in repo_snapshot:
+        tasks_by_screen = dict(repo_snapshot.get("tasks_by_screen") or {})
+    elif repo_root is not None and (repo_root / "docs" / "tasks").is_dir():
+        tasks_by_screen = (
+            scan_task_artifacts(repo_root, specs, include_task_items=False).get("tasks_by_screen")
+            or {}
+        )
+
+    screenshots_by_screen: dict[str, list[dict[str, Any]]] = {}
+    if repo_snapshot is not None and "screenshots_by_screen" in repo_snapshot:
+        screenshots_by_screen = dict(repo_snapshot.get("screenshots_by_screen") or {})
+    elif repo_root is not None:
+        screenshots_by_screen = scan_screen_screenshots_manifest(repo_root)
+
     blueprints: list[dict[str, Any]] = []
     for spec in specs:
         page_files: list[str] = list(spec["page_files"])
@@ -2918,6 +3014,8 @@ def build_reconhub_screen_blueprints(
             "tables": tables_list,
             "services": services_sorted,
             "related_lessons": lessons_sorted,
+            "related_tasks": list(tasks_by_screen.get(spec["code"], [])),
+            "screenshots": list(screenshots_by_screen.get(spec["code"], [])),
             "callback_count": callback_total,
             "deep_anatomy": deep_anatomy,
         }
@@ -2951,8 +3049,13 @@ def build_full_seed_catalog(
 ) -> dict[str, Any]:
     """Trả về trọn bộ dữ liệu khởi tạo gồm `projects` và `items`."""
     projects = build_initial_seed_projects()
+    specs = _blueprint_specs()
+    scanned_tasks: Mapping[str, Any] | None = None
+    if repo_snapshot is not None and "task_artifacts" in repo_snapshot:
+        scanned_tasks = repo_snapshot["task_artifacts"]
     items = (
         build_standard_framework_items(repo_root, repo_snapshot=repo_snapshot)
+        + _build_task_artifact_items(repo_root, specs=specs, scanned_tasks=scanned_tasks)
         + build_reconhub_screen_blueprints(repo_root, repo_snapshot=repo_snapshot)
     )
     return {
