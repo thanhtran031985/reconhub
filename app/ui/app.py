@@ -19,6 +19,7 @@ from app.routes.file_routes import file_bp
 from app.routes.health import health_bp
 from app.routes.kb_routes import kb_bp
 from app.routes.ocr_ingest_routes import ocr_ingest_bp
+from app.routes.ops_routes import ops_bp
 from app.routes.webhook_routes import webhook_bp
 from app.services import webhook_outbound as _webhook_outbound_bus  # noqa: F401
 from app.services.data_source import sync_current_metadata_source
@@ -68,6 +69,7 @@ def create_app() -> Dash:
     flask_server.register_blueprint(webhook_bp)
     flask_server.register_blueprint(ocr_ingest_bp)
     flask_server.register_blueprint(chat_bp)
+    flask_server.register_blueprint(ops_bp)
 
     try:
         sync_current_metadata_source()
@@ -90,7 +92,8 @@ def create_app() -> Dash:
 
         # 1. Kiểm tra Origin đối với AJAX / Dash component update & API Chat ghi dữ liệu
         if path == "/_dash-update-component" or (
-            path.startswith("/api/v1/chat/") and request.method in ("POST", "PATCH", "PUT", "DELETE")
+            (path.startswith("/api/v1/chat/") or path.startswith("/api/ops-"))
+            and request.method in ("POST", "PATCH", "PUT", "DELETE")
         ):
             origin = request.headers.get("Origin")
             if origin:
@@ -149,7 +152,7 @@ def create_app() -> Dash:
                 except Exception:
                     pass
                 return {"error": "UNAUTHENTICATED"}, 401
-            if path.startswith("/api/v1/chat/"):
+            if path.startswith("/api/v1/chat/") or path.startswith("/api/ops-"):
                 return {"ok": False, "code": "UNAUTHENTICATED", "message": "Chưa đăng nhập."}, 401
             return redirect("/login")
 

@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-11T15:05:48.398756+00:00",
+  "generated_at": "2026-12-12T05:44:56.367933+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -14465,6 +14465,623 @@
         },
         {
           "default": null,
+          "foreign_key": "RECON_SUPPORT_TICKET.ID",
+          "name": "TICKET_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "FILE_NAME",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(255)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "MIME_TYPE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(80)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SIZE_BYTES",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "STORAGE_PATH",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPLOADED_BY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Ảnh chụp màn hình / tệp đính kèm của phiếu báo lỗi",
+      "domain": "admin",
+      "domain_label": "Quản trị",
+      "foreign_keys": [
+        {
+          "column": "TICKET_ID",
+          "constraint_name": "fk_ops_att_tkt",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_SUPPORT_TICKET"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "TICKET_ID"
+          ],
+          "name": "ix_ops_att_tkt",
+          "unique": false
+        }
+      ],
+      "name": "RECON_SUPPORT_ATTACHMENT",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0044_ops_incidents",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": []
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_SUPPORT_TICKET.ID",
+          "name": "TICKET_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "AUTHOR_USERNAME",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "BODY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Trao đổi và ghi chú xử lý trên phiếu sự cố",
+      "domain": "admin",
+      "domain_label": "Quản trị",
+      "foreign_keys": [
+        {
+          "column": "TICKET_ID",
+          "constraint_name": "fk_ops_cmt_tkt",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_SUPPORT_TICKET"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "TICKET_ID",
+            "CREATED_AT"
+          ],
+          "name": "ix_ops_cmt_tkt_at",
+          "unique": false
+        }
+      ],
+      "name": "RECON_SUPPORT_COMMENT",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0044_ops_incidents",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": []
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "TICKET_CODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(30)",
+          "unique": true
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SOURCE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_SYS_EVENT_LOG.ID",
+          "name": "LINKED_EVENT_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REQUEST_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(32)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "PAGE_PATH",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(200)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "BROWSER_INFO",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(300)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "TEAM_CODE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(50)",
+          "unique": false
+        },
+        {
+          "default": "P3",
+          "foreign_key": null,
+          "name": "PRIORITY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(10)",
+          "unique": false
+        },
+        {
+          "default": "NEW",
+          "foreign_key": null,
+          "name": "STATUS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REPORTER_USERNAME",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_USER.ID",
+          "name": "ASSIGNEE_USER_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "TITLE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(200)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "DESCRIPTION",
+          "nullable": false,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ROOT_CAUSE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "FIX_GUIDE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "ROW_VERSION",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Phiếu báo lỗi từ end-user hoặc nâng cấp từ nhật ký hệ thống để chia team xử lý",
+      "domain": "admin",
+      "domain_label": "Quản trị",
+      "foreign_keys": [
+        {
+          "column": "ASSIGNEE_USER_ID",
+          "constraint_name": "fk_ops_tkt_assignee",
+          "on_delete": "SET NULL",
+          "references_column": "ID",
+          "references_table": "RECON_USER"
+        },
+        {
+          "column": "LINKED_EVENT_ID",
+          "constraint_name": "fk_ops_tkt_event",
+          "on_delete": "SET NULL",
+          "references_column": "ID",
+          "references_table": "RECON_SYS_EVENT_LOG"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "REPORTER_USERNAME",
+            "UPDATED_AT"
+          ],
+          "name": "ix_ops_tkt_reporter",
+          "unique": false
+        },
+        {
+          "columns": [
+            "STATUS",
+            "PRIORITY"
+          ],
+          "name": "ix_ops_tkt_status_prio",
+          "unique": false
+        }
+      ],
+      "name": "RECON_SUPPORT_TICKET",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0044_ops_incidents",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": [
+        {
+          "columns": [
+            "TICKET_CODE"
+          ],
+          "name": "uq_ops_tkt_code"
+        }
+      ]
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "EVENT_TYPE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(30)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REQUEST_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(32)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ERROR_CODE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(64)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ERROR_FINGERPRINT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(64)",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "OCCURRENCE_COUNT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "PAGE_PATH",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(200)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "USER_NAME",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SUMMARY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "QUESTION_TEXT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ANSWER_TEXT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "DURATION_MS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "TRACE_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "STACKTRACE_MASKED",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_AI_ANALYST_MSG.ID",
+          "name": "AI_MSG_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "FIRST_SEEN_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "LAST_SEEN_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Nhật ký chạy AI, sự cố @service và lỗi UI/Worker toàn hệ thống (đã che secret)",
+      "domain": "admin",
+      "domain_label": "Quản trị",
+      "foreign_keys": [
+        {
+          "column": "AI_MSG_ID",
+          "constraint_name": "fk_ops_evt_ai_msg",
+          "on_delete": "SET NULL",
+          "references_column": "ID",
+          "references_table": "RECON_AI_ANALYST_MSG"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "ERROR_FINGERPRINT",
+            "LAST_SEEN_AT"
+          ],
+          "name": "ix_ops_evt_fp_seen",
+          "unique": false
+        },
+        {
+          "columns": [
+            "REQUEST_ID"
+          ],
+          "name": "ix_ops_evt_req_id",
+          "unique": false
+        },
+        {
+          "columns": [
+            "EVENT_TYPE",
+            "LAST_SEEN_AT"
+          ],
+          "name": "ix_ops_evt_type_seen",
+          "unique": false
+        }
+      ],
+      "name": "RECON_SYS_EVENT_LOG",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0044_ops_incidents",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": []
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
           "foreign_key": null,
           "name": "CODE",
           "nullable": false,
@@ -15905,6 +16522,6 @@
       ]
     }
   ],
-  "version": "0043_ai_analyst_model_cfg",
+  "version": "0044_ops_incidents",
   "warnings": []
 }

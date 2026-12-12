@@ -83,6 +83,7 @@ Bảng tổng các task, chia theo giai đoạn GĐ0–GĐ3 (docs/PRD.md Phần 
 | 1001 | [1001-ai-playbook-task-artifacts-project-docs-and-screenshots](1001-ai-playbook-task-artifacts-project-docs-and-screenshots/task.md) — Liên kết Hồ sơ Task (`task/plan/decisions/checklist`), Tài liệu Dự án & Chụp Screenshot Màn hình/Chức năng/Modal | ✅ | 31, 112, 118, 999, 1000 | feat/1001-ai-playbook-task-artifacts-project-docs-and-screenshots |
 | 1002 | [1002-ocr-row-auth-workflow-notif-tracklog-and-chat-links](1002-ocr-row-auth-workflow-notif-tracklog-and-chat-links/task.md) — Phân quyền dữ liệu OCR theo user, Log Notification trong Track Log Workflow & Link click được trong Chat nội bộ | ✅ | 128, 130, 131, 132, 133 | feat/1002-ocr-row-auth-workflow-notif-tracklog-and-chat-links |
 | 1003 | [1003-ai-report-analyst-ollama](1003-ai-report-analyst-ollama/task.md) — Trợ lý AI Hỏi đáp Dữ liệu Report Studio qua Ollama Local (Chat · Test SQL · Chart · Table · Excel · Word) | ✅ | 108, 109, 110, 129, 131 | feat/1003-ai-report-analyst-ollama |
+| 1004 | [1004-ops-incidents-and-execution-logs](1004-ops-incidents-and-execution-logs/task.md) — Trung tâm Nhật ký chạy, Giám sát lỗi Hệ thống/AI & Báo lỗi Toàn cục kèm Ảnh chụp | ✅ | 01, 08, 17, 19, 31, 131, 1003 | feat/1004-ops-incidents-and-execution-logs |
 
 Thiết kế: 11 màn (designs/components/Screen01–Screen11), 13 thành phần, Gallery. Giao diện dựng bằng Dash Mantine Components.
 

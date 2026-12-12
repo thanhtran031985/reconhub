@@ -247,3 +247,38 @@ def download_ai_analyst_export(msg_id: int) -> Any:
     )
     resp.headers["Cache-Control"] = "no-store"
     return resp
+
+
+@file_bp.route("/download/support-attachment/<int:attachment_id>", methods=["GET"])
+def download_support_attachment(attachment_id: int) -> Any:
+    """Tải hoặc xem inline ảnh chụp phiếu sự cố (Task 1004 — anti-IDOR, confined, nosniff)."""
+    from flask import request
+
+    ctx = get_current_ctx()
+    if ctx is None:
+        abort(401)
+
+    from app.services.ops_incident import get_support_attachment_for_download
+
+    res = get_support_attachment_for_download(ctx, attachment_id)
+    if not res.ok or not isinstance(res.data, dict):
+        if res.code == ErrorCode.NOT_FOUND:
+            abort(404)
+        abort(403)
+
+    att_path = _resolve_confined_storage_path(str(res.data.get("abs_path") or ""))
+    if att_path is None:
+        abort(403)
+    if not att_path.exists():
+        abort(404)
+
+    inline_mode = str(request.args.get("inline") or "") == "1"
+    resp = send_file(
+        att_path,
+        as_attachment=not inline_mode,
+        download_name=str(res.data.get("file_name") or att_path.name),
+        mimetype=str(res.data.get("mime_type") or "application/octet-stream"),
+    )
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp

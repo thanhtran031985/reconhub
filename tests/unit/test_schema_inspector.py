@@ -25,7 +25,7 @@ def _tables(manifest: dict) -> dict[str, dict]:
 
 def test_extract_model_schema_has_46_tables():
     tables = si.extract_model_schema()
-    assert len(tables) == 98
+    assert len(tables) == 102
     names = {t["name"] for t in tables}
     assert names == set(metadata.tables.keys())
     assert [t["name"] for t in tables] == sorted(names)
@@ -122,7 +122,7 @@ def test_domain_mapping_counts():
     counts: dict[str, int] = {}
     for t in tables.values():
         counts[t["domain"]] = counts.get(t["domain"], 0) + 1
-    assert counts == {"core": 13, "recon": 54, "report": 21, "admin": 10}
+    assert counts == {"core": 13, "recon": 54, "report": 21, "admin": 14}
     assert "other" not in counts
     assert _manifest()["warnings"] == []
 
@@ -161,7 +161,7 @@ def test_build_manifest_header_and_version():
     assert manifest["generator"] == "schema-introspect"
     assert manifest["database"] == "sqlite"
     assert manifest["schema"] == "main"
-    assert manifest["version"] == "0043_ai_analyst_model_cfg"  # task 120–123, 128, 130–133, 999, 1002, 1003 + 0031..0043
+    assert manifest["version"] == "0044_ops_incidents"  # task 120–123, 128, 130–133, 999, 1002, 1003, 1004 + 0031..0044
     tables = _tables(manifest)
     assert tables["RECON_USER"]["source"] == {"model": "app/db/metadata.py", "migration": "0001_init"}
     assert tables["RECON_LOOKUP_CODE"]["source"]["migration"] == "0002_add_lookup_tables"
@@ -242,8 +242,8 @@ def test_inspect_live_db_matches_model(tmp_path):
 def test_seed_history_has_46_table_created():
     events = si.seed_history_from_migrations()
     created = [e for e in events if e["change_type"] == "TABLE_CREATED"]
-    assert len(created) == 98
-    assert len({e["entity"] for e in created}) == 98
+    assert len(created) == 102
+    assert len({e["entity"] for e in created}) == 102
     assert {e["entity"] for e in created} == set(metadata.tables.keys())
     for e in created:
         assert e["after"] == "TABLE"
@@ -329,9 +329,9 @@ def test_generate_all_writes_and_rerun_no_fake_diff(tmp_path):
     assert manifest_path.exists()
     assert history_path.exists()
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert len(manifest["tables"]) == 98
+    assert len(manifest["tables"]) == 102
     history = json.loads(history_path.read_text(encoding="utf-8"))
-    assert len([e for e in history if e["change_type"] == "TABLE_CREATED"]) == 98
+    assert len([e for e in history if e["change_type"] == "TABLE_CREATED"]) == 102
     first_manifest_text = manifest_path.read_text(encoding="utf-8")
     first_history_text = history_path.read_text(encoding="utf-8")
     second = si.generate_all(out_dir)
@@ -362,7 +362,7 @@ def test_inspect_live_db_uses_single_connection(tmp_path):
             connect_count += 1
 
         live = si.inspect_live_db(engine)
-        assert len(live) == 98
+        assert len(live) == 102
         assert connect_count == 1
     finally:
         engine.dispose()
@@ -390,8 +390,8 @@ def test_inspect_live_db_calls_unique_constraints_once_per_table(tmp_path, monke
 
         monkeypatch.setattr(si, "inspect", _wrapped_inspect)
         live = si.inspect_live_db(engine)
-        assert len(live) == 98
-        assert len(uq_calls) == 98
+        assert len(live) == 102
+        assert len(uq_calls) == 102
     finally:
         engine.dispose()
 
@@ -432,6 +432,6 @@ def test_inspect_live_db_skip_tables_avoids_reflecting_ignored(tmp_path, monkeyp
         assert "alembic_version" not in names
         assert "RECON_DS_DEMO" not in reflected_cols
         assert "alembic_version" not in reflected_cols
-        assert len(live) == 98
+        assert len(live) == 102
     finally:
         engine.dispose()

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 import unicodedata
-from typing import Any
+from typing import Any, cast
 
 import dash
 import dash_mantine_components as dmc
@@ -15,6 +15,7 @@ from app.core.context import Ctx, Role
 from app.core.session import get_current_ctx
 from app.db.engine import get_recon_engine
 from app.db.metadata import recon_app_setting, recon_notification
+from app.schemas.ops_incident import OpsAttachmentUploadDTO, OpsSupportTicketCreateDTO, TicketPriorityLit
 from app.services.chat import count_chat_unread_for_topbar
 from app.services.data_source import get_active_environment
 from app.services.notification import (
@@ -24,6 +25,7 @@ from app.services.notification import (
     mark_read,
     maybe_notify_worker_health,
 )
+from app.services.ops_incident import create_support_ticket
 from app.services.perm import (
     effective_menus,
     get_perm_revision,
@@ -33,6 +35,7 @@ from app.services.perm import (
 )
 from app.services.temp_data import usage
 from app.ui.components.alert_box import alert_box
+from app.ui.components.notification import toast_success
 from app.ui.formatters import format_bytes
 from app.ui.menus import GROUPS, MENUS
 
@@ -692,6 +695,23 @@ def create_header(
             className="rh-header-icon-link",
         )
 
+    # Nút Báo lỗi toàn cục (Task 1004) — chỉ hiện icon + tooltip hover giống Chat & Chuông
+    bug_report_btn: Any = html.Button(id="global-btn-open-bug-report", style={"display": "none"})
+    if ctx is not None:
+        bug_report_btn = dmc.Tooltip(
+            dmc.ActionIcon(
+                DashIconify(icon="lucide:bug", width=18),
+                id="global-btn-open-bug-report",
+                variant="subtle",
+                color="red",
+                size="md",
+                **{"aria-label": "Báo lỗi & Gửi ảnh chụp màn hình"},
+            ),
+            label="Báo lỗi",
+            withArrow=True,
+            openDelay=250,
+        )
+
     # Task 78: chuông thông báo — badge số chưa đọc, bấm mở panel 5 mục mới nhất.
     # Khi ctx=None vẫn giữ placeholder ẩn đủ ID để CAND-UI-005 an toàn với app-notif-poll.
     bell: Any = html.Div(
@@ -796,6 +816,7 @@ def create_header(
                         size="sm",
                     ),
                     chat_shortcut,
+                    bug_report_btn,
                     bell,
                     dmc.ColorSchemeToggle(
                         id="app-color-scheme-toggle",
@@ -1096,7 +1117,11 @@ def create_shell_layout() -> Any:
             # Task 78: đếm badge chuông mỗi 60s (1 câu COUNT) + kiểm tra
             # sức khỏe worker để báo ADMIN (D8).
             dcc.Interval(id="app-notif-poll", interval=60000, n_intervals=0),
-            dmc.NotificationContainer(position="top-right", zIndex=9999),
+            dmc.NotificationContainer(id="app-global-notif-container", position="top-right", zIndex=9999),
+            dcc.Store(id="global-bug-context-store", data={}),
+            dcc.Store(id="global-bug-attachments-store", data=[]),
+            dcc.Store(id="global-bug-last-request-id-store", data=None),
+            _build_global_bug_modal(),
             html.Div(id="app-shell-container"),
         ]
     )
@@ -1119,6 +1144,7 @@ def render_app_shell(pathname: str | None, is_collapsed_data: Any) -> Any:
                         html.Div(id="app-shell-navbar"),
                         html.Div(id="app-sidebar-toggle-btn"),
                         html.Div(id="app-sidebar-toggle-tooltip"),
+                        html.Button(id="global-btn-open-bug-report"),
                         html.Button(id="app-notif-bell"),
                         dmc.Indicator(html.Span(), id="app-notif-indicator", disabled=True),
                         dcc.Link(html.Span(), id="app-chat-shortcut", href="/chat"),
@@ -1535,6 +1561,418 @@ def handle_notif_popover_mark_all(_n_clicks: int | None, tab_value: str | None) 
         return label, disabled, _notif_panel_items(ctx, unread_only=(tab_value == "unread"))
     except Exception:  # noqa: BLE001 — lỗi đánh dấu không được vỡ header
         raise dash.exceptions.PreventUpdate from None
+
+
+def _build_global_bug_modal() -> dmc.Modal:
+    """Modal Báo lỗi toàn cục phong cách Chat Composer (Task 1004 — DOM nhẹ khi đóng)."""
+    return dmc.Modal(
+        id="global-bug-modal",
+        title=dmc.Group(
+            [
+                dmc.ThemeIcon(
+                    DashIconify(icon="lucide:bug", width=16),
+                    variant="light",
+                    color="red",
+                    radius="xl",
+                    size="md",
+                ),
+                dmc.Text("Báo lỗi & Gửi ảnh chụp màn hình", fw=600, size="sm"),
+            ],
+            gap="xs",
+        ),
+        opened=False,
+        size="lg",
+        radius="lg",
+        centered=True,
+        children=[
+            html.Div(
+                id="global-bug-modal-content-anchor",
+                children=[
+                    dmc.Stack(
+                        [
+                            dmc.Paper(
+                                dmc.Stack(
+                                    [
+                                        dmc.Text(
+                                            "Hệ thống tự đính kèm đường dẫn trang, kích thước màn hình và mã lỗi gần nhất (nếu có).",
+                                            size="xs",
+                                            c="dimmed",
+                                        ),
+                                        dmc.Group(id="global-bug-ctx-badges", gap="xs", wrap="wrap"),
+                                    ],
+                                    gap=6,
+                                ),
+                                p="xs",
+                                radius="md",
+                                bg="var(--surface-2)",
+                                withBorder=True,
+                            ),
+                            dmc.Group(
+                                [
+                                    dmc.TextInput(
+                                        id="global-bug-subject",
+                                        label="Tiêu đề lỗi",
+                                        placeholder="Ví dụ: Nút Xuất Excel không tải được tệp...",
+                                        required=True,
+                                        radius="md",
+                                        inputProps={"maxLength": 200},
+                                        style={"flex": 1},
+                                    ),
+                                    dmc.Select(
+                                        id="global-bug-priority",
+                                        label="Mức ưu tiên",
+                                        data=[
+                                            {"value": "P1", "label": "P1 — Nghiêm trọng (chặn thao tác)"},
+                                            {"value": "P2", "label": "P2 — Cao (sai dữ liệu / lỗi luồng chính)"},
+                                            {"value": "P3", "label": "P3 — Trung bình"},
+                                            {"value": "P4", "label": "P4 — Thấp / Góp ý"},
+                                        ],
+                                        value="P3",
+                                        radius="md",
+                                        allowDeselect=False,
+                                        w=260,
+                                    ),
+                                ],
+                                align="flex-end",
+                                gap="sm",
+                            ),
+                            dmc.Textarea(
+                                id="global-bug-detail",
+                                label="Mô tả chi tiết & các bước gặp lỗi",
+                                placeholder="Mô tả thao tác vừa thực hiện, kết quả mong muốn và lỗi hiển thị...",
+                                required=True,
+                                radius="md",
+                                minRows=3,
+                                maxRows=6,
+                                autosize=True,
+                            ),
+                            dcc.Upload(
+                                id="global-bug-upload",
+                                accept="image/png,image/jpeg,image/webp",
+                                multiple=True,
+                                children=dmc.Paper(
+                                    dmc.Group(
+                                        [
+                                            dmc.ThemeIcon(
+                                                DashIconify(icon="lucide:image-plus", width=16),
+                                                variant="light",
+                                                color="blue",
+                                                radius="xl",
+                                                size="md",
+                                            ),
+                                            dmc.Text(
+                                                "Chọn ảnh PNG/JPG/WEBP, kéo thả vào đây hoặc nhấn Ctrl+V để dán ảnh chụp (tối đa 5 ảnh)",
+                                                size="xs",
+                                                c="dimmed",
+                                            ),
+                                        ],
+                                        justify="center",
+                                        gap="xs",
+                                    ),
+                                    withBorder=True,
+                                    p="sm",
+                                    radius="md",
+                                    bg="var(--surface-2)",
+                                    style={"borderStyle": "dashed", "cursor": "pointer"},
+                                ),
+                            ),
+                            dmc.Group(id="global-bug-preview-list", gap="xs", wrap="wrap"),
+                            html.Div(id="global-bug-feedback"),
+                            dmc.Group(
+                                [
+                                    dcc.Link(
+                                        dmc.Button(
+                                            "Theo dõi lỗi đã gửi",
+                                            variant="subtle",
+                                            radius="xl",
+                                            size="sm",
+                                            leftSection=DashIconify(icon="lucide:history", width=15),
+                                        ),
+                                        id="global-bug-my-incidents-link",
+                                        href="/my-incidents",
+                                    ),
+                                    dmc.Group(
+                                        [
+                                            dmc.Button(
+                                                "Hủy",
+                                                id="global-bug-cancel-btn",
+                                                variant="default",
+                                                radius="xl",
+                                                size="sm",
+                                            ),
+                                            dmc.Button(
+                                                "Gửi báo lỗi",
+                                                id="global-bug-submit-btn",
+                                                leftSection=DashIconify(icon="lucide:send", width=15),
+                                                color="red",
+                                                radius="xl",
+                                                size="sm",
+                                            ),
+                                        ],
+                                        gap="xs",
+                                    ),
+                                ],
+                                justify="space-between",
+                                align="center",
+                            ),
+                        ],
+                        gap="sm",
+                    )
+                ],
+            )
+        ],
+    )
+
+
+def submit_global_bug_report_action(
+    ctx: Ctx | None,
+    *,
+    title: str | None,
+    description: str | None,
+    priority: str | None,
+    context_data: dict[str, Any] | None,
+    attachments: list[dict[str, str]] | None,
+) -> dict[str, Any]:
+    """Hàm thuần gửi báo lỗi toàn cục từ Shell Modal."""
+    if ctx is None:
+        return {"ok": False, "message": "Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại."}
+    clean_title = str(title or "").strip()
+    clean_desc = str(description or "").strip()
+    if len(clean_title) < 3 or len(clean_desc) < 3:
+        return {"ok": False, "message": "Vui lòng nhập tiêu đề và mô tả chi tiết tối thiểu 3 ký tự."}
+
+    ctx_obj = context_data if isinstance(context_data, dict) else {}
+    att_dtos: list[OpsAttachmentUploadDTO] = []
+    for idx, item in enumerate(attachments or []):
+        if not isinstance(item, dict):
+            continue
+        b64 = str(item.get("content_base64") or "").strip()
+        if not b64:
+            continue
+        fname = str(item.get("file_name") or f"screenshot_{idx + 1}.png")
+        att_dtos.append(OpsAttachmentUploadDTO(file_name=fname, content_base64=b64))
+
+    prio_lit = cast(TicketPriorityLit, priority if priority in ("P1", "P2", "P3", "P4") else "P3")
+    dto = OpsSupportTicketCreateDTO(
+        title=clean_title,
+        description=clean_desc,
+        priority=prio_lit,
+        page_path=str(ctx_obj.get("page_path") or "")[:200] or None,
+        browser_info=str(ctx_obj.get("browser_info") or "")[:300] or None,
+        request_id=str(ctx_obj.get("request_id") or "")[:32] or None,
+        attachments=att_dtos[:5],
+    )
+    res = create_support_ticket(ctx, dto)
+    if not res.ok or not isinstance(res.data, dict):
+        return {"ok": False, "message": res.message or "Không thể gửi phản hồi lỗi."}
+    return {
+        "ok": True,
+        "ticket_id": res.data.get("id"),
+        "ticket_code": res.data.get("ticket_code"),
+        "message": f"Đã tiếp nhận phiếu {res.data.get('ticket_code')}.",
+    }
+
+
+def _render_bug_ctx_badges(pathname: str | None, ctx_data: Any, last_req_id: Any) -> list[Any]:
+    info = ctx_data if isinstance(ctx_data, dict) else {}
+    page = str(info.get("page_path") or pathname or "/")
+    viewport = str(info.get("browser_info") or "").split("|")[0].strip()
+    req_id = str(info.get("request_id") or last_req_id or "").strip()
+    badges: list[Any] = [dmc.Badge(f"Trang: {page}", variant="light", color="blue", size="sm")]
+    if viewport:
+        badges.append(dmc.Badge(f"Màn hình: {viewport}", variant="light", color="gray", size="sm"))
+    if req_id:
+        badges.append(dmc.Badge(f"Mã lỗi: {req_id}", variant="light", color="red", size="sm", className="rh-code"))
+    return badges
+
+
+dash.clientside_callback(
+    """
+    function(items) {
+        window.__reconOpsModalAttachments = Array.isArray(items) ? items : [];
+        return window.dash_clientside.no_update;
+    }
+    """,
+    Output("global-bug-modal-content-anchor", "data-ops-synced"),
+    Input("global-bug-attachments-store", "data"),
+)
+
+
+@callback(
+    Output("global-bug-modal", "opened"),
+    Output("global-bug-ctx-badges", "children"),
+    Output("global-bug-feedback", "children"),
+    Input("global-btn-open-bug-report", "n_clicks"),
+    Input("global-bug-cancel-btn", "n_clicks"),
+    Input("global-bug-my-incidents-link", "n_clicks"),
+    State("app-location", "pathname"),
+    State("global-bug-context-store", "data"),
+    State("global-bug-last-request-id-store", "data"),
+    prevent_initial_call=True,
+)
+def handle_toggle_global_bug_modal(
+    open_clicks: int | None,
+    _cancel_clicks: int | None,
+    _link_clicks: int | None,
+    pathname: str | None,
+    ctx_data: Any,
+    last_req_id: Any,
+) -> tuple[bool, Any, Any]:
+    """Mở/đóng Global Bug Report Modal và nạp ngữ cảnh trang/request_id hiện tại."""
+    ctx = get_current_ctx()
+    if ctx is None or pathname in _SHELLLESS_PATHS:
+        raise dash.exceptions.PreventUpdate
+    trig = dash.callback_context.triggered_id
+    if trig in ("global-bug-cancel-btn", "global-bug-my-incidents-link"):
+        return False, dash.no_update, None
+    if trig == "global-btn-open-bug-report" and open_clicks:
+        return True, _render_bug_ctx_badges(pathname, ctx_data, last_req_id), None
+    raise dash.exceptions.PreventUpdate
+
+
+@callback(
+    Output("global-bug-attachments-store", "data"),
+    Output("global-bug-upload", "contents"),
+    Input("global-bug-upload", "contents"),
+    Input({"type": "global-bug-rm-img", "index": ALL}, "n_clicks"),
+    State("global-bug-upload", "filename"),
+    State("global-bug-attachments-store", "data"),
+    prevent_initial_call=True,
+)
+def handle_global_bug_attachments(
+    upload_contents: Any,
+    rm_clicks: list[int | None] | None,
+    upload_filenames: Any,
+    current_items: list[dict[str, str]] | None,
+) -> tuple[list[dict[str, str]], Any]:
+    """Cộng dồn ảnh từ Upload (tối đa 5 ảnh) hoặc xóa 1 ảnh theo nút thùng rác."""
+    items = [dict(x) for x in (current_items or []) if isinstance(x, dict)]
+    trig = dash.callback_context.triggered_id
+    if isinstance(trig, dict) and trig.get("type") == "global-bug-rm-img":
+        if not any(c for c in (rm_clicks or []) if c):
+            raise dash.exceptions.PreventUpdate
+        rm_idx = int(trig.get("index", -1))
+        items = [x for idx, x in enumerate(items) if idx != rm_idx]
+        return items, None
+
+    if upload_contents:
+        contents_list = upload_contents if isinstance(upload_contents, list) else [upload_contents]
+        names_list = (
+            upload_filenames
+            if isinstance(upload_filenames, list)
+            else ([upload_filenames] if upload_filenames else [])
+        )
+        for idx, b64 in enumerate(contents_list):
+            if len(items) >= 5:
+                break
+            if not isinstance(b64, str) or not b64:
+                continue
+            fname = str(names_list[idx]) if idx < len(names_list) and names_list[idx] else f"upload_{len(items) + 1}.png"
+            items.append({"file_name": fname, "content_base64": b64})
+        return items[:5], None
+
+    raise dash.exceptions.PreventUpdate
+
+
+@callback(
+    Output("global-bug-preview-list", "children"),
+    Input("global-bug-attachments-store", "data"),
+)
+def handle_render_global_bug_previews(items: list[dict[str, str]] | None) -> list[Any]:
+    """Vẽ thumbnail nhẹ xem trước các ảnh sẽ đính kèm."""
+    out: list[Any] = []
+    for idx, item in enumerate(items or []):
+        if not isinstance(item, dict) or not item.get("content_base64"):
+            continue
+        out.append(
+            dmc.Paper(
+                dmc.Group(
+                    [
+                        html.Img(
+                            src=str(item["content_base64"]),
+                            style={"width": "44px", "height": "44px", "objectFit": "cover", "borderRadius": "4px"},
+                        ),
+                        dmc.Text(str(item.get("file_name") or f"img_{idx + 1}.png"), size="xs", maw=130, truncate="end"),
+                        dmc.ActionIcon(
+                            DashIconify(icon="lucide:x", width=13),
+                            id={"type": "global-bug-rm-img", "index": idx},
+                            variant="subtle",
+                            color="red",
+                            size="xs",
+                            **{"aria-label": "Gỡ ảnh"},
+                        ),
+                    ],
+                    gap="xs",
+                ),
+                withBorder=True,
+                p=4,
+                radius="sm",
+            )
+        )
+    return out
+
+
+@callback(
+    Output("global-bug-modal", "opened", allow_duplicate=True),
+    Output("global-bug-subject", "value"),
+    Output("global-bug-detail", "value"),
+    Output("global-bug-attachments-store", "data", allow_duplicate=True),
+    Output("global-bug-feedback", "children", allow_duplicate=True),
+    Output("app-global-notif-container", "sendNotifications"),
+    Input("global-bug-submit-btn", "n_clicks"),
+    State("global-bug-subject", "value"),
+    State("global-bug-detail", "value"),
+    State("global-bug-priority", "value"),
+    State("global-bug-context-store", "data"),
+    State("global-bug-attachments-store", "data"),
+    State("app-location", "pathname"),
+    State("global-bug-last-request-id-store", "data"),
+    prevent_initial_call=True,
+)
+def handle_submit_global_bug_report(
+    n_clicks: int | None,
+    subject: str | None,
+    detail: str | None,
+    priority: str | None,
+    ctx_data: Any,
+    attachments: Any,
+    pathname: str | None,
+    last_req_id: Any,
+) -> tuple[Any, Any, Any, Any, Any, Any]:
+    if not n_clicks:
+        raise dash.exceptions.PreventUpdate
+    ctx = get_current_ctx()
+    merged_ctx = dict(ctx_data) if isinstance(ctx_data, dict) else {}
+    if not merged_ctx.get("page_path") and pathname:
+        merged_ctx["page_path"] = pathname
+    if not merged_ctx.get("request_id") and last_req_id:
+        merged_ctx["request_id"] = last_req_id
+
+    res = submit_global_bug_report_action(
+        ctx,
+        title=subject,
+        description=detail,
+        priority=priority,
+        context_data=merged_ctx,
+        attachments=attachments if isinstance(attachments, list) else [],
+    )
+    if not res["ok"]:
+        return (
+            True,
+            dash.no_update,
+            dash.no_update,
+            dash.no_update,
+            alert_box(str(res["message"]), "error"),
+            dash.no_update,
+        )
+    return (
+        False,
+        "",
+        "",
+        [],
+        None,
+        [toast_success(f"{res['message']} Theo dõi tiến độ tại mục 'Theo dõi lỗi đã gửi' (/my-incidents).", title="Đã gửi báo lỗi")],
+    )
 
 
 def handle_panel_item_click(ctx: Ctx, notif_id: int) -> tuple[str, bool, Any, Any]:

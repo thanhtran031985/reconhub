@@ -2930,3 +2930,120 @@ recon_ai_analyst_model_cfg = Table(
     Column("UPDATED_BY", String(60), nullable=False),
     Column("UPDATED_AT", DateTime, nullable=False),
 )
+
+
+# ---------------------------------------------------------------------------
+# Task 1004: Trung tâm Nhật ký chạy, Giám sát lỗi & Báo lỗi Toàn cục
+# ---------------------------------------------------------------------------
+
+recon_sys_event_log = Table(
+    "RECON_SYS_EVENT_LOG",
+    metadata,
+    pk_id_column(),
+    Column("EVENT_TYPE", String(30), nullable=False),
+    Column("REQUEST_ID", String(32), nullable=True),
+    Column("ERROR_CODE", String(64), nullable=True),
+    Column("ERROR_FINGERPRINT", String(64), nullable=False),
+    Column("OCCURRENCE_COUNT", Integer, nullable=False, default=1, server_default="1"),
+    Column("PAGE_PATH", String(200), nullable=True),
+    Column("USER_NAME", String(60), nullable=True),
+    Column("SUMMARY", String(500), nullable=False),
+    Column("QUESTION_TEXT", Text, nullable=True),
+    Column("ANSWER_TEXT", Text, nullable=True),
+    Column("DURATION_MS", Integer, nullable=True),
+    Column("TRACE_JSON", Text, nullable=True),
+    Column("STACKTRACE_MASKED", Text, nullable=True),
+    Column(
+        "AI_MSG_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_AI_ANALYST_MSG.ID", name="fk_ops_evt_ai_msg", ondelete="SET NULL"),
+        nullable=True,
+    ),
+    Column("FIRST_SEEN_AT", DateTime, nullable=False),
+    Column("LAST_SEEN_AT", DateTime, nullable=False),
+    CheckConstraint(
+        "EVENT_TYPE IN ('AI_RUN', 'SERVICE_ERROR', 'UI_CLIENT_ERROR', 'WORKER_ERROR')",
+        name="ck_ops_evt_type",
+    ),
+    Index("ix_ops_evt_req_id", "REQUEST_ID"),
+    Index("ix_ops_evt_fp_seen", "ERROR_FINGERPRINT", "LAST_SEEN_AT"),
+    Index("ix_ops_evt_type_seen", "EVENT_TYPE", "LAST_SEEN_AT"),
+)
+
+recon_support_ticket = Table(
+    "RECON_SUPPORT_TICKET",
+    metadata,
+    pk_id_column(),
+    Column("TICKET_CODE", String(30), nullable=False),
+    Column("SOURCE", String(20), nullable=False),
+    Column(
+        "LINKED_EVENT_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_SYS_EVENT_LOG.ID", name="fk_ops_tkt_event", ondelete="SET NULL"),
+        nullable=True,
+    ),
+    Column("REQUEST_ID", String(32), nullable=True),
+    Column("PAGE_PATH", String(200), nullable=True),
+    Column("BROWSER_INFO", String(300), nullable=True),
+    Column("TEAM_CODE", String(50), nullable=True),
+    Column("PRIORITY", String(10), nullable=False, default="P3", server_default="P3"),
+    Column("STATUS", String(20), nullable=False, default="NEW", server_default="NEW"),
+    Column("REPORTER_USERNAME", String(60), nullable=False),
+    Column(
+        "ASSIGNEE_USER_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_USER.ID", name="fk_ops_tkt_assignee", ondelete="SET NULL"),
+        nullable=True,
+    ),
+    Column("TITLE", String(200), nullable=False),
+    Column("DESCRIPTION", Text, nullable=False),
+    Column("ROOT_CAUSE", Text, nullable=True),
+    Column("FIX_GUIDE", Text, nullable=True),
+    Column("ROW_VERSION", Integer, nullable=False, default=1, server_default="1"),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Column("UPDATED_AT", DateTime, nullable=False),
+    UniqueConstraint("TICKET_CODE", name="uq_ops_tkt_code"),
+    CheckConstraint("SOURCE IN ('USER_REPORT', 'FROM_EVENT_LOG')", name="ck_ops_tkt_source"),
+    CheckConstraint("PRIORITY IN ('P1', 'P2', 'P3', 'P4')", name="ck_ops_tkt_prio"),
+    CheckConstraint(
+        "STATUS IN ('NEW', 'TRIAGED', 'IN_PROGRESS', 'FIXED', 'VERIFIED', 'CLOSED')",
+        name="ck_ops_tkt_status",
+    ),
+    Index("ix_ops_tkt_status_prio", "STATUS", "PRIORITY"),
+    Index("ix_ops_tkt_reporter", "REPORTER_USERNAME", "UPDATED_AT"),
+)
+
+recon_support_comment = Table(
+    "RECON_SUPPORT_COMMENT",
+    metadata,
+    pk_id_column(),
+    Column(
+        "TICKET_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_SUPPORT_TICKET.ID", name="fk_ops_cmt_tkt", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column("AUTHOR_USERNAME", String(60), nullable=False),
+    Column("BODY", Text, nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Index("ix_ops_cmt_tkt_at", "TICKET_ID", "CREATED_AT"),
+)
+
+recon_support_attachment = Table(
+    "RECON_SUPPORT_ATTACHMENT",
+    metadata,
+    pk_id_column(),
+    Column(
+        "TICKET_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_SUPPORT_TICKET.ID", name="fk_ops_att_tkt", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column("FILE_NAME", String(255), nullable=False),
+    Column("MIME_TYPE", String(80), nullable=False),
+    Column("SIZE_BYTES", Integer, nullable=False),
+    Column("STORAGE_PATH", String(500), nullable=False),
+    Column("UPLOADED_BY", String(60), nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Index("ix_ops_att_tkt", "TICKET_ID"),
+)

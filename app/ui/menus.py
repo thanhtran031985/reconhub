@@ -71,9 +71,11 @@ MENUS: list[MenuDef] = [
     MenuDef("report_history", "Lịch sử báo cáo", "DOI_SOAT", "/report-runs", 80, "lucide:clipboard-list"),
     # Task 66: tách card sức khỏe khỏi dashboard thành tab riêng.
     MenuDef("queue_health", "Hàng đợi & worker", "DOI_SOAT", "/queue-health", 90, "lucide:activity"),
+    MenuDef("my_incidents", "Theo dõi lỗi đã gửi", "DOI_SOAT", "/my-incidents", 95, "lucide:message-square-warning", "Y"),
     MenuDef("report_admin", "Quản trị báo cáo", "QUAN_TRI", "/report-admin", 40, "lucide:settings", "N"),
     MenuDef("data_model", "Mô hình dữ liệu", "QUAN_TRI", "/data-model", 50, "lucide:network"),
     MenuDef("system_settings", "Cài đặt hệ thống", "QUAN_TRI", "/settings", 60, "lucide:settings-2", "N"),
+    MenuDef("ops_incidents", "Nhật ký & Xử lý lỗi", "QUAN_TRI", "/ops-incidents", 75, "lucide:life-buoy", "Y"),
     MenuDef("sso_flow", "Kiến trúc SSO", "QUAN_TRI", "/sso-flow", 80, "lucide:shield-check", "Y"),
     MenuDef("form_designer", "Form Designer", "QUAN_TRI", "/form-designer", 90, "lucide:layout-template", "Y"),
 ]
@@ -112,6 +114,8 @@ ROLE_MENUS_SEED: dict[str, list[str]] = {
         "report_history",
         "queue_health",
         "notifications",
+        "ops_incidents",
+        "my_incidents",
     ],
     "OPERATOR": [
         "dashboard",
@@ -128,6 +132,8 @@ ROLE_MENUS_SEED: dict[str, list[str]] = {
         "report_history",
         "queue_health",
         "notifications",
+        "ops_incidents",
+        "my_incidents",
     ],
     "VIEWER": [
         "dashboard",
@@ -141,6 +147,8 @@ ROLE_MENUS_SEED: dict[str, list[str]] = {
         "queue_health",
         "chat",
         "notifications",
+        "ops_incidents",
+        "my_incidents",
     ],
 }
 

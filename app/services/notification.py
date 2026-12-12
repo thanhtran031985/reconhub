@@ -66,6 +66,9 @@ EVENT_TYPES: dict[str, dict[str, Any]] = {
     "APPROVAL_SLA_REMINDER": {"label": "Nhắc nhở sắp quá hạn SLA phê duyệt", "default": True, "scope": "owner"},
     "APPROVAL_SLA_ESCALATED": {"label": "Cảnh báo quá hạn / chuyển cấp phê duyệt", "default": True, "scope": "owner"},
     "APPROVAL_REASSIGNED": {"label": "Chuyển giao nhiệm vụ phê duyệt", "default": True, "scope": "owner"},
+    "OPS_TICKET_ASSIGNED": {"label": "Được giao xử lý phiếu sự cố", "default": True, "scope": "owner"},
+    "OPS_TICKET_UPDATED": {"label": "Cập nhật tiến độ / hướng fix phiếu sự cố", "default": True, "scope": "owner"},
+    "OPS_TICKET_REPORTED": {"label": "Có phiếu sự cố ưu tiên cao mới", "default": True, "scope": "admin"},
 }
 
 # Chống spam thông báo hệ thống: tối đa 1 lần mỗi loại trong 60 phút.
@@ -88,6 +91,10 @@ EVENT_GROUPS: list[dict[str, Any]] = [
             "APPROVAL_SLA_ESCALATED",
             "APPROVAL_REASSIGNED",
         ],
+    },
+    {
+        "label": "Sự cố & Hỗ trợ",
+        "types": ["OPS_TICKET_ASSIGNED", "OPS_TICKET_UPDATED", "OPS_TICKET_REPORTED"],
     },
     {"label": "Hệ thống (chỉ ADMIN)", "types": ["WORKER_DOWN", "QUEUE_STUCK", "MIGRATION_DONE", "MIGRATION_FAILED"]},
 ]

@@ -1636,5 +1636,41 @@
     "migration_id": "0043_ai_analyst_model_cfg",
     "task_id": null,
     "timestamp": "2026-12-11T15:05:48.656791+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_SUPPORT_ATTACHMENT",
+    "migration_id": "0044_ops_incidents",
+    "task_id": null,
+    "timestamp": "2026-12-12T05:44:56.850145+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_SUPPORT_COMMENT",
+    "migration_id": "0044_ops_incidents",
+    "task_id": null,
+    "timestamp": "2026-12-12T05:44:56.850145+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_SUPPORT_TICKET",
+    "migration_id": "0044_ops_incidents",
+    "task_id": null,
+    "timestamp": "2026-12-12T05:44:56.850145+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_SYS_EVENT_LOG",
+    "migration_id": "0044_ops_incidents",
+    "task_id": null,
+    "timestamp": "2026-12-12T05:44:56.850145+00:00"
   }
 ]

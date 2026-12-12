@@ -643,6 +643,19 @@ def _execute_ask_pipeline(
             asst_row = get_message(conn, asst_msg_id)
         assert asst_row is not None
         _cache_live_query_result(asst_msg_id, qdata)
+        from app.services.ops_incident import sync_ai_run_event
+
+        answer_text = plan_dto.summary or "Đã thực thi truy vấn dữ liệu thành công."
+        sync_ai_run_event(
+            user_name=ctx.username,
+            question=question,
+            answer=answer_text,
+            duration_ms=duration_ms,
+            ai_msg_id=asst_msg_id,
+            trace_payload=trace_payload,
+            compiled_sql=compiled_sql,
+            status="OK",
+        )
         return _serialize_message(asst_row), qdata, plan_dto.attempts
     except ServiceError as exc:
         duration_ms = int((time.perf_counter() - started) * 1000)
@@ -674,6 +687,20 @@ def _execute_ask_pipeline(
                 error_message=exc.message[:500],
             )
             asst_row = get_message(conn, asst_msg_id)
+        from app.services.ops_incident import sync_ai_run_event
+
+        sync_ai_run_event(
+            user_name=ctx.username,
+            question=question,
+            answer=None,
+            duration_ms=duration_ms,
+            ai_msg_id=asst_msg_id,
+            trace_payload=trace_payload,
+            compiled_sql=None,
+            status="ERROR",
+            error_code=str(exc.code),
+            error_message=exc.message[:500],
+        )
         raise ServiceError(
             exc.code,
             exc.message,
@@ -703,6 +730,20 @@ def _execute_ask_pipeline(
                 error_message=err_text,
             )
             asst_row = get_message(conn, asst_msg_id)
+        from app.services.ops_incident import sync_ai_run_event
+
+        sync_ai_run_event(
+            user_name=ctx.username,
+            question=question,
+            answer=None,
+            duration_ms=duration_ms,
+            ai_msg_id=asst_msg_id,
+            trace_payload=trace_payload,
+            compiled_sql=None,
+            status="ERROR",
+            error_code=ErrorCode.INTERNAL_ERROR,
+            error_message=err_text,
+        )
         raise ServiceError(
             ErrorCode.INTERNAL_ERROR,
             err_text,

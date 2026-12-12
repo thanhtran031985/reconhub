@@ -141,6 +141,10 @@ TABLE_DESCRIPTIONS: dict[str, str] = {
     "RECON_KB_PROJECT": "Danh mục dự án nguồn trong Kho tri thức AI & Màn hình (AI Engineering Playbook)",
     "RECON_KB_ITEM": "Mục tri thức kỹ thuật, khuôn Prompt đa-stack, cảnh báo lỗi và Hồ sơ Màn hình theo 3 tầng kế thừa",
     "RECON_KB_ITEM_REVISION": "Lịch sử phiên bản chỉnh sửa và bản chụp nội dung của từng mục trong Kho tri thức AI",
+    "RECON_SYS_EVENT_LOG": "Nhật ký chạy AI, sự cố @service và lỗi UI/Worker toàn hệ thống (đã che secret)",
+    "RECON_SUPPORT_TICKET": "Phiếu báo lỗi từ end-user hoặc nâng cấp từ nhật ký hệ thống để chia team xử lý",
+    "RECON_SUPPORT_COMMENT": "Trao đổi và ghi chú xử lý trên phiếu sự cố",
+    "RECON_SUPPORT_ATTACHMENT": "Ảnh chụp màn hình / tệp đính kèm của phiếu báo lỗi",
 }
 
 _SQLITE_DIALECT = sqlite_dialect.dialect()
@@ -156,6 +160,8 @@ def domain_for_table(name: str) -> tuple[str, str]:
         name.startswith("RECON_LOOKUP_")
         or name.startswith("RECON_MAIL_")
         or name.startswith("RECON_DF_")
+        or name.startswith("RECON_SYS_")
+        or name.startswith("RECON_SUPPORT_")
         or name in ("RECON_DATA_SOURCE", "RECON_EMAIL_TEMPLATE")
     ):
         code = "admin"

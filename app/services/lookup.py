@@ -34,6 +34,7 @@ _col_mapping_cache: dict[str, dict[str, str]] = {}
 _DEFAULT_TYPES = [
     ("ISSUE_STATUS", "Trạng thái đối soát", "Quản lý vòng đời xử lý chênh lệch", "Y"),
     ("ISSUE_REASON", "Nguyên nhân chênh lệch", "Phân loại nguyên nhân phát sinh chênh lệch", "Y"),
+    ("OPS_SUPPORT_TEAM", "Nhóm xử lý sự cố (Team)", "Danh mục team phụ trách xử lý lỗi hệ thống và user báo lỗi", "Y"),
 ]
 
 _DEFAULT_CODES: list[tuple[str, str, str, int, str, str, str, str]] = [
@@ -57,6 +58,11 @@ _DEFAULT_CODES: list[tuple[str, str, str, int, str, str, str, str]] = [
         "Y",
     ),
     ("ISSUE_REASON", "OTHER", "Nguyên nhân khác", 6, "gray", "lucide:more-horizontal", "N", "Y"),
+    ("OPS_SUPPORT_TEAM", "UI", "UI / Giao diện", 1, "blue", "lucide:layout", "N", "Y"),
+    ("OPS_SUPPORT_TEAM", "BACKEND", "Backend / Nghiệp vụ", 2, "indigo", "lucide:server", "Y", "Y"),
+    ("OPS_SUPPORT_TEAM", "AI", "AI / Ollama", 3, "purple", "lucide:sparkles", "N", "Y"),
+    ("OPS_SUPPORT_TEAM", "DATA", "Dữ liệu / Oracle", 4, "teal", "lucide:database", "N", "Y"),
+    ("OPS_SUPPORT_TEAM", "INFRA", "Hệ thống / Hạ tầng", 5, "orange", "lucide:cpu", "N", "Y"),
 ]
 
 
@@ -424,7 +430,7 @@ def list_lookup_codes(ctx: Ctx, *, lookup_type: str) -> list[dict[str, Any]]:
 @service
 # Trang kết quả run (menu result) + trang xử lý chênh lệch (menu issue)
 # cũng cần đọc mã lookup để mở drawer issue — như list_reasons.
-@requires_menu("issue", "result", "lookup", any_of=True)
+@requires_menu("issue", "result", "lookup", "ops_incidents", "my_incidents", any_of=True)
 def list_active_lookup_codes(ctx: Ctx, *, lookup_type: str) -> list[dict[str, Any]]:
     """Lấy các Lookup Code đang hoạt động của 1 loại, theo DISPLAY_ORDER.
 

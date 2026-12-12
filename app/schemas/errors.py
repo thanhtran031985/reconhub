@@ -213,6 +213,11 @@ class ErrorCode(StrEnum):
     KB_BUNDLE_INVALID = "KB_BUNDLE_INVALID"
     KB_REVISION_NOT_FOUND = "KB_REVISION_NOT_FOUND"
 
+    # Trung tâm Nhật ký chạy & Báo lỗi Toàn cục (task 1004)
+    OPS_INCIDENT_NOT_FOUND = "OPS_INCIDENT_NOT_FOUND"
+    OPS_EVENT_NOT_FOUND = "OPS_EVENT_NOT_FOUND"
+    OPS_INVALID_ATTACHMENT = "OPS_INVALID_ATTACHMENT"
+
 
 class ServiceError(Exception):
     """Exception nghiệp vụ được ném trong service, bắt bởi decorator @service."""
