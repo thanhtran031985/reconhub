@@ -23,6 +23,8 @@ from app.ui.components.empty_state import empty_state
 from app.ui.components.notification import toast_error, toast_success
 from app.ui.components.ops_ticket_view import (
     STATUS_META,
+    build_bug_workflow_modals,
+    register_bug_workflow_callbacks,
     render_ticket_detail_card,
     render_tickets_master_list,
 )
@@ -49,13 +51,18 @@ def _parse_query_ticket_id(search_str: str | None) -> int | None:
     return None
 
 
-def _load_teams(ctx: Ctx | None) -> list[dict[str, str]]:
+def _load_meta_options(ctx: Ctx | None) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
     if ctx is None:
-        return []
+        return [], []
     res = get_support_metadata_options(ctx)
     if res.ok and isinstance(res.data, dict):
-        return list(res.data.get("teams") or [])
-    return []
+        return list(res.data.get("teams") or []), list(res.data.get("users") or [])
+    return [], []
+
+
+def _load_teams(ctx: Ctx | None) -> list[dict[str, str]]:
+    teams, _users = _load_meta_options(ctx)
+    return teams
 
 
 def render_my_tickets_master(
@@ -63,7 +70,15 @@ def render_my_tickets_master(
     status: str | None,
     search: str | None,
     selected_id: int | None,
+    *,
+    view_mode: str = "reported",
 ) -> tuple[Any, dict[str, Any]]:
+    mode = str(view_mode or "reported")
+    empty_titles = {
+        "reported": "Bạn chưa gửi báo lỗi nào",
+        "assigned": "Chưa có công việc nào được giao cho bạn",
+        "pending_approval": "Không có phiếu nào đang chờ bạn duyệt",
+    }
     return render_tickets_master_list(
         ctx,
         team_code=None,
@@ -71,10 +86,11 @@ def render_my_tickets_master(
         source=None,
         search=search,
         selected_id=selected_id,
-        only_mine=True,
+        only_mine=(mode == "reported"),
+        view_mode=mode,
         row_type="my-inc-tkt-row",
         retry_id="my-inc-refresh-btn",
-        empty_title="Bạn chưa gửi báo lỗi nào",
+        empty_title=empty_titles.get(mode, "Không có phiếu nào"),
     )
 
 
@@ -83,16 +99,20 @@ def render_my_ticket_detail(
     ticket_id: int | None,
     *,
     teams: list[dict[str, str]],
+    users: list[dict[str, Any]] | None = None,
+    active_tab: str = "overview",
 ) -> Any:
     return render_ticket_detail_card(
         ctx,
         ticket_id,
         teams=teams,
-        users=[],
+        users=users or [],
         allow_admin_triage=False,
         thumb_type="my-inc-att-thumb",
         cmt_input_type="my-inc-chat-input",
         cmt_btn_type="my-inc-chat-send-btn",
+        action_prefix="my-inc",
+        active_tab=active_tab,
     )
 
 
@@ -117,12 +137,14 @@ def layout(**kwargs: Any) -> Any:
         return empty_state("Không có quyền truy cập", "Vai trò hiện tại chưa được cấp quyền màn hình này.")
 
     status_options = [{"value": s, "label": STATUS_META[s][0]} for s in VALID_TICKET_STATUSES]
+    teams, users = _load_meta_options(ctx)
 
     return dmc.Box(
         [
             dmc.NotificationContainer(id="my-inc-toast-slot", position="top-right", zIndex=9999),
             dcc.Store(id="my-inc-selected-store", data=None),
             dcc.Store(id="my-inc-refresh-store", data=0),
+            build_bug_workflow_modals("my-inc", teams=teams, users=users),
             dmc.Modal(
                 id="my-inc-lightbox-modal",
                 title="Ảnh chụp màn hình đính kèm",
@@ -166,6 +188,18 @@ def layout(**kwargs: Any) -> Any:
                                                 ),
                                                 label="Tải lại danh sách",
                                             ),
+                                        ],
+                                    ),
+                                    dmc.SegmentedControl(
+                                        id="my-inc-scope",
+                                        value="reported",
+                                        size="xs",
+                                        radius="xl",
+                                        fullWidth=True,
+                                        data=[
+                                            {"value": "reported", "label": "Tôi gửi"},
+                                            {"value": "assigned", "label": "Giao cho tôi"},
+                                            {"value": "pending_approval", "label": "Chờ tôi duyệt"},
                                         ],
                                     ),
                                     dmc.Group(
@@ -214,6 +248,7 @@ def layout(**kwargs: Any) -> Any:
     Output("my-inc-selected-store", "data"),
     Input("my-inc-search", "value"),
     Input("my-inc-status", "value"),
+    Input("my-inc-scope", "value"),
     Input("my-inc-refresh-btn", "n_clicks"),
     Input("my-inc-refresh-store", "data"),
     State("my-inc-selected-store", "data"),
@@ -222,6 +257,7 @@ def layout(**kwargs: Any) -> Any:
 def handle_load_my_tickets_list(
     search: str | None,
     status: str | None,
+    view_mode: str | None,
     _refresh_clicks: int | None,
     _tick: int | None,
     selected_id: int | None,
@@ -229,7 +265,13 @@ def handle_load_my_tickets_list(
 ) -> tuple[Any, Any]:
     ctx = get_current_ctx()
     target_id = selected_id if selected_id is not None else _parse_query_ticket_id(query_search)
-    node, meta = render_my_tickets_master(ctx, status, search, target_id)
+    node, meta = render_my_tickets_master(
+        ctx,
+        status,
+        search,
+        target_id,
+        view_mode=str(view_mode or "reported"),
+    )
     visible_ids = set(meta.get("visible_ids") or [])
     next_id = target_id if (target_id is not None and target_id in visible_ids) else meta.get("first_id")
     out_sel: Any = dash.no_update if next_id == selected_id else next_id
@@ -254,11 +296,22 @@ def handle_select_my_ticket_row(n_clicks: list[int | None] | None) -> int:
     Output("my-inc-detail-pane", "children"),
     Input("my-inc-selected-store", "data"),
     Input("my-inc-refresh-store", "data"),
+    State("my-inc-detail-tab-store", "data"),
 )
-def handle_render_my_ticket_detail(selected_id: int | None, _tick: int | None) -> Any:
+def handle_render_my_ticket_detail(
+    selected_id: int | None, _tick: int | None, active_tab: str | None = "overview"
+) -> Any:
     ctx = get_current_ctx()
-    teams = _load_teams(ctx)
-    return render_my_ticket_detail(ctx, selected_id, teams=teams)
+    teams, users = _load_meta_options(ctx)
+    return render_my_ticket_detail(ctx, selected_id, teams=teams, users=users, active_tab=str(active_tab or "overview"))
+
+
+register_bug_workflow_callbacks(
+    prefix="my-inc",
+    selected_store_id="my-inc-selected-store",
+    refresh_store_id="my-inc-refresh-store",
+    toast_slot_id="my-inc-toast-slot",
+)
 
 
 @callback(

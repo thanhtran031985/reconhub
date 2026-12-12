@@ -8190,6 +8190,61 @@ tr.menus-drop-into > td {
   background-color: var(--surface);
 }
 
+.ops-action-bar {
+  padding: var(--space-8) var(--space-10);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background-color: var(--surface);
+}
+
+.ops-scope-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+}
+
+.ops-detail-tabs .mantine-Tabs-panel {
+  padding-top: var(--space-10);
+}
+
+.ops-chk-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  padding: var(--space-6) var(--space-10);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background-color: var(--surface);
+}
+
+.ops-subtask-card {
+  width: 100%;
+  text-align: left;
+  padding: var(--space-8) var(--space-10);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background-color: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+  display: block;
+}
+
+.ops-subtask-card:hover {
+  border-color: var(--primary);
+  background-color: var(--surface-2);
+}
+
+.ops-evt-item {
+  padding: var(--space-6) var(--space-10);
+  border-left: 2px solid var(--primary);
+  border-radius: 0 8px 8px 0;
+  background-color: var(--surface);
+  border-top: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
 @media (max-width: 900px) {
   .ops-page {
     height: auto;
