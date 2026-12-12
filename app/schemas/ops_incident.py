@@ -94,10 +94,20 @@ class OpsTicketEscalateDTO(BaseModel):
     team_code: str | None = Field(default=None, max_length=50)
     priority: TicketPriorityLit = "P2"
     assignee_user_id: int | None = Field(default=None, gt=0)
+    approver_user_id: int | None = Field(default=None, gt=0)
+    collaborator_user_ids: list[int] | None = None
+    start_date: date | None = None
+    due_date: date | None = None
+
+    @model_validator(mode="after")
+    def _validate_dates(self) -> OpsTicketEscalateDTO:
+        if self.start_date and self.due_date and self.due_date < self.start_date:
+            raise ValueError("Ngày hạn xử lý không được nhỏ hơn ngày bắt đầu.")
+        return self
 
 
 class OpsTicketTriageDTO(BaseModel):
-    """Cập nhật phân công Team, Assignee, Trạng thái, Root Cause & Hướng fix."""
+    """Cập nhật phân công Team, Assignee, Approver, Collaborators, Ngày & Hướng fix."""
 
     ticket_id: int = Field(gt=0)
     team_code: str | None = Field(default=None, max_length=50)
@@ -105,6 +115,7 @@ class OpsTicketTriageDTO(BaseModel):
     status: TicketStatusLit
     assignee_user_id: int | None = Field(default=None, gt=0)
     approver_user_id: int | None = Field(default=None, gt=0)
+    collaborator_user_ids: list[int] | None = None
     start_date: date | None = None
     due_date: date | None = None
     root_cause: str | None = Field(default=None, max_length=8000)
@@ -119,10 +130,20 @@ class OpsTicketTriageDTO(BaseModel):
 
 
 class OpsTicketCommentDTO(BaseModel):
-    """Bình luận trao đổi trên phiếu báo lỗi."""
+    """Bình luận trao đổi trên phiếu báo lỗi (hỗ trợ reply, đính kèm file/ảnh, gửi im lặng)."""
 
     ticket_id: int = Field(gt=0)
-    body: str = Field(min_length=1, max_length=4000)
+    body: str = Field(default="", max_length=4000)
+    reply_to_comment_id: int | None = Field(default=None, gt=0)
+    attachment_name: str | None = Field(default=None, max_length=255)
+    attachment_b64: str | None = None
+    silent: bool = False
+
+    @model_validator(mode="after")
+    def _validate_body_or_att(self) -> OpsTicketCommentDTO:
+        if not self.body.strip() and not (self.attachment_name and self.attachment_b64):
+            raise ValueError("Nội dung trao đổi hoặc tệp đính kèm không được để trống.")
+        return self
 
 
 class OpsClientErrorDTO(BaseModel):
@@ -158,6 +179,7 @@ class OpsSupportTicketFilterDTO(BaseModel):
     limit: int = Field(default=100, ge=1, le=500)
     page: int | None = Field(default=None, ge=1)
     page_size: int = Field(default=20, ge=1, le=100)
+    tree_mode: bool = False
 
 
 class OpsChecklistItemDTO(BaseModel):

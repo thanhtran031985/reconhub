@@ -92,4 +92,21 @@
     dragPayload = null;
     clearDragVisuals();
   });
+
+  // Task 1011 — Enter gửi tin nhắn trong khung Chat phiếu (Shift+Enter xuống dòng)
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Enter' || e.shiftKey || e.isComposing) return;
+    if (!e.target || typeof e.target.closest !== 'function') return;
+    const wrap = e.target.closest('.ops-chat-enter-input');
+    if (!wrap) return;
+    const bar = wrap.closest('.ops-composer-bar');
+    if (!bar) return;
+    const sendBtn = bar.querySelector('.ops-chat-send-btn');
+    if (sendBtn && !sendBtn.disabled) {
+      e.preventDefault();
+      window.setTimeout(function () {
+        if (!sendBtn.disabled) sendBtn.click();
+      }, 20);
+    }
+  });
 })();

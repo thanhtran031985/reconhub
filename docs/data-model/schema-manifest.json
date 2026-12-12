@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-12T11:22:51.664769+00:00",
+  "generated_at": "2026-12-12T16:16:58.279808+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -14799,6 +14799,33 @@
         {
           "default": null,
           "foreign_key": null,
+          "name": "REPLY_TO_COMMENT_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ATTACHMENT_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "N",
+          "foreign_key": null,
+          "name": "IS_DELETED",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
           "name": "CREATED_AT",
           "nullable": false,
           "primary_key": false,
@@ -17102,6 +17129,6 @@
       ]
     }
   ],
-  "version": "0045_bug_workflow_ext",
+  "version": "0046_ops_comment_chat_ext",
   "warnings": []
 }

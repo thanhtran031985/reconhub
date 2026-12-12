@@ -3054,6 +3054,9 @@ recon_support_comment = Table(
     ),
     Column("AUTHOR_USERNAME", String(60), nullable=False),
     Column("BODY", Text, nullable=False),
+    Column("REPLY_TO_COMMENT_ID", BigInteger().with_variant(Integer, "sqlite"), nullable=True),
+    Column("ATTACHMENT_ID", BigInteger().with_variant(Integer, "sqlite"), nullable=True),
+    Column("IS_DELETED", String(1), nullable=False, server_default="N"),
     Column("CREATED_AT", DateTime, nullable=False),
     Index("ix_ops_cmt_tkt_at", "TICKET_ID", "CREATED_AT"),
 )

@@ -256,8 +256,11 @@ def test_ops_incidents_full_e2e_and_2d_scroll(ops_live_server: dict[str, Any]) -
         page_op.keyboard.press("Escape")
         page_op.locator("#my-inc-lightbox-img").wait_for(state="hidden", timeout=10000)
 
-        # Operator chat trao đổi trong khung Chat hội thoại & reload kiểm tra lưu bền vững
-        page_op.locator("#my-inc-detail-pane textarea").last.fill("Nhờ team kiểm tra giúp mình sớm nhé.")
+        # Operator mở Tab Trao đổi riêng, chat trong khung hội thoại (Enter/Click) & không hiện notification thừa
+        page_op.locator("#my-inc-detail-pane button[role='tab']:has-text('Trao đổi')").click()
+        chat_inp = page_op.locator("#my-inc-detail-pane .ops-chat-enter-input textarea").first
+        chat_inp.wait_for(state="visible", timeout=10000)
+        chat_inp.fill("Nhờ team kiểm tra giúp mình sớm nhé.")
         page_op.locator("#my-inc-detail-pane button[aria-label='Gửi tin nhắn']").click()
         _assert_ui_responsive(page_op, "op_add_comment")
         page_op.locator("#my-inc-detail-pane .ops-chat-msg-mine", has_text="Nhờ team kiểm tra giúp mình sớm nhé.").wait_for(timeout=10000)
@@ -708,4 +711,96 @@ def test_bug_kanban_table_drawer_e2e(ops_live_server: dict[str, Any]) -> None:
         assert console_errs == [], f"Console errors: {console_errs}"
         assert page_errs == [], f"Page errors: {page_errs}"
         assert http_errs == [], f"HTTP>=400 errors: {http_errs}"
+        browser.close()
+
+
+def test_bug_chat_tree_slider_and_self_complete_e2e(ops_live_server: dict[str, Any]) -> None:
+    """Task 1011 E2E: Tab Chat riêng (upload/reply/xóa/Enter không toast), Slider %, Cây Cha-Con & Self-Complete."""
+    base_url = ops_live_server["base_url"]
+    png_file = ops_live_server["png_file"]
+    console_errs: list[str] = []
+    page_errs: list[str] = []
+    http_errs: list[str] = []
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = ctx.new_page()
+        page.on("console", lambda m: console_errs.append(m.text) if m.type == "error" and not _is_noise(m.text) else None)
+        page.on("pageerror", lambda e: page_errs.append(str(e)))
+        page.on("response", lambda r: http_errs.append(f"{r.status} {r.url}") if r.status >= 400 and not _is_noise(r.url) else None)
+
+        _login_user(page, base_url, "admin", "Test@123456")
+        page.goto(f"{base_url}/ops-incidents", wait_until="domcontentloaded")
+        page.locator("#ops-tkt-create-btn").wait_for(state="visible", timeout=15000)
+
+        # 1. Tạo Bug Cha với Assignee = Approver = admin để kiểm tra Self-Complete & Tree
+        page.locator("#ops-tkt-create-btn").click()
+        page.locator("#ops-tkt-wf-create-heading").wait_for(state="visible", timeout=10000)
+        page.locator("#ops-tkt-wf-create-heading").fill("Bug Cha Task 1011")
+        page.locator("#ops-tkt-wf-create-desc").fill("Kiểm tra cây cha con, chat riêng, slider và tự hoàn tất.")
+        page.locator("#ops-tkt-wf-create-assignee").click()
+        page.locator("[role='option']:visible:has-text('admin')").first.click()
+        page.locator("#ops-tkt-wf-create-approver").click()
+        page.locator("[role='option']:visible:has-text('admin')").first.click()
+        page.locator("#ops-tkt-wf-create-submit").click()
+        page.locator("#ops-tkt-wf-create-heading").wait_for(state="hidden", timeout=15000)
+        page.locator("#ops-tkt-master-list .ops-list-item", has_text="Bug Cha Task 1011").first.click()
+        page.locator("#ops-tkt-detail-pane", has_text="Bug Cha Task 1011").wait_for(timeout=10000)
+
+        # Kiểm tra hộp Triage có đủ Người duyệt nghiệm thu, Ngày bắt đầu, Hạn xử lý, Người phối hợp
+        assert "Người duyệt nghiệm thu" in page.locator("#ops-tkt-detail-pane").inner_text()
+        assert "Người phối hợp" in page.locator("#ops-tkt-detail-pane").inner_text()
+        assert "Ngày bắt đầu" in page.locator("#ops-tkt-detail-pane").inner_text()
+
+        # 2. Mở Tab Trao đổi riêng: Enter gửi tin + upload file im lặng (không notification) + reply + thu hồi
+        page.locator("#ops-tkt-detail-pane button[role='tab']:has-text('Trao đổi')").click()
+        page.locator("#ops-tkt-detail-pane button[role='tab'][aria-selected='true']:has-text('Trao đổi')").wait_for(timeout=5000)
+        chat_box = page.locator("#ops-tkt-detail-pane .ops-chat-enter-input textarea").first
+        chat_box.wait_for(state="visible", timeout=10000)
+        chat_box.fill("Tin nhắn Enter im lặng 1011")
+        chat_box.press("Enter")
+        page.locator("#ops-tkt-detail-pane .ops-chat-msg-mine", has_text="Tin nhắn Enter im lặng 1011").wait_for(timeout=10000)
+
+        # Upload file ảnh qua dcc.Upload trong khung chat
+        page.locator("#ops-tkt-detail-pane input[type='file']").first.set_input_files(png_file)
+        page.locator("#ops-tkt-detail-pane .ops-chat-msg-mine .ops-thumb-img").first.wait_for(state="visible", timeout=10000)
+
+        # Reply tin nhắn vừa gửi rồi Thu hồi tin nhắn đầu
+        page.locator("#ops-tkt-detail-pane button[aria-label='Trả lời tin nhắn']").first.click()
+        page.locator("#ops-tkt-detail-pane .ops-chat-reply-banner", has_text="Đang trả lời").wait_for(timeout=10000)
+        chat_box2 = page.locator("#ops-tkt-detail-pane .ops-chat-enter-input textarea").first
+        chat_box2.fill("Phản hồi trích dẫn")
+        chat_box2.press("Enter")
+        page.locator("#ops-tkt-detail-pane .ops-chat-reply-quote").first.wait_for(timeout=10000)
+
+        page.locator("#ops-tkt-detail-pane button[aria-label='Thu hồi tin nhắn']").first.click()
+        page.locator("#ops-tkt-detail-pane .ops-chat-msg", has_text="Tin nhắn đã thu hồi").first.wait_for(timeout=10000)
+
+        # 3. Thêm việc con -> Master List & Bảng lồng thụt cấp ↳ dưới cha + Cha hiển thị 'Tự tính từ việc con'
+        page.locator("#ops-tkt-detail-pane button[role='tab']:has-text('Công việc con')").click()
+        page.locator("#ops-tkt-detail-pane button:has-text('Thêm công việc con')").click()
+        page.locator("#ops-tkt-wf-create-heading").fill("Việc Con 1011")
+        page.locator("#ops-tkt-wf-create-desc").fill("Kiểm tra lồng cây cha con.")
+        page.locator("#ops-tkt-wf-create-submit").click()
+        page.locator("#ops-tkt-wf-create-heading").wait_for(state="hidden", timeout=15000)
+        page.locator("#ops-tkt-master-list .ops-list-item.is-child", has_text="↳ Việc Con 1011").wait_for(timeout=10000)
+
+        # Chuyển sang Bảng -> thấy hàng con thụt cấp ↳
+        page.locator("#ops-tkt-view-mode label:has-text('Bảng')").click()
+        page.locator(".ops-table-wrap", has_text="↳ Việc Con 1011").wait_for(timeout=10000)
+        page.locator("#ops-tkt-view-mode label:has-text('Chi tiết')").click()
+
+        # 4. Bắt đầu xử lý Bug Cha -> thấy nút 'Hoàn tất' (vì Assignee == Approver == admin) & Slider bị khóa do có con
+        page.locator("#ops-tkt-master-list .ops-list-item", has_text="Bug Cha Task 1011").first.click()
+        page.locator("#ops-tkt-detail-pane button:has-text('Bắt đầu xử lý')").click()
+        page.locator("#ops-tkt-detail-pane button.mantine-Button-root:has-text('Hoàn tất')").wait_for(state="visible", timeout=10000)
+        assert "Tự tính từ việc con" in page.locator("#ops-tkt-detail-pane").inner_text()
+        page.locator("#ops-tkt-detail-pane button.mantine-Button-root:has-text('Hoàn tất')").click()
+        page.locator("#ops-tkt-detail-pane", has_text="Đã kiểm tra").wait_for(timeout=10000)
+
+        assert console_errs == [], f"Console errors: {console_errs}"
+        assert page_errs == [], f"Page errors: {page_errs}"
+        assert http_errs == [], f"HTTP>=400 errors: {http_errs}"
+        ctx.close()
         browser.close()

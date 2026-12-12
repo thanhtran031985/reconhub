@@ -20,7 +20,7 @@ from app.services.ops_incident import (
 )
 from app.services.perm import effective_menus
 from app.ui.components.empty_state import empty_state
-from app.ui.components.notification import toast_error, toast_success
+from app.ui.components.notification import toast_error
 from app.ui.components.ops_ticket_view import (
     STATUS_META,
     build_bug_workflow_modals,
@@ -116,13 +116,27 @@ def render_my_ticket_detail(
     )
 
 
-def send_my_ticket_chat_action(ctx: Ctx | None, *, ticket_id: int, body: str | None) -> dict[str, Any]:
+def send_my_ticket_chat_action(
+    ctx: Ctx | None,
+    *,
+    ticket_id: int,
+    body: str | None,
+    reply_to_comment_id: int | None = None,
+) -> dict[str, Any]:
     if ctx is None:
         return {"ok": False, "message": "Chưa đăng nhập."}
     clean_body = str(body or "").strip()
     if not clean_body:
         return {"ok": False, "message": "Vui lòng nhập nội dung tin nhắn."}
-    res = add_ticket_comment(ctx, OpsTicketCommentDTO(ticket_id=int(ticket_id), body=clean_body))
+    res = add_ticket_comment(
+        ctx,
+        OpsTicketCommentDTO(
+            ticket_id=int(ticket_id),
+            body=clean_body,
+            reply_to_comment_id=reply_to_comment_id,
+            silent=True,
+        ),
+    )
     if not res.ok or not isinstance(res.data, dict):
         return {"ok": False, "message": res.message or "Không thể gửi tin nhắn."}
     return {"ok": True, "message": "Đã gửi tin nhắn tới bộ phận hỗ trợ.", "ticket": res.data}
@@ -326,25 +340,19 @@ def handle_render_my_ticket_detail(
     return render_my_ticket_detail(ctx, selected_id, teams=teams, users=users, active_tab=str(active_tab or "overview"))
 
 
-register_bug_workflow_callbacks(
-    prefix="my-inc",
-    selected_store_id="my-inc-selected-store",
-    refresh_store_id="my-inc-refresh-store",
-    toast_slot_id="my-inc-toast-slot",
-)
-
-
 @callback(
     Output("my-inc-refresh-store", "data"),
     Output("my-inc-toast-slot", "sendNotifications"),
     Input({"type": "my-inc-chat-send-btn", "index": ALL}, "n_clicks"),
     State({"type": "my-inc-chat-input", "index": ALL}, "value"),
+    State({"type": "my-inc-chat-reply-store", "index": ALL}, "data"),
     State("my-inc-refresh-store", "data"),
     prevent_initial_call=True,
 )
 def handle_send_my_ticket_chat(
     n_clicks: list[int | None] | None,
     body_vals: list[Any],
+    reply_vals: list[Any],
     tick: int | None,
 ) -> tuple[Any, Any]:
     if not any(c for c in (n_clicks or []) if c):
@@ -354,10 +362,24 @@ def handle_send_my_ticket_chat(
     if not isinstance(trig, dict) or trig.get("index") is None or ctx is None:
         raise dash.exceptions.PreventUpdate
     tid = int(trig["index"])
-    res = send_my_ticket_chat_action(ctx, ticket_id=tid, body=body_vals[0] if body_vals else "")
+    rep_id = int(reply_vals[0]) if reply_vals and reply_vals[0] else None
+    res = send_my_ticket_chat_action(
+        ctx,
+        ticket_id=tid,
+        body=body_vals[0] if body_vals else "",
+        reply_to_comment_id=rep_id,
+    )
     if not res["ok"]:
         return dash.no_update, [toast_error(str(res["message"]))]
-    return int(tick or 0) + 1, [toast_success(str(res["message"]))]
+    return int(tick or 0) + 1, dash.no_update
+
+
+register_bug_workflow_callbacks(
+    prefix="my-inc",
+    selected_store_id="my-inc-selected-store",
+    refresh_store_id="my-inc-refresh-store",
+    toast_slot_id="my-inc-toast-slot",
+)
 
 
 @callback(
