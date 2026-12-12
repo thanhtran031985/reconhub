@@ -566,7 +566,10 @@ def explain_compiled_sql(
         parts.append(f"áp dụng {len(resolved.resolved_rls)} chính sách bảo mật dòng (RLS)")
     if binds:
         parts.append(f"tham số hóa {len(binds)} bind param an toàn ({', '.join(sorted(binds.keys()))})")
-    parts.append(f"giới hạn tối đa {intent.limit} dòng")
+    if int(intent.limit or 10000) < 10000:
+        parts.append(f"giới hạn Top {intent.limit} dòng")
+    else:
+        parts.append("hiển thị phân trang 20 dòng/trang trên toàn bộ dữ liệu (xuất file tối đa 50.000 dòng)")
     if compiled_sql:
         parts.append("và đã qua kiểm tra chỉ đọc SELECT-only của SQL Guard.")
     return "; ".join(parts)

@@ -445,3 +445,18 @@ def test_sanitize_handles_sort_zero_id_and_single_list_scalar_filter() -> None:
     assert plan.attempts == 1
     assert plan.intent["filters"][0]["value"] == "2026-01-01"
     assert plan.intent["sorts"] == [{"target_type": "MEASURE", "id": 14, "alias": None, "direction": "DESC"}]
+    assert "phân trang 20 dòng/trang trên toàn bộ dữ liệu" in plan.sql_explanation
+
+    # Với câu hỏi Top N (limit < 10000) -> giải thích rõ giới hạn Top N dòng
+    payload_top5 = {
+        "intent": {"dimensions": [{"field_id": 11}], "measures": [{"field_id": 14, "aggregation": "SUM"}], "limit": 5, "visual_type": "TABLE"},
+        "chart_spec": {"chart_type": "table", "title": "Top 5"},
+        "summary": "Top 5",
+    }
+    plan_top5 = plan_question_with_ollama(
+        _FakeOllamaClient([json.dumps(payload_top5)]),  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Top 5 chi nhánh",
+        bundle=_sample_bundle(),
+    )
+    assert "giới hạn Top 5 dòng" in plan_top5.sql_explanation

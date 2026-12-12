@@ -460,6 +460,20 @@ def get_session_detail(ctx: Ctx, session_id: int) -> dict[str, Any]:
 
 @service
 @requires_menu("ai_analyst")
+def get_running_message_progress(ctx: Ctx, msg_id: int) -> dict[str, Any]:
+    """Đọc nhanh trạng thái + trace của đúng 1 message đang chạy (không tải lại toàn bộ lịch sử phiên)."""
+    eng = get_recon_engine()
+    with eng.connect() as conn:
+        msg = get_message(conn, msg_id)
+        if msg is None:
+            raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy tiến trình xử lý AI.")
+        _check_session_owner(ctx, get_session(conn, int(msg["SESSION_ID"])))
+    cleaned = _mark_orphaned_running_messages(eng, [msg])
+    return _serialize_message(cleaned[0])
+
+
+@service
+@requires_menu("ai_analyst")
 def delete_session(ctx: Ctx, session_id: int) -> dict[str, Any]:
     eng = get_recon_engine()
     with eng.begin() as conn:

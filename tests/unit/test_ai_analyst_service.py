@@ -463,4 +463,11 @@ def test_stale_orphaned_running_message_auto_recovered(analyst_env: dict[str, An
     msg = det.data["messages"][0]
     assert msg["status"] == "ERROR"
     assert msg["trace"]["steps"][0]["status"] == "ERROR"
+
+    # Kiểm tra get_running_message_progress (đọc nhẹ 1 message + Anti-IDOR)
+    op2 = analyst_env["op2"]
+    prog_ok = pytest.importorskip("app.services.ai_analyst").get_running_message_progress(op1, int(msg["id"]))
+    assert prog_ok.ok and int(prog_ok.data["id"]) == int(msg["id"])
+    prog_idor = pytest.importorskip("app.services.ai_analyst").get_running_message_progress(op2, int(msg["id"]))
+    assert not prog_idor.ok and prog_idor.code == ErrorCode.FORBIDDEN
     delete_session(op1, sid)

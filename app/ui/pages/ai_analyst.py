@@ -33,6 +33,7 @@ from app.services.ai_analyst import (
     get_cached_query_result,
     get_message_table_page,
     get_model_ai_fields_config,
+    get_running_message_progress,
     get_session_detail,
     list_active_models_for_analyst,
     list_ollama_models_for_analyst,
@@ -581,6 +582,141 @@ def _render_sidebar_sessions(sessions: list[dict[str, Any]], active_sess_id: int
     return html.Div(rows, className="ai-analyst-session-list")
 
 
+def _render_single_message_item(msg: dict[str, Any], active_msg_id: int | None) -> Any:
+    """Dựng 1 bong bóng tin nhắn (USER hoặc ASSISTANT kèm trace/visual/footer)."""
+    is_user = str(msg.get("role") or "") == "USER"
+    mid = int(msg["id"])
+    hhmm = _format_hhmm(msg.get("created_at"))
+    if is_user:
+        return html.Div(
+            className="chat-msg-row chat-msg-mine",
+            children=[
+                html.Div(
+                    className="chat-msg-col",
+                    children=[
+                        html.Div(
+                            className="chat-bubble-wrap",
+                            children=[
+                                html.Div(
+                                    className="chat-msg-bubble",
+                                    children=[
+                                        html.Div(str(msg.get("content") or ""), className="chat-msg-body"),
+                                        html.Div(
+                                            className="chat-msg-foot",
+                                            children=[
+                                                html.Span(hhmm),
+                                                html.Span("✓✓", className="chat-msg-ticks chat-msg-ticks-seen"),
+                                            ],
+                                        ),
+                                    ],
+                                )
+                            ],
+                        )
+                    ],
+                )
+            ],
+        )
+
+    status = str(msg.get("status") or "OK")
+    is_selected = active_msg_id == mid
+    inline_card: Any = None
+
+    if status == "OK" and msg.get("intent"):
+        qdata = _preview_data_for_msg(msg)
+        chart_spec = msg.get("chart_spec") or {}
+        if qdata is not None:
+            raw_total = qdata.get("total")
+            total_val = int(raw_total if raw_total is not None else (msg.get("row_count") or 0))
+            page_val = int(qdata.get("page") or 1)
+            psize_val = int(qdata.get("page_size") or _TABLE_PAGE_SIZE)
+            inline_card = html.Div(
+                className="ai-analyst-result-card",
+                children=render_output_visual(
+                    chart_spec=chart_spec,
+                    columns=list(qdata.get("columns") or []),
+                    rows=list(qdata.get("rows") or []),
+                    total_rows=total_val,
+                    msg_id=mid,
+                    page=page_val,
+                    page_size=psize_val,
+                ),
+            )
+        else:
+            inline_card = html.Div(
+                className="ai-analyst-result-card",
+                children=dmc.Text(
+                    "Phiên bản cũ chưa có cache hiển thị. Bấm Kiểm chứng & SQL -> Chạy lại Test để nạp kết quả.",
+                    size="xs",
+                    c="dimmed",
+                ),
+            )
+
+    foot_parts: list[Any] = []
+    if status == "RUNNING":
+        foot_parts.append(dmc.Badge("Đang xử lý", color="blue", size="xs", variant="light"))
+    elif status == "ERROR":
+        foot_parts.append(dmc.Badge("Lỗi", color="red", size="xs", variant="light"))
+    else:
+        rc = msg.get("row_count")
+        foot_parts.append(dmc.Badge(f"{rc if rc is not None else 0} dòng", color="blue", size="xs", variant="light"))
+        if msg.get("intent"):
+            foot_parts.append(
+                dmc.Button(
+                    "Đang chọn trên Toolbar" if is_selected else "Chọn lên Toolbar",
+                    id={"type": "ai-analyst-inspect-msg", "msg_id": mid},
+                    size="compact-xs",
+                    variant="filled" if is_selected else "subtle",
+                    color="blue",
+                )
+            )
+    if hhmm:
+        foot_parts.append(html.Span(hhmm))
+
+    return html.Div(
+        className="chat-msg-row chat-msg-other",
+        children=[
+            html.Div("AI", className="chat-avatar chat-avatar-sm chat-av-1 chat-msg-avatar"),
+            html.Div(
+                className="chat-msg-col",
+                children=[
+                    html.Div(
+                        className="chat-bubble-wrap",
+                        children=[
+                            html.Div(
+                                className="chat-msg-bubble",
+                                children=[
+                                    html.Div("Trợ lý AI Dữ liệu", className="chat-msg-sender"),
+                                    html.Div(str(msg.get("content") or ""), className="chat-msg-body"),
+                                    _render_trace_steps_block(
+                                        msg, open_by_default=(status in ("RUNNING", "ERROR") or is_selected)
+                                    ),
+                                    inline_card,
+                                    html.Div(foot_parts, className="chat-msg-foot"),
+                                ],
+                            )
+                        ],
+                    )
+                ],
+            ),
+        ],
+    )
+
+
+def _render_live_progress_bubbles(user_msg: dict[str, Any] | None, asst_msg: dict[str, Any] | None) -> Any:
+    """Chỉ dựng luồng đang xử lý ở cuối chat để polling không re-render toàn bộ biểu đồ/bảng cũ."""
+    live_items: list[Any] = []
+    if user_msg is not None:
+        live_items.append(_render_single_message_item(user_msg, None))
+    if asst_msg is not None:
+        live_items.append(_render_single_message_item(asst_msg, None))
+    if not live_items:
+        return None
+    return html.Div(
+        className="chat-stream-inner ai-analyst-live-stream",
+        children=[html.Div(live_items, className="chat-messages-stream")],
+    )
+
+
 def _render_chat_messages(messages: list[dict[str, Any]], active_msg_id: int | None, *, user_name: str = "") -> Any:
     if not messages:
         hello_name = (user_name or "").strip() or "bạn"
@@ -616,129 +752,7 @@ def _render_chat_messages(messages: list[dict[str, Any]], active_msg_id: int | N
             ],
         )
 
-    items: list[Any] = []
-    for msg in messages:
-        is_user = str(msg.get("role") or "") == "USER"
-        mid = int(msg["id"])
-        hhmm = _format_hhmm(msg.get("created_at"))
-        if is_user:
-            items.append(
-                html.Div(
-                    className="chat-msg-row chat-msg-mine",
-                    children=[
-                        html.Div(
-                            className="chat-msg-col",
-                            children=[
-                                html.Div(
-                                    className="chat-bubble-wrap",
-                                    children=[
-                                        html.Div(
-                                            className="chat-msg-bubble",
-                                            children=[
-                                                html.Div(str(msg.get("content") or ""), className="chat-msg-body"),
-                                                html.Div(
-                                                    className="chat-msg-foot",
-                                                    children=[
-                                                        html.Span(hhmm),
-                                                        html.Span("✓✓", className="chat-msg-ticks chat-msg-ticks-seen"),
-                                                    ],
-                                                ),
-                                            ],
-                                        )
-                                    ],
-                                )
-                            ],
-                        )
-                    ],
-                )
-            )
-            continue
-
-        status = str(msg.get("status") or "OK")
-        is_selected = active_msg_id == mid
-        inline_card: Any = None
-
-        if status == "OK" and msg.get("intent"):
-            qdata = _preview_data_for_msg(msg)
-            chart_spec = msg.get("chart_spec") or {}
-            if qdata is not None:
-                raw_total = qdata.get("total")
-                total_val = int(raw_total if raw_total is not None else (msg.get("row_count") or 0))
-                page_val = int(qdata.get("page") or 1)
-                psize_val = int(qdata.get("page_size") or _TABLE_PAGE_SIZE)
-                inline_card = html.Div(
-                    className="ai-analyst-result-card",
-                    children=render_output_visual(
-                        chart_spec=chart_spec,
-                        columns=list(qdata.get("columns") or []),
-                        rows=list(qdata.get("rows") or []),
-                        total_rows=total_val,
-                        msg_id=mid,
-                        page=page_val,
-                        page_size=psize_val,
-                    ),
-                )
-            else:
-                inline_card = html.Div(
-                    className="ai-analyst-result-card",
-                    children=dmc.Text(
-                        "Phiên bản cũ chưa có cache hiển thị. Bấm Kiểm chứng & SQL -> Chạy lại Test để nạp kết quả.",
-                        size="xs",
-                        c="dimmed",
-                    ),
-                )
-
-        foot_parts: list[Any] = []
-        if status == "RUNNING":
-            foot_parts.append(dmc.Badge("Đang xử lý", color="blue", size="xs", variant="light"))
-        elif status == "ERROR":
-            foot_parts.append(dmc.Badge("Lỗi", color="red", size="xs", variant="light"))
-        else:
-            rc = msg.get("row_count")
-            foot_parts.append(dmc.Badge(f"{rc if rc is not None else 0} dòng", color="blue", size="xs", variant="light"))
-            if msg.get("intent"):
-                foot_parts.append(
-                    dmc.Button(
-                        "Đang chọn trên Toolbar" if is_selected else "Chọn lên Toolbar",
-                        id={"type": "ai-analyst-inspect-msg", "msg_id": mid},
-                        size="compact-xs",
-                        variant="filled" if is_selected else "subtle",
-                        color="blue",
-                    )
-                )
-        if hhmm:
-            foot_parts.append(html.Span(hhmm))
-
-        items.append(
-            html.Div(
-                className="chat-msg-row chat-msg-other",
-                children=[
-                    html.Div("AI", className="chat-avatar chat-avatar-sm chat-av-1 chat-msg-avatar"),
-                    html.Div(
-                        className="chat-msg-col",
-                        children=[
-                            html.Div(
-                                className="chat-bubble-wrap",
-                                children=[
-                                    html.Div(
-                                        className="chat-msg-bubble",
-                                        children=[
-                                            html.Div("Trợ lý AI Dữ liệu", className="chat-msg-sender"),
-                                            html.Div(str(msg.get("content") or ""), className="chat-msg-body"),
-                                            _render_trace_steps_block(
-                                                msg, open_by_default=(status in ("RUNNING", "ERROR") or is_selected)
-                                            ),
-                                            inline_card,
-                                            html.Div(foot_parts, className="chat-msg-foot"),
-                                        ],
-                                    )
-                                ],
-                            )
-                        ],
-                    ),
-                ],
-            )
-        )
+    items = [_render_single_message_item(msg, active_msg_id) for msg in messages]
 
     return html.Div(
         className="chat-stream-inner",
@@ -975,7 +989,7 @@ def layout(**_kwargs: Any) -> Any:
                     "table_pages": {},
                 },
             ),
-            dcc.Interval(id="ai-analyst-poll-interval", interval=700, disabled=True),
+            dcc.Interval(id="ai-analyst-poll-interval", interval=1800, disabled=True),
             html.Div(
                 className="chat-workspace ai-analyst-workspace",
                 children=[
@@ -1104,11 +1118,17 @@ def layout(**_kwargs: Any) -> Any:
                                             html.Div(
                                                 id="ai-analyst-messages-pane",
                                                 className="chat-messages-pane",
-                                                children=_render_chat_messages(
-                                                    init_messages,
-                                                    init_active_mid,
-                                                    user_name=ctx.full_name or ctx.username,
-                                                ),
+                                                children=[
+                                                    html.Div(
+                                                        id="ai-analyst-messages-history",
+                                                        children=_render_chat_messages(
+                                                            init_messages,
+                                                            init_active_mid,
+                                                            user_name=ctx.full_name or ctx.username,
+                                                        ),
+                                                    ),
+                                                    html.Div(id="ai-analyst-live-progress-host"),
+                                                ],
                                             ),
                                             html.Div(id="ai-analyst-chat-feedback", style={"padding": "0 var(--space-12)"}),
                                             html.Div(
@@ -1395,9 +1415,11 @@ def on_fields_modal_action(
     Output("ai-analyst-sql-slider", "className"),
     Output("ai-analyst-session-list-wrap", "children"),
     Output("ai-analyst-top-toolbar-host", "children"),
-    Output("ai-analyst-messages-pane", "children"),
+    Output("ai-analyst-messages-history", "children"),
+    Output("ai-analyst-live-progress-host", "children"),
     Output("ai-analyst-panel-sql", "children"),
     Output("ai-analyst-btn-retest", "disabled"),
+    Output("ai-analyst-btn-send", "disabled"),
     Output("ai-analyst-chat-feedback", "children"),
     Output("ai-analyst-question-input", "value"),
     Input("ai-analyst-btn-new-session", "n_clicks"),
@@ -1448,7 +1470,7 @@ def on_analyst_action(
 ) -> tuple[Any, ...]:
     ctx = get_current_ctx()
     if ctx is None:
-        return (no_update,) * 11
+        return (no_update,) * 13
 
     trig = dash.ctx.triggered_id
     state = dict(state_data or {})
@@ -1459,6 +1481,7 @@ def on_analyst_action(
     slider_open: bool = bool(state.get("slider_open", False))
     preferred_view: str = str(state.get("preferred_view") or "table").lower()
     table_pages: dict[str, int] = {str(k): int(v) for k, v in dict(state.get("table_pages") or {}).items()}
+    live_user_msg: dict[str, Any] | None = state.get("live_user_msg")
     feedback: Any = None
     clear_q: Any = no_update
     draft_new = False
@@ -1467,13 +1490,13 @@ def on_analyst_action(
         sidebar_open = not sidebar_open
         new_state = {**state, "sidebar_open": sidebar_open}
         sb_cls = "ai-analyst-sidebar" if sidebar_open else "ai-analyst-sidebar ai-analyst-sidebar-closed"
-        return (new_state, no_update, sb_cls, no_update, no_update, no_update, no_update, no_update, no_update, no_update, no_update)
+        return (new_state, no_update, sb_cls, no_update, no_update, no_update, no_update, no_update, no_update, no_update, no_update, no_update, no_update)
 
     if trig == "ai-analyst-btn-toggle-sql-slider":
         slider_open = not slider_open
         new_state = {**state, "slider_open": slider_open}
         sl_cls = "ai-analyst-sql-slider" if slider_open else "ai-analyst-sql-slider ai-analyst-slider-closed"
-        return (new_state, no_update, no_update, sl_cls, no_update, no_update, no_update, no_update, no_update, no_update, no_update)
+        return (new_state, no_update, no_update, sl_cls, no_update, no_update, no_update, no_update, no_update, no_update, no_update, no_update, no_update)
 
     if trig == "ai-analyst-btn-close-sql-slider":
         new_state = {**state, "slider_open": False}
@@ -1489,7 +1512,34 @@ def on_analyst_action(
             no_update,
             no_update,
             no_update,
+            no_update,
+            no_update,
         )
+
+    # Nhánh poll nhẹ: CHỈ đọc 1 dòng message đang chạy & cập nhật #ai-analyst-live-progress-host,
+    # tuyệt đối không load lại danh sách phiên hay vẽ lại bảng/biểu đồ cũ khi đang chờ Ollama.
+    if trig == "ai-analyst-poll-interval":
+        if running_msg_id is None:
+            return (no_update, True, no_update, no_update, no_update, no_update, no_update, None, no_update, no_update, False, no_update, no_update)
+        pres = get_running_message_progress(ctx, int(running_msg_id))
+        if pres.ok and isinstance(pres.data, dict) and str(pres.data.get("status") or "") == "RUNNING":
+            live_msg = pres.data
+            live_dom = _render_live_progress_bubbles(live_user_msg, live_msg)
+            return (
+                no_update,
+                False,
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                live_dom,
+                _render_sql_panel(live_msg) if slider_open else no_update,
+                no_update,
+                True,
+                no_update,
+                no_update,
+            )
 
     if trig == "ai-analyst-btn-new-session":
         # Phong cách Gemini / Claude: chỉ đưa về màn hình sẵn sàng, chưa ghi phiên rỗng vào DB
@@ -1497,39 +1547,49 @@ def on_analyst_action(
         sess_id = None
         active_msg_id = None
         running_msg_id = None
+        live_user_msg = None
         preferred_view = "table"
         draft_new = True
         clear_q = ""
 
     elif isinstance(trig, dict) and trig.get("type") == "ai-analyst-select-session":
         if not any(sel_sess_clicks or []):
-            return (no_update,) * 11
+            return (no_update,) * 13
         sess_id = int(trig["session_id"])
         active_msg_id = None
         running_msg_id = None
+        live_user_msg = None
 
     elif isinstance(trig, dict) and trig.get("type") == "ai-analyst-del-session":
         if not any(del_sess_clicks or []):
-            return (no_update,) * 11
+            return (no_update,) * 13
         del_id = int(trig["session_id"])
         dres = delete_session(ctx, del_id)
         if not dres.ok:
             feedback = error_state(title="Không xóa được phiên", message=dres.message or "Lỗi xóa phiên.")
-            return (no_update,) * 9 + (feedback, no_update)
+            return (no_update,) * 11 + (feedback, no_update)
         if sess_id == del_id:
             sess_id = None
             active_msg_id = None
             running_msg_id = None
+            live_user_msg = None
 
     elif trig == "ai-analyst-btn-send":
         qtext = (question_val or "").strip()
         if not qtext:
             feedback = error_state(title="Thiếu câu hỏi", message="Vui lòng nhập câu hỏi tiếng Việt trước khi gửi.")
-            return (no_update,) * 9 + (feedback, no_update)
+            return (no_update,) * 11 + (feedback, no_update)
+        if running_msg_id is not None:
+            chk_live = get_running_message_progress(ctx, int(running_msg_id))
+            if chk_live.ok and isinstance(chk_live.data, dict) and str(chk_live.data.get("status") or "") == "RUNNING":
+                return (no_update,) * 13
+            running_msg_id = None
+
+        created_new_sess = False
         if not sess_id:
             if not model_val or ":" not in model_val:
                 feedback = error_state(title="Thiếu mô hình", message="Cần có ít nhất một Semantic Model ACTIVE.")
-                return (no_update,) * 9 + (feedback, no_update)
+                return (no_update,) * 11 + (feedback, no_update)
             mid_s, vid_s = model_val.split(":", 1)
             cres = create_session(
                 ctx,
@@ -1542,8 +1602,9 @@ def on_analyst_action(
             )
             if not cres.ok or not isinstance(cres.data, dict):
                 feedback = error_state(title="Không tạo được phiên", message=cres.message or "Lỗi tạo phiên.")
-                return (no_update,) * 9 + (feedback, no_update)
+                return (no_update,) * 11 + (feedback, no_update)
             sess_id = int(cres.data["id"])
+            created_new_sess = True
 
         parsed_timeout = int(timeout_val) if timeout_val is not None else None
         jres = start_ask_job(
@@ -1559,8 +1620,45 @@ def on_analyst_action(
         if not jres.ok or not isinstance(jres.data, dict):
             feedback = error_state(title="Không khởi chạy được truy vấn", message=jres.message or "Lỗi khởi tạo AI Analyst.")
         else:
-            running_msg_id = int(jres.data["assistant_message"]["id"])
+            live_user_msg = jres.data["user_message"]
+            live_asst_msg = jres.data["assistant_message"]
+            running_msg_id = int(live_asst_msg["id"])
             active_msg_id = running_msg_id
+            # Trả về ngay luồng live mà không vẽ lại toàn bộ bảng/biểu đồ cũ -> hết khựng màn hình khi bấm Enter
+            new_state_fast = {
+                "session_id": sess_id,
+                "active_msg_id": active_msg_id,
+                "running_msg_id": running_msg_id,
+                "sidebar_open": sidebar_open,
+                "slider_open": slider_open,
+                "preferred_view": preferred_view,
+                "table_pages": table_pages,
+                "live_user_msg": live_user_msg,
+            }
+            sb_update: Any = no_update
+            hist_update: Any = no_update
+            if created_new_sess:
+                sres_fast = list_sessions(ctx)
+                vis_fast = _visible_sidebar_sessions(
+                    sres_fast.data if sres_fast.ok and isinstance(sres_fast.data, list) else []
+                )
+                sb_update = _render_sidebar_sessions(vis_fast, sess_id)
+                hist_update = None
+            return (
+                new_state_fast,
+                False,
+                no_update,
+                no_update,
+                sb_update,
+                no_update,
+                hist_update,
+                _render_live_progress_bubbles(live_user_msg, live_asst_msg),
+                _render_sql_panel(live_asst_msg) if slider_open else no_update,
+                True,
+                True,
+                None,
+                "",
+            )
 
     elif isinstance(trig, str) and trig.startswith("ai-analyst-tb-view-"):
         target_mode = trig.removeprefix("ai-analyst-tb-view-")
@@ -1573,7 +1671,7 @@ def on_analyst_action(
 
     elif isinstance(trig, dict) and trig.get("type") == "ai-analyst-inspect-msg":
         if not any(inspect_msg_clicks or []):
-            return (no_update,) * 11
+            return (no_update,) * 13
         target_mid = int(trig["msg_id"])
         active_msg_id = target_mid
         slider_open = True
@@ -1594,15 +1692,17 @@ def on_analyst_action(
             no_update,
             _render_top_toolbar(inspected_msg, preferred_view=preferred_view),
             _render_chat_messages(messages_insp, active_msg_id, user_name=ctx.full_name or ctx.username),
+            no_update,
             _render_sql_panel(inspected_msg),
             can_retest,
+            no_update,
             no_update,
             no_update,
         )
 
     elif isinstance(trig, dict) and trig.get("type") == "ai-analyst-table-page":
         if not any(table_page_clicks or []):
-            return (no_update,) * 11
+            return (no_update,) * 13
         target_mid = int(trig["msg_id"])
         cur_p = int(table_pages.get(str(target_mid), 1))
         target_page = max(1, cur_p - 1) if str(trig.get("dir") or "") == "prev" else cur_p + 1
@@ -1661,6 +1761,9 @@ def on_analyst_action(
                 active_msg = asst_msgs[-1]
                 active_msg_id = int(active_msg["id"])
 
+    if not still_running:
+        live_user_msg = None
+
     sb_cls = "ai-analyst-sidebar" if sidebar_open else "ai-analyst-sidebar ai-analyst-sidebar-closed"
     sl_cls = "ai-analyst-sql-slider" if slider_open else "ai-analyst-sql-slider ai-analyst-slider-closed"
     new_state = {
@@ -1671,22 +1774,8 @@ def on_analyst_action(
         "slider_open": slider_open,
         "preferred_view": preferred_view,
         "table_pages": table_pages,
+        "live_user_msg": live_user_msg,
     }
-
-    if trig == "ai-analyst-poll-interval" and still_running:
-        return (
-            new_state,
-            False,
-            no_update,
-            no_update,
-            no_update,
-            no_update,
-            _render_chat_messages(messages, active_msg_id, user_name=ctx.full_name or ctx.username),
-            _render_sql_panel(active_msg) if slider_open else no_update,
-            no_update,
-            feedback,
-            no_update,
-        )
 
     can_retest = not (active_msg and active_msg.get("intent") and not still_running)
     return (
@@ -1697,8 +1786,10 @@ def on_analyst_action(
         _render_sidebar_sessions(sessions, final_sess_id),
         _render_top_toolbar(active_msg, preferred_view=preferred_view),
         _render_chat_messages(messages, active_msg_id, user_name=ctx.full_name or ctx.username),
+        None,
         _render_sql_panel(active_msg),
         can_retest,
+        still_running,
         feedback,
         clear_q,
     )

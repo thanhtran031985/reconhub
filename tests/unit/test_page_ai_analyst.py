@@ -84,6 +84,8 @@ def test_ai_analyst_layout_uses_chat_master_detail_and_tabs(monkeypatch: pytest.
     assert "Xin chào Admin" in rendered
     assert "chat-detail-header" in rendered
     assert "chat-messages-pane" in rendered
+    assert "ai-analyst-messages-history" in rendered
+    assert "ai-analyst-live-progress-host" in rendered
     assert "chat-composer-card" in rendered
     assert "chat-send-circle-btn" in rendered
     assert "Kiểm chứng & SQL" in rendered

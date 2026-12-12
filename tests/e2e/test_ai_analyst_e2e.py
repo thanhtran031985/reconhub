@@ -379,13 +379,13 @@ def test_ai_analyst_full_e2e_and_2d_scroll(e2e_analyst_env: dict[str, str]) -> N
         _assert_ui_responsive(page, "draft_switch_table")
         assert "ai-analyst-rail-btn-active" in (page.locator("#ai-analyst-tb-view-table").get_attribute("class") or "")
 
-        # 4. Bấm chip câu hỏi mẫu & gửi -> Tự tạo phiên theo câu hỏi, mặc định hiển thị dmc.Table (20 dòng/trang)
+        # 4. Bấm chip câu hỏi mẫu & bấm Enter trực tiếp -> không khựng màn hình, tự tạo phiên, mặc định hiển thị dmc.Table (20 dòng/trang)
         page.locator('[id*="ai-analyst-sample-chip"]').first.click()
         _assert_ui_responsive(page, "sample_chip")
         q_chip = page.locator("#ai-analyst-question-input").input_value()
         assert q_chip != ""
-        page.locator("#ai-analyst-btn-send").click()
-        _assert_ui_responsive(page, "send_question")
+        page.locator("#ai-analyst-question-input").press("Enter")
+        _assert_ui_responsive(page, "send_question_enter")
 
         page.locator(".ai-analyst-chat-table-wrap table").first.wait_for(state="visible", timeout=15000)
         assert page.locator(".ag-root").count() == 0
