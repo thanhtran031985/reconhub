@@ -8080,7 +8080,7 @@ tr.menus-drop-into > td {
   width: 100%;
   text-align: left;
   padding: var(--space-8) var(--space-10);
-  margin-bottom: 2px;
+  margin-bottom: var(--space-8);
   border: 1px solid transparent;
   border-radius: 8px;
   background-color: transparent;
@@ -8088,6 +8088,10 @@ tr.menus-drop-into > td {
   cursor: pointer;
   display: block;
   transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.ops-list-item:last-child {
+  margin-bottom: 0;
 }
 
 .ops-list-item:hover {
@@ -8205,6 +8209,10 @@ tr.menus-drop-into > td {
 
 .ops-detail-tabs .mantine-Tabs-panel {
   padding-top: var(--space-10);
+}
+
+.ops-detail-tabs .mantine-Tabs-panel > * + * {
+  margin-top: var(--space-8);
 }
 
 .ops-chk-row {
