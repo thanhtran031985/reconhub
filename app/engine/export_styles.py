@@ -47,6 +47,18 @@ _DOCX_STYLES = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 
 DEFAULT_PDF_FOOTER_LEFT = "ReconHub · Hệ thống đối soát dữ liệu Excel và Oracle"
 
+_SPREADSHEET_FORMULA_PREFIXES: tuple[str, ...] = ("=", "+", "-", "@", "\t", "\r")
+
+
+def sanitize_spreadsheet_cell(value: Any) -> Any:
+    """Chặn CSV/Excel formula injection chuẩn OWASP bằng tiền tố `'` khi ô bắt đầu bằng `=,+,-,@,\\t,\\r`."""
+    if value is None or isinstance(value, (int, float, bool)):
+        return value
+    text = str(value)
+    if text and text[0] in _SPREADSHEET_FORMULA_PREFIXES:
+        return "'" + text
+    return text
+
 
 def get_export_formats(wb: xlsxwriter.Workbook) -> dict[str, Any]:
     """Tạo bộ định dạng chuẩn cho xuất file Excel qua XlsxWriter."""
@@ -274,7 +286,8 @@ def build_list_excel(
                 if isinstance(value, int) and not isinstance(value, bool):
                     ws.write(row_idx, col_idx, value, fmt)
                 else:
-                    ws.write(row_idx, col_idx, str(value if value is not None else ""), fmt)
+                    safe_val = sanitize_spreadsheet_cell(value)
+                    ws.write(row_idx, col_idx, str(safe_val if safe_val is not None else ""), fmt)
             row_idx += 1
 
     wb.close()

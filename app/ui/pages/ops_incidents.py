@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import Any, cast
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode
 
 import dash
 import dash_mantine_components as dmc
@@ -53,6 +53,7 @@ from app.ui.components.ops_ticket_view import (
     build_bug_workflow_modals,
     handle_kanban_drop_transition,
     register_bug_workflow_callbacks,
+    render_bug_report_dashboard_content,
     render_ticket_detail_card,
     render_tickets_calendar_view,
     render_tickets_kanban_board,
@@ -747,6 +748,139 @@ def _build_events_tab_panel() -> dmc.TabsPanel:
     )
 
 
+def _build_analytics_tab_panel(teams: list[dict[str, str]], adm: bool) -> dmc.TabsPanel:
+    team_options = [{"value": tm["code"], "label": f"{tm['code']} — {tm['label']}"} for tm in teams]
+    status_options = [{"value": s, "label": _STATUS_META[s][0]} for s in VALID_TICKET_STATUSES]
+    source_options = [{"value": src, "label": _SOURCE_LABEL[src]} for src in VALID_TICKET_SOURCES]
+
+    return dmc.TabsPanel(
+        value="analytics",
+        className="ops-tab-panel",
+        children=[
+            html.Div(
+                className="ops-view-toolbar",
+                children=[
+                    dmc.Group(
+                        [
+                            html.H2("Báo cáo tiến độ Bug", className="chat-page-title"),
+                            dmc.SegmentedControl(
+                                id="ops-rpt-scope",
+                                value="all",
+                                size="xs",
+                                radius="xl",
+                                data=[
+                                    {"value": "all", "label": "Tất cả"},
+                                    {"value": "assigned", "label": "Giao tôi"},
+                                    {"value": "pending_approval", "label": "Chờ duyệt"},
+                                ],
+                            ),
+                        ],
+                        gap="sm",
+                        wrap="wrap",
+                    ),
+                    dmc.Group(
+                        [
+                            dmc.DateInput(
+                                id="ops-rpt-from",
+                                placeholder="Từ ngày",
+                                value="",
+                                valueFormat="YYYY-MM-DD",
+                                clearable=True,
+                                radius="xl",
+                                size="xs",
+                                w=128,
+                            ),
+                            dmc.DateInput(
+                                id="ops-rpt-to",
+                                placeholder="Đến ngày",
+                                value="",
+                                valueFormat="YYYY-MM-DD",
+                                clearable=True,
+                                radius="xl",
+                                size="xs",
+                                w=128,
+                            ),
+                            dmc.Select(
+                                id="ops-rpt-team",
+                                placeholder="Team",
+                                data=team_options,
+                                clearable=True,
+                                radius="xl",
+                                size="xs",
+                                w=135,
+                            ),
+                            dmc.Select(
+                                id="ops-rpt-status",
+                                placeholder="Trạng thái",
+                                data=status_options,
+                                clearable=True,
+                                radius="xl",
+                                size="xs",
+                                w=135,
+                            ),
+                            dmc.Select(
+                                id="ops-rpt-source",
+                                placeholder="Mọi nguồn",
+                                data=source_options,
+                                clearable=True,
+                                radius="xl",
+                                size="xs",
+                                w=130,
+                            )
+                            if adm
+                            else html.Div(id="ops-rpt-source", style={"display": "none"}),
+                            dmc.Tooltip(
+                                dmc.ActionIcon(
+                                    DashIconify(icon="lucide:refresh-cw", width=15),
+                                    id="ops-rpt-refresh-btn",
+                                    variant="light",
+                                    color="blue",
+                                    radius="xl",
+                                    size="md",
+                                    **{"aria-label": "Làm mới báo cáo"},
+                                ),
+                                label="Làm mới báo cáo",
+                            ),
+                            html.A(
+                                dmc.Button(
+                                    "Xuất CSV",
+                                    id="ops-rpt-csv-btn",
+                                    size="xs",
+                                    variant="light",
+                                    color="blue",
+                                    leftSection=DashIconify(icon="lucide:file-text", width=13),
+                                ),
+                                id="ops-rpt-csv-link",
+                                href="/download/bug-report-export?fmt=csv",
+                                target="_blank",
+                            ),
+                            html.A(
+                                dmc.Button(
+                                    "Xuất Excel",
+                                    id="ops-rpt-xlsx-btn",
+                                    size="xs",
+                                    variant="filled",
+                                    color="blue",
+                                    leftSection=DashIconify(icon="lucide:file-spreadsheet", width=13),
+                                ),
+                                id="ops-rpt-xlsx-link",
+                                href="/download/bug-report-export?fmt=xlsx",
+                                target="_blank",
+                            ),
+                        ],
+                        gap="xs",
+                        wrap="wrap",
+                    ),
+                ],
+            ),
+            dcc.Loading(
+                html.Div(id="ops-rpt-body", className="ops-rpt-body"),
+                type="circle",
+            ),
+        ],
+    )
+
+
 def layout(**kwargs: Any) -> Any:
     """Bố cục Fluent Compact Master–Detail cho /ops-incidents (RBAC 2 tab Admin vs 1 tab User)."""
     ctx = get_current_ctx()
@@ -777,6 +911,14 @@ def layout(**kwargs: Any) -> Any:
             )
         )
         panels.append(_build_events_tab_panel())
+    tabs_list.append(
+        dmc.TabsTab(
+            "Báo cáo tiến độ",
+            value="analytics",
+            leftSection=DashIconify(icon="lucide:bar-chart-3", width=15),
+        )
+    )
+    panels.append(_build_analytics_tab_panel(teams, adm))
 
     return dmc.Box(
         [
@@ -786,6 +928,7 @@ def layout(**kwargs: Any) -> Any:
             dcc.Store(id="ops-tkt-drawer-open-store", data=False),
             dcc.Store(id="ops-tkt-kanban-drop-store", data=None),
             dcc.Store(id="ops-tkt-cal-ym-store", data={"year": cur_vn.year, "month": cur_vn.month}),
+            dcc.Store(id="ops-rpt-dark-store", data=False),
             drawer_right(
                 id="ops-tkt-detail-drawer",
                 title="Chi tiết phiếu",
@@ -1399,3 +1542,92 @@ dash.clientside_callback(
     Output("ops-ev-master-list", "data-selected"),
     Input("ops-selected-event-store", "data"),
 )
+
+
+dash.clientside_callback(
+    """
+    function(_tabVal) {
+        return document.documentElement.getAttribute("data-mantine-color-scheme") === "dark";
+    }
+    """,
+    Output("ops-rpt-dark-store", "data"),
+    Input("ops-tabs", "value"),
+)
+
+
+@callback(
+    Output("ops-rpt-body", "children"),
+    Output("ops-rpt-csv-link", "href"),
+    Output("ops-rpt-xlsx-link", "href"),
+    Input("ops-tabs", "value"),
+    Input("ops-rpt-scope", "value"),
+    Input("ops-rpt-from", "value"),
+    Input("ops-rpt-to", "value"),
+    Input("ops-rpt-team", "value"),
+    Input("ops-rpt-status", "value"),
+    Input("ops-rpt-source", "value"),
+    Input("ops-rpt-refresh-btn", "n_clicks"),
+    Input("ops-tkt-refresh-store", "data"),
+    Input("ops-rpt-dark-store", "data"),
+)
+def handle_render_analytics_tab_cb(
+    active_tab: str | None,
+    scope_mode: str | None,
+    from_date: str | None,
+    to_date: str | None,
+    team_code: str | None,
+    status: str | None,
+    source: str | None,
+    _refresh_clicks: int | None,
+    _tick: int | None,
+    dark_mode: bool | None,
+) -> tuple[Any, str, str]:
+    params: dict[str, str] = {}
+    if scope_mode:
+        params["scope"] = str(scope_mode)
+    if from_date:
+        params["from_date"] = str(from_date)
+    if to_date:
+        params["to_date"] = str(to_date)
+    if team_code:
+        params["team"] = str(team_code)
+    if status:
+        params["status"] = str(status)
+    if source:
+        params["source"] = str(source)
+    csv_qs = urlencode({"fmt": "csv", **params})
+    xlsx_qs = urlencode({"fmt": "xlsx", **params})
+    csv_href = f"/download/bug-report-export?{csv_qs}"
+    xlsx_href = f"/download/bug-report-export?{xlsx_qs}"
+
+    if active_tab != "analytics":
+        return dash.no_update, csv_href, xlsx_href
+
+    ctx = get_current_ctx()
+    body = render_bug_report_dashboard_content(
+        ctx,
+        team_code=team_code,
+        status=status,
+        source=source,
+        view_mode=scope_mode or "all",
+        from_date=from_date,
+        to_date=to_date,
+        dark_mode=bool(dark_mode),
+    )
+    return body, csv_href, xlsx_href
+
+
+@callback(
+    Output("ops-tabs", "value", allow_duplicate=True),
+    Output("ops-tkt-view-mode", "value"),
+    Output("ops-selected-ticket-store", "data", allow_duplicate=True),
+    Input({"type": "ops-rpt-open-tkt", "index": ALL}, "n_clicks"),
+    prevent_initial_call=True,
+)
+def handle_open_overdue_from_analytics_cb(n_clicks: list[int | None] | None) -> tuple[str, str, int]:
+    if not any(c for c in (n_clicks or []) if c):
+        raise dash.exceptions.PreventUpdate
+    trig = dash.callback_context.triggered_id
+    if not isinstance(trig, dict) or trig.get("index") is None:
+        raise dash.exceptions.PreventUpdate
+    return "tickets", "chat", int(trig["index"])

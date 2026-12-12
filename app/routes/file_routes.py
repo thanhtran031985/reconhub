@@ -282,3 +282,51 @@ def download_support_attachment(attachment_id: int) -> Any:
     resp.headers["Cache-Control"] = "no-store"
     resp.headers["X-Content-Type-Options"] = "nosniff"
     return resp
+
+
+@file_bp.route("/download/bug-report-export", methods=["GET"])
+def download_bug_report_export() -> Any:
+    """Tải báo cáo tiến độ xử lý Bug (CSV / Excel) — Task 1010 (ACL + Formula-safe + no-store)."""
+    import io
+
+    from flask import request
+
+    ctx = get_current_ctx()
+    if ctx is None:
+        abort(401)
+
+    from app.services.ops_incident import export_bug_report
+
+    fmt = str(request.args.get("fmt") or "xlsx").strip().lower()
+    team_code = (request.args.get("team") or "").strip() or None
+    status = (request.args.get("status") or "").strip() or None
+    source = (request.args.get("source") or "").strip() or None
+    view_mode = (request.args.get("scope") or "").strip() or None
+    from_date = (request.args.get("from_date") or "").strip() or None
+    to_date = (request.args.get("to_date") or "").strip() or None
+
+    res = export_bug_report(
+        ctx,
+        fmt=fmt,
+        team_code=team_code,
+        status=status,
+        source=source,
+        view_mode=view_mode,
+        from_date=from_date,
+        to_date=to_date,
+    )
+    if not res.ok or not isinstance(res.data, dict):
+        if res.code == ErrorCode.VALIDATION_ERROR:
+            abort(400)
+        abort(403)
+
+    buf = io.BytesIO(bytes(res.data["bytes"]))
+    resp = send_file(
+        buf,
+        as_attachment=True,
+        download_name=str(res.data["file_name"]),
+        mimetype=str(res.data["media_type"]),
+    )
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    return resp
