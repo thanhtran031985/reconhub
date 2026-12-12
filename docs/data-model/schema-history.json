@@ -1672,5 +1672,158 @@
     "migration_id": "0044_ops_incidents",
     "task_id": null,
     "timestamp": "2026-12-12T05:44:56.850145+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_SUPPORT_CHECKLIST",
+    "migration_id": "0045_bug_workflow_ext",
+    "task_id": null,
+    "timestamp": "2026-12-12T11:22:52.220010+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_SUPPORT_COLLAB",
+    "migration_id": "0045_bug_workflow_ext",
+    "task_id": null,
+    "timestamp": "2026-12-12T11:22:52.220010+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_SUPPORT_EVENT",
+    "migration_id": "0045_bug_workflow_ext",
+    "task_id": null,
+    "timestamp": "2026-12-12T11:22:52.220010+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_SUPPORT_EXT_REQ",
+    "migration_id": "0045_bug_workflow_ext",
+    "task_id": null,
+    "timestamp": "2026-12-12T11:22:52.220010+00:00"
+  },
+  {
+    "after": "INTEGER, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_SUPPORT_TICKET.APPROVER_USER_ID",
+    "migration_id": "0045_bug_workflow_ext",
+    "task_id": null,
+    "timestamp": "2026-12-12T11:22:52.220010+00:00"
+  },
+  {
+    "after": "TEXT, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_SUPPORT_TICKET.BLOCKED_REASON",
+    "migration_id": "0045_bug_workflow_ext",
+    "task_id": null,
+    "timestamp": "2026-12-12T11:22:52.220010+00:00"
+  },
+  {
+    "after": "TEXT, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_SUPPORT_TICKET.CANCEL_REASON",
+    "migration_id": "0045_bug_workflow_ext",
+    "task_id": null,
+    "timestamp": "2026-12-12T11:22:52.220010+00:00"
+  },
+  {
+    "after": "DATETIME, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_SUPPORT_TICKET.COMPLETED_AT",
+    "migration_id": "0045_bug_workflow_ext",
+    "task_id": null,
+    "timestamp": "2026-12-12T11:22:52.220010+00:00"
+  },
+  {
+    "after": "DATE, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_SUPPORT_TICKET.DUE_DATE",
+    "migration_id": "0045_bug_workflow_ext",
+    "task_id": null,
+    "timestamp": "2026-12-12T11:22:52.220010+00:00"
+  },
+  {
+    "after": "DATE, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_SUPPORT_TICKET.ORIGINAL_DUE_DATE",
+    "migration_id": "0045_bug_workflow_ext",
+    "task_id": null,
+    "timestamp": "2026-12-12T11:22:52.220010+00:00"
+  },
+  {
+    "after": "INTEGER, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_SUPPORT_TICKET.PARENT_TICKET_ID",
+    "migration_id": "0045_bug_workflow_ext",
+    "task_id": null,
+    "timestamp": "2026-12-12T11:22:52.220010+00:00"
+  },
+  {
+    "after": "INTEGER, nullable=False",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_SUPPORT_TICKET.PROGRESS_PCT",
+    "migration_id": "0045_bug_workflow_ext",
+    "task_id": null,
+    "timestamp": "2026-12-12T11:22:52.220010+00:00"
+  },
+  {
+    "after": "TEXT, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_SUPPORT_TICKET.REJECT_NOTE",
+    "migration_id": "0045_bug_workflow_ext",
+    "task_id": null,
+    "timestamp": "2026-12-12T11:22:52.220010+00:00"
+  },
+  {
+    "after": "DATE, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_SUPPORT_TICKET.START_DATE",
+    "migration_id": "0045_bug_workflow_ext",
+    "task_id": null,
+    "timestamp": "2026-12-12T11:22:52.220010+00:00"
+  },
+  {
+    "after": "VARCHAR(20), nullable=False",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_SUPPORT_TICKET.TICKET_KIND",
+    "migration_id": "0045_bug_workflow_ext",
+    "task_id": null,
+    "timestamp": "2026-12-12T11:22:52.220010+00:00"
+  },
+  {
+    "after": "APPROVER_USER_ID->RECON_USER.ID; ASSIGNEE_USER_ID->RECON_USER.ID; LINKED_EVENT_ID->RECON_SYS_EVENT_LOG.ID; PARENT_TICKET_ID->RECON_SUPPORT_TICKET.ID",
+    "before": "ASSIGNEE_USER_ID->RECON_USER.ID; LINKED_EVENT_ID->RECON_SYS_EVENT_LOG.ID",
+    "change_type": "FK_CHANGED",
+    "entity": "RECON_SUPPORT_TICKET",
+    "migration_id": "0045_bug_workflow_ext",
+    "task_id": null,
+    "timestamp": "2026-12-12T11:22:52.220010+00:00"
+  },
+  {
+    "after": "ix_ops_tkt_approver(APPROVER_USER_ID); ix_ops_tkt_due(DUE_DATE); ix_ops_tkt_parent(PARENT_TICKET_ID); ix_ops_tkt_reporter(REPORTER_USERNAME,UPDATED_AT); ix_ops_tkt_status_prio(STATUS,PRIORITY)",
+    "before": "ix_ops_tkt_reporter(REPORTER_USERNAME,UPDATED_AT); ix_ops_tkt_status_prio(STATUS,PRIORITY)",
+    "change_type": "INDEX_CHANGED",
+    "entity": "RECON_SUPPORT_TICKET",
+    "migration_id": "0045_bug_workflow_ext",
+    "task_id": null,
+    "timestamp": "2026-12-12T11:22:52.220010+00:00"
   }
 ]

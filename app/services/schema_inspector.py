@@ -142,9 +142,13 @@ TABLE_DESCRIPTIONS: dict[str, str] = {
     "RECON_KB_ITEM": "Mục tri thức kỹ thuật, khuôn Prompt đa-stack, cảnh báo lỗi và Hồ sơ Màn hình theo 3 tầng kế thừa",
     "RECON_KB_ITEM_REVISION": "Lịch sử phiên bản chỉnh sửa và bản chụp nội dung của từng mục trong Kho tri thức AI",
     "RECON_SYS_EVENT_LOG": "Nhật ký chạy AI, sự cố @service và lỗi UI/Worker toàn hệ thống (đã che secret)",
-    "RECON_SUPPORT_TICKET": "Phiếu báo lỗi từ end-user hoặc nâng cấp từ nhật ký hệ thống để chia team xử lý",
+    "RECON_SUPPORT_TICKET": "Phiếu báo lỗi / công việc từ end-user hoặc nhật ký hệ thống kèm người duyệt và hạn xử lý",
     "RECON_SUPPORT_COMMENT": "Trao đổi và ghi chú xử lý trên phiếu sự cố",
     "RECON_SUPPORT_ATTACHMENT": "Ảnh chụp màn hình / tệp đính kèm của phiếu báo lỗi",
+    "RECON_SUPPORT_COLLAB": "Danh sách người phối hợp (collaborators) cùng theo dõi và xử lý phiếu",
+    "RECON_SUPPORT_CHECKLIST": "Danh sách đầu việc kiểm tra (checklist) gắn với từng phiếu hoặc sub-task",
+    "RECON_SUPPORT_EXT_REQ": "Yêu cầu xin gia hạn hạn xử lý (deadline) chờ Người duyệt phê duyệt",
+    "RECON_SUPPORT_EVENT": "Nhật ký dòng thời gian các sự kiện chuyển trạng thái, gia hạn và kiểm duyệt phiếu",
 }
 
 _SQLITE_DIALECT = sqlite_dialect.dialect()

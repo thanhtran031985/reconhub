@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-12T05:44:56.367933+00:00",
+  "generated_at": "2026-12-12T11:22:51.664769+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -14581,6 +14581,206 @@
         {
           "default": null,
           "foreign_key": null,
+          "name": "TITLE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(300)",
+          "unique": false
+        },
+        {
+          "default": "N",
+          "foreign_key": null,
+          "name": "IS_DONE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": "0",
+          "foreign_key": null,
+          "name": "SORT_ORDER",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "DONE_BY",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "DONE_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Danh sách đầu việc kiểm tra (checklist) gắn với từng phiếu hoặc sub-task",
+      "domain": "admin",
+      "domain_label": "Quản trị",
+      "foreign_keys": [
+        {
+          "column": "TICKET_ID",
+          "constraint_name": "fk_ops_chk_tkt",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_SUPPORT_TICKET"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "TICKET_ID"
+          ],
+          "name": "ix_ops_chk_tkt",
+          "unique": false
+        }
+      ],
+      "name": "RECON_SUPPORT_CHECKLIST",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0045_bug_workflow_ext",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": []
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_SUPPORT_TICKET.ID",
+          "name": "TICKET_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_USER.ID",
+          "name": "USER_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ADDED_BY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Danh sách người phối hợp (collaborators) cùng theo dõi và xử lý phiếu",
+      "domain": "admin",
+      "domain_label": "Quản trị",
+      "foreign_keys": [
+        {
+          "column": "TICKET_ID",
+          "constraint_name": "fk_ops_clb_tkt",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_SUPPORT_TICKET"
+        },
+        {
+          "column": "USER_ID",
+          "constraint_name": "fk_ops_clb_usr",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_USER"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "USER_ID"
+          ],
+          "name": "ix_ops_clb_usr",
+          "unique": false
+        }
+      ],
+      "name": "RECON_SUPPORT_COLLAB",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0045_bug_workflow_ext",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": [
+        {
+          "columns": [
+            "TICKET_ID",
+            "USER_ID"
+          ],
+          "name": "uq_ops_collab_tkt_user"
+        }
+      ]
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_SUPPORT_TICKET.ID",
+          "name": "TICKET_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
           "name": "AUTHOR_USERNAME",
           "nullable": false,
           "primary_key": false,
@@ -14651,6 +14851,252 @@
         },
         {
           "default": null,
+          "foreign_key": "RECON_SUPPORT_TICKET.ID",
+          "name": "TICKET_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ACTOR_USERNAME",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "EVENT_CODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(50)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "DETAIL_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Nhật ký dòng thời gian các sự kiện chuyển trạng thái, gia hạn và kiểm duyệt phiếu",
+      "domain": "admin",
+      "domain_label": "Quản trị",
+      "foreign_keys": [
+        {
+          "column": "TICKET_ID",
+          "constraint_name": "fk_ops_evt_tkt",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_SUPPORT_TICKET"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "TICKET_ID",
+            "CREATED_AT"
+          ],
+          "name": "ix_ops_evt_tkt_at",
+          "unique": false
+        }
+      ],
+      "name": "RECON_SUPPORT_EVENT",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0045_bug_workflow_ext",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": []
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_SUPPORT_TICKET.ID",
+          "name": "TICKET_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_USER.ID",
+          "name": "REQUESTER_USER_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_USER.ID",
+          "name": "APPROVER_USER_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "OLD_DUE_DATE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATE",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REQUESTED_DUE_DATE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATE",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REASON",
+          "nullable": false,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "PENDING",
+          "foreign_key": null,
+          "name": "STATUS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REVIEW_NOTE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REVIEWED_BY",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REVIEWED_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Yêu cầu xin gia hạn hạn xử lý (deadline) chờ Người duyệt phê duyệt",
+      "domain": "admin",
+      "domain_label": "Quản trị",
+      "foreign_keys": [
+        {
+          "column": "APPROVER_USER_ID",
+          "constraint_name": "fk_ops_ext_app_u",
+          "on_delete": null,
+          "references_column": "ID",
+          "references_table": "RECON_USER"
+        },
+        {
+          "column": "REQUESTER_USER_ID",
+          "constraint_name": "fk_ops_ext_req_u",
+          "on_delete": null,
+          "references_column": "ID",
+          "references_table": "RECON_USER"
+        },
+        {
+          "column": "TICKET_ID",
+          "constraint_name": "fk_ops_ext_tkt",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_SUPPORT_TICKET"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "TICKET_ID",
+            "STATUS"
+          ],
+          "name": "ix_ops_ext_tkt_st",
+          "unique": false
+        }
+      ],
+      "name": "RECON_SUPPORT_EXT_REQ",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0045_bug_workflow_ext",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": []
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
           "foreign_key": null,
           "name": "TICKET_CODE",
           "nullable": false,
@@ -14665,6 +15111,24 @@
           "nullable": false,
           "primary_key": false,
           "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": "BUG",
+          "foreign_key": null,
+          "name": "TICKET_KIND",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_SUPPORT_TICKET.ID",
+          "name": "PARENT_TICKET_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
           "unique": false
         },
         {
@@ -14750,6 +15214,51 @@
         },
         {
           "default": null,
+          "foreign_key": "RECON_USER.ID",
+          "name": "APPROVER_USER_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "START_DATE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATE",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "DUE_DATE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATE",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ORIGINAL_DUE_DATE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATE",
+          "unique": false
+        },
+        {
+          "default": "0",
+          "foreign_key": null,
+          "name": "PROGRESS_PCT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
           "foreign_key": null,
           "name": "TITLE",
           "nullable": false,
@@ -14785,6 +15294,42 @@
           "unique": false
         },
         {
+          "default": null,
+          "foreign_key": null,
+          "name": "BLOCKED_REASON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REJECT_NOTE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CANCEL_REASON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "COMPLETED_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
           "default": "1",
           "foreign_key": null,
           "name": "ROW_VERSION",
@@ -14812,10 +15357,17 @@
           "unique": false
         }
       ],
-      "description": "Phiếu báo lỗi từ end-user hoặc nâng cấp từ nhật ký hệ thống để chia team xử lý",
+      "description": "Phiếu báo lỗi / công việc từ end-user hoặc nhật ký hệ thống kèm người duyệt và hạn xử lý",
       "domain": "admin",
       "domain_label": "Quản trị",
       "foreign_keys": [
+        {
+          "column": "APPROVER_USER_ID",
+          "constraint_name": "fk_ops_tkt_approver",
+          "on_delete": "SET NULL",
+          "references_column": "ID",
+          "references_table": "RECON_USER"
+        },
         {
           "column": "ASSIGNEE_USER_ID",
           "constraint_name": "fk_ops_tkt_assignee",
@@ -14829,9 +15381,37 @@
           "on_delete": "SET NULL",
           "references_column": "ID",
           "references_table": "RECON_SYS_EVENT_LOG"
+        },
+        {
+          "column": "PARENT_TICKET_ID",
+          "constraint_name": "fk_ops_tkt_parent",
+          "on_delete": "SET NULL",
+          "references_column": "ID",
+          "references_table": "RECON_SUPPORT_TICKET"
         }
       ],
       "indexes": [
+        {
+          "columns": [
+            "APPROVER_USER_ID"
+          ],
+          "name": "ix_ops_tkt_approver",
+          "unique": false
+        },
+        {
+          "columns": [
+            "DUE_DATE"
+          ],
+          "name": "ix_ops_tkt_due",
+          "unique": false
+        },
+        {
+          "columns": [
+            "PARENT_TICKET_ID"
+          ],
+          "name": "ix_ops_tkt_parent",
+          "unique": false
+        },
         {
           "columns": [
             "REPORTER_USERNAME",
@@ -16522,6 +17102,6 @@
       ]
     }
   ],
-  "version": "0044_ops_incidents",
+  "version": "0045_bug_workflow_ext",
   "warnings": []
 }
