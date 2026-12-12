@@ -69,6 +69,8 @@ EVENT_TYPES: dict[str, dict[str, Any]] = {
     "OPS_TICKET_ASSIGNED": {"label": "Được giao xử lý phiếu sự cố", "default": True, "scope": "owner"},
     "OPS_TICKET_UPDATED": {"label": "Cập nhật tiến độ / hướng fix phiếu sự cố", "default": True, "scope": "owner"},
     "OPS_TICKET_REPORTED": {"label": "Có phiếu sự cố ưu tiên cao mới", "default": True, "scope": "admin"},
+    "OPS_BUG_DUE_SOON": {"label": "Nhắc bug / công việc sắp đến hạn", "default": True, "scope": "owner"},
+    "OPS_BUG_OVERDUE": {"label": "Cảnh báo bug / công việc quá hạn", "default": True, "scope": "owner"},
 }
 
 # Chống spam thông báo hệ thống: tối đa 1 lần mỗi loại trong 60 phút.
@@ -94,7 +96,13 @@ EVENT_GROUPS: list[dict[str, Any]] = [
     },
     {
         "label": "Sự cố & Hỗ trợ",
-        "types": ["OPS_TICKET_ASSIGNED", "OPS_TICKET_UPDATED", "OPS_TICKET_REPORTED"],
+        "types": [
+            "OPS_TICKET_ASSIGNED",
+            "OPS_TICKET_UPDATED",
+            "OPS_TICKET_REPORTED",
+            "OPS_BUG_DUE_SOON",
+            "OPS_BUG_OVERDUE",
+        ],
     },
     {"label": "Hệ thống (chỉ ADMIN)", "types": ["WORKER_DOWN", "QUEUE_STUCK", "MIGRATION_DONE", "MIGRATION_FAILED"]},
 ]

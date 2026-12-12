@@ -19,6 +19,7 @@ from app.services.integration_flow import claim_and_run_due_flows
 from app.services.notification import notify_for_run
 from app.services.ocr_ingest import poll_due_watch_folders
 from app.services.ocr_studio import process_pending_ocr_docs
+from app.services.ops_incident import process_due_bug_slas
 from app.services.run_executor import execute_run
 from app.services.telegram_notify import notify_telegram_for_run
 from app.services.webhook_inbound import process_pending_webhook_inbox
@@ -151,6 +152,7 @@ class ReconWorker:
         ocr_processed = 0
         outbox_stats: dict[str, int] = {"claimed": 0, "delivered": 0, "retried": 0, "dead_letter": 0}
         approval_sla_stats: dict[str, int] = {"scanned": 0, "reminded": 0, "escalated": 0, "auto_skipped": 0}
+        bug_sla_stats: dict[str, int] = {"scanned": 0, "reminded": 0, "overdue": 0}
 
         try:
             flows_run = int(
@@ -217,6 +219,16 @@ class ReconWorker:
         except Exception as exc:  # noqa: BLE001
             logger.warn("Lỗi chu kỳ quét SLA và leo thang quy trình phê duyệt", error=str(exc))
 
+        try:
+            res_bug_sla = process_due_bug_slas(
+                self.worker_id,
+                engine=self.engine,
+            )
+            if isinstance(res_bug_sla, dict):
+                bug_sla_stats.update({k: int(v) for k, v in res_bug_sla.items()})
+        except Exception as exc:  # noqa: BLE001
+            logger.warn("Lỗi chu kỳ quét nhắc hạn SLA Bug", error=str(exc))
+
         return {
             "flows_run": flows_run,
             "inbox_processed": inbox_processed,
@@ -228,6 +240,8 @@ class ReconWorker:
             "outbox_dead_letter": outbox_stats["dead_letter"],
             "approval_sla_reminded": approval_sla_stats["reminded"],
             "approval_sla_escalated": approval_sla_stats["escalated"],
+            "bug_sla_reminded": bug_sla_stats["reminded"],
+            "bug_sla_overdue": bug_sla_stats["overdue"],
         }
 
     def run(self, stop_event: threading.Event | None = None) -> None:

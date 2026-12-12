@@ -14,8 +14,16 @@ from app.core.config import get_settings
 from app.core.context import Ctx
 from app.core.time import utc_now_naive
 from app.db.engine import get_recon_engine
+from app.db.helpers import get_app_setting
+from app.engine.bug_calendar import summarize_month_calendar
+from app.engine.bug_sla import (
+    REMINDER_SETTING_KEY,
+    evaluate_bug_sla_candidates,
+    parse_reminder_days,
+)
 from app.engine.bug_workflow import (
     IMMUTABLE_STATUSES,
+    TERMINAL_STATUSES,
     BugWorkflowRuleError,
     detect_parent_cycle,
     is_due_soon,
@@ -53,7 +61,9 @@ from app.repo.ops_incident_repo import (
     insert_support_ticket,
     insert_ticket_comment,
     insert_ticket_event,
+    list_active_tickets_with_due,
     list_active_users_for_assign,
+    list_sent_bug_sla_notifications,
     reassign_pending_extension_approver,
     sync_ticket_collaborators,
     update_checklist_item_done,
@@ -2017,3 +2027,144 @@ def notify_ticket_reported_to_admins(ticket: dict[str, Any]) -> None:
             )
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------------------
+# Task 1009 — Lịch tháng 7 cột (T2..CN) & Worker nhắc hạn SLA tự động
+# ---------------------------------------------------------------------------
+
+
+@service
+@requires_menu("ops_incidents", "my_incidents", any_of=True)
+def get_bug_calendar_month(
+    ctx: Ctx,
+    *,
+    year: int | None = None,
+    month: int | None = None,
+    team_code: str | None = None,
+    status: str | None = None,
+    source: str | None = None,
+    search: str | None = None,
+    view_mode: str | None = None,
+) -> dict[str, Any]:
+    """Trả dữ liệu Lịch tháng 7 cột theo ACL người dùng, kèm card thống kê không đếm trùng."""
+    ref_today = today_vn()
+    y = int(year) if year is not None else ref_today.year
+    m = int(month) if month is not None else ref_today.month
+    if m < 1 or m > 12 or y < 2000 or y > 2100:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, "Tháng hoặc năm lịch không hợp lệ.")
+
+    adm = _is_admin(ctx)
+    mode_norm = str(view_mode or "").strip().lower()
+    if not adm and mode_norm == "all":
+        mode_norm = "mine"
+
+    eng = get_recon_engine()
+    with eng.connect() as conn:
+        rows = repo_list_support_tickets(
+            conn,
+            limit=1000,
+            team_code=team_code or None,
+            status=None,
+            source=source if adm else None,
+            search=search or None,
+            only_user_id=None if adm else ctx.user_id,
+            only_reporter_username=None if adm else ctx.username,
+            viewer_user_id=ctx.user_id,
+            viewer_username=ctx.username,
+            is_admin=adm,
+            view_mode=mode_norm or None,
+        )
+
+    serialized = [_serialize_ticket(r, include_detail=False) for r in rows]
+    cal_data = summarize_month_calendar(serialized, y, m, today=ref_today)
+    if status:
+        filtered_events: dict[str, list[dict[str, Any]]] = {}
+        for day_iso, ev_list in cal_data["events_by_date"].items():
+            kept = [ev for ev in ev_list if ev.get("status") == status]
+            if kept:
+                filtered_events[day_iso] = kept
+        cal_data["events_by_date"] = filtered_events
+    return cal_data
+
+
+def process_due_bug_slas(
+    worker_id: str,
+    *,
+    engine: Any | None = None,
+    as_of_date: date | None = None,
+) -> dict[str, int]:
+    """Quét phiếu còn mở có Hạn xử lý và gửi nhắc sắp đến hạn / cảnh báo quá hạn (idempotent theo ngày VN)."""
+    eng = engine if engine is not None else get_recon_engine()
+    ref_day = as_of_date or today_vn()
+    rel_type = f"BUG_SLA:{ref_day.isoformat()}"
+
+    with eng.connect() as conn:
+        raw_days = get_app_setting(conn, REMINDER_SETTING_KEY)
+        reminder_days = parse_reminder_days(raw_days)
+        active_rows = list_active_tickets_with_due(conn, terminal_statuses=sorted(TERMINAL_STATUSES))
+        already_sent = list_sent_bug_sla_notifications(conn, related_type=rel_type)
+
+    evaluated = evaluate_bug_sla_candidates(
+        active_rows,
+        today=ref_day,
+        reminder_days_before=reminder_days,
+    )
+
+    stats = {
+        "scanned": len(active_rows),
+        "reminded": 0,
+        "overdue": 0,
+    }
+
+    for row in evaluated["due_soon"]:
+        tid = int(row["ID"])
+        tcode = str(row["TICKET_CODE"])
+        title = str(row["TITLE"])
+        aid = int(row["ASSIGNEE_USER_ID"]) if row.get("ASSIGNEE_USER_ID") is not None else None
+        auser = str(row.get("assignee_username") or "").strip()
+        if aid is not None and auser and (aid, "OPS_BUG_DUE_SOON", tid) not in already_sent:
+            days_left = int(row["days_left"])
+            due_msg = "Hôm nay là hạn chót" if days_left == 0 else f"Còn {days_left} ngày tới hạn ({row['due_date']})"
+            sent = notify_user(
+                eng,
+                auser,
+                "OPS_BUG_DUE_SOON",
+                f"Nhắc hạn {tcode}",
+                f"{due_msg} cho '{title}' [{worker_id}].",
+                link=f"/ops-incidents?ticket_id={tid}",
+                related_type=rel_type,
+                related_id=tid,
+            )
+            if sent:
+                already_sent.add((aid, "OPS_BUG_DUE_SOON", tid))
+                stats["reminded"] += 1
+
+    for row in evaluated["overdue"]:
+        tid = int(row["ID"])
+        tcode = str(row["TICKET_CODE"])
+        title = str(row["TITLE"])
+        days_over = int(row["days_overdue"])
+        recipients: list[tuple[int, str]] = []
+        if row.get("ASSIGNEE_USER_ID") is not None and row.get("assignee_username"):
+            recipients.append((int(row["ASSIGNEE_USER_ID"]), str(row["assignee_username"])))
+        if row.get("APPROVER_USER_ID") is not None and row.get("approver_username"):
+            recipients.append((int(row["APPROVER_USER_ID"]), str(row["approver_username"])))
+        for uid, uname in recipients:
+            if (uid, "OPS_BUG_OVERDUE", tid) in already_sent:
+                continue
+            sent = notify_user(
+                eng,
+                uname,
+                "OPS_BUG_OVERDUE",
+                f"Quá hạn {tcode}",
+                f"Phiếu '{title}' đã quá hạn {days_over} ngày (hạn {row['due_date']}).",
+                link=f"/ops-incidents?ticket_id={tid}",
+                related_type=rel_type,
+                related_id=tid,
+            )
+            if sent:
+                already_sent.add((uid, "OPS_BUG_OVERDUE", tid))
+                stats["overdue"] += 1
+
+    return stats

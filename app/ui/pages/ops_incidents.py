@@ -13,6 +13,7 @@ from dash_iconify import DashIconify
 
 from app.core.context import Ctx
 from app.core.session import get_current_ctx
+from app.engine.bug_workflow import today_vn
 from app.schemas.ops_incident import (
     VALID_EVENT_TYPES,
     VALID_TICKET_PRIORITIES,
@@ -53,6 +54,7 @@ from app.ui.components.ops_ticket_view import (
     handle_kanban_drop_transition,
     register_bug_workflow_callbacks,
     render_ticket_detail_card,
+    render_tickets_calendar_view,
     render_tickets_kanban_board,
     render_tickets_master_list,
     render_tickets_table_view,
@@ -500,10 +502,16 @@ def escalate_event_action(
     }
 
 
-def _build_tickets_tab_panel(teams: list[dict[str, str]], adm: bool) -> dmc.TabsPanel:
+def _build_tickets_tab_panel(
+    teams: list[dict[str, str]],
+    adm: bool,
+    *,
+    initial_view: str = "chat",
+) -> dmc.TabsPanel:
     team_options = [{"value": tm["code"], "label": f"{tm['code']} — {tm['label']}"} for tm in teams]
     status_options = [{"value": s, "label": _STATUS_META[s][0]} for s in VALID_TICKET_STATUSES]
     source_options = [{"value": src, "label": _SOURCE_LABEL[src]} for src in VALID_TICKET_SOURCES]
+    safe_view = initial_view if initial_view in ("chat", "table", "kanban", "calendar") else "chat"
 
     return dmc.TabsPanel(
         value="tickets",
@@ -531,13 +539,14 @@ def _build_tickets_tab_panel(teams: list[dict[str, str]], adm: bool) -> dmc.Tabs
                             ),
                             dmc.SegmentedControl(
                                 id="ops-tkt-view-mode",
-                                value="chat",
+                                value=safe_view,
                                 size="xs",
                                 radius="xl",
                                 data=[
                                     {"value": "chat", "label": "Chi tiết"},
                                     {"value": "table", "label": "Bảng"},
                                     {"value": "kanban", "label": "Kanban"},
+                                    {"value": "calendar", "label": "Lịch"},
                                 ],
                             ),
                         ],
@@ -748,6 +757,9 @@ def layout(**kwargs: Any) -> Any:
 
     adm = is_admin(ctx)
     teams, users = _load_meta_options(ctx)
+    raw_view = str(kwargs.get("view") or "chat").strip().lower()
+    initial_view = raw_view if raw_view in ("chat", "table", "kanban", "calendar") else "chat"
+    cur_vn = today_vn()
     tabs_list = [
         dmc.TabsTab(
             "Phiếu báo lỗi & Chia team" if adm else "Phiếu báo lỗi của tôi",
@@ -755,7 +767,7 @@ def layout(**kwargs: Any) -> Any:
             leftSection=DashIconify(icon="lucide:ticket", width=15),
         )
     ]
-    panels: list[Any] = [_build_tickets_tab_panel(teams, adm)]
+    panels: list[Any] = [_build_tickets_tab_panel(teams, adm, initial_view=initial_view)]
     if adm:
         tabs_list.append(
             dmc.TabsTab(
@@ -773,6 +785,7 @@ def layout(**kwargs: Any) -> Any:
             dcc.Store(id="ops-tkt-refresh-store", data=0),
             dcc.Store(id="ops-tkt-drawer-open-store", data=False),
             dcc.Store(id="ops-tkt-kanban-drop-store", data=None),
+            dcc.Store(id="ops-tkt-cal-ym-store", data={"year": cur_vn.year, "month": cur_vn.month}),
             drawer_right(
                 id="ops-tkt-detail-drawer",
                 title="Chi tiết phiếu",
@@ -861,7 +874,7 @@ def handle_load_tickets_list(
     selected_id: int | None,
     query_search: str | None,
 ) -> tuple[Any, Any]:
-    if board_view in ("table", "kanban"):
+    if board_view in ("table", "kanban", "calendar"):
         return dash.no_update, dash.no_update
     ctx = get_current_ctx()
     target_id = selected_id if selected_id is not None else _parse_query_ticket_id(query_search)
@@ -899,6 +912,7 @@ def handle_load_tickets_list(
     Input("ops-tkt-refresh-btn", "n_clicks"),
     Input("ops-tkt-refresh-store", "data"),
     Input("ops-tkt-tbl-pagination", "value"),
+    Input("ops-tkt-cal-ym-store", "data"),
 )
 def handle_render_board_view_cb(
     board_view: str | None,
@@ -911,11 +925,28 @@ def handle_render_board_view_cb(
     _refresh_clicks: int | None,
     _refresh_tick: int | None,
     cur_page: int | None,
+    cal_ym: dict[str, Any] | None,
 ) -> tuple[Any, Any, Any, Any, int, int, str]:
-    if board_view not in ("table", "kanban"):
+    if board_view not in ("table", "kanban", "calendar"):
         return {"display": "flex"}, {"display": "none"}, html.Div(), {"display": "none"}, 1, 1, ""
 
     ctx = get_current_ctx()
+    if board_view == "calendar":
+        cur_vn = today_vn()
+        y = int((cal_ym or {}).get("year") or cur_vn.year)
+        m = int((cal_ym or {}).get("month") or cur_vn.month)
+        cal_node, _cal_meta = render_tickets_calendar_view(
+            ctx,
+            year=y,
+            month=m,
+            team_code=team_code,
+            status=status,
+            source=source,
+            search=search,
+            view_mode=scope_mode or "all",
+        )
+        return {"display": "none"}, {"display": "flex"}, cal_node, {"display": "none"}, 1, 1, ""
+
     if board_view == "table":
         trig = dash.callback_context.triggered_id
         keep_page = trig in ("ops-tkt-tbl-pagination", "ops-tkt-refresh-store", "ops-tkt-refresh-btn")
@@ -971,8 +1002,58 @@ def handle_select_ticket_or_drawer(
     if ttype == "ops-tkt-row" and any(c for c in (row_clicks or []) if c):
         return int(trig["index"]), dash.no_update
     if ttype == "ops-tkt-open-drawer" and any(c for c in (drawer_clicks or []) if c):
-        return int(trig["index"]), True
+        raw_idx = str(trig["index"]).split("|", 1)[0]
+        return int(raw_idx), True
     raise dash.exceptions.PreventUpdate
+
+
+@callback(
+    Output("ops-tkt-cal-ym-store", "data"),
+    Input({"type": "ops-tkt-cal-nav", "index": ALL}, "n_clicks"),
+    State("ops-tkt-cal-ym-store", "data"),
+    prevent_initial_call=True,
+)
+def handle_calendar_month_nav_cb(
+    nav_clicks: list[int | None] | None,
+    cal_ym: dict[str, Any] | None,
+) -> dict[str, int]:
+    if not any(c for c in (nav_clicks or []) if c):
+        raise dash.exceptions.PreventUpdate
+    trig = dash.callback_context.triggered_id
+    if not isinstance(trig, dict) or trig.get("index") is None:
+        raise dash.exceptions.PreventUpdate
+    action = str(trig["index"])
+    cur_vn = today_vn()
+    if action == "today":
+        return {"year": cur_vn.year, "month": cur_vn.month}
+    y = int((cal_ym or {}).get("year") or cur_vn.year)
+    m = int((cal_ym or {}).get("month") or cur_vn.month)
+    if action == "prev":
+        return {"year": y - 1, "month": 12} if m == 1 else {"year": y, "month": m - 1}
+    if action == "next":
+        return {"year": y + 1, "month": 1} if m == 12 else {"year": y, "month": m + 1}
+    raise dash.exceptions.PreventUpdate
+
+
+@callback(
+    Output("ops-tkt-status", "value"),
+    Input({"type": "ops-tkt-cal-status", "index": ALL}, "n_clicks"),
+    State("ops-tkt-status", "value"),
+    prevent_initial_call=True,
+)
+def handle_calendar_status_card_filter_cb(
+    card_clicks: list[int | None] | None,
+    cur_status: str | None,
+) -> Any:
+    if not any(c for c in (card_clicks or []) if c):
+        raise dash.exceptions.PreventUpdate
+    trig = dash.callback_context.triggered_id
+    if not isinstance(trig, dict) or trig.get("index") is None:
+        raise dash.exceptions.PreventUpdate
+    chosen = str(trig["index"])
+    if chosen == "ALL" or chosen == cur_status:
+        return None
+    return chosen
 
 
 @callback(
@@ -1006,7 +1087,7 @@ def handle_render_ticket_detail_cb(
 ) -> tuple[Any, Any, bool]:
     ctx = get_current_ctx()
     teams, users = _load_meta_options(ctx)
-    if board_view in ("table", "kanban"):
+    if board_view in ("table", "kanban", "calendar"):
         if drawer_open and selected_id is not None:
             card = render_ticket_detail(
                 ctx, selected_id, teams=teams, users=users, active_tab=str(active_tab or "overview")

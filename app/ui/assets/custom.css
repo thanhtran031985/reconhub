@@ -8386,3 +8386,135 @@ tr.menus-drop-into > td {
   opacity: 0.45;
   cursor: grabbing;
 }
+
+/* Task 1009 — Lịch tháng xử lý Bug (7 cột T2–CN) */
+.ops-cal-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-10);
+}
+
+.ops-cal-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+}
+
+.ops-cal-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-6);
+}
+
+.ops-cal-stat-card {
+  padding: var(--space-6) var(--space-10);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background-color: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.ops-cal-stat-card:hover {
+  border-color: var(--primary);
+}
+
+.ops-cal-stat-card.is-active {
+  border-color: var(--primary);
+  background-color: color-mix(in srgb, var(--primary) 12%, var(--surface));
+}
+
+.ops-cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(112px, 1fr));
+  border-top: 1px solid var(--line);
+  border-left: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background-color: var(--surface);
+}
+
+.ops-cal-dow {
+  padding: var(--space-6) var(--space-8);
+  font-size: var(--type-body-sm-size);
+  font-weight: 600;
+  color: var(--ink-soft);
+  background-color: var(--surface-2);
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  text-align: center;
+}
+
+.ops-cal-cell {
+  min-height: 92px;
+  padding: var(--space-6);
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  background-color: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ops-cal-cell.is-outside {
+  background-color: var(--surface-2);
+  opacity: 0.62;
+}
+
+.ops-cal-cell.is-today {
+  box-shadow: inset 0 0 0 1.5px var(--primary);
+}
+
+.ops-cal-day-num {
+  font-size: var(--type-body-sm-size);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.ops-cal-cell.is-today .ops-cal-day-num {
+  color: var(--primary);
+}
+
+.ops-cal-badge {
+  width: 100%;
+  text-align: left;
+  padding: 2px 6px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background-color: var(--surface-2);
+  color: var(--ink);
+  font-size: 11px;
+  line-height: 1.3;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.ops-cal-badge:hover {
+  border-color: var(--primary);
+}
+
+.ops-cal-badge.kind-due {
+  border-left: 3px solid var(--mantine-color-orange-6);
+}
+
+.ops-cal-badge.kind-same {
+  border-left: 3px solid var(--mantine-color-violet-6);
+}
+
+.ops-cal-badge.kind-start {
+  border-left: 3px solid var(--primary);
+}
+
+.ops-cal-badge.is-overdue {
+  border-color: var(--mantine-color-red-6);
+  background-color: color-mix(in srgb, var(--mantine-color-red-6) 10%, var(--surface));
+}

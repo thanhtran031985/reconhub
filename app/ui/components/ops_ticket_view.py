@@ -13,7 +13,7 @@ from dash_iconify import DashIconify
 from app.core.context import Ctx
 from app.core.session import get_current_ctx
 from app.core.time import utc_now_naive
-from app.engine.bug_workflow import IMMUTABLE_STATUSES, allowed_next_statuses, parse_date_opt
+from app.engine.bug_workflow import IMMUTABLE_STATUSES, allowed_next_statuses, parse_date_opt, today_vn
 from app.schemas.ops_incident import (
     VALID_TICKET_KINDS,
     VALID_TICKET_PRIORITIES,
@@ -37,6 +37,7 @@ from app.services.ops_incident import (
     create_assigned_bug_or_task,
     delete_checklist_item,
     edit_ticket_comment,
+    get_bug_calendar_month,
     get_support_ticket_detail,
     list_support_tickets,
     request_due_extension,
@@ -2622,4 +2623,230 @@ def handle_kanban_drop_transition(
         "action": "done",
         "message": res.message or "Đã chuyển trạng thái phiếu.",
         "data": res.data,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Task 1009 — Lịch tháng xử lý Bug (7 cột T2–CN) & Popover +N mục
+# ---------------------------------------------------------------------------
+
+_CAL_WEEKDAYS: tuple[str, ...] = ("T2", "T3", "T4", "T5", "T6", "T7", "CN")
+_CAL_EVENT_PREFIX: dict[str, tuple[str, str]] = {
+    "START": ("▶", "kind-start"),
+    "DUE": ("◆", "kind-due"),
+    "SAME_DAY": ("◈", "kind-same"),
+}
+_CAL_STAT_ORDER: tuple[tuple[str, str], ...] = (
+    ("ALL", "Tất cả"),
+    ("TRIAGED", "Đã phân loại"),
+    ("IN_PROGRESS", "Đang xử lý"),
+    ("BLOCKED", "Bị chặn"),
+    ("PENDING_APPROVAL", "Chờ duyệt"),
+    ("VERIFIED", "Đã kiểm tra"),
+    ("CLOSED", "Đã đóng"),
+)
+
+
+def _render_cal_event_button(
+    ev: dict[str, Any],
+    *,
+    day_iso: str,
+    idx: int,
+    slot_tag: str,
+    card_btn_type: str,
+) -> Any:
+    tid = int(ev["ticket_id"])
+    kind = str(ev.get("kind") or "DUE")
+    sym, kind_cls = _CAL_EVENT_PREFIX.get(kind, ("◆", "kind-due"))
+    over_cls = " is-overdue" if ev.get("is_overdue") else ""
+    code = str(ev.get("ticket_code") or f"INC-{tid}")
+    title = str(ev.get("title") or "")
+    return html.Button(
+        f"{sym} {code} · {title}",
+        id={"type": card_btn_type, "index": f"{tid}|{slot_tag}|{day_iso}|{kind}|{idx}"},
+        n_clicks=0,
+        title=f"{code}: {title}",
+        className=f"ops-cal-badge {kind_cls}{over_cls}",
+    )
+
+
+def render_tickets_calendar_view(
+    ctx: Ctx | None,
+    *,
+    year: int | None = None,
+    month: int | None = None,
+    team_code: str | None = None,
+    status: str | None = None,
+    source: str | None = None,
+    search: str | None = None,
+    view_mode: str | None = "all",
+    card_btn_type: str = "ops-tkt-open-drawer",
+    status_btn_type: str = "ops-tkt-cal-status",
+    nav_btn_type: str = "ops-tkt-cal-nav",
+) -> tuple[Any, dict[str, Any]]:
+    """Render Lịch tháng 7 cột T2–CN với card thống kê tháng & Popover +N mục."""
+    ref_today = today_vn()
+    y = int(year) if year else ref_today.year
+    m = int(month) if month else ref_today.month
+    if ctx is None:
+        return empty_state("Chưa đăng nhập", description="Vui lòng đăng nhập để xem lịch xử lý."), {
+            "year": y,
+            "month": m,
+            "month_ticket_count": 0,
+        }
+
+    vm_val = view_mode if view_mode in ("all", "mine", "reported", "assigned", "pending_approval") else "all"
+    res = get_bug_calendar_month(
+        ctx,
+        year=y,
+        month=m,
+        team_code=team_code or None,
+        status=status if status in VALID_TICKET_STATUSES else None,
+        source=source or None,
+        search=search or None,
+        view_mode=vm_val,
+    )
+    if not res.ok:
+        return error_state(res.message or "Không tải được lịch xử lý."), {"year": y, "month": m, "month_ticket_count": 0}
+
+    cal = res.data or {}
+    events_by_date: dict[str, list[dict[str, Any]]] = cal.get("events_by_date") or {}
+    status_counts: dict[str, int] = cal.get("status_counts") or {}
+    weeks: list[list[dict[str, Any]]] = cal.get("weeks") or []
+    cur_status = status if status in VALID_TICKET_STATUSES else "ALL"
+
+    header = dmc.Group(
+        [
+            dmc.Group(
+                [
+                    dmc.ActionIcon(
+                        DashIconify(icon="lucide:chevron-left", width=15),
+                        id={"type": nav_btn_type, "index": "prev"},
+                        variant="light",
+                        color="blue",
+                        size="sm",
+                        **{"aria-label": "Tháng trước"},
+                    ),
+                    dmc.Button("Hôm nay", id={"type": nav_btn_type, "index": "today"}, size="xs", variant="light", color="blue"),
+                    dmc.ActionIcon(
+                        DashIconify(icon="lucide:chevron-right", width=15),
+                        id={"type": nav_btn_type, "index": "next"},
+                        variant="light",
+                        color="blue",
+                        size="sm",
+                        **{"aria-label": "Tháng sau"},
+                    ),
+                    dmc.Text(str(cal.get("label") or f"Tháng {m:02d}/{y}"), fw=700, size="sm"),
+                ],
+                gap="xs",
+            ),
+            dmc.Group(
+                [
+                    dmc.Text("▶ Bắt đầu", size="xs", c="dimmed"),
+                    dmc.Text("◆ Hết hạn", size="xs", c="dimmed"),
+                    dmc.Text("◈ Cùng ngày", size="xs", c="dimmed"),
+                ],
+                gap="sm",
+            ),
+        ],
+        justify="space-between",
+        className="ops-cal-header",
+    )
+
+    stat_cards: list[Any] = []
+    for st_key, st_label in _CAL_STAT_ORDER:
+        cnt = int(status_counts.get(st_key, 0))
+        is_act = cur_status == st_key
+        badge_color = "blue" if st_key == "ALL" else STATUS_META.get(st_key, (st_label, "gray", ""))[1]
+        stat_cards.append(
+            html.Button(
+                [
+                    dmc.Text(st_label, size="xs", fw=600),
+                    dmc.Badge(str(cnt), size="xs", variant="filled" if is_act else "light", color=badge_color),
+                ],
+                id={"type": status_btn_type, "index": st_key},
+                n_clicks=0,
+                className=f"ops-cal-stat-card{' is-active' if is_act else ''}",
+            )
+        )
+
+    grid_cells: list[Any] = [html.Div(dow, className="ops-cal-dow") for dow in _CAL_WEEKDAYS]
+    for wk in weeks:
+        for cell in wk:
+            day_iso = str(cell["iso"])
+            day_events = events_by_date.get(day_iso, [])
+            cell_children: list[Any] = [dmc.Text(str(cell["day"]), className="ops-cal-day-num")]
+            for idx, ev in enumerate(day_events[:3]):
+                cell_children.append(
+                    _render_cal_event_button(
+                        ev,
+                        day_iso=day_iso,
+                        idx=idx,
+                        slot_tag="cell",
+                        card_btn_type=card_btn_type,
+                    )
+                )
+            if len(day_events) > 3:
+                pop_items = [
+                    _render_cal_event_button(
+                        ev,
+                        day_iso=day_iso,
+                        idx=idx,
+                        slot_tag="pop",
+                        card_btn_type=card_btn_type,
+                    )
+                    for idx, ev in enumerate(day_events)
+                ]
+                cell_children.append(
+                    dmc.Popover(
+                        [
+                            dmc.PopoverTarget(
+                                dmc.Button(
+                                    f"+{len(day_events) - 3} mục",
+                                    size="compact-xs",
+                                    variant="light",
+                                    color="blue",
+                                    radius="xl",
+                                    className="ops-cal-more-btn",
+                                )
+                            ),
+                            dmc.PopoverDropdown(
+                                dmc.Stack(
+                                    [
+                                        dmc.Text(f"Ngày {day_iso} ({len(day_events)} mục)", size="xs", fw=600),
+                                        *pop_items,
+                                    ],
+                                    gap=4,
+                                )
+                            ),
+                        ],
+                        width=280,
+                        position="bottom-start",
+                        withArrow=True,
+                    )
+                )
+
+            cls = "ops-cal-cell"
+            if not cell.get("in_month"):
+                cls += " is-outside"
+            if cell.get("is_today"):
+                cls += " is-today"
+            cell_attrs: dict[str, Any] = {"data-cal-date": day_iso}
+            grid_cells.append(html.Div(cell_children, className=cls, **cell_attrs))
+
+    wrap = html.Div(
+        [
+            header,
+            html.Div(stat_cards, className="ops-cal-stats"),
+            html.Div(grid_cells, className="ops-cal-grid"),
+        ],
+        className="ops-cal-wrap",
+    )
+    return wrap, {
+        "year": int(cal.get("year") or y),
+        "month": int(cal.get("month") or m),
+        "prev_ym": cal.get("prev_ym"),
+        "next_ym": cal.get("next_ym"),
+        "month_ticket_count": int(cal.get("month_ticket_count") or 0),
+        "status_counts": status_counts,
     }
