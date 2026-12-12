@@ -156,6 +156,8 @@ class OpsSupportTicketFilterDTO(BaseModel):
     due_scope: str | None = Field(default=None, max_length=20)
     search: str | None = Field(default=None, max_length=120)
     limit: int = Field(default=100, ge=1, le=500)
+    page: int | None = Field(default=None, ge=1)
+    page_size: int = Field(default=20, ge=1, le=100)
 
 
 class OpsChecklistItemDTO(BaseModel):

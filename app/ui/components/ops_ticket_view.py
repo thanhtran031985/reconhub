@@ -13,7 +13,7 @@ from dash_iconify import DashIconify
 from app.core.context import Ctx
 from app.core.session import get_current_ctx
 from app.core.time import utc_now_naive
-from app.engine.bug_workflow import IMMUTABLE_STATUSES, parse_date_opt
+from app.engine.bug_workflow import IMMUTABLE_STATUSES, allowed_next_statuses, parse_date_opt
 from app.schemas.ops_incident import (
     VALID_TICKET_KINDS,
     VALID_TICKET_PRIORITIES,
@@ -2178,3 +2178,448 @@ def register_bug_workflow_callbacks(
         if not res["ok"]:
             return dash.no_update, dash.no_update, [toast_error(str(res["message"]))]
         return False, int(tick or 0) + 1, [toast_success(str(res["message"]))]
+
+
+# ---------------------------------------------------------------------------
+# Task 1008 — Bảng tổng hợp (Server-side Pagination) & Bảng Kanban điều phối
+# ---------------------------------------------------------------------------
+
+KANBAN_COLUMNS: tuple[dict[str, Any], ...] = (
+    {
+        "key": "TRIAGED",
+        "title": "Mới / Đã phân loại",
+        "statuses": ("NEW", "TRIAGED"),
+        "target_status": "TRIAGED",
+        "color": "blue",
+    },
+    {
+        "key": "IN_PROGRESS",
+        "title": "Đang xử lý",
+        "statuses": ("IN_PROGRESS", "FIXED"),
+        "target_status": "IN_PROGRESS",
+        "color": "orange",
+    },
+    {
+        "key": "BLOCKED",
+        "title": "Vướng mắc",
+        "statuses": ("BLOCKED",),
+        "target_status": "BLOCKED",
+        "color": "red",
+    },
+    {
+        "key": "PENDING_APPROVAL",
+        "title": "Chờ nghiệm thu",
+        "statuses": ("PENDING_APPROVAL",),
+        "target_status": "PENDING_APPROVAL",
+        "color": "indigo",
+    },
+    {
+        "key": "VERIFIED",
+        "title": "Đã nghiệm thu / Đóng",
+        "statuses": ("VERIFIED", "CLOSED"),
+        "target_status": "VERIFIED",
+        "color": "green",
+    },
+)
+
+_QUICK_NEXT_STEP: dict[str, tuple[str, str]] = {
+    "NEW": ("TRIAGED", "Phân loại"),
+    "TRIAGED": ("IN_PROGRESS", "Bắt đầu"),
+    "IN_PROGRESS": ("PENDING_APPROVAL", "Trình duyệt"),
+    "FIXED": ("PENDING_APPROVAL", "Trình duyệt"),
+    "BLOCKED": ("IN_PROGRESS", "Tiếp tục"),
+}
+
+
+def _build_ticket_filter_dto(
+    *,
+    team_code: str | None,
+    status: str | None,
+    source: str | None,
+    search: str | None,
+    view_mode: str | None,
+    due_scope: str | None,
+    page: int | None = None,
+    page_size: int = 20,
+    limit: int = 120,
+) -> OpsSupportTicketFilterDTO:
+    st_val = cast(TicketStatusLit, status) if status in VALID_TICKET_STATUSES else None
+    vm_val = view_mode if view_mode in ("all", "mine", "reported", "assigned", "pending_approval") else "all"
+    ds_upper = str(due_scope).strip().upper() if due_scope else None
+    ds_val = ds_upper if ds_upper in ("OVERDUE", "DUE_SOON", "NO_DUE") else None
+    return OpsSupportTicketFilterDTO(
+        team_code=team_code or None,
+        status=st_val,
+        source=source or None,
+        search=search or None,
+        view_mode=vm_val,
+        due_scope=ds_val,
+        page=page,
+        page_size=page_size,
+        limit=limit,
+    )
+
+
+def render_tickets_table_view(
+    ctx: Ctx | None,
+    *,
+    team_code: str | None,
+    status: str | None,
+    source: str | None,
+    search: str | None,
+    view_mode: str | None = "all",
+    due_scope: str | None = None,
+    page: int = 1,
+    page_size: int = 20,
+    row_btn_type: str = "ops-tkt-open-drawer",
+) -> tuple[Any, dict[str, Any]]:
+    """Render danh sách phiếu dạng bảng dmc.Table có phân trang server-side."""
+    safe_page = max(1, int(page or 1))
+    safe_size = max(1, min(100, int(page_size or 20)))
+    if ctx is None:
+        return (
+            empty_state("Chưa đăng nhập", description="Vui lòng đăng nhập để xem danh sách phiếu."),
+            {"total": 0, "page": 1, "page_size": safe_size, "total_pages": 1, "count": 0},
+        )
+    flt = _build_ticket_filter_dto(
+        team_code=team_code,
+        status=status,
+        source=source,
+        search=search,
+        view_mode=view_mode,
+        due_scope=due_scope,
+        page=safe_page,
+        page_size=safe_size,
+    )
+    res = list_support_tickets(ctx, flt)
+    if not res.ok:
+        return (
+            error_state(res.message or "Không tải được danh sách phiếu."),
+            {"total": 0, "page": 1, "page_size": safe_size, "total_pages": 1, "count": 0},
+        )
+    data = res.data or {}
+    items: list[dict[str, Any]] = list(data.get("items") or [])
+    total = int(data.get("total") or 0)
+    cur_page = int(data.get("page") or safe_page)
+    total_pages = max(1, int(data.get("total_pages") or 1))
+    meta = {
+        "total": total,
+        "page": cur_page,
+        "page_size": safe_size,
+        "total_pages": total_pages,
+        "count": len(items),
+    }
+    if not items:
+        return (
+            empty_state(
+                "Không có phiếu phù hợp bộ lọc",
+                description="Thử thay đổi bộ lọc hoặc tạo Bug / Giao việc mới.",
+            ),
+            meta,
+        )
+
+    body_rows: list[Any] = []
+    for item in items:
+        tid = int(item["id"])
+        st = str(item.get("status") or "NEW")
+        s_label, s_color, s_icon = STATUS_META.get(st, (st, "gray", "lucide:circle"))
+        prio = str(item.get("priority") or "P3")
+        p_label, p_color, p_icon = PRIORITY_META.get(prio, (prio, "gray", "lucide:minus"))
+        kind = str(item.get("ticket_kind") or "BUG")
+        chk_tot = int(item.get("checklist_total") or 0)
+        chk_done = int(item.get("checklist_done") or 0)
+        sub_tot = int(item.get("subtask_total") or 0)
+        sub_done = int(item.get("subtask_done") or 0)
+        pct = int(item.get("progress_pct") or 0)
+
+        code_bits: list[Any] = [dmc.Text(item.get("ticket_code") or f"INC-{tid}", size="xs", fw=600, className="rh-code")]
+        if kind == "TASK":
+            code_bits.append(meta_badge(*KIND_META["TASK"]))
+
+        due_bits: list[Any] = []
+        if item.get("due_date"):
+            due_bits.append(dmc.Text(str(item["due_date"]), size="xs", className="rh-code"))
+        if item.get("is_overdue"):
+            due_bits.append(meta_badge("Quá hạn", "red", "lucide:alarm-clock"))
+        if not due_bits:
+            due_bits.append(dmc.Text("—", size="xs", c="dimmed"))
+
+        prog_parts = [f"{pct}%"]
+        if chk_tot > 0:
+            prog_parts.append(f"Mục {chk_done}/{chk_tot}")
+        if sub_tot > 0:
+            prog_parts.append(f"Con {sub_done}/{sub_tot}")
+
+        body_rows.append(
+            dmc.TableTr(
+                [
+                    dmc.TableTd(dmc.Stack(code_bits, gap=2)),
+                    dmc.TableTd(
+                        dmc.Button(
+                            item.get("title") or "(Không có tiêu đề)",
+                            id={"type": row_btn_type, "index": tid},
+                            variant="subtle",
+                            color="blue",
+                            size="xs",
+                            justify="flex-start",
+                            className="ops-tbl-title-btn",
+                        )
+                    ),
+                    dmc.TableTd(
+                        dmc.Group(
+                            [
+                                dmc.Badge(item.get("team_code") or "—", size="xs", variant="outline", color="blue"),
+                                meta_badge(p_label, p_color, p_icon),
+                            ],
+                            gap=4,
+                            wrap="wrap",
+                        )
+                    ),
+                    dmc.TableTd(meta_badge(s_label, s_color, s_icon)),
+                    dmc.TableTd(
+                        dmc.Stack(
+                            [
+                                dmc.Text(f"XL: {item.get('assignee_username') or 'Chưa giao'}", size="xs"),
+                                dmc.Text(f"Duyệt: {item.get('approver_username') or '—'}", size="xs", c="dimmed"),
+                            ],
+                            gap=2,
+                        )
+                    ),
+                    dmc.TableTd(dmc.Text(" · ".join(prog_parts), size="xs")),
+                    dmc.TableTd(dmc.Stack(due_bits, gap=2)),
+                    dmc.TableTd(dmc.Text(format_short_dt(item.get("updated_at")), size="xs", c="dimmed")),
+                ]
+            )
+        )
+
+    table = dmc.Table(
+        [
+            dmc.TableThead(
+                dmc.TableTr(
+                    [
+                        dmc.TableTh("Mã phiếu"),
+                        dmc.TableTh("Tiêu đề"),
+                        dmc.TableTh("Team / Ưu tiên"),
+                        dmc.TableTh("Trạng thái"),
+                        dmc.TableTh("Phụ trách"),
+                        dmc.TableTh("Tiến độ"),
+                        dmc.TableTh("Hạn xử lý"),
+                        dmc.TableTh("Cập nhật"),
+                    ]
+                )
+            ),
+            dmc.TableTbody(body_rows),
+        ],
+        striped=True,
+        highlightOnHover=True,
+        withTableBorder=True,
+        verticalSpacing="xs",
+        horizontalSpacing="sm",
+    )
+    return html.Div(table, className="ops-table-wrap"), meta
+
+
+def render_tickets_kanban_board(
+    ctx: Ctx | None,
+    *,
+    team_code: str | None,
+    status: str | None,
+    source: str | None,
+    search: str | None,
+    view_mode: str | None = "all",
+    due_scope: str | None = None,
+    card_btn_type: str = "ops-tkt-open-drawer",
+    step_btn_type: str = "ops-tkt-kb-step",
+) -> tuple[Any, dict[str, Any]]:
+    """Render bảng Kanban 5 cột với thẻ kéo-thả HTML5 và nút chuyển nhanh 1 chạm."""
+    if ctx is None:
+        return empty_state("Chưa đăng nhập", description="Vui lòng đăng nhập để xem bảng Kanban."), {"count": 0}
+    flt = _build_ticket_filter_dto(
+        team_code=team_code,
+        status=status,
+        source=source,
+        search=search,
+        view_mode=view_mode,
+        due_scope=due_scope,
+        page=None,
+        limit=200,
+    )
+    res = list_support_tickets(ctx, flt)
+    if not res.ok:
+        return error_state(res.message or "Không tải được bảng Kanban."), {"count": 0}
+    items: list[dict[str, Any]] = list((res.data or {}).get("items") or [])
+    if not items:
+        return (
+            empty_state(
+                "Chưa có phiếu nào trên bảng Kanban",
+                description="Thay đổi bộ lọc hoặc tạo Bug / Giao việc mới.",
+            ),
+            {"count": 0},
+        )
+
+    by_col: dict[str, list[dict[str, Any]]] = {c["key"]: [] for c in KANBAN_COLUMNS}
+    for item in items:
+        st = str(item.get("status") or "NEW")
+        for col in KANBAN_COLUMNS:
+            if st in col["statuses"]:
+                by_col[col["key"]].append(item)
+                break
+
+    col_nodes: list[Any] = []
+    for col in KANBAN_COLUMNS:
+        col_items = by_col[col["key"]]
+        cards: list[Any] = []
+        for item in col_items:
+            tid = int(item["id"])
+            st = str(item.get("status") or "NEW")
+            rv = int(item.get("row_version") or 1)
+            prio = str(item.get("priority") or "P3")
+            p_label, p_color, p_icon = PRIORITY_META.get(prio, (prio, "gray", "lucide:minus"))
+            kind = str(item.get("ticket_kind") or "BUG")
+            badges: list[Any] = [
+                dmc.Text(item.get("ticket_code") or f"INC-{tid}", size="xs", fw=600, className="rh-code"),
+                meta_badge(p_label, p_color, p_icon),
+            ]
+            if kind == "TASK":
+                badges.append(meta_badge(*KIND_META["TASK"]))
+            if item.get("is_overdue"):
+                badges.append(meta_badge("Quá hạn", "red", "lucide:alarm-clock"))
+
+            meta_parts: list[str] = [str(item.get("team_code") or "—")]
+            if item.get("assignee_username"):
+                meta_parts.append(f"XL: {item['assignee_username']}")
+            if item.get("due_date"):
+                meta_parts.append(f"Hạn: {item['due_date']}")
+            chk_tot = int(item.get("checklist_total") or 0)
+            if chk_tot > 0:
+                meta_parts.append(f"{item.get('checklist_done', 0)}/{chk_tot}")
+            meta_parts.append(f"{int(item.get('progress_pct') or 0)}%")
+
+            card_children: list[Any] = [
+                dmc.Group(badges, gap=4, wrap="wrap"),
+                dmc.Button(
+                    item.get("title") or "(Không có tiêu đề)",
+                    id={"type": card_btn_type, "index": tid},
+                    variant="subtle",
+                    size="xs",
+                    justify="flex-start",
+                    className="ops-kanban-card-title",
+                ),
+                dmc.Text(" · ".join(meta_parts), size="xs", c="dimmed"),
+            ]
+            quick = _QUICK_NEXT_STEP.get(st)
+            if quick and st not in IMMUTABLE_STATUSES:
+                next_st, next_label = quick
+                card_children.append(
+                    dmc.Group(
+                        [
+                            dmc.Button(
+                                next_label,
+                                id={"type": step_btn_type, "index": f"{tid}|{st}|{next_st}|{rv}"},
+                                size="xs",
+                                variant="light",
+                                color=col["color"],
+                                rightSection=DashIconify(icon="lucide:arrow-right", width=12),
+                            )
+                        ],
+                        justify="flex-end",
+                    )
+                )
+
+            card_attrs: dict[str, Any] = {
+                "data-ticket-id": str(tid),
+                "data-status": st,
+                "data-row-version": str(rv),
+            }
+            cards.append(
+                html.Div(
+                    dmc.Stack(card_children, gap=6),
+                    className="ops-kanban-card",
+                    draggable="true",
+                    **card_attrs,
+                )
+            )
+
+        if not cards:
+            cards.append(dmc.Text("Chưa có phiếu", size="xs", c="dimmed", ta="center", py="sm"))
+
+        col_attrs: dict[str, Any] = {"data-target-status": col["target_status"], "data-col-key": col["key"]}
+        col_nodes.append(
+            html.Div(
+                [
+                    dmc.Group(
+                        [
+                            dmc.Text(col["title"], size="xs", fw=600),
+                            dmc.Badge(str(len(col_items)), size="xs", variant="light", color=col["color"]),
+                        ],
+                        justify="space-between",
+                        className="ops-kanban-col-head",
+                    ),
+                    html.Div(cards, className="ops-kanban-col-body"),
+                ],
+                className="ops-kanban-col",
+                **col_attrs,
+            )
+        )
+
+    return html.Div(col_nodes, className="ops-kanban-board"), {"count": len(items)}
+
+
+def handle_kanban_drop_transition(
+    ctx: Ctx | None,
+    *,
+    ticket_id: int,
+    from_status: str,
+    target_status: str,
+    row_version: int,
+) -> dict[str, Any]:
+    """Xử lý kéo-thả / chuyển nhanh Kanban: giữ nguyên State Machine & RBAC server-side."""
+    if ctx is None:
+        return {"ok": False, "action": "error", "code": "AUTH_REQUIRED", "message": "Chưa đăng nhập."}
+    src = (from_status or "").strip().upper()
+    dst = (target_status or "").strip().upper()
+    if not dst or dst == src:
+        return {"ok": True, "action": "noop", "message": "Phiếu đã ở trạng thái này."}
+
+    allowed = allowed_next_statuses(src)
+    if dst in allowed:
+        if dst == "BLOCKED":
+            return {
+                "ok": True,
+                "action": "open_reason_modal",
+                "mode": "BLOCKED",
+                "ticket_id": int(ticket_id),
+                "target_status": "BLOCKED",
+                "row_version": int(row_version),
+            }
+        if src == "PENDING_APPROVAL" and dst == "IN_PROGRESS":
+            return {
+                "ok": True,
+                "action": "open_reason_modal",
+                "mode": "REJECT_APPROVAL",
+                "ticket_id": int(ticket_id),
+                "target_status": "IN_PROGRESS",
+                "row_version": int(row_version),
+            }
+
+    res = transition_support_ticket(
+        ctx,
+        OpsTicketTransitionDTO(
+            ticket_id=int(ticket_id),
+            to_status=cast(TicketStatusLit, dst),
+            expected_row_version=int(row_version),
+        ),
+    )
+    if not res.ok:
+        return {
+            "ok": False,
+            "action": "error",
+            "code": res.code,
+            "message": res.message,
+        }
+    return {
+        "ok": True,
+        "action": "done",
+        "message": res.message or "Đã chuyển trạng thái phiếu.",
+        "data": res.data,
+    }

@@ -68,6 +68,9 @@ from app.repo.ops_incident_repo import (
     list_support_tickets as repo_list_support_tickets,
 )
 from app.repo.ops_incident_repo import (
+    list_support_tickets_paged as repo_list_support_tickets_paged,
+)
+from app.repo.ops_incident_repo import (
     list_system_events as repo_list_system_events,
 )
 from app.schemas.errors import ErrorCode, ServiceError
@@ -764,28 +767,49 @@ def list_support_tickets(
     view_mode = f.view_mode
     if only_mine and not view_mode:
         view_mode = "reported"
+    filter_kwargs: dict[str, Any] = {
+        "only_reporter_username": ctx.username if scope_mine else None,
+        "only_user_id": None if (is_adm or only_mine) else ctx.user_id,
+        "viewer_user_id": None if (only_mine and not f.view_mode) else ctx.user_id,
+        "viewer_username": None if (only_mine and not f.view_mode) else ctx.username,
+        "is_admin": is_adm,
+        "view_mode": view_mode,
+        "team_code": f.team_code,
+        "status": f.status,
+        "source": f.source,
+        "ticket_kind": f.ticket_kind,
+        "approver_user_id": f.approver_user_id,
+        "assignee_user_id": f.assignee_user_id,
+        "parent_ticket_id": f.parent_ticket_id,
+        "due_scope": f.due_scope,
+        "today_vn_date": today_vn(),
+        "search": f.search,
+    }
     with eng.connect() as conn:
-        rows = repo_list_support_tickets(
-            conn,
-            only_reporter_username=ctx.username if scope_mine else None,
-            only_user_id=None if (is_adm or only_mine) else ctx.user_id,
-            viewer_user_id=None if (only_mine and not f.view_mode) else ctx.user_id,
-            viewer_username=None if (only_mine and not f.view_mode) else ctx.username,
-            is_admin=is_adm,
-            view_mode=view_mode,
-            team_code=f.team_code,
-            status=f.status,
-            source=f.source,
-            ticket_kind=f.ticket_kind,
-            approver_user_id=f.approver_user_id,
-            assignee_user_id=f.assignee_user_id,
-            parent_ticket_id=f.parent_ticket_id,
-            due_scope=f.due_scope,
-            today_vn_date=today_vn(),
-            search=f.search,
-            limit=f.limit,
-        )
-    return {"items": [_serialize_ticket(r) for r in rows], "is_admin": is_adm}
+        if f.page is not None:
+            rows, total = repo_list_support_tickets_paged(
+                conn, page=f.page, page_size=f.page_size, **filter_kwargs
+            )
+            items = [_serialize_ticket(r) for r in rows]
+            total_pages = max(1, (total + f.page_size - 1) // f.page_size)
+            return {
+                "items": items,
+                "total": total,
+                "page": f.page,
+                "page_size": f.page_size,
+                "total_pages": total_pages,
+                "is_admin": is_adm,
+            }
+        rows = repo_list_support_tickets(conn, limit=f.limit, **filter_kwargs)
+    items = [_serialize_ticket(r) for r in rows]
+    return {
+        "items": items,
+        "total": len(items),
+        "page": 1,
+        "page_size": f.limit,
+        "total_pages": 1,
+        "is_admin": is_adm,
+    }
 
 
 @service

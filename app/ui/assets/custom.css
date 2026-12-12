@@ -8263,3 +8263,126 @@ tr.menus-drop-into > td {
     border-bottom: 1px solid var(--line);
   }
 }
+
+/* Task 1008 — View Switcher, Bảng tổng hợp & Bảng Kanban điều phối Bug */
+.ops-view-workspace {
+  flex: 1 1 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-10);
+  padding: var(--space-12);
+  overflow: hidden;
+  background-color: var(--bg);
+}
+
+.ops-view-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background-color: var(--surface);
+  flex-shrink: 0;
+}
+
+.ops-board-scroll {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: auto;
+}
+
+.ops-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border-radius: 10px;
+  background-color: var(--surface);
+}
+
+.ops-tbl-title-btn,
+.ops-kanban-card-title {
+  height: auto;
+  min-height: 24px;
+  padding: 2px 4px;
+  text-align: left;
+  white-space: normal;
+  line-height: 1.35;
+  color: var(--ink);
+}
+
+.ops-tbl-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-10);
+  padding: var(--space-6) var(--space-12);
+  border-top: 1px solid var(--line);
+  background-color: var(--surface);
+  border-radius: 8px;
+  flex-shrink: 0;
+}
+
+.ops-kanban-board {
+  display: flex;
+  gap: var(--space-10);
+  align-items: stretch;
+  min-height: 100%;
+  min-width: max-content;
+  padding-bottom: var(--space-6);
+}
+
+.ops-kanban-col {
+  width: 268px;
+  min-width: 252px;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background-color: var(--surface-2);
+  max-height: 100%;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.ops-kanban-col.ops-kb-col-over {
+  border-color: var(--primary);
+  background-color: color-mix(in srgb, var(--primary) 8%, var(--surface-2));
+}
+
+.ops-kanban-col-head {
+  padding: var(--space-8) var(--space-10);
+  border-bottom: 1px solid var(--line);
+  background-color: var(--surface);
+  border-radius: 10px 10px 0 0;
+}
+
+.ops-kanban-col-body {
+  padding: var(--space-8);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  overflow-y: auto;
+  flex: 1 1 0;
+  min-height: 120px;
+}
+
+.ops-kanban-card {
+  padding: var(--space-8) var(--space-10);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background-color: var(--surface);
+  color: var(--ink);
+  cursor: grab;
+  transition: border-color 140ms ease, opacity 140ms ease;
+}
+
+.ops-kanban-card:hover {
+  border-color: var(--primary);
+}
+
+.ops-kanban-card.ops-kb-dragging {
+  opacity: 0.45;
+  cursor: grabbing;
+}

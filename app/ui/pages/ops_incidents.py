@@ -35,6 +35,7 @@ from app.services.ops_incident import (
     triage_support_ticket,
 )
 from app.services.perm import effective_menus, is_admin
+from app.ui.components.drawer import drawer_right
 from app.ui.components.empty_state import empty_state
 from app.ui.components.error_state import error_state
 from app.ui.components.notification import toast_error, toast_success
@@ -49,9 +50,12 @@ from app.ui.components.ops_ticket_view import (
 )
 from app.ui.components.ops_ticket_view import (
     build_bug_workflow_modals,
+    handle_kanban_drop_transition,
     register_bug_workflow_callbacks,
     render_ticket_detail_card,
+    render_tickets_kanban_board,
     render_tickets_master_list,
+    render_tickets_table_view,
 )
 from app.ui.components.ops_ticket_view import (
     meta_badge as _meta_badge,
@@ -506,125 +510,129 @@ def _build_tickets_tab_panel(teams: list[dict[str, str]], adm: bool) -> dmc.Tabs
         className="ops-tab-panel",
         children=[
             html.Div(
+                className="ops-view-toolbar",
+                children=[
+                    dmc.Group(
+                        [
+                            html.H2(
+                                "Phiếu sự cố" if adm else "Phiếu của tôi",
+                                className="chat-page-title",
+                            ),
+                            dmc.SegmentedControl(
+                                id="ops-tkt-scope",
+                                value="all",
+                                size="xs",
+                                radius="xl",
+                                data=[
+                                    {"value": "all", "label": "Tất cả"},
+                                    {"value": "assigned", "label": "Giao tôi"},
+                                    {"value": "pending_approval", "label": "Chờ duyệt"},
+                                ],
+                            ),
+                            dmc.SegmentedControl(
+                                id="ops-tkt-view-mode",
+                                value="chat",
+                                size="xs",
+                                radius="xl",
+                                data=[
+                                    {"value": "chat", "label": "Chi tiết"},
+                                    {"value": "table", "label": "Bảng"},
+                                    {"value": "kanban", "label": "Kanban"},
+                                ],
+                            ),
+                        ],
+                        gap="sm",
+                        wrap="wrap",
+                    ),
+                    dmc.Group(
+                        [
+                            dmc.TextInput(
+                                id="ops-tkt-search",
+                                placeholder="Tìm INC-, mã lỗi, tiêu đề, trang...",
+                                leftSection=DashIconify(icon="lucide:search", width=14),
+                                radius="xl",
+                                size="xs",
+                                w=210,
+                                debounce=300,
+                            ),
+                            dmc.Select(
+                                id="ops-tkt-team",
+                                placeholder="Team",
+                                data=team_options,
+                                clearable=True,
+                                radius="xl",
+                                size="xs",
+                                w=145,
+                            ),
+                            dmc.Select(
+                                id="ops-tkt-status",
+                                placeholder="Trạng thái",
+                                data=status_options,
+                                clearable=True,
+                                radius="xl",
+                                size="xs",
+                                w=145,
+                            ),
+                            dmc.Select(
+                                id="ops-tkt-source",
+                                placeholder="Mọi nguồn",
+                                data=source_options,
+                                clearable=True,
+                                radius="xl",
+                                size="xs",
+                                w=140,
+                            )
+                            if adm
+                            else html.Div(id="ops-tkt-source", style={"display": "none"}),
+                            dmc.Select(
+                                id="ops-tkt-due-scope",
+                                placeholder="Hạn xử lý",
+                                data=[
+                                    {"value": "OVERDUE", "label": "Quá hạn"},
+                                    {"value": "DUE_SOON", "label": "Sắp đến hạn"},
+                                    {"value": "NO_DUE", "label": "Chưa có hạn"},
+                                ],
+                                clearable=True,
+                                radius="xl",
+                                size="xs",
+                                w=130,
+                            ),
+                            dmc.Button(
+                                "Giao việc / Tạo bug",
+                                id="ops-tkt-create-btn",
+                                size="xs",
+                                variant="filled",
+                                color="blue",
+                                leftSection=DashIconify(icon="lucide:plus", width=13),
+                            )
+                            if adm
+                            else html.Button(id="ops-tkt-create-btn", style={"display": "none"}),
+                            dmc.Tooltip(
+                                dmc.ActionIcon(
+                                    DashIconify(icon="lucide:refresh-cw", width=15),
+                                    id="ops-tkt-refresh-btn",
+                                    variant="light",
+                                    color="blue",
+                                    radius="xl",
+                                    size="md",
+                                    **{"aria-label": "Tải lại danh sách phiếu"},
+                                ),
+                                label="Tải lại danh sách phiếu",
+                            ),
+                        ],
+                        gap="xs",
+                        wrap="wrap",
+                    ),
+                ],
+            ),
+            html.Div(
+                id="ops-tkt-chat-wrap",
                 className="ops-chat-workspace",
                 children=[
                     html.Aside(
                         id="ops-tkt-master-col",
                         className="ops-rail-pane",
                         children=[
-                            html.Div(
-                                className="ops-rail-header",
-                                children=[
-                                    html.Div(
-                                        className="chat-master-title-row",
-                                        children=[
-                                            html.H2(
-                                                "Phiếu sự cố" if adm else "Phiếu của tôi",
-                                                className="chat-page-title",
-                                            ),
-                                            dmc.Group(
-                                                [
-                                                    dmc.Button(
-                                                        "Giao việc / Tạo bug",
-                                                        id="ops-tkt-create-btn",
-                                                        size="xs",
-                                                        variant="filled",
-                                                        color="blue",
-                                                        leftSection=DashIconify(icon="lucide:plus", width=13),
-                                                    )
-                                                    if adm
-                                                    else html.Button(id="ops-tkt-create-btn", style={"display": "none"}),
-                                                    dmc.Tooltip(
-                                                        dmc.ActionIcon(
-                                                            DashIconify(icon="lucide:refresh-cw", width=15),
-                                                            id="ops-tkt-refresh-btn",
-                                                            variant="light",
-                                                            color="blue",
-                                                            radius="xl",
-                                                            size="md",
-                                                            **{"aria-label": "Tải lại danh sách phiếu"},
-                                                        ),
-                                                        label="Tải lại danh sách phiếu",
-                                                    ),
-                                                ],
-                                                gap="xs",
-                                            ),
-                                        ],
-                                    ),
-                                    dmc.SegmentedControl(
-                                        id="ops-tkt-scope",
-                                        value="all",
-                                        size="xs",
-                                        radius="xl",
-                                        fullWidth=True,
-                                        data=[
-                                            {"value": "all", "label": "Tất cả"},
-                                            {"value": "assigned", "label": "Giao tôi"},
-                                            {"value": "pending_approval", "label": "Chờ duyệt"},
-                                        ],
-                                    ),
-                                    dmc.TextInput(
-                                        id="ops-tkt-search",
-                                        placeholder="Tìm INC-, mã lỗi, tiêu đề, trang...",
-                                        leftSection=DashIconify(icon="lucide:search", width=14),
-                                        radius="xl",
-                                        size="xs",
-                                        debounce=300,
-                                    ),
-                                    dmc.Group(
-                                        [
-                                            dmc.Select(
-                                                id="ops-tkt-team",
-                                                placeholder="Team",
-                                                data=team_options,
-                                                clearable=True,
-                                                radius="xl",
-                                                size="xs",
-                                                style={"flex": 1},
-                                            ),
-                                            dmc.Select(
-                                                id="ops-tkt-status",
-                                                placeholder="Trạng thái",
-                                                data=status_options,
-                                                clearable=True,
-                                                radius="xl",
-                                                size="xs",
-                                                style={"flex": 1},
-                                            ),
-                                        ],
-                                        gap="xs",
-                                    ),
-                                    dmc.Group(
-                                        [
-                                            dmc.Select(
-                                                id="ops-tkt-source",
-                                                placeholder="Mọi nguồn",
-                                                data=source_options,
-                                                clearable=True,
-                                                radius="xl",
-                                                size="xs",
-                                                style={"flex": 1},
-                                            )
-                                            if adm
-                                            else html.Div(id="ops-tkt-source", style={"display": "none"}),
-                                            dmc.Select(
-                                                id="ops-tkt-due-scope",
-                                                placeholder="Hạn xử lý",
-                                                data=[
-                                                    {"value": "OVERDUE", "label": "Quá hạn"},
-                                                    {"value": "DUE_SOON", "label": "Sắp đến hạn"},
-                                                    {"value": "NO_DUE", "label": "Chưa có hạn"},
-                                                ],
-                                                clearable=True,
-                                                radius="xl",
-                                                size="xs",
-                                                style={"flex": 1},
-                                            ),
-                                        ],
-                                        gap="xs",
-                                    ),
-                                ],
-                            ),
                             html.Div(id="ops-tkt-master-list", className="ops-rail-scroll"),
                         ],
                     ),
@@ -632,6 +640,29 @@ def _build_tickets_tab_panel(teams: list[dict[str, str]], adm: bool) -> dmc.Tabs
                         id="ops-tkt-detail-col",
                         className="ops-detail-canvas",
                         children=[html.Div(id="ops-tkt-detail-pane")],
+                    ),
+                ],
+            ),
+            html.Div(
+                id="ops-tkt-view-wrap",
+                className="ops-view-workspace",
+                style={"display": "none"},
+                children=[
+                    html.Div(id="ops-tkt-board-wrap", className="ops-board-scroll"),
+                    html.Div(
+                        id="ops-tkt-tbl-footer",
+                        className="ops-tbl-footer",
+                        style={"display": "none"},
+                        children=[
+                            dmc.Text(id="ops-tkt-tbl-summary", size="xs", c="dimmed"),
+                            dmc.Pagination(
+                                id="ops-tkt-tbl-pagination",
+                                total=1,
+                                value=1,
+                                size="sm",
+                                radius="xl",
+                            ),
+                        ],
                     ),
                 ],
             ),
@@ -740,6 +771,15 @@ def layout(**kwargs: Any) -> Any:
             dmc.NotificationContainer(id="ops-toast-slot", position="top-right", zIndex=9999),
             dcc.Store(id="ops-selected-ticket-store", data=None),
             dcc.Store(id="ops-tkt-refresh-store", data=0),
+            dcc.Store(id="ops-tkt-drawer-open-store", data=False),
+            dcc.Store(id="ops-tkt-kanban-drop-store", data=None),
+            drawer_right(
+                id="ops-tkt-detail-drawer",
+                title="Chi tiết phiếu",
+                size="xl",
+                opened=False,
+                children=html.Div(id="ops-tkt-drawer-content"),
+            ),
             build_bug_workflow_modals("ops-tkt", teams=teams, users=users),
             dmc.Modal(
                 id="ops-lightbox-modal",
@@ -804,6 +844,7 @@ def layout(**kwargs: Any) -> Any:
     Input("ops-tkt-due-scope", "value"),
     Input("ops-tkt-refresh-btn", "n_clicks"),
     Input("ops-tkt-refresh-store", "data"),
+    Input("ops-tkt-view-mode", "value"),
     State("ops-selected-ticket-store", "data"),
     State("app-location", "search"),
 )
@@ -812,13 +853,16 @@ def handle_load_tickets_list(
     team_code: str | None,
     status: str | None,
     source: str | None,
-    view_mode: str | None,
+    scope_mode: str | None,
     due_scope: str | None,
     _refresh_clicks: int | None,
     _refresh_tick: int | None,
+    board_view: str | None,
     selected_id: int | None,
     query_search: str | None,
-) -> tuple[Any, int | None]:
+) -> tuple[Any, Any]:
+    if board_view in ("table", "kanban"):
+        return dash.no_update, dash.no_update
     ctx = get_current_ctx()
     target_id = selected_id if selected_id is not None else _parse_query_ticket_id(query_search)
     node, meta = render_tickets_master(
@@ -828,7 +872,7 @@ def handle_load_tickets_list(
         source,
         search,
         target_id,
-        view_mode=view_mode or "all",
+        view_mode=scope_mode or "all",
         due_scope=due_scope,
     )
     visible_ids = set(meta.get("visible_ids") or [])
@@ -838,32 +882,203 @@ def handle_load_tickets_list(
 
 
 @callback(
+    Output("ops-tkt-chat-wrap", "style"),
+    Output("ops-tkt-view-wrap", "style"),
+    Output("ops-tkt-board-wrap", "children"),
+    Output("ops-tkt-tbl-footer", "style"),
+    Output("ops-tkt-tbl-pagination", "total"),
+    Output("ops-tkt-tbl-pagination", "value"),
+    Output("ops-tkt-tbl-summary", "children"),
+    Input("ops-tkt-view-mode", "value"),
+    Input("ops-tkt-search", "value"),
+    Input("ops-tkt-team", "value"),
+    Input("ops-tkt-status", "value"),
+    Input("ops-tkt-source", "value"),
+    Input("ops-tkt-scope", "value"),
+    Input("ops-tkt-due-scope", "value"),
+    Input("ops-tkt-refresh-btn", "n_clicks"),
+    Input("ops-tkt-refresh-store", "data"),
+    Input("ops-tkt-tbl-pagination", "value"),
+)
+def handle_render_board_view_cb(
+    board_view: str | None,
+    search: str | None,
+    team_code: str | None,
+    status: str | None,
+    source: str | None,
+    scope_mode: str | None,
+    due_scope: str | None,
+    _refresh_clicks: int | None,
+    _refresh_tick: int | None,
+    cur_page: int | None,
+) -> tuple[Any, Any, Any, Any, int, int, str]:
+    if board_view not in ("table", "kanban"):
+        return {"display": "flex"}, {"display": "none"}, html.Div(), {"display": "none"}, 1, 1, ""
+
+    ctx = get_current_ctx()
+    if board_view == "table":
+        trig = dash.callback_context.triggered_id
+        keep_page = trig in ("ops-tkt-tbl-pagination", "ops-tkt-refresh-store", "ops-tkt-refresh-btn")
+        req_page = max(1, int(cur_page or 1)) if keep_page else 1
+        node, meta = render_tickets_table_view(
+            ctx,
+            team_code=team_code,
+            status=status,
+            source=source,
+            search=search,
+            view_mode=scope_mode or "all",
+            due_scope=due_scope,
+            page=req_page,
+            page_size=20,
+        )
+        total = int(meta.get("total") or 0)
+        tp = max(1, int(meta.get("total_pages") or 1))
+        pg = max(1, min(tp, int(meta.get("page") or req_page)))
+        summary = f"Tổng {total} phiếu · Trang {pg}/{tp} (tối đa 20 dòng/trang)" if total else "Không có phiếu"
+        return {"display": "none"}, {"display": "flex"}, node, {"display": "flex"}, tp, pg, summary
+
+    kb_node, _kb_meta = render_tickets_kanban_board(
+        ctx,
+        team_code=team_code,
+        status=status,
+        source=source,
+        search=search,
+        view_mode=scope_mode or "all",
+        due_scope=due_scope,
+    )
+    return {"display": "none"}, {"display": "flex"}, kb_node, {"display": "none"}, 1, 1, ""
+
+
+@callback(
     Output("ops-selected-ticket-store", "data", allow_duplicate=True),
+    Output("ops-tkt-drawer-open-store", "data", allow_duplicate=True),
     Input({"type": "ops-tkt-row", "index": ALL}, "n_clicks"),
+    Input({"type": "ops-tkt-open-drawer", "index": ALL}, "n_clicks"),
+    Input("ops-tkt-view-mode", "value"),
     prevent_initial_call=True,
 )
-def handle_select_ticket_row(n_clicks: list[int | None] | None) -> int:
-    if not any(c for c in (n_clicks or []) if c):
-        raise dash.exceptions.PreventUpdate
+def handle_select_ticket_or_drawer(
+    row_clicks: list[int | None] | None,
+    drawer_clicks: list[int | None] | None,
+    _board_view: str | None,
+) -> tuple[Any, Any]:
     trig = dash.callback_context.triggered_id
+    if trig == "ops-tkt-view-mode":
+        return dash.no_update, False
     if not isinstance(trig, dict) or trig.get("index") is None:
         raise dash.exceptions.PreventUpdate
-    return int(trig["index"])
+    ttype = str(trig.get("type") or "")
+    if ttype == "ops-tkt-row" and any(c for c in (row_clicks or []) if c):
+        return int(trig["index"]), dash.no_update
+    if ttype == "ops-tkt-open-drawer" and any(c for c in (drawer_clicks or []) if c):
+        return int(trig["index"]), True
+    raise dash.exceptions.PreventUpdate
+
+
+@callback(
+    Output("ops-tkt-drawer-open-store", "data", allow_duplicate=True),
+    Input("ops-tkt-detail-drawer", "opened"),
+    State("ops-tkt-drawer-open-store", "data"),
+    prevent_initial_call=True,
+)
+def handle_sync_drawer_closed(opened: bool | None, store_open: bool | None) -> bool:
+    if opened or not store_open:
+        raise dash.exceptions.PreventUpdate
+    return False
 
 
 @callback(
     Output("ops-tkt-detail-pane", "children"),
+    Output("ops-tkt-drawer-content", "children"),
+    Output("ops-tkt-detail-drawer", "opened"),
     Input("ops-selected-ticket-store", "data"),
     Input("ops-tkt-refresh-store", "data"),
+    Input("ops-tkt-view-mode", "value"),
+    Input("ops-tkt-drawer-open-store", "data"),
     State("ops-tkt-detail-tab-store", "data"),
 )
 def handle_render_ticket_detail_cb(
-    selected_id: int | None, _tick: int | None, active_tab: str | None = "overview"
-) -> Any:
+    selected_id: int | None,
+    _tick: int | None,
+    board_view: str | None,
+    drawer_open: bool | None,
+    active_tab: str | None = "overview",
+) -> tuple[Any, Any, bool]:
     ctx = get_current_ctx()
     teams, users = _load_meta_options(ctx)
-    return render_ticket_detail(
+    if board_view in ("table", "kanban"):
+        if drawer_open and selected_id is not None:
+            card = render_ticket_detail(
+                ctx, selected_id, teams=teams, users=users, active_tab=str(active_tab or "overview")
+            )
+            return html.Div(), card, True
+        return html.Div(), html.Div(), False
+
+    card = render_ticket_detail(
         ctx, selected_id, teams=teams, users=users, active_tab=str(active_tab or "overview")
+    )
+    return card, html.Div(), False
+
+
+@callback(
+    Output("ops-tkt-refresh-store", "data", allow_duplicate=True),
+    Output("ops-toast-slot", "sendNotifications", allow_duplicate=True),
+    Output("ops-tkt-wf-reason-modal", "opened", allow_duplicate=True),
+    Output("ops-tkt-wf-reason-ctx-store", "data", allow_duplicate=True),
+    Output("ops-tkt-wf-reason-input", "value", allow_duplicate=True),
+    Input("ops-tkt-kanban-drop-store", "data"),
+    Input({"type": "ops-tkt-kb-step", "index": ALL}, "n_clicks"),
+    State("ops-tkt-refresh-store", "data"),
+    prevent_initial_call=True,
+)
+def handle_kanban_drop_or_step_cb(
+    drop_payload: dict[str, Any] | None,
+    step_clicks: list[int | None] | None,
+    tick: int | None,
+) -> tuple[Any, Any, Any, Any, Any]:
+    trig = dash.callback_context.triggered_id
+    ctx = get_current_ctx()
+    if trig == "ops-tkt-kanban-drop-store":
+        if not isinstance(drop_payload, dict) or not drop_payload.get("ticket_id"):
+            raise dash.exceptions.PreventUpdate
+        tid = int(drop_payload["ticket_id"])
+        from_st = str(drop_payload.get("from_status") or "")
+        target_st = str(drop_payload.get("target_status") or "")
+        rv = int(drop_payload.get("row_version") or 1)
+    elif isinstance(trig, dict) and trig.get("type") == "ops-tkt-kb-step":
+        if not any(c for c in (step_clicks or []) if c):
+            raise dash.exceptions.PreventUpdate
+        parts = str(trig.get("index") or "").split("|")
+        if len(parts) != 4:
+            raise dash.exceptions.PreventUpdate
+        tid, from_st, target_st, rv = int(parts[0]), parts[1], parts[2], int(parts[3])
+    else:
+        raise dash.exceptions.PreventUpdate
+
+    res = handle_kanban_drop_transition(
+        ctx,
+        ticket_id=tid,
+        from_status=from_st,
+        target_status=target_st,
+        row_version=rv,
+    )
+    if res["action"] == "noop":
+        raise dash.exceptions.PreventUpdate
+    if res["action"] == "open_reason_modal":
+        ctx_data = {
+            "mode": res["mode"],
+            "target_id": int(res["ticket_id"]),
+            "row_version": int(res["row_version"]),
+        }
+        return dash.no_update, dash.no_update, True, ctx_data, ""
+    if not res["ok"]:
+        return dash.no_update, [toast_error(str(res["message"]))], dash.no_update, dash.no_update, dash.no_update
+    return (
+        int(tick or 0) + 1,
+        [toast_success(str(res.get("message") or "Đã chuyển trạng thái phiếu."))],
+        dash.no_update,
+        dash.no_update,
+        dash.no_update,
     )
 
 
@@ -1083,14 +1298,6 @@ dash.clientside_callback(
     Input("ops-selected-ticket-store", "data"),
 )
 
-
-register_bug_workflow_callbacks(
-    prefix="ops-tkt",
-    selected_store_id="ops-selected-ticket-store",
-    refresh_store_id="ops-tkt-refresh-store",
-    toast_slot_id="ops-toast-slot",
-    create_btn_id="ops-tkt-create-btn",
-)
 
 dash.clientside_callback(
     """

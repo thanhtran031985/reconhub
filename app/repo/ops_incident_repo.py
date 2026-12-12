@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -352,8 +353,8 @@ def _batch_user_map(conn: Connection, user_ids: list[int]) -> dict[int, dict[str
     return user_map
 
 
-def list_support_tickets(
-    conn: Connection,
+def _apply_ticket_list_filters(
+    stmt: Any,
     *,
     only_reporter_username: str | None = None,
     only_user_id: int | None = None,
@@ -371,13 +372,7 @@ def list_support_tickets(
     due_scope: str | None = None,
     today_vn_date: date | None = None,
     search: str | None = None,
-    limit: int = 100,
-) -> list[dict[str, Any]]:
-    stmt = select(recon_support_ticket).order_by(
-        recon_support_ticket.c.UPDATED_AT.desc(),
-        recon_support_ticket.c.ID.desc(),
-    )
-
+) -> Any:
     uid = viewer_user_id if viewer_user_id is not None else only_user_id
     uname = viewer_username if viewer_username is not None else only_reporter_username
     mode = str(view_mode or "").lower().strip()
@@ -457,8 +452,10 @@ def list_support_tickets(
                 recon_support_ticket.c.PAGE_PATH.ilike(kw),
             )
         )
+    return stmt
 
-    rows = conn.execute(stmt.limit(limit)).mappings().all()
+
+def _hydrate_ticket_items(conn: Connection, rows: Sequence[Any]) -> list[dict[str, Any]]:
     items = [dict(r) for r in rows]
     if not items:
         return items
@@ -542,6 +539,47 @@ def list_support_tickets(
         item["approver_username"] = apinfo["username"] if apinfo else None
         item["approver_full_name"] = apinfo["full_name"] if apinfo else None
     return items
+
+
+def list_support_tickets_paged(
+    conn: Connection,
+    *,
+    page: int = 1,
+    page_size: int = 20,
+    **filter_kwargs: Any,
+) -> tuple[list[dict[str, Any]], int]:
+    count_stmt = _apply_ticket_list_filters(select(func.count(recon_support_ticket.c.ID)), **filter_kwargs)
+    total = int(conn.execute(count_stmt).scalar() or 0)
+    if total == 0:
+        return [], 0
+
+    data_stmt = _apply_ticket_list_filters(
+        select(recon_support_ticket).order_by(
+            recon_support_ticket.c.UPDATED_AT.desc(),
+            recon_support_ticket.c.ID.desc(),
+        ),
+        **filter_kwargs,
+    )
+    offset = max(0, (int(page) - 1) * int(page_size))
+    rows = conn.execute(data_stmt.offset(offset).limit(int(page_size))).mappings().all()
+    return _hydrate_ticket_items(conn, rows), total
+
+
+def list_support_tickets(
+    conn: Connection,
+    *,
+    limit: int = 100,
+    **filter_kwargs: Any,
+) -> list[dict[str, Any]]:
+    stmt = _apply_ticket_list_filters(
+        select(recon_support_ticket).order_by(
+            recon_support_ticket.c.UPDATED_AT.desc(),
+            recon_support_ticket.c.ID.desc(),
+        ),
+        **filter_kwargs,
+    )
+    rows = conn.execute(stmt.limit(limit)).mappings().all()
+    return _hydrate_ticket_items(conn, rows)
 
 
 def get_support_ticket(conn: Connection, ticket_id: int) -> dict[str, Any] | None:

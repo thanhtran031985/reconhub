@@ -448,6 +448,7 @@ def test_bug_workflow_full_actions_e2e(ops_live_server: dict[str, Any]) -> None:
         pop.locator("#my-inc-scope label:has-text('Giao cho tôi')").click()
         _assert_ui_responsive(pop, "switch_scope_assigned")
         pop.locator("#my-inc-master-list .ops-list-item", has_text="Bug E2E Task 1007 Workflow").first.click()
+        pop.locator("#my-inc-detail-pane", has_text="Bug E2E Task 1007 Workflow").wait_for(timeout=10000)
         pop.locator("#my-inc-detail-pane button:has-text('Bắt đầu xử lý')").wait_for(state="visible", timeout=10000)
         _assert_ui_responsive(pop, "select_assigned_bug")
 
@@ -557,4 +558,154 @@ def test_bug_workflow_full_actions_e2e(ops_live_server: dict[str, Any]) -> None:
         assert http_errs == [], f"HTTP>=400 errors: {http_errs}"
 
         ctx_adm2.close()
+        browser.close()
+
+
+def test_bug_kanban_table_drawer_e2e(ops_live_server: dict[str, Any]) -> None:
+    """Task 1008 E2E: View Switcher (Chat/Bảng/Kanban), Detail Drawer (1440/1366 + Dark), DnD & Self-Approve Guard."""
+    base_url = ops_live_server["base_url"]
+    console_errs: list[str] = []
+    page_errs: list[str] = []
+    http_errs: list[str] = []
+    from datetime import date, timedelta
+
+    d_start = date.today().isoformat()
+    d_due = (date.today() + timedelta(days=2)).isoformat()
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+
+        # 1. Admin tạo Bug giao op1, kiểm tra Table + Drawer + Kanban ở 1440x900 & 1366x768 + Dark Mode
+        ctx_adm = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = ctx_adm.new_page()
+        page.on("console", lambda m: console_errs.append(m.text) if m.type == "error" and not _is_noise(m.text) else None)
+        page.on("pageerror", lambda e: page_errs.append(str(e)))
+        page.on("response", lambda r: http_errs.append(f"{r.status} {r.url}") if r.status >= 400 and not _is_noise(r.url) else None)
+
+        _login_user(page, base_url, "admin", "Test@123456")
+        page.goto(f"{base_url}/ops-incidents", wait_until="domcontentloaded")
+        page.locator("#ops-tkt-create-btn").wait_for(state="visible", timeout=15000)
+
+        page.locator("#ops-tkt-create-btn").click()
+        page.locator("#ops-tkt-wf-create-heading").wait_for(state="visible", timeout=10000)
+        page.locator("#ops-tkt-wf-create-heading").fill("Bug Kanban Drawer E2E")
+        page.locator("#ops-tkt-wf-create-desc").fill("Kiểm thử Table, Kanban kéo-thả và Detail Drawer.")
+        page.locator("#ops-tkt-wf-create-assignee").click()
+        page.locator("[role='option']:visible:has-text('op1')").first.click()
+        page.locator("#ops-tkt-wf-create-start").fill(d_start)
+        page.locator("#ops-tkt-wf-create-start").press("Enter")
+        page.locator("#ops-tkt-wf-create-due").fill(d_due)
+        page.locator("#ops-tkt-wf-create-due").press("Enter")
+        page.locator("#ops-tkt-wf-create-submit").click()
+        page.locator("#ops-tkt-wf-create-heading").wait_for(state="hidden", timeout=15000)
+        _assert_ui_responsive(page, "create_kanban_ticket")
+
+        # Chuyển sang chế độ Bảng
+        page.locator("#ops-tkt-view-mode label:has-text('Bảng')").click()
+        page.locator(".ops-table-wrap").wait_for(state="visible", timeout=10000)
+        assert "Bug Kanban Drawer E2E" in page.locator(".ops-table-wrap").inner_text()
+        assert page.locator("#ops-tkt-tbl-pagination").is_visible()
+        _assert_ui_responsive(page, "switch_table_view")
+
+        # Mở Detail Drawer từ hàng bảng & kiểm tra không trùng Detail Pane
+        page.locator(".ops-table-wrap button:has-text('Bug Kanban Drawer E2E')").first.click()
+        page.locator("#ops-tkt-drawer-content").wait_for(state="visible", timeout=10000)
+        assert "Bug Kanban Drawer E2E" in page.locator("#ops-tkt-drawer-content").inner_text()
+        assert page.locator("#ops-tkt-detail-pane").inner_text().strip() == ""
+        _assert_ui_responsive(page, "open_drawer_from_table")
+        page.keyboard.press("Escape")
+        page.locator("#ops-tkt-drawer-content").wait_for(state="hidden", timeout=10000)
+
+        # Chuyển sang Kanban 5 cột & kiểm tra Dark Mode + 1366x768 2D Scroll
+        page.locator("#ops-tkt-view-mode label:has-text('Kanban')").click()
+        page.locator(".ops-kanban-board").wait_for(state="visible", timeout=10000)
+        assert page.locator(".ops-kanban-col").count() == 5
+        assert "Bug Kanban Drawer E2E" in page.locator(".ops-kanban-col[data-col-key='TRIAGED']").inner_text()
+
+        # Mở Detail Drawer từ Kanban Card rồi đóng
+        page.locator(".ops-kanban-card button.ops-kanban-card-title:has-text('Bug Kanban Drawer E2E')").first.click()
+        page.locator("#ops-tkt-drawer-content").wait_for(state="visible", timeout=10000)
+        _assert_ui_responsive(page, "open_drawer_from_kanban")
+        page.keyboard.press("Escape")
+        page.locator("#ops-tkt-drawer-content").wait_for(state="hidden", timeout=10000)
+
+        # Kiểm tra 1366x768 + Dark Mode không tràn viewport
+        page.set_viewport_size({"width": 1366, "height": 768})
+        page.evaluate("() => document.documentElement.setAttribute('data-mantine-color-scheme', 'dark')")
+        _assert_ui_responsive(page, "kanban_1366_dark")
+        scroll_1366 = page.evaluate(
+            "() => ({sw: document.documentElement.scrollWidth, iw: window.innerWidth, b: document.querySelector('.ops-page').getBoundingClientRect().bottom, ih: window.innerHeight})"
+        )
+        assert scroll_1366["sw"] <= scroll_1366["iw"] + 2, f"Viewport 1366 bị tràn ngang: {scroll_1366}"
+        assert scroll_1366["b"] <= scroll_1366["ih"] + 2, f"Viewport 1366 bị tràn dọc: {scroll_1366}"
+        ctx_adm.close()
+
+        # 2. Operator (op1) chuyển nhanh, Drag->BLOCKED mở modal, và thử tự kéo sang VERIFIED (phải bị chặn!)
+        ctx_op = browser.new_context(viewport={"width": 1440, "height": 900})
+        pop = ctx_op.new_page()
+        pop.on("console", lambda m: console_errs.append(m.text) if m.type == "error" and not _is_noise(m.text) else None)
+        pop.on("pageerror", lambda e: page_errs.append(str(e)))
+        pop.on("response", lambda r: http_errs.append(f"{r.status} {r.url}") if r.status >= 400 and not _is_noise(r.url) else None)
+
+        _login_user(pop, base_url, "op1", "Test@123456")
+        pop.goto(f"{base_url}/ops-incidents", wait_until="domcontentloaded")
+        pop.locator("#ops-tkt-view-mode").wait_for(state="visible", timeout=15000)
+        pop.locator("#ops-tkt-view-mode label:has-text('Kanban')").click()
+        pop.locator(".ops-kanban-board").wait_for(state="visible", timeout=10000)
+
+        # Quick step: Bắt đầu -> sang IN_PROGRESS
+        card_loc = pop.locator(".ops-kanban-card", has_text="Bug Kanban Drawer E2E").first
+        card_loc.locator("button:has-text('Bắt đầu')").click()
+        pop.locator(".ops-kanban-col[data-col-key='IN_PROGRESS'] .ops-kanban-card", has_text="Bug Kanban Drawer E2E").wait_for(
+            state="visible", timeout=10000
+        )
+        _assert_ui_responsive(pop, "kanban_quick_start")
+
+        # HTML5 Drag & Drop sang BLOCKED -> tự mở modal nhập lý do
+        pop.evaluate(
+            """() => {
+                const cards = Array.from(document.querySelectorAll('.ops-kanban-card'));
+                const card = cards.find(c => (c.innerText || '').includes('Bug Kanban Drawer E2E'));
+                const targetCol = document.querySelector(".ops-kanban-col[data-target-status='BLOCKED']");
+                const dt = new DataTransfer();
+                card.dispatchEvent(new DragEvent('dragstart', {bubbles: true, cancelable: true, dataTransfer: dt}));
+                targetCol.dispatchEvent(new DragEvent('dragover', {bubbles: true, cancelable: true, dataTransfer: dt}));
+                targetCol.dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: dt}));
+                card.dispatchEvent(new DragEvent('dragend', {bubbles: true, cancelable: true, dataTransfer: dt}));
+            }"""
+        )
+        pop.locator("#ops-tkt-wf-reason-input").wait_for(state="visible", timeout=10000)
+        pop.locator("#ops-tkt-wf-reason-cancel").click()
+        pop.locator("#ops-tkt-wf-reason-input").wait_for(state="hidden", timeout=10000)
+
+        # Quick step: Trình duyệt -> sang PENDING_APPROVAL
+        pop.locator(".ops-kanban-col[data-col-key='IN_PROGRESS'] .ops-kanban-card", has_text="Bug Kanban Drawer E2E").first.locator(
+            "button:has-text('Trình duyệt')"
+        ).click()
+        pop.locator(".ops-kanban-col[data-col-key='PENDING_APPROVAL'] .ops-kanban-card", has_text="Bug Kanban Drawer E2E").wait_for(
+            state="visible", timeout=10000
+        )
+
+        # Assignee thử kéo thẳng từ PENDING_APPROVAL sang VERIFIED -> backend chặn tự duyệt, thẻ giữ nguyên ở PENDING_APPROVAL!
+        pop.evaluate(
+            """() => {
+                const cards = Array.from(document.querySelectorAll('.ops-kanban-card'));
+                const card = cards.find(c => (c.innerText || '').includes('Bug Kanban Drawer E2E'));
+                const targetCol = document.querySelector(".ops-kanban-col[data-target-status='VERIFIED']");
+                const dt = new DataTransfer();
+                card.dispatchEvent(new DragEvent('dragstart', {bubbles: true, cancelable: true, dataTransfer: dt}));
+                targetCol.dispatchEvent(new DragEvent('dragover', {bubbles: true, cancelable: true, dataTransfer: dt}));
+                targetCol.dispatchEvent(new DragEvent('drop', {bubbles: true, cancelable: true, dataTransfer: dt}));
+                card.dispatchEvent(new DragEvent('dragend', {bubbles: true, cancelable: true, dataTransfer: dt}));
+            }"""
+        )
+        err_toast = pop.locator(".mantine-Notification-root", has_text="duyệt").first
+        err_toast.wait_for(state="visible", timeout=10000)
+        assert pop.locator(".ops-kanban-col[data-col-key='PENDING_APPROVAL'] .ops-kanban-card", has_text="Bug Kanban Drawer E2E").count() == 1
+        assert pop.locator(".ops-kanban-col[data-col-key='VERIFIED'] .ops-kanban-card", has_text="Bug Kanban Drawer E2E").count() == 0
+        ctx_op.close()
+
+        assert console_errs == [], f"Console errors: {console_errs}"
+        assert page_errs == [], f"Page errors: {page_errs}"
+        assert http_errs == [], f"HTTP>=400 errors: {http_errs}"
         browser.close()
