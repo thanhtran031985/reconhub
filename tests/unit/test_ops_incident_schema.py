@@ -147,7 +147,17 @@ def test_ops_incident_dtos_and_menu_registered() -> None:
     assert {"AI_RUN", "SERVICE_ERROR", "UI_CLIENT_ERROR", "WORKER_ERROR"} == set(VALID_EVENT_TYPES)
     assert {"USER_REPORT", "FROM_EVENT_LOG"} == set(VALID_TICKET_SOURCES)
     assert {"P1", "P2", "P3", "P4"} == set(VALID_TICKET_PRIORITIES)
-    assert {"NEW", "TRIAGED", "IN_PROGRESS", "FIXED", "VERIFIED", "CLOSED"} == set(VALID_TICKET_STATUSES)
+    assert {
+        "NEW",
+        "TRIAGED",
+        "IN_PROGRESS",
+        "BLOCKED",
+        "PENDING_APPROVAL",
+        "FIXED",
+        "VERIFIED",
+        "CLOSED",
+        "CANCELLED",
+    } == set(VALID_TICKET_STATUSES)
 
     dto = OpsSupportTicketCreateDTO(
         title="Lỗi màn hình phân tích AI không tải bảng",

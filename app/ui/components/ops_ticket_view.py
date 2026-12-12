@@ -26,9 +26,12 @@ STATUS_META: dict[str, tuple[str, str, str]] = {
     "NEW": ("Mới tiếp nhận", "gray", "lucide:inbox"),
     "TRIAGED": ("Đã phân loại", "blue", "lucide:tags"),
     "IN_PROGRESS": ("Đang xử lý", "orange", "lucide:loader"),
+    "BLOCKED": ("Bị chặn", "red", "lucide:ban"),
+    "PENDING_APPROVAL": ("Chờ duyệt", "indigo", "lucide:clock"),
     "FIXED": ("Đã sửa", "teal", "lucide:wrench"),
     "VERIFIED": ("Đã kiểm tra", "green", "lucide:check-circle"),
     "CLOSED": ("Đã đóng", "gray", "lucide:lock"),
+    "CANCELLED": ("Đã hủy", "gray", "lucide:x-circle"),
 }
 
 SOURCE_LABEL: dict[str, str] = {

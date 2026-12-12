@@ -1,20 +1,45 @@
-"""Schemas Pydantic v2 cho Trung tâm Nhật ký chạy, Lỗi hệ thống & Báo lỗi Toàn cục (Task 1004)."""
+"""Schemas Pydantic v2 cho Trung tâm Nhật ký chạy, Lỗi hệ thống & Luồng Bug/Giao việc (Task 1004–1005)."""
 
 from __future__ import annotations
 
+from datetime import date
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 VALID_EVENT_TYPES: tuple[str, ...] = ("AI_RUN", "SERVICE_ERROR", "UI_CLIENT_ERROR", "WORKER_ERROR")
 VALID_TICKET_SOURCES: tuple[str, ...] = ("USER_REPORT", "FROM_EVENT_LOG")
+VALID_TICKET_KINDS: tuple[str, ...] = ("BUG", "TASK")
 VALID_TICKET_PRIORITIES: tuple[str, ...] = ("P1", "P2", "P3", "P4")
-VALID_TICKET_STATUSES: tuple[str, ...] = ("NEW", "TRIAGED", "IN_PROGRESS", "FIXED", "VERIFIED", "CLOSED")
+VALID_TICKET_STATUSES: tuple[str, ...] = (
+    "NEW",
+    "TRIAGED",
+    "IN_PROGRESS",
+    "BLOCKED",
+    "PENDING_APPROVAL",
+    "FIXED",
+    "VERIFIED",
+    "CLOSED",
+    "CANCELLED",
+)
+VALID_EXT_REQ_STATUSES: tuple[str, ...] = ("PENDING", "APPROVED", "REJECTED", "VOID")
 
 EventTypeLit = Literal["AI_RUN", "SERVICE_ERROR", "UI_CLIENT_ERROR", "WORKER_ERROR"]
 TicketSourceLit = Literal["USER_REPORT", "FROM_EVENT_LOG"]
+TicketKindLit = Literal["BUG", "TASK"]
 TicketPriorityLit = Literal["P1", "P2", "P3", "P4"]
-TicketStatusLit = Literal["NEW", "TRIAGED", "IN_PROGRESS", "FIXED", "VERIFIED", "CLOSED"]
+TicketStatusLit = Literal[
+    "NEW",
+    "TRIAGED",
+    "IN_PROGRESS",
+    "BLOCKED",
+    "PENDING_APPROVAL",
+    "FIXED",
+    "VERIFIED",
+    "CLOSED",
+    "CANCELLED",
+]
+ExtReqStatusLit = Literal["PENDING", "APPROVED", "REJECTED", "VOID"]
 
 
 class OpsAttachmentUploadDTO(BaseModel):
@@ -25,17 +50,40 @@ class OpsAttachmentUploadDTO(BaseModel):
 
 
 class OpsSupportTicketCreateDTO(BaseModel):
-    """Dữ liệu End-user tạo phiếu báo lỗi từ mọi màn hình."""
+    """Dữ liệu End-user tạo phiếu báo lỗi hoặc tạo task giao việc."""
 
     title: str = Field(min_length=3, max_length=200)
     description: str = Field(min_length=3, max_length=8000)
     priority: TicketPriorityLit = "P3"
+    ticket_kind: TicketKindLit = "BUG"
+    parent_ticket_id: int | None = Field(default=None, gt=0)
     page_path: str | None = Field(default=None, max_length=200)
     browser_info: str | None = Field(default=None, max_length=300)
     request_id: str | None = Field(default=None, max_length=32)
     linked_event_id: int | None = Field(default=None, gt=0)
     team_code: str | None = Field(default=None, max_length=50)
+    assignee_user_id: int | None = Field(default=None, gt=0)
+    approver_user_id: int | None = Field(default=None, gt=0)
+    collaborator_ids: list[int] = Field(default_factory=list, max_length=30)
+    start_date: date | None = None
+    due_date: date | None = None
     attachments: list[OpsAttachmentUploadDTO] = Field(default_factory=list, max_length=5)
+
+    @model_validator(mode="after")
+    def _validate_dates_and_collaborators(self) -> OpsSupportTicketCreateDTO:
+        if self.start_date and self.due_date and self.due_date < self.start_date:
+            raise ValueError("Ngày hạn xử lý không được nhỏ hơn ngày bắt đầu.")
+        if self.collaborator_ids:
+            deduped: list[int] = []
+            seen: set[int] = set()
+            for uid in self.collaborator_ids:
+                if uid <= 0:
+                    raise ValueError("Mã người phối hợp phải lớn hơn 0.")
+                if uid not in seen:
+                    seen.add(uid)
+                    deduped.append(uid)
+            self.collaborator_ids = deduped
+        return self
 
 
 class OpsTicketEscalateDTO(BaseModel):
@@ -86,13 +134,65 @@ class OpsSysEventFilterDTO(BaseModel):
 
 
 class OpsSupportTicketFilterDTO(BaseModel):
-    """Bộ lọc Tab Phiếu báo lỗi & Chia team."""
+    """Bộ lọc Tab Phiếu báo lỗi, Chia team & Việc của tôi."""
 
     team_code: str | None = Field(default=None, max_length=50)
     status: str | None = Field(default=None, max_length=20)
     source: str | None = Field(default=None, max_length=20)
+    ticket_kind: TicketKindLit | None = None
+    view_mode: str | None = Field(default=None, max_length=20)
+    approver_user_id: int | None = Field(default=None, gt=0)
+    assignee_user_id: int | None = Field(default=None, gt=0)
+    parent_ticket_id: int | None = Field(default=None, gt=0)
+    due_scope: str | None = Field(default=None, max_length=20)
     search: str | None = Field(default=None, max_length=120)
     limit: int = Field(default=100, ge=1, le=500)
+
+
+class OpsChecklistItemDTO(BaseModel):
+    """Thêm hoặc cập nhật mục checklist trong phiếu / sub-task."""
+
+    ticket_id: int = Field(gt=0)
+    item_id: int | None = Field(default=None, gt=0)
+    title: str = Field(min_length=1, max_length=300)
+    is_done: bool = False
+    sort_order: int = Field(default=0, ge=0, le=9999)
+
+
+class OpsExtensionRequestDTO(BaseModel):
+    """Yêu cầu xin gia hạn ngày hoàn thành phiếu gửi tới Người duyệt."""
+
+    ticket_id: int = Field(gt=0)
+    requested_due_date: date
+    reason: str = Field(min_length=3, max_length=2000)
+
+
+class OpsExtensionReviewDTO(BaseModel):
+    """Phê duyệt hoặc từ chối yêu cầu xin gia hạn deadline."""
+
+    ext_req_id: int = Field(gt=0)
+    decision: Literal["APPROVED", "REJECTED"]
+    review_note: str | None = Field(default=None, max_length=2000)
+
+
+class OpsTicketTransitionDTO(BaseModel):
+    """Chuyển trạng thái luồng Bug/Task kèm tiến độ và lý do bắt buộc theo trạng thái."""
+
+    ticket_id: int = Field(gt=0)
+    to_status: TicketStatusLit
+    progress_pct: int | None = Field(default=None, ge=0, le=100)
+    blocked_reason: str | None = Field(default=None, max_length=2000)
+    reject_note: str | None = Field(default=None, max_length=2000)
+    cancel_reason: str | None = Field(default=None, max_length=2000)
+    expected_row_version: int = Field(ge=1)
+
+
+class OpsApproverTransferDTO(BaseModel):
+    """Chuyển Người duyệt (Approver) cho phiếu hoặc sub-task."""
+
+    ticket_id: int = Field(gt=0)
+    new_approver_user_id: int = Field(gt=0)
+    reason: str | None = Field(default=None, max_length=2000)
 
 
 def normalize_page_path(raw: str | None) -> str | None:
