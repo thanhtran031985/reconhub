@@ -1,11 +1,11 @@
-"""Nghiệp vụ Nhật ký chạy, Giám sát lỗi Hệ thống/AI & Báo lỗi Toàn cục (Task 1004)."""
+"""Nghiệp vụ Nhật ký chạy, Giám sát lỗi Hệ thống & Luồng Bug/Giao việc (Tasks 1004–1006)."""
 
 from __future__ import annotations
 
 import base64
 import json
 import uuid
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +14,18 @@ from app.core.config import get_settings
 from app.core.context import Ctx
 from app.core.time import utc_now_naive
 from app.db.engine import get_recon_engine
+from app.engine.bug_workflow import (
+    IMMUTABLE_STATUSES,
+    BugWorkflowRuleError,
+    detect_parent_cycle,
+    is_due_soon,
+    is_overdue,
+    parse_date_opt,
+    today_vn,
+    validate_approver_assignee,
+    validate_extension_dates,
+    validate_transition,
+)
 from app.engine.ops_telemetry import (
     compute_error_fingerprint,
     mask_sensitive_payload,
@@ -21,16 +33,36 @@ from app.engine.ops_telemetry import (
     validate_image_magic_bytes,
 )
 from app.repo.ops_incident_repo import (
+    delete_checklist_item as repo_delete_checklist_item,
+)
+from app.repo.ops_incident_repo import (
+    get_checklist_item,
+    get_extension_request,
+    get_parent_ancestor_chain,
+    get_pending_extension_for_ticket,
     get_support_attachment_with_ticket,
     get_support_ticket,
     get_system_event,
+    get_ticket_collaborators_map,
+    get_ticket_comment,
     get_user_summary,
+    get_users_summary_map,
+    insert_checklist_item,
+    insert_extension_request,
     insert_support_attachment,
     insert_support_ticket,
     insert_ticket_comment,
+    insert_ticket_event,
     list_active_users_for_assign,
+    reassign_pending_extension_approver,
+    sync_ticket_collaborators,
+    update_checklist_item_done,
+    update_extension_request_review,
+    update_support_ticket_fields,
     update_support_ticket_triage,
+    update_ticket_comment_body,
     upsert_system_event,
+    void_pending_extensions_for_ticket,
 )
 from app.repo.ops_incident_repo import (
     list_support_tickets as repo_list_support_tickets,
@@ -40,13 +72,22 @@ from app.repo.ops_incident_repo import (
 )
 from app.schemas.errors import ErrorCode, ServiceError
 from app.schemas.ops_incident import (
+    OpsApproverTransferDTO,
+    OpsChecklistItemDTO,
+    OpsChecklistToggleDTO,
     OpsClientErrorDTO,
+    OpsCollaboratorsUpdateDTO,
+    OpsCommentUpdateDTO,
+    OpsExtensionRequestDTO,
+    OpsExtensionReviewDTO,
     OpsSupportTicketCreateDTO,
     OpsSupportTicketFilterDTO,
     OpsSysEventFilterDTO,
     OpsTicketCommentDTO,
     OpsTicketEscalateDTO,
+    OpsTicketTransitionDTO,
     OpsTicketTriageDTO,
+    OpsTicketUpdateDTO,
     normalize_page_path,
 )
 from app.services import logger, service
@@ -54,6 +95,8 @@ from app.services.lookup import ensure_default_lookup_data, list_active_lookup_c
 from app.services.notification import notify_admins, notify_user
 from app.services.perm import is_admin as _is_admin
 from app.services.perm import require_admin, requires_menu
+
+COMMENT_EDIT_WINDOW_MINUTES: int = 15
 
 DEFAULT_SUPPORT_TEAMS: list[dict[str, str]] = [
     {"code": "UI", "label": "UI / Giao diện", "color": "blue", "icon": "lucide:layout"},
@@ -66,6 +109,8 @@ DEFAULT_SUPPORT_TEAMS: list[dict[str, str]] = [
 
 def _iso(dt: Any) -> str | None:
     if isinstance(dt, datetime):
+        return dt.isoformat()
+    if isinstance(dt, date):
         return dt.isoformat()
     return str(dt) if dt is not None else None
 
@@ -137,33 +182,144 @@ def _serialize_comment(cmt: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _serialize_checklist_item(item: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": int(item["ID"]),
+        "ticket_id": int(item["TICKET_ID"]),
+        "title": str(item["TITLE"]),
+        "is_done": str(item.get("IS_DONE") or "N") == "Y",
+        "sort_order": int(item.get("SORT_ORDER") or 0),
+        "done_by": item.get("DONE_BY"),
+        "done_at": _iso(item.get("DONE_AT")),
+        "created_at": _iso(item.get("CREATED_AT")),
+    }
+
+
+def _serialize_extension_request(er: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": int(er["ID"]),
+        "ticket_id": int(er["TICKET_ID"]),
+        "requester_user_id": int(er["REQUESTER_USER_ID"]),
+        "requester_username": er.get("requester_username"),
+        "requester_full_name": er.get("requester_full_name"),
+        "approver_user_id": int(er["APPROVER_USER_ID"]),
+        "approver_username": er.get("approver_username"),
+        "approver_full_name": er.get("approver_full_name"),
+        "old_due_date": _iso(er.get("OLD_DUE_DATE")),
+        "requested_due_date": _iso(er.get("REQUESTED_DUE_DATE")),
+        "reason": str(er.get("REASON") or ""),
+        "status": str(er.get("STATUS") or "PENDING"),
+        "review_note": er.get("REVIEW_NOTE"),
+        "reviewed_by": er.get("REVIEWED_BY"),
+        "reviewed_at": _iso(er.get("REVIEWED_AT")),
+        "created_at": _iso(er.get("CREATED_AT")),
+    }
+
+
+def _serialize_ticket_event(ev: dict[str, Any]) -> dict[str, Any]:
+    detail_raw = ev.get("DETAIL_JSON")
+    detail_obj: Any = None
+    if isinstance(detail_raw, str) and detail_raw.strip():
+        try:
+            detail_obj = json.loads(detail_raw)
+        except Exception:
+            detail_obj = detail_raw
+    return {
+        "id": int(ev["ID"]),
+        "ticket_id": int(ev["TICKET_ID"]),
+        "actor_username": str(ev["ACTOR_USERNAME"]),
+        "event_code": str(ev["EVENT_CODE"]),
+        "detail": detail_obj,
+        "created_at": _iso(ev.get("CREATED_AT")),
+    }
+
+
 def _serialize_ticket(row: dict[str, Any], *, include_detail: bool = False) -> dict[str, Any]:
+    status_val = str(row["STATUS"])
+    due_raw = row.get("DUE_DATE")
+    ref_today = today_vn()
     out: dict[str, Any] = {
         "id": int(row["ID"]),
         "ticket_code": str(row["TICKET_CODE"]),
         "source": str(row["SOURCE"]),
+        "ticket_kind": str(row.get("TICKET_KIND") or "BUG"),
+        "parent_ticket_id": int(row["PARENT_TICKET_ID"]) if row.get("PARENT_TICKET_ID") is not None else None,
         "linked_event_id": int(row["LINKED_EVENT_ID"]) if row.get("LINKED_EVENT_ID") is not None else None,
         "request_id": row.get("REQUEST_ID"),
         "page_path": row.get("PAGE_PATH"),
         "browser_info": row.get("BROWSER_INFO"),
         "team_code": row.get("TEAM_CODE"),
         "priority": str(row["PRIORITY"]),
-        "status": str(row["STATUS"]),
+        "status": status_val,
         "reporter_username": str(row["REPORTER_USERNAME"]),
         "assignee_user_id": int(row["ASSIGNEE_USER_ID"]) if row.get("ASSIGNEE_USER_ID") is not None else None,
         "assignee_username": row.get("assignee_username"),
         "assignee_full_name": row.get("assignee_full_name"),
+        "approver_user_id": int(row["APPROVER_USER_ID"]) if row.get("APPROVER_USER_ID") is not None else None,
+        "approver_username": row.get("approver_username"),
+        "approver_full_name": row.get("approver_full_name"),
+        "start_date": _iso(row.get("START_DATE")),
+        "due_date": _iso(due_raw),
+        "original_due_date": _iso(row.get("ORIGINAL_DUE_DATE")),
+        "is_overdue": bool(is_overdue(due_raw, status_val, today=ref_today)),
+        "is_due_soon": bool(is_due_soon(due_raw, status_val, today=ref_today)),
+        "progress_pct": int(row.get("PROGRESS_PCT") or 0),
         "title": str(row["TITLE"]),
         "description": str(row["DESCRIPTION"] or ""),
         "root_cause": row.get("ROOT_CAUSE"),
         "fix_guide": row.get("FIX_GUIDE"),
+        "blocked_reason": row.get("BLOCKED_REASON"),
+        "reject_note": row.get("REJECT_NOTE"),
+        "cancel_reason": row.get("CANCEL_REASON"),
+        "completed_at": _iso(row.get("COMPLETED_AT")),
         "row_version": int(row.get("ROW_VERSION") or 1),
         "created_at": _iso(row.get("CREATED_AT")),
         "updated_at": _iso(row.get("UPDATED_AT")),
+        "collaborators": list(row.get("collaborators") or []),
         "attachment_count": int(row.get("attachment_count") or len(row.get("attachments") or [])),
         "comment_count": int(row.get("comment_count") or len(row.get("comments") or [])),
+        "checklist_total": int(row.get("checklist_total") or len(row.get("checklist") or [])),
+        "checklist_done": int(row.get("checklist_done") or 0)
+        if row.get("checklist_done") is not None
+        else sum(1 for c in (row.get("checklist") or []) if str(c.get("IS_DONE") or "") == "Y"),
+        "subtask_total": int(row.get("subtask_total") or len(row.get("subtasks") or [])),
+        "subtask_done": int(row.get("subtask_done") or 0),
+        "pending_extension_count": int(row.get("pending_extension_count") or 0),
     }
     if include_detail:
+        pt = row.get("parent_ticket")
+        out["parent_ticket"] = (
+            {
+                "id": int(pt["ID"]),
+                "ticket_code": str(pt["TICKET_CODE"]),
+                "title": str(pt["TITLE"]),
+                "status": str(pt["STATUS"]),
+                "ticket_kind": str(pt.get("TICKET_KIND") or "BUG"),
+            }
+            if isinstance(pt, dict)
+            else None
+        )
+        out["subtasks"] = [
+            {
+                "id": int(st["ID"]),
+                "ticket_code": str(st["TICKET_CODE"]),
+                "title": str(st["TITLE"]),
+                "status": str(st["STATUS"]),
+                "priority": str(st["PRIORITY"]),
+                "progress_pct": int(st.get("PROGRESS_PCT") or 0),
+                "assignee_user_id": int(st["ASSIGNEE_USER_ID"]) if st.get("ASSIGNEE_USER_ID") is not None else None,
+                "assignee_username": st.get("assignee_username"),
+                "assignee_full_name": st.get("assignee_full_name"),
+                "due_date": _iso(st.get("DUE_DATE")),
+                "is_overdue": bool(is_overdue(st.get("DUE_DATE"), str(st["STATUS"]), today=ref_today)),
+            }
+            for st in (row.get("subtasks") or [])
+        ]
+        out["checklist"] = [_serialize_checklist_item(c) for c in (row.get("checklist") or [])]
+        out["extension_requests"] = [
+            _serialize_extension_request(er) for er in (row.get("extension_requests") or [])
+        ]
+        out["events"] = [_serialize_ticket_event(ev) for ev in (row.get("events") or [])]
         out["attachments"] = [_serialize_attachment(a) for a in (row.get("attachments") or [])]
         out["comments"] = [_serialize_comment(c) for c in (row.get("comments") or [])]
     return out
@@ -327,23 +483,101 @@ def record_client_error(ctx: Ctx | None, dto: OpsClientErrorDTO) -> dict[str, An
     return {"id": event_id, "request_id": req_id}
 
 
-def _check_ticket_access(ctx: Ctx, ticket: dict[str, Any]) -> None:
-    if _is_admin(ctx):
-        return
-    is_reporter = str(ticket.get("REPORTER_USERNAME") or "") == ctx.username
+def _collab_ids_set(ticket: dict[str, Any]) -> set[int]:
+    return {int(c["user_id"]) for c in (ticket.get("collaborators") or []) if c.get("user_id") is not None}
+
+
+def _is_ticket_participant(ctx: Ctx, ticket: dict[str, Any], *, collab_ids: set[int] | None = None) -> bool:
+    if str(ticket.get("REPORTER_USERNAME") or "") == ctx.username:
+        return True
     assignee_uid = ticket.get("ASSIGNEE_USER_ID")
-    is_assignee = assignee_uid is not None and int(assignee_uid) == ctx.user_id
-    if not (is_reporter or is_assignee):
-        raise ServiceError(ErrorCode.FORBIDDEN, "Bạn không có quyền xem hoặc thao tác phiếu hỗ trợ này.")
+    if assignee_uid is not None and int(assignee_uid) == ctx.user_id:
+        return True
+    approver_uid = ticket.get("APPROVER_USER_ID")
+    if approver_uid is not None and int(approver_uid) == ctx.user_id:
+        return True
+    cids = collab_ids if collab_ids is not None else _collab_ids_set(ticket)
+    return ctx.user_id in cids
 
 
-@service
-def create_support_ticket(ctx: Ctx, dto: OpsSupportTicketCreateDTO) -> dict[str, Any]:
-    """Cho phép mọi người dùng đã đăng nhập báo lỗi từ bất kỳ màn hình nào."""
+def _check_ticket_access(ctx: Ctx, ticket: dict[str, Any], *, collab_ids: set[int] | None = None) -> None:
+    is_part = _is_ticket_participant(ctx, ticket, collab_ids=collab_ids)
+    kind = str(ticket.get("TICKET_KIND") or "BUG").upper()
+    if kind == "TASK":
+        if not is_part:
+            raise ServiceError(ErrorCode.FORBIDDEN, "Công việc nội bộ chỉ cho phép thành viên tham gia xem và thao tác.")
+        return
+    if _is_admin(ctx) or is_part:
+        return
+    raise ServiceError(ErrorCode.FORBIDDEN, "Bạn không có quyền xem hoặc thao tác phiếu hỗ trợ này.")
+
+
+def _check_ticket_mutable(ticket: dict[str, Any]) -> None:
+    status_val = str(ticket.get("STATUS") or "").upper()
+    if status_val in IMMUTABLE_STATUSES:
+        raise ServiceError(
+            ErrorCode.OPS_INVALID_TRANSITION,
+            f"Phiếu đang ở trạng thái {status_val} nên đã khóa, không thể chỉnh sửa.",
+        )
+
+
+def _raise_rule(err: BugWorkflowRuleError) -> None:
+    raise ServiceError(err.code, err.message)
+
+
+def _validate_active_users(conn: Any, user_ids: list[int | None]) -> dict[int, dict[str, Any]]:
+    clean_ids = [int(u) for u in user_ids if u is not None]
+    if not clean_ids:
+        return {}
+    umap = get_users_summary_map(conn, clean_ids)
+    for uid in clean_ids:
+        u = umap.get(uid)
+        if u is None or str(u.get("IS_ACTIVE") or "") != "Y":
+            raise ServiceError(ErrorCode.NOT_FOUND, f"Người dùng #{uid} không tồn tại hoặc đang bị khóa.")
+    return umap
+
+
+def _validate_parent_for_ticket(conn: Any, *, ticket_id: int | None, parent_ticket_id: int | None) -> None:
+    if parent_ticket_id is None:
+        return
+    if ticket_id is not None and int(parent_ticket_id) == int(ticket_id):
+        raise ServiceError(ErrorCode.OPS_PARENT_CYCLE_DETECTED, "Không thể gắn phiếu làm công việc cha của chính nó.")
+    parent = get_support_ticket(conn, int(parent_ticket_id))
+    if parent is None:
+        raise ServiceError(ErrorCode.OPS_INCIDENT_NOT_FOUND, "Không tìm thấy công việc cha để gắn sub-task.")
+    chain = get_parent_ancestor_chain(conn, int(parent_ticket_id), max_hops=10)
+    try:
+        detect_parent_cycle(ticket_id, chain, max_depth=5)
+    except BugWorkflowRuleError as exc:
+        _raise_rule(exc)
+
+
+def _create_ticket_core(
+    ctx: Ctx,
+    dto: OpsSupportTicketCreateDTO,
+    *,
+    enforce_assignment_rules: bool,
+) -> dict[str, Any]:
     eng = get_recon_engine()
     now = utc_now_naive()
     saved_paths: list[Path] = []
     staged_files: list[tuple[str, str, int, Path]] = []
+
+    approver_id = dto.approver_user_id
+    if enforce_assignment_rules:
+        if approver_id is None and dto.assignee_user_id is not None and int(dto.assignee_user_id) != ctx.user_id:
+            approver_id = ctx.user_id
+        if dto.assignee_user_id is not None and int(dto.assignee_user_id) == ctx.user_id and (
+            approver_id is None or int(approver_id) == ctx.user_id
+        ):
+            raise ServiceError(
+                ErrorCode.OPS_SELF_APPROVAL_FORBIDDEN,
+                "Không thể tự giao và tự duyệt phiếu của chính mình. Vui lòng chọn Người duyệt khác.",
+            )
+    try:
+        validate_approver_assignee(dto.assignee_user_id, approver_id)
+    except BugWorkflowRuleError as exc:
+        _raise_rule(exc)
 
     if dto.attachments:
         root_dir = _resolve_storage_dir()
@@ -365,24 +599,48 @@ def create_support_ticket(ctx: Ctx, dto: OpsSupportTicketCreateDTO) -> dict[str,
             saved_paths.append(file_path)
 
     clean_page = normalize_page_path(dto.page_path)
+    notify_targets: list[tuple[str, str, str, str]] = []
+
     try:
         with eng.begin() as conn:
+            umap = _validate_active_users(
+                conn,
+                [dto.assignee_user_id, approver_id, *dto.collaborator_ids],
+            )
+            _validate_parent_for_ticket(conn, ticket_id=None, parent_ticket_id=dto.parent_ticket_id)
+
+            init_status = "TRIAGED" if (dto.assignee_user_id or dto.team_code) else "NEW"
             ticket_id, ticket_code = insert_support_ticket(
                 conn,
                 source="FROM_EVENT_LOG" if dto.linked_event_id else "USER_REPORT",
+                ticket_kind=dto.ticket_kind,
+                parent_ticket_id=dto.parent_ticket_id,
                 linked_event_id=dto.linked_event_id,
                 request_id=dto.request_id.strip() if dto.request_id else None,
                 page_path=clean_page,
                 browser_info=dto.browser_info,
                 team_code=dto.team_code,
                 priority=dto.priority,
-                status="NEW",
+                status=init_status,
                 reporter_username=ctx.username,
-                assignee_user_id=None,
+                assignee_user_id=dto.assignee_user_id,
+                approver_user_id=approver_id,
+                start_date=dto.start_date,
+                due_date=dto.due_date,
+                original_due_date=dto.due_date,
+                progress_pct=0,
                 title=mask_sensitive_text(dto.title, max_len=200),
                 description=mask_sensitive_text(dto.description, max_len=8000),
                 now=now,
             )
+            if dto.collaborator_ids:
+                sync_ticket_collaborators(
+                    conn,
+                    ticket_id=ticket_id,
+                    user_ids=dto.collaborator_ids,
+                    added_by=ctx.username,
+                    now=now,
+                )
             for fname, mime, sz, fpath in staged_files:
                 insert_support_attachment(
                     conn,
@@ -394,6 +652,20 @@ def create_support_ticket(ctx: Ctx, dto: OpsSupportTicketCreateDTO) -> dict[str,
                     uploaded_by=ctx.username,
                     now=now,
                 )
+            insert_ticket_event(
+                conn,
+                ticket_id=ticket_id,
+                actor_username=ctx.username,
+                event_code="TICKET_CREATED",
+                detail={
+                    "ticket_kind": dto.ticket_kind,
+                    "status": init_status,
+                    "assignee_user_id": dto.assignee_user_id,
+                    "approver_user_id": approver_id,
+                    "due_date": _iso(dto.due_date),
+                },
+                now=now,
+            )
             write_audit_log(
                 conn,
                 entity="RECON_SUPPORT_TICKET",
@@ -402,9 +674,12 @@ def create_support_ticket(ctx: Ctx, dto: OpsSupportTicketCreateDTO) -> dict[str,
                 actor=ctx.username,
                 new_data={
                     "ticket_code": ticket_code,
+                    "ticket_kind": dto.ticket_kind,
                     "priority": dto.priority,
                     "page_path": clean_page,
                     "attachment_count": len(staged_files),
+                    "assignee_user_id": dto.assignee_user_id,
+                    "approver_user_id": approver_id,
                 },
                 now=now,
             )
@@ -418,9 +693,60 @@ def create_support_ticket(ctx: Ctx, dto: OpsSupportTicketCreateDTO) -> dict[str,
                 pass
         raise
 
+    # DB-002: Gọi thông báo SAU khi transaction commit
+    if dto.assignee_user_id is not None and int(dto.assignee_user_id) in umap:
+        un = str(umap[int(dto.assignee_user_id)]["USERNAME"])
+        if un != ctx.username:
+            notify_targets.append(
+                (
+                    un,
+                    "OPS_TICKET_ASSIGNED",
+                    f"Công việc mới {ticket_code}",
+                    f"{ctx.username} vừa giao bạn xử lý {ticket_code}: {created['TITLE']}",
+                )
+            )
+    for cid in dto.collaborator_ids:
+        if int(cid) in umap:
+            un = str(umap[int(cid)]["USERNAME"])
+            if un != ctx.username and un != (created.get("assignee_username") or ""):
+                notify_targets.append(
+                    (
+                        un,
+                        "OPS_TICKET_COLLAB_ADDED",
+                        f"Tham gia phối hợp {ticket_code}",
+                        f"{ctx.username} đã thêm bạn làm người phối hợp trên {ticket_code}.",
+                    )
+                )
+
+    for target_un, ntype, ntitle, nbody in notify_targets:
+        notify_user(
+            eng,
+            target_un,
+            ntype,
+            ntitle,
+            nbody,
+            link=f"/my-incidents?ticket_id={ticket_id}",
+            related_type="RECON_SUPPORT_TICKET",
+            related_id=ticket_id,
+        )
+
     serialized = _serialize_ticket(created, include_detail=True)
-    notify_ticket_reported_to_admins(serialized)
+    if dto.ticket_kind == "BUG":
+        notify_ticket_reported_to_admins(serialized)
     return serialized
+
+
+@service
+def create_support_ticket(ctx: Ctx, dto: OpsSupportTicketCreateDTO) -> dict[str, Any]:
+    """Cho phép mọi người dùng đã đăng nhập báo lỗi hoặc tạo phiếu từ mọi màn hình."""
+    return _create_ticket_core(ctx, dto, enforce_assignment_rules=dto.assignee_user_id is not None)
+
+
+@service
+@requires_menu("ops_incidents", "my_incidents", any_of=True)
+def create_assigned_bug_or_task(ctx: Ctx, dto: OpsSupportTicketCreateDTO) -> dict[str, Any]:
+    """Tạo Bug hoặc Task giao việc kèm Người duyệt, Người phối hợp, Sub-task & Deadline."""
+    return _create_ticket_core(ctx, dto, enforce_assignment_rules=True)
 
 
 @service
@@ -435,14 +761,27 @@ def list_support_tickets(
     eng = get_recon_engine()
     is_adm = _is_admin(ctx)
     scope_mine = only_mine or not is_adm
+    view_mode = f.view_mode
+    if only_mine and not view_mode:
+        view_mode = "reported"
     with eng.connect() as conn:
         rows = repo_list_support_tickets(
             conn,
             only_reporter_username=ctx.username if scope_mine else None,
             only_user_id=None if (is_adm or only_mine) else ctx.user_id,
+            viewer_user_id=None if (only_mine and not f.view_mode) else ctx.user_id,
+            viewer_username=None if (only_mine and not f.view_mode) else ctx.username,
+            is_admin=is_adm,
+            view_mode=view_mode,
             team_code=f.team_code,
             status=f.status,
             source=f.source,
+            ticket_kind=f.ticket_kind,
+            approver_user_id=f.approver_user_id,
+            assignee_user_id=f.assignee_user_id,
+            parent_ticket_id=f.parent_ticket_id,
+            due_scope=f.due_scope,
+            today_vn_date=today_vn(),
             search=f.search,
             limit=f.limit,
         )
@@ -562,15 +901,30 @@ def triage_support_ticket(ctx: Ctx, dto: OpsTicketTriageDTO) -> dict[str, Any]:
                 ErrorCode.STALE_DATA,
                 "Phiếu đã được người khác cập nhật trước đó. Vui lòng tải lại trước khi lưu.",
             )
-        if dto.assignee_user_id is not None:
-            u = get_user_summary(conn, dto.assignee_user_id)
-            if u is None or str(u["IS_ACTIVE"]) != "Y":
-                raise ServiceError(ErrorCode.NOT_FOUND, "Người được giao xử lý không tồn tại hoặc đang khóa.")
-            assignee_username = str(u["USERNAME"])
+        _check_ticket_mutable(current)
+        new_approver = dto.approver_user_id if dto.approver_user_id is not None else current.get("APPROVER_USER_ID")
+        try:
+            validate_approver_assignee(dto.assignee_user_id, new_approver)
+        except BugWorkflowRuleError as exc:
+            _raise_rule(exc)
+
+        umap = _validate_active_users(conn, [dto.assignee_user_id, dto.approver_user_id])
+        if dto.assignee_user_id is not None and int(dto.assignee_user_id) in umap:
+            assignee_username = str(umap[int(dto.assignee_user_id)]["USERNAME"])
 
         reporter_username = str(current["REPORTER_USERNAME"])
         ticket_code = str(current["TICKET_CODE"])
         ticket_title = str(current["TITLE"])
+
+        next_start = dto.start_date if dto.start_date is not None else parse_date_opt(current.get("START_DATE"))
+        next_due = dto.due_date if dto.due_date is not None else parse_date_opt(current.get("DUE_DATE"))
+        if next_start and next_due and next_due < next_start:
+            raise ServiceError(ErrorCode.VALIDATION_ERROR, "Ngày hạn xử lý không được nhỏ hơn ngày bắt đầu.")
+        orig_due = (
+            dto.due_date
+            if (dto.due_date is not None and current.get("ORIGINAL_DUE_DATE") is None)
+            else None
+        )
 
         ok = update_support_ticket_triage(
             conn,
@@ -579,6 +933,10 @@ def triage_support_ticket(ctx: Ctx, dto: OpsTicketTriageDTO) -> dict[str, Any]:
             priority=dto.priority,
             status=dto.status,
             assignee_user_id=dto.assignee_user_id,
+            approver_user_id=dto.approver_user_id,
+            start_date=dto.start_date,
+            due_date=dto.due_date,
+            original_due_date=orig_due,
             root_cause=mask_sensitive_text(dto.root_cause, max_len=8000) if dto.root_cause else None,
             fix_guide=mask_sensitive_text(dto.fix_guide, max_len=8000) if dto.fix_guide else None,
             expected_row_version=dto.expected_row_version,
@@ -586,6 +944,15 @@ def triage_support_ticket(ctx: Ctx, dto: OpsTicketTriageDTO) -> dict[str, Any]:
         )
         if not ok:
             raise ServiceError(ErrorCode.STALE_DATA, "Phiếu vừa bị thay đổi đồng thời. Vui lòng thử lại.")
+
+        insert_ticket_event(
+            conn,
+            ticket_id=dto.ticket_id,
+            actor_username=ctx.username,
+            event_code="TRIAGE_UPDATED",
+            detail={"from_status": current.get("STATUS"), "to_status": dto.status, "team_code": dto.team_code},
+            now=now,
+        )
 
         write_audit_log(
             conn,
@@ -652,6 +1019,7 @@ def add_ticket_comment(ctx: Ctx, dto: OpsTicketCommentDTO) -> dict[str, Any]:
         if current is None:
             raise ServiceError(ErrorCode.OPS_INCIDENT_NOT_FOUND, "Không tìm thấy phiếu sự cố.")
         _check_ticket_access(ctx, current)
+        _check_ticket_mutable(current)
 
         ticket_code = str(current["TICKET_CODE"])
         reporter = str(current["REPORTER_USERNAME"])
@@ -697,13 +1065,871 @@ def add_ticket_comment(ctx: Ctx, dto: OpsTicketCommentDTO) -> dict[str, Any]:
 
 @service
 @requires_menu("ops_incidents", "my_incidents", any_of=True)
+def edit_ticket_comment(
+    ctx: Ctx,
+    dto: OpsCommentUpdateDTO,
+    *,
+    edit_window_minutes: int = COMMENT_EDIT_WINDOW_MINUTES,
+) -> dict[str, Any]:
+    """Cho phép tác giả chỉnh sửa bình luận của chính mình trong cửa sổ cấu hình (mặc định 15 phút)."""
+    eng = get_recon_engine()
+    now = utc_now_naive()
+
+    with eng.begin() as conn:
+        cmt = get_ticket_comment(conn, dto.comment_id)
+        if cmt is None:
+            raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy bình luận cần chỉnh sửa.")
+        ticket_id = int(cmt["TICKET_ID"])
+        current = get_support_ticket(conn, ticket_id)
+        if current is None:
+            raise ServiceError(ErrorCode.OPS_INCIDENT_NOT_FOUND, "Không tìm thấy phiếu sự cố.")
+        _check_ticket_access(ctx, current)
+        _check_ticket_mutable(current)
+        if str(cmt.get("AUTHOR_USERNAME") or "") != ctx.username:
+            raise ServiceError(ErrorCode.FORBIDDEN, "Chỉ tác giả mới được sửa bình luận của chính mình.")
+        created_at = cmt.get("CREATED_AT")
+        if isinstance(created_at, datetime) and (now - created_at) > timedelta(minutes=max(1, int(edit_window_minutes))):
+            raise ServiceError(
+                ErrorCode.FORBIDDEN,
+                f"Đã quá giới hạn {edit_window_minutes} phút cho phép chỉnh sửa bình luận.",
+            )
+        update_ticket_comment_body(
+            conn,
+            comment_id=dto.comment_id,
+            body=mask_sensitive_text(dto.body, max_len=4000),
+        )
+        insert_ticket_event(
+            conn,
+            ticket_id=ticket_id,
+            actor_username=ctx.username,
+            event_code="COMMENT_EDITED",
+            detail={"comment_id": dto.comment_id},
+            now=now,
+        )
+        write_audit_log(
+            conn,
+            entity="RECON_SUPPORT_TICKET",
+            entity_id=ticket_id,
+            action="EDIT_COMMENT",
+            actor=ctx.username,
+            new_data={"comment_id": dto.comment_id},
+            now=now,
+        )
+        updated = get_support_ticket(conn, ticket_id)
+    assert updated is not None
+    return _serialize_ticket(updated, include_detail=True)
+
+
+@service
+@requires_menu("ops_incidents", "my_incidents", any_of=True)
+def update_support_ticket_details(ctx: Ctx, dto: OpsTicketUpdateDTO) -> dict[str, Any]:
+    """Cập nhật thông tin / người tham gia / hạn xử lý (Assignee không tự sửa DUE_DATE; VOID khi PENDING_APPROVAL)."""
+    eng = get_recon_engine()
+    now = utc_now_naive()
+    fields_set = set(dto.model_fields_set)
+    notify_targets: list[tuple[str, str, str, str]] = []
+
+    with eng.begin() as conn:
+        current = get_support_ticket(conn, dto.ticket_id)
+        if current is None:
+            raise ServiceError(ErrorCode.OPS_INCIDENT_NOT_FOUND, "Không tìm thấy phiếu sự cố.")
+        _check_ticket_access(ctx, current)
+        _check_ticket_mutable(current)
+
+        if int(current["ROW_VERSION"]) != dto.expected_row_version:
+            raise ServiceError(
+                ErrorCode.STALE_DATA,
+                "Phiếu đã được người khác cập nhật trước đó. Vui lòng tải lại trước khi lưu.",
+            )
+
+        ticket_kind = str(current.get("TICKET_KIND") or "BUG").upper()
+        is_creator = str(current.get("REPORTER_USERNAME") or "") == ctx.username
+        is_approver = current.get("APPROVER_USER_ID") is not None and int(current["APPROVER_USER_ID"]) == ctx.user_id
+        can_manage_scope = is_creator or is_approver or (_is_admin(ctx) and ticket_kind == "BUG")
+
+        restricted_fields = {
+            "due_date",
+            "start_date",
+            "approver_user_id",
+            "assignee_user_id",
+            "title",
+            "description",
+            "priority",
+            "team_code",
+            "parent_ticket_id",
+            "collaborator_ids",
+        }
+        if not can_manage_scope and (fields_set & restricted_fields):
+            raise ServiceError(
+                ErrorCode.FORBIDDEN,
+                "Người xử lý không được tự sửa hạn xử lý hoặc phạm vi công việc. Vui lòng gửi yêu cầu gia hạn.",
+            )
+
+        new_assignee = (
+            dto.assignee_user_id if "assignee_user_id" in fields_set else current.get("ASSIGNEE_USER_ID")
+        )
+        new_approver = (
+            dto.approver_user_id if "approver_user_id" in fields_set else current.get("APPROVER_USER_ID")
+        )
+        try:
+            validate_approver_assignee(new_assignee, new_approver)
+        except BugWorkflowRuleError as exc:
+            _raise_rule(exc)
+
+        user_ids_to_check: list[int | None] = []
+        if "assignee_user_id" in fields_set:
+            user_ids_to_check.append(dto.assignee_user_id)
+        if "approver_user_id" in fields_set:
+            user_ids_to_check.append(dto.approver_user_id)
+        if "collaborator_ids" in fields_set and dto.collaborator_ids is not None:
+            user_ids_to_check.extend(dto.collaborator_ids)
+        umap = _validate_active_users(conn, user_ids_to_check)
+
+        if "parent_ticket_id" in fields_set:
+            _validate_parent_for_ticket(conn, ticket_id=dto.ticket_id, parent_ticket_id=dto.parent_ticket_id)
+
+        next_start = (
+            dto.start_date if "start_date" in fields_set else parse_date_opt(current.get("START_DATE"))
+        )
+        next_due = dto.due_date if "due_date" in fields_set else parse_date_opt(current.get("DUE_DATE"))
+        if next_start and next_due and next_due < next_start:
+            raise ServiceError(ErrorCode.VALIDATION_ERROR, "Ngày hạn xử lý không được nhỏ hơn ngày bắt đầu.")
+
+        upd: dict[str, Any] = {"UPDATED_AT": now}
+        if "title" in fields_set and dto.title is not None:
+            upd["TITLE"] = mask_sensitive_text(dto.title, max_len=200)
+        if "description" in fields_set and dto.description is not None:
+            upd["DESCRIPTION"] = mask_sensitive_text(dto.description, max_len=8000)
+        if "priority" in fields_set and dto.priority is not None:
+            upd["PRIORITY"] = dto.priority
+        if "team_code" in fields_set:
+            upd["TEAM_CODE"] = dto.team_code[:50] if dto.team_code else None
+        if "parent_ticket_id" in fields_set:
+            upd["PARENT_TICKET_ID"] = dto.parent_ticket_id
+        if "assignee_user_id" in fields_set:
+            upd["ASSIGNEE_USER_ID"] = dto.assignee_user_id
+        if "approver_user_id" in fields_set:
+            upd["APPROVER_USER_ID"] = dto.approver_user_id
+        if "start_date" in fields_set:
+            upd["START_DATE"] = dto.start_date
+        if "due_date" in fields_set:
+            upd["DUE_DATE"] = dto.due_date
+            if current.get("ORIGINAL_DUE_DATE") is None and dto.due_date is not None:
+                upd["ORIGINAL_DUE_DATE"] = dto.due_date
+        if "root_cause" in fields_set:
+            upd["ROOT_CAUSE"] = mask_sensitive_text(dto.root_cause, max_len=8000) if dto.root_cause else None
+        if "fix_guide" in fields_set:
+            upd["FIX_GUIDE"] = mask_sensitive_text(dto.fix_guide, max_len=8000) if dto.fix_guide else None
+        if "progress_pct" in fields_set and dto.progress_pct is not None:
+            upd["PROGRESS_PCT"] = int(dto.progress_pct)
+
+        voided_approval = False
+        if str(current.get("STATUS") or "") == "PENDING_APPROVAL" and (fields_set & restricted_fields):
+            upd["STATUS"] = "IN_PROGRESS"
+            voided_approval = True
+            void_pending_extensions_for_ticket(conn, ticket_id=dto.ticket_id, actor_username=ctx.username, now=now)
+
+        ok = update_support_ticket_fields(
+            conn,
+            ticket_id=dto.ticket_id,
+            values=upd,
+            expected_row_version=dto.expected_row_version,
+        )
+        if not ok:
+            raise ServiceError(ErrorCode.STALE_DATA, "Phiếu vừa bị thay đổi đồng thời. Vui lòng thử lại.")
+
+        added_collabs: list[int] = []
+        if "collaborator_ids" in fields_set and dto.collaborator_ids is not None:
+            added_collabs, _ = sync_ticket_collaborators(
+                conn,
+                ticket_id=dto.ticket_id,
+                user_ids=dto.collaborator_ids,
+                added_by=ctx.username,
+                now=now,
+            )
+
+        if voided_approval:
+            insert_ticket_event(
+                conn,
+                ticket_id=dto.ticket_id,
+                actor_username=ctx.username,
+                event_code="APPROVAL_VOIDED_ON_EDIT",
+                detail={"changed_fields": sorted(fields_set)},
+                now=now,
+            )
+            if current.get("approver_username") and current["approver_username"] != ctx.username:
+                notify_targets.append(
+                    (
+                        str(current["approver_username"]),
+                        "OPS_APPROVAL_VOIDED",
+                        f"Hủy phiên duyệt {current['TICKET_CODE']}",
+                        f"{ctx.username} vừa cập nhật phạm vi phiếu khi đang chờ duyệt; phiếu đã mở lại IN_PROGRESS.",
+                    )
+                )
+        else:
+            insert_ticket_event(
+                conn,
+                ticket_id=dto.ticket_id,
+                actor_username=ctx.username,
+                event_code="TICKET_UPDATED",
+                detail={"changed_fields": sorted(fields_set)},
+                now=now,
+            )
+
+        for cid in added_collabs:
+            if cid in umap and str(umap[cid]["USERNAME"]) != ctx.username:
+                notify_targets.append(
+                    (
+                        str(umap[cid]["USERNAME"]),
+                        "OPS_TICKET_COLLAB_ADDED",
+                        f"Tham gia phối hợp {current['TICKET_CODE']}",
+                        f"{ctx.username} đã thêm bạn vào danh sách phối hợp.",
+                    )
+                )
+
+        write_audit_log(
+            conn,
+            entity="RECON_SUPPORT_TICKET",
+            entity_id=dto.ticket_id,
+            action="UPDATE_DETAILS",
+            actor=ctx.username,
+            new_data={"changed_fields": sorted(fields_set), "voided_approval": voided_approval},
+            now=now,
+        )
+        updated = get_support_ticket(conn, dto.ticket_id)
+    assert updated is not None
+
+    for target_un, ntype, ntitle, nbody in notify_targets:
+        notify_user(
+            eng,
+            target_un,
+            ntype,
+            ntitle,
+            nbody,
+            link=f"/my-incidents?ticket_id={dto.ticket_id}",
+            related_type="RECON_SUPPORT_TICKET",
+            related_id=dto.ticket_id,
+        )
+    return _serialize_ticket(updated, include_detail=True)
+
+
+@service
+@requires_menu("ops_incidents", "my_incidents", any_of=True)
+def transition_support_ticket(ctx: Ctx, dto: OpsTicketTransitionDTO) -> dict[str, Any]:
+    """Chuyển trạng thái phiếu tuân thủ State Machine chặt, chống tự duyệt và khóa sau đóng."""
+    eng = get_recon_engine()
+    now = utc_now_naive()
+    notify_targets: list[tuple[str, str, str, str]] = []
+
+    with eng.begin() as conn:
+        current = get_support_ticket(conn, dto.ticket_id)
+        if current is None:
+            raise ServiceError(ErrorCode.OPS_INCIDENT_NOT_FOUND, "Không tìm thấy phiếu sự cố.")
+        _check_ticket_access(ctx, current)
+
+        if int(current["ROW_VERSION"]) != dto.expected_row_version:
+            raise ServiceError(
+                ErrorCode.STALE_DATA,
+                "Phiếu đã được người khác cập nhật trước đó. Vui lòng tải lại trước khi lưu.",
+            )
+
+        from_status = str(current["STATUS"]).upper()
+        to_status = str(dto.to_status).upper()
+        ticket_kind = str(current.get("TICKET_KIND") or "BUG").upper()
+        assignee_uid = int(current["ASSIGNEE_USER_ID"]) if current.get("ASSIGNEE_USER_ID") is not None else None
+        approver_uid = int(current["APPROVER_USER_ID"]) if current.get("APPROVER_USER_ID") is not None else None
+        is_creator = str(current.get("REPORTER_USERNAME") or "") == ctx.username
+        is_approver = approver_uid is not None and approver_uid == ctx.user_id
+
+        # Phân quyền theo hành động chuyển trạng thái
+        if from_status == "PENDING_APPROVAL" and to_status in ("VERIFIED", "IN_PROGRESS"):
+            if assignee_uid is not None and assignee_uid == ctx.user_id:
+                raise ServiceError(
+                    ErrorCode.OPS_SELF_APPROVAL_FORBIDDEN,
+                    "Người xử lý không được tự duyệt hoặc tự trả lại phiên nghiệm thu của mình.",
+                )
+            if not (is_approver or (_is_admin(ctx) and ticket_kind == "BUG")):
+                raise ServiceError(ErrorCode.FORBIDDEN, "Chỉ Người duyệt được chỉ định mới có quyền nghiệm thu phiếu.")
+        elif to_status == "CANCELLED":
+            if not (is_creator or is_approver or (_is_admin(ctx) and ticket_kind == "BUG")):
+                raise ServiceError(ErrorCode.FORBIDDEN, "Chỉ Người tạo, Người duyệt hoặc Quản trị mới được hủy phiếu.")
+        elif to_status == "CLOSED":
+            if not (is_creator or is_approver or (_is_admin(ctx) and ticket_kind == "BUG")):
+                raise ServiceError(ErrorCode.FORBIDDEN, "Chỉ Người tạo, Người duyệt hoặc Quản trị mới được đóng phiếu.")
+
+        try:
+            validate_transition(
+                from_status,
+                to_status,
+                assignee_user_id=assignee_uid,
+                approver_user_id=approver_uid,
+                blocked_reason=dto.blocked_reason,
+                reject_note=dto.reject_note,
+                cancel_reason=dto.cancel_reason,
+            )
+        except BugWorkflowRuleError as exc:
+            _raise_rule(exc)
+
+        upd: dict[str, Any] = {"STATUS": to_status, "UPDATED_AT": now}
+        if dto.progress_pct is not None:
+            upd["PROGRESS_PCT"] = int(dto.progress_pct)
+        if to_status == "BLOCKED":
+            upd["BLOCKED_REASON"] = mask_sensitive_text(str(dto.blocked_reason or ""), max_len=2000)
+        elif from_status == "BLOCKED":
+            upd["BLOCKED_REASON"] = None
+        if from_status == "PENDING_APPROVAL" and to_status == "IN_PROGRESS":
+            upd["REJECT_NOTE"] = mask_sensitive_text(str(dto.reject_note or ""), max_len=2000)
+        if to_status == "CANCELLED":
+            upd["CANCEL_REASON"] = mask_sensitive_text(str(dto.cancel_reason or ""), max_len=2000)
+            void_pending_extensions_for_ticket(conn, ticket_id=dto.ticket_id, actor_username=ctx.username, now=now)
+        if to_status == "VERIFIED":
+            upd["PROGRESS_PCT"] = 100
+            upd["COMPLETED_AT"] = now
+        if dto.fix_guide is not None:
+            upd["FIX_GUIDE"] = mask_sensitive_text(dto.fix_guide, max_len=8000)
+        if dto.root_cause is not None:
+            upd["ROOT_CAUSE"] = mask_sensitive_text(dto.root_cause, max_len=8000)
+
+        ok = update_support_ticket_fields(
+            conn,
+            ticket_id=dto.ticket_id,
+            values=upd,
+            expected_row_version=dto.expected_row_version,
+        )
+        if not ok:
+            raise ServiceError(ErrorCode.STALE_DATA, "Phiếu vừa bị thay đổi đồng thời. Vui lòng thử lại.")
+
+        insert_ticket_event(
+            conn,
+            ticket_id=dto.ticket_id,
+            actor_username=ctx.username,
+            event_code="STATUS_CHANGED",
+            detail={
+                "from": from_status,
+                "to": to_status,
+                "progress_pct": upd.get("PROGRESS_PCT", current.get("PROGRESS_PCT")),
+                "reason": dto.blocked_reason or dto.reject_note or dto.cancel_reason,
+            },
+            now=now,
+        )
+        write_audit_log(
+            conn,
+            entity="RECON_SUPPORT_TICKET",
+            entity_id=dto.ticket_id,
+            action="TRANSITION",
+            actor=ctx.username,
+            old_data={"status": from_status},
+            new_data={"status": to_status, "progress_pct": upd.get("PROGRESS_PCT")},
+            now=now,
+        )
+
+        tkt_code = str(current["TICKET_CODE"])
+        tkt_title = str(current["TITLE"])
+        assignee_un = current.get("assignee_username")
+        approver_un = current.get("approver_username")
+        reporter_un = str(current["REPORTER_USERNAME"])
+
+        if to_status == "PENDING_APPROVAL" and approver_un and approver_un != ctx.username:
+            notify_targets.append(
+                (
+                    str(approver_un),
+                    "OPS_PENDING_APPROVAL",
+                    f"Chờ duyệt nghiệm thu {tkt_code}",
+                    f"{ctx.username} đã gửi nghiệm thu {tkt_code}: {tkt_title}",
+                )
+            )
+        elif from_status == "PENDING_APPROVAL" and to_status == "IN_PROGRESS" and assignee_un and assignee_un != ctx.username:
+            notify_targets.append(
+                (
+                    str(assignee_un),
+                    "OPS_APPROVAL_REJECTED",
+                    f"Trả lại phiếu {tkt_code}",
+                    f"{ctx.username} trả lại để xử lý tiếp: {dto.reject_note}",
+                )
+            )
+        elif to_status == "VERIFIED":
+            for un in {assignee_un, reporter_un}:
+                if un and str(un) != ctx.username:
+                    notify_targets.append(
+                        (
+                            str(un),
+                            "OPS_TICKET_VERIFIED",
+                            f"Đã duyệt hoàn thành {tkt_code}",
+                            f"{ctx.username} đã xác nhận hoàn thành {tkt_code}.",
+                        )
+                    )
+        updated = get_support_ticket(conn, dto.ticket_id)
+    assert updated is not None
+
+    for target_un, ntype, ntitle, nbody in notify_targets:
+        notify_user(
+            eng,
+            target_un,
+            ntype,
+            ntitle,
+            nbody,
+            link=f"/my-incidents?ticket_id={dto.ticket_id}",
+            related_type="RECON_SUPPORT_TICKET",
+            related_id=dto.ticket_id,
+        )
+    return _serialize_ticket(updated, include_detail=True)
+
+
+@service
+@requires_menu("ops_incidents", "my_incidents", any_of=True)
+def add_checklist_item(ctx: Ctx, dto: OpsChecklistItemDTO) -> dict[str, Any]:
+    eng = get_recon_engine()
+    now = utc_now_naive()
+    with eng.begin() as conn:
+        current = get_support_ticket(conn, dto.ticket_id)
+        if current is None:
+            raise ServiceError(ErrorCode.OPS_INCIDENT_NOT_FOUND, "Không tìm thấy phiếu sự cố.")
+        _check_ticket_access(ctx, current)
+        _check_ticket_mutable(current)
+        item_id = insert_checklist_item(
+            conn,
+            ticket_id=dto.ticket_id,
+            title=mask_sensitive_text(dto.title, max_len=300),
+            is_done=dto.is_done,
+            sort_order=dto.sort_order,
+            done_by=ctx.username if dto.is_done else None,
+            now=now,
+        )
+        insert_ticket_event(
+            conn,
+            ticket_id=dto.ticket_id,
+            actor_username=ctx.username,
+            event_code="CHECKLIST_ADDED",
+            detail={"item_id": item_id, "title": dto.title[:100]},
+            now=now,
+        )
+        updated = get_support_ticket(conn, dto.ticket_id)
+    assert updated is not None
+    return _serialize_ticket(updated, include_detail=True)
+
+
+@service
+@requires_menu("ops_incidents", "my_incidents", any_of=True)
+def toggle_checklist_item(ctx: Ctx, dto: OpsChecklistToggleDTO) -> dict[str, Any]:
+    eng = get_recon_engine()
+    now = utc_now_naive()
+    with eng.begin() as conn:
+        item = get_checklist_item(conn, dto.item_id)
+        if item is None:
+            raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy mục checklist.")
+        ticket_id = int(item["TICKET_ID"])
+        current = get_support_ticket(conn, ticket_id)
+        if current is None:
+            raise ServiceError(ErrorCode.OPS_INCIDENT_NOT_FOUND, "Không tìm thấy phiếu sự cố.")
+        _check_ticket_access(ctx, current)
+        _check_ticket_mutable(current)
+        update_checklist_item_done(
+            conn,
+            item_id=dto.item_id,
+            is_done=dto.is_done,
+            done_by=ctx.username,
+            now=now,
+        )
+        insert_ticket_event(
+            conn,
+            ticket_id=ticket_id,
+            actor_username=ctx.username,
+            event_code="CHECKLIST_TOGGLED",
+            detail={"item_id": dto.item_id, "is_done": dto.is_done},
+            now=now,
+        )
+        updated = get_support_ticket(conn, ticket_id)
+    assert updated is not None
+    return _serialize_ticket(updated, include_detail=True)
+
+
+@service
+@requires_menu("ops_incidents", "my_incidents", any_of=True)
+def delete_checklist_item(ctx: Ctx, item_id: int) -> dict[str, Any]:
+    eng = get_recon_engine()
+    now = utc_now_naive()
+    with eng.begin() as conn:
+        item = get_checklist_item(conn, item_id)
+        if item is None:
+            raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy mục checklist.")
+        ticket_id = int(item["TICKET_ID"])
+        current = get_support_ticket(conn, ticket_id)
+        if current is None:
+            raise ServiceError(ErrorCode.OPS_INCIDENT_NOT_FOUND, "Không tìm thấy phiếu sự cố.")
+        _check_ticket_access(ctx, current)
+        _check_ticket_mutable(current)
+        repo_delete_checklist_item(conn, item_id)
+        insert_ticket_event(
+            conn,
+            ticket_id=ticket_id,
+            actor_username=ctx.username,
+            event_code="CHECKLIST_DELETED",
+            detail={"item_id": item_id, "title": str(item.get("TITLE") or "")[:100]},
+            now=now,
+        )
+        updated = get_support_ticket(conn, ticket_id)
+    assert updated is not None
+    return _serialize_ticket(updated, include_detail=True)
+
+
+@service
+@requires_menu("ops_incidents", "my_incidents", any_of=True)
+def update_ticket_collaborators(ctx: Ctx, dto: OpsCollaboratorsUpdateDTO) -> dict[str, Any]:
+    eng = get_recon_engine()
+    now = utc_now_naive()
+    notify_targets: list[str] = []
+    ticket_code = ""
+
+    with eng.begin() as conn:
+        current = get_support_ticket(conn, dto.ticket_id)
+        if current is None:
+            raise ServiceError(ErrorCode.OPS_INCIDENT_NOT_FOUND, "Không tìm thấy phiếu sự cố.")
+        _check_ticket_access(ctx, current)
+        _check_ticket_mutable(current)
+        umap = _validate_active_users(conn, list(dto.collaborator_ids))
+        added_ids, removed_ids = sync_ticket_collaborators(
+            conn,
+            ticket_id=dto.ticket_id,
+            user_ids=dto.collaborator_ids,
+            added_by=ctx.username,
+            now=now,
+        )
+        ticket_code = str(current["TICKET_CODE"])
+        for uid in added_ids:
+            if uid in umap and str(umap[uid]["USERNAME"]) != ctx.username:
+                notify_targets.append(str(umap[uid]["USERNAME"]))
+        insert_ticket_event(
+            conn,
+            ticket_id=dto.ticket_id,
+            actor_username=ctx.username,
+            event_code="COLLABORATORS_UPDATED",
+            detail={"added": added_ids, "removed": removed_ids},
+            now=now,
+        )
+        write_audit_log(
+            conn,
+            entity="RECON_SUPPORT_TICKET",
+            entity_id=dto.ticket_id,
+            action="UPDATE_COLLABS",
+            actor=ctx.username,
+            new_data={"added": added_ids, "removed": removed_ids},
+            now=now,
+        )
+        updated = get_support_ticket(conn, dto.ticket_id)
+    assert updated is not None
+
+    for target_un in notify_targets:
+        notify_user(
+            eng,
+            target_un,
+            "OPS_TICKET_COLLAB_ADDED",
+            f"Tham gia phối hợp {ticket_code}",
+            f"{ctx.username} đã thêm bạn vào danh sách phối hợp của {ticket_code}.",
+            link=f"/my-incidents?ticket_id={dto.ticket_id}",
+            related_type="RECON_SUPPORT_TICKET",
+            related_id=dto.ticket_id,
+        )
+    return _serialize_ticket(updated, include_detail=True)
+
+
+@service
+@requires_menu("ops_incidents", "my_incidents", any_of=True)
+def request_due_extension(ctx: Ctx, dto: OpsExtensionRequestDTO) -> dict[str, Any]:
+    """Gửi yêu cầu xin gia hạn deadline lên Người duyệt (tối đa 1 yêu cầu PENDING/phiếu)."""
+    eng = get_recon_engine()
+    now = utc_now_naive()
+    approver_un: str | None = None
+    ticket_code = ""
+
+    with eng.begin() as conn:
+        current = get_support_ticket(conn, dto.ticket_id)
+        if current is None:
+            raise ServiceError(ErrorCode.OPS_INCIDENT_NOT_FOUND, "Không tìm thấy phiếu sự cố.")
+        _check_ticket_access(ctx, current)
+        _check_ticket_mutable(current)
+
+        approver_uid = current.get("APPROVER_USER_ID")
+        if approver_uid is None:
+            raise ServiceError(ErrorCode.VALIDATION_ERROR, "Phiếu chưa có Người duyệt để xử lý yêu cầu gia hạn.")
+        if int(approver_uid) == ctx.user_id:
+            raise ServiceError(
+                ErrorCode.OPS_SELF_APPROVAL_FORBIDDEN,
+                "Bạn đang là Người duyệt của phiếu, không thể tự gửi và tự duyệt gia hạn.",
+            )
+
+        old_due = parse_date_opt(current.get("DUE_DATE"))
+        try:
+            validate_extension_dates(old_due, dto.requested_due_date)
+        except BugWorkflowRuleError as exc:
+            _raise_rule(exc)
+        assert old_due is not None
+
+        if get_pending_extension_for_ticket(conn, dto.ticket_id) is not None:
+            raise ServiceError(
+                ErrorCode.OPS_PENDING_EXTENSION_EXISTS,
+                "Phiếu đã có một yêu cầu gia hạn đang chờ duyệt. Vui lòng đợi kết quả trước khi gửi mới.",
+            )
+
+        ext_id = insert_extension_request(
+            conn,
+            ticket_id=dto.ticket_id,
+            requester_user_id=ctx.user_id,
+            approver_user_id=int(approver_uid),
+            old_due_date=old_due,
+            requested_due_date=dto.requested_due_date,
+            reason=mask_sensitive_text(dto.reason, max_len=2000),
+            now=now,
+        )
+        insert_ticket_event(
+            conn,
+            ticket_id=dto.ticket_id,
+            actor_username=ctx.username,
+            event_code="EXTENSION_REQUESTED",
+            detail={
+                "ext_req_id": ext_id,
+                "old_due_date": old_due.isoformat(),
+                "requested_due_date": dto.requested_due_date.isoformat(),
+            },
+            now=now,
+        )
+        write_audit_log(
+            conn,
+            entity="RECON_SUPPORT_TICKET",
+            entity_id=dto.ticket_id,
+            action="REQUEST_EXTENSION",
+            actor=ctx.username,
+            new_data={"ext_req_id": ext_id, "requested_due_date": dto.requested_due_date.isoformat()},
+            now=now,
+        )
+        approver_un = str(current.get("approver_username") or "")
+        ticket_code = str(current["TICKET_CODE"])
+        created_ext = get_extension_request(conn, ext_id)
+    assert created_ext is not None
+
+    if approver_un and approver_un != ctx.username:
+        notify_user(
+            eng,
+            approver_un,
+            "OPS_EXTENSION_REQUESTED",
+            f"Xin gia hạn deadline {ticket_code}",
+            f"{ctx.username} xin gia hạn {ticket_code} đến {dto.requested_due_date.isoformat()}: {dto.reason[:120]}",
+            link=f"/my-incidents?ticket_id={dto.ticket_id}",
+            related_type="RECON_SUPPORT_TICKET",
+            related_id=dto.ticket_id,
+        )
+    return _serialize_extension_request(created_ext)
+
+
+@service
+@requires_menu("ops_incidents", "my_incidents", any_of=True)
+def review_due_extension(ctx: Ctx, dto: OpsExtensionReviewDTO) -> dict[str, Any]:
+    """Người duyệt phê duyệt hoặc từ chối yêu cầu gia hạn (cấm tự duyệt; giữ ORIGINAL_DUE_DATE)."""
+    eng = get_recon_engine()
+    now = utc_now_naive()
+    requester_un: str | None = None
+    ticket_id = 0
+    ticket_code = ""
+
+    with eng.begin() as conn:
+        er = get_extension_request(conn, dto.ext_req_id)
+        if er is None:
+            raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy yêu cầu gia hạn.")
+        ticket_id = int(er["TICKET_ID"])
+        current = get_support_ticket(conn, ticket_id)
+        if current is None:
+            raise ServiceError(ErrorCode.OPS_INCIDENT_NOT_FOUND, "Không tìm thấy phiếu sự cố.")
+        _check_ticket_mutable(current)
+
+        if str(er.get("STATUS") or "") != "PENDING":
+            raise ServiceError(ErrorCode.OPS_INVALID_TRANSITION, "Yêu cầu gia hạn này đã được xử lý trước đó.")
+
+        if int(er["REQUESTER_USER_ID"]) == ctx.user_id or (
+            current.get("ASSIGNEE_USER_ID") is not None and int(current["ASSIGNEE_USER_ID"]) == ctx.user_id
+        ):
+            raise ServiceError(ErrorCode.OPS_SELF_APPROVAL_FORBIDDEN, "Không thể tự duyệt yêu cầu gia hạn của chính mình.")
+
+        ticket_kind = str(current.get("TICKET_KIND") or "BUG").upper()
+        is_ext_approver = int(er["APPROVER_USER_ID"]) == ctx.user_id
+        if not (is_ext_approver or (_is_admin(ctx) and ticket_kind == "BUG")):
+            raise ServiceError(ErrorCode.FORBIDDEN, "Chỉ Người duyệt được giao mới có quyền xử lý yêu cầu gia hạn.")
+
+        if dto.decision == "REJECTED" and not str(dto.review_note or "").strip():
+            raise ServiceError(ErrorCode.VALIDATION_ERROR, "Vui lòng nhập lý do khi từ chối yêu cầu gia hạn.")
+
+        clean_note = mask_sensitive_text(dto.review_note, max_len=2000) if dto.review_note else None
+        ok_rev = update_extension_request_review(
+            conn,
+            ext_req_id=dto.ext_req_id,
+            status=dto.decision,
+            review_note=clean_note,
+            reviewed_by=ctx.username,
+            now=now,
+        )
+        if not ok_rev:
+            raise ServiceError(ErrorCode.STALE_DATA, "Yêu cầu gia hạn vừa được xử lý đồng thời.")
+
+        if dto.decision == "APPROVED":
+            req_due = parse_date_opt(er.get("REQUESTED_DUE_DATE"))
+            old_due = parse_date_opt(current.get("DUE_DATE"))
+            orig_due = current.get("ORIGINAL_DUE_DATE") or old_due
+            ok_tkt = update_support_ticket_fields(
+                conn,
+                ticket_id=ticket_id,
+                values={
+                    "DUE_DATE": req_due,
+                    "ORIGINAL_DUE_DATE": orig_due,
+                    "UPDATED_AT": now,
+                },
+                expected_row_version=int(current["ROW_VERSION"]),
+            )
+            if not ok_tkt:
+                raise ServiceError(ErrorCode.STALE_DATA, "Phiếu vừa bị cập nhật đồng thời. Vui lòng thử lại.")
+
+        insert_ticket_event(
+            conn,
+            ticket_id=ticket_id,
+            actor_username=ctx.username,
+            event_code=f"EXTENSION_{dto.decision}",
+            detail={
+                "ext_req_id": dto.ext_req_id,
+                "requested_due_date": _iso(er.get("REQUESTED_DUE_DATE")),
+                "review_note": clean_note,
+            },
+            now=now,
+        )
+        write_audit_log(
+            conn,
+            entity="RECON_SUPPORT_TICKET",
+            entity_id=ticket_id,
+            action=f"EXT_{dto.decision}",
+            actor=ctx.username,
+            new_data={"ext_req_id": dto.ext_req_id, "decision": dto.decision},
+            now=now,
+        )
+        req_u = get_user_summary(conn, int(er["REQUESTER_USER_ID"]))
+        requester_un = str(req_u["USERNAME"]) if req_u else None
+        ticket_code = str(current["TICKET_CODE"])
+        updated_er = get_extension_request(conn, dto.ext_req_id)
+    assert updated_er is not None
+
+    if requester_un and requester_un != ctx.username:
+        label = "được chấp thuận" if dto.decision == "APPROVED" else "bị từ chối"
+        notify_user(
+            eng,
+            requester_un,
+            f"OPS_EXTENSION_{dto.decision}",
+            f"Gia hạn {ticket_code} {label}",
+            f"{ctx.username} đã phản hồi yêu cầu gia hạn của {ticket_code}.",
+            link=f"/my-incidents?ticket_id={ticket_id}",
+            related_type="RECON_SUPPORT_TICKET",
+            related_id=ticket_id,
+        )
+    return _serialize_extension_request(updated_er)
+
+
+@service
+@requires_menu("ops_incidents")
+def transfer_ticket_approver(ctx: Ctx, dto: OpsApproverTransferDTO) -> dict[str, Any]:
+    """Admin chuyển Người duyệt (khác Assignee) kèm Audit Log & thông báo người duyệt cũ/mới."""
+    require_admin(ctx)
+    eng = get_recon_engine()
+    now = utc_now_naive()
+    old_approver_un: str | None = None
+    new_approver_un: str | None = None
+    ticket_code = ""
+
+    with eng.begin() as conn:
+        current = get_support_ticket(conn, dto.ticket_id)
+        if current is None:
+            raise ServiceError(ErrorCode.OPS_INCIDENT_NOT_FOUND, "Không tìm thấy phiếu sự cố.")
+        _check_ticket_mutable(current)
+        assignee_uid = current.get("ASSIGNEE_USER_ID")
+        try:
+            validate_approver_assignee(
+                int(assignee_uid) if assignee_uid is not None else None,
+                dto.new_approver_user_id,
+            )
+        except BugWorkflowRuleError as exc:
+            _raise_rule(exc)
+
+        umap = _validate_active_users(conn, [dto.new_approver_user_id])
+        new_approver_un = str(umap[dto.new_approver_user_id]["USERNAME"])
+        old_approver_un = str(current.get("approver_username") or "") or None
+        ticket_code = str(current["TICKET_CODE"])
+
+        ok = update_support_ticket_fields(
+            conn,
+            ticket_id=dto.ticket_id,
+            values={"APPROVER_USER_ID": dto.new_approver_user_id, "UPDATED_AT": now},
+            expected_row_version=int(current["ROW_VERSION"]),
+        )
+        if not ok:
+            raise ServiceError(ErrorCode.STALE_DATA, "Phiếu vừa bị thay đổi đồng thời. Vui lòng thử lại.")
+
+        reassign_pending_extension_approver(
+            conn, ticket_id=dto.ticket_id, new_approver_user_id=dto.new_approver_user_id
+        )
+        insert_ticket_event(
+            conn,
+            ticket_id=dto.ticket_id,
+            actor_username=ctx.username,
+            event_code="APPROVER_TRANSFERRED",
+            detail={
+                "old_approver_user_id": current.get("APPROVER_USER_ID"),
+                "new_approver_user_id": dto.new_approver_user_id,
+                "reason": dto.reason,
+            },
+            now=now,
+        )
+        write_audit_log(
+            conn,
+            entity="RECON_SUPPORT_TICKET",
+            entity_id=dto.ticket_id,
+            action="TRANSFER_APPROVER",
+            actor=ctx.username,
+            old_data={"approver_user_id": current.get("APPROVER_USER_ID")},
+            new_data={"approver_user_id": dto.new_approver_user_id, "reason": dto.reason},
+            now=now,
+        )
+        updated = get_support_ticket(conn, dto.ticket_id)
+    assert updated is not None
+
+    if new_approver_un and new_approver_un != ctx.username:
+        notify_user(
+            eng,
+            new_approver_un,
+            "OPS_APPROVER_ASSIGNED",
+            f"Được giao duyệt {ticket_code}",
+            f"{ctx.username} vừa chuyển quyền duyệt {ticket_code} sang bạn.",
+            link=f"/my-incidents?ticket_id={dto.ticket_id}",
+            related_type="RECON_SUPPORT_TICKET",
+            related_id=dto.ticket_id,
+        )
+    if old_approver_un and old_approver_un not in (ctx.username, new_approver_un):
+        notify_user(
+            eng,
+            old_approver_un,
+            "OPS_APPROVER_TRANSFERRED",
+            f"Đã chuyển quyền duyệt {ticket_code}",
+            f"{ctx.username} đã chuyển quyền duyệt {ticket_code} cho {new_approver_un}.",
+            link=f"/my-incidents?ticket_id={dto.ticket_id}",
+            related_type="RECON_SUPPORT_TICKET",
+            related_id=dto.ticket_id,
+        )
+    return _serialize_ticket(updated, include_detail=True)
+
+
+@service
+@requires_menu("ops_incidents", "my_incidents", any_of=True)
 def get_support_attachment_for_download(ctx: Ctx, attachment_id: int) -> dict[str, Any]:
     eng = get_recon_engine()
     with eng.connect() as conn:
         row = get_support_attachment_with_ticket(conn, attachment_id)
-    if row is None:
-        raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy ảnh đính kèm.")
-    _check_ticket_access(ctx, row)
+        if row is None:
+            raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy ảnh đính kèm.")
+        collabs = get_ticket_collaborators_map(conn, [int(row["TICKET_ID"])]).get(int(row["TICKET_ID"]), [])
+    collab_ids = {int(c["user_id"]) for c in collabs}
+    _check_ticket_access(ctx, row, collab_ids=collab_ids)
     return {
         "id": int(row["ID"]),
         "ticket_id": int(row["TICKET_ID"]),
@@ -722,15 +1948,14 @@ def get_support_metadata_options(ctx: Ctx) -> dict[str, Any]:
     users: list[dict[str, Any]] = []
     with eng.begin() as conn:
         ensure_default_lookup_data(conn)
-        if _is_admin(ctx):
-            users = [
-                {
-                    "id": int(u["ID"]),
-                    "username": str(u["USERNAME"]),
-                    "full_name": str(u["FULL_NAME"]),
-                }
-                for u in list_active_users_for_assign(conn)
-            ]
+        users = [
+            {
+                "id": int(u["ID"]),
+                "username": str(u["USERNAME"]),
+                "full_name": str(u["FULL_NAME"]),
+            }
+            for u in list_active_users_for_assign(conn)
+        ]
     try:
         lookup_res = list_active_lookup_codes(ctx, lookup_type="OPS_SUPPORT_TEAM")
         rows = lookup_res.data if (lookup_res.ok and isinstance(lookup_res.data, list)) else []

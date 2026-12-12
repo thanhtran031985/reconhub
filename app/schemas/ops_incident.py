@@ -104,9 +104,18 @@ class OpsTicketTriageDTO(BaseModel):
     priority: TicketPriorityLit | None = None
     status: TicketStatusLit
     assignee_user_id: int | None = Field(default=None, gt=0)
+    approver_user_id: int | None = Field(default=None, gt=0)
+    start_date: date | None = None
+    due_date: date | None = None
     root_cause: str | None = Field(default=None, max_length=8000)
     fix_guide: str | None = Field(default=None, max_length=8000)
     expected_row_version: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _validate_dates(self) -> OpsTicketTriageDTO:
+        if self.start_date and self.due_date and self.due_date < self.start_date:
+            raise ValueError("Ngày hạn xử lý không được nhỏ hơn ngày bắt đầu.")
+        return self
 
 
 class OpsTicketCommentDTO(BaseModel):
@@ -184,6 +193,8 @@ class OpsTicketTransitionDTO(BaseModel):
     blocked_reason: str | None = Field(default=None, max_length=2000)
     reject_note: str | None = Field(default=None, max_length=2000)
     cancel_reason: str | None = Field(default=None, max_length=2000)
+    root_cause: str | None = Field(default=None, max_length=8000)
+    fix_guide: str | None = Field(default=None, max_length=8000)
     expected_row_version: int = Field(ge=1)
 
 
@@ -193,6 +204,63 @@ class OpsApproverTransferDTO(BaseModel):
     ticket_id: int = Field(gt=0)
     new_approver_user_id: int = Field(gt=0)
     reason: str | None = Field(default=None, max_length=2000)
+
+
+class OpsTicketUpdateDTO(BaseModel):
+    """Cập nhật nội dung / người tham gia / hạn xử lý (tuân thủ ACL và void khi PENDING_APPROVAL)."""
+
+    ticket_id: int = Field(gt=0)
+    title: str | None = Field(default=None, min_length=3, max_length=200)
+    description: str | None = Field(default=None, min_length=3, max_length=8000)
+    priority: TicketPriorityLit | None = None
+    team_code: str | None = Field(default=None, max_length=50)
+    parent_ticket_id: int | None = Field(default=None, gt=0)
+    assignee_user_id: int | None = Field(default=None, gt=0)
+    approver_user_id: int | None = Field(default=None, gt=0)
+    collaborator_ids: list[int] | None = Field(default=None, max_length=30)
+    start_date: date | None = None
+    due_date: date | None = None
+    root_cause: str | None = Field(default=None, max_length=8000)
+    fix_guide: str | None = Field(default=None, max_length=8000)
+    progress_pct: int | None = Field(default=None, ge=0, le=100)
+    expected_row_version: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _validate_dates_and_collabs(self) -> OpsTicketUpdateDTO:
+        if self.start_date and self.due_date and self.due_date < self.start_date:
+            raise ValueError("Ngày hạn xử lý không được nhỏ hơn ngày bắt đầu.")
+        if self.collaborator_ids is not None:
+            deduped: list[int] = []
+            seen: set[int] = set()
+            for uid in self.collaborator_ids:
+                if uid <= 0:
+                    raise ValueError("Mã người phối hợp phải lớn hơn 0.")
+                if uid not in seen:
+                    seen.add(uid)
+                    deduped.append(uid)
+            self.collaborator_ids = deduped
+        return self
+
+
+class OpsChecklistToggleDTO(BaseModel):
+    """Đánh dấu hoàn thành hoặc bỏ đánh dấu mục checklist."""
+
+    item_id: int = Field(gt=0)
+    is_done: bool
+
+
+class OpsCollaboratorsUpdateDTO(BaseModel):
+    """Đồng bộ danh sách người phối hợp cho phiếu."""
+
+    ticket_id: int = Field(gt=0)
+    collaborator_ids: list[int] = Field(default_factory=list, max_length=30)
+
+
+class OpsCommentUpdateDTO(BaseModel):
+    """Chỉnh sửa bình luận của chính mình trong cửa sổ thời gian cho phép."""
+
+    comment_id: int = Field(gt=0)
+    body: str = Field(min_length=1, max_length=4000)
 
 
 def normalize_page_path(raw: str | None) -> str | None:
