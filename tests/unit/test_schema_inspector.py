@@ -161,7 +161,7 @@ def test_build_manifest_header_and_version():
     assert manifest["generator"] == "schema-introspect"
     assert manifest["database"] == "sqlite"
     assert manifest["schema"] == "main"
-    assert manifest["version"] == "0045_bug_workflow_ext"  # task 120–123, 128, 130–133, 999, 1002–1005 + 0031..0045
+    assert manifest["version"] == "0046_ops_comment_chat_ext"  # + 0046 ops comment chat ext
     tables = _tables(manifest)
     assert tables["RECON_USER"]["source"] == {"model": "app/db/metadata.py", "migration": "0001_init"}
     assert tables["RECON_LOOKUP_CODE"]["source"]["migration"] == "0002_add_lookup_tables"

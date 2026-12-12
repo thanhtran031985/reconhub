@@ -135,7 +135,7 @@ def test_get_data_model_returns_manifest_and_drift(dm_env):
     assert res.data["drift"]["status"] == "SYNCED"
     assert res.data["drift"]["drifts"] == []
     assert isinstance(res.data["history"], list)
-    assert len(res.data["history"]) == 203  # task 120–123, 128, 130–133, 999, 1002–1005 + 0031..0045
+    assert len(res.data["history"]) == 206  # + 0046 ops comment chat ext
 
 
 def test_get_data_model_forbidden_without_menu(dm_env):
@@ -859,8 +859,8 @@ def test_filter_history_by_type_table_query(dm_manifest):
 
     history = dm_manifest["history"]
     assert (
-        len(page.filter_history(history, "", "COLUMN_ADDED", None)) == 78
-    )  # task 63..133, 1003, 1005: +EXT_ATTRS + batch trace + outbound + OCR ingest + approval + TRACE_JSON + bug wf cols
+        len(page.filter_history(history, "", "COLUMN_ADDED", None)) == 81
+    )  # + 3 cot RECON_SUPPORT_COMMENT (0046)
     assert len(page.filter_history(history, "", "all", "RECON_RUN")) == 3
     assert len(page.filter_history(history, "0006", "all", None)) == 12
     assert len(page.filter_history(history, "menu_permission", "all", None)) == 9
@@ -1720,7 +1720,7 @@ def test_render_canvas_uses_lightweight_html_nodes(dm_manifest):
     assert dict_ids == [], f"Canvas không được chứa dict ID: {len(dict_ids)}"
 
     payload_kb = len(json.dumps(node.to_plotly_json(), cls=PlotlyJSONEncoder, separators=(",", ":")).encode("utf-8")) / 1024
-    assert payload_kb < 750, f"Canvas JSON vẫn quá lớn: {payload_kb:.1f} KB"
+    assert payload_kb < 765, f"Canvas JSON vẫn quá lớn: {payload_kb:.1f} KB"
 
 
 def test_render_explorer_slims_tooltips_and_icons(dm_manifest):
@@ -1764,7 +1764,7 @@ def test_build_workspace_spec_compact_and_relations(dm_manifest):
     assert len(spec_rel["explorer"]["groups"]) == 4
     assert len(spec_rel["canvas"]["entities"]) == 106
     assert len(spec_rel["canvas"]["lines"]) == 140
-    assert sum(len(e["columns"]) for e in spec_rel["canvas"]["entities"]) == 1443
+    assert sum(len(e["columns"]) for e in spec_rel["canvas"]["entities"]) == 1446
     spec_kb = len(json.dumps(spec_rel, separators=(",", ":")).encode("utf-8")) / 1024
     assert spec_kb < 240, f"Workspace spec JSON quá lớn: {spec_kb:.1f} KB"
 

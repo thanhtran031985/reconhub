@@ -13,7 +13,7 @@ from dash_iconify import DashIconify
 
 from app.core.context import Ctx
 from app.core.session import get_current_ctx
-from app.engine.bug_workflow import today_vn
+from app.engine.bug_workflow import parse_date_opt, today_vn
 from app.schemas.ops_incident import (
     VALID_EVENT_TYPES,
     VALID_TICKET_PRIORITIES,
@@ -436,6 +436,10 @@ def save_ticket_triage_action(
     priority: str | None,
     status: str | None,
     assignee_user_id: str | int | None,
+    approver_user_id: str | int | None = None,
+    collaborator_user_ids: list[str | int] | None = None,
+    start_date: Any = None,
+    due_date: Any = None,
     root_cause: str | None,
     fix_guide: str | None,
     expected_row_version: int,
@@ -443,6 +447,12 @@ def save_ticket_triage_action(
     if ctx is None:
         return {"ok": False, "message": "Chưa đăng nhập."}
     aid = int(assignee_user_id) if assignee_user_id and str(assignee_user_id).isdigit() else None
+    apid = int(approver_user_id) if approver_user_id and str(approver_user_id).isdigit() else None
+    collab_ids = (
+        [int(u) for u in collaborator_user_ids if str(u).isdigit()]
+        if collaborator_user_ids is not None
+        else None
+    )
     prio_val = cast(TicketPriorityLit, priority if priority in VALID_TICKET_PRIORITIES else "P3")
     status_val = cast(TicketStatusLit, status if status in VALID_TICKET_STATUSES else "TRIAGED")
     dto = OpsTicketTriageDTO(
@@ -451,6 +461,10 @@ def save_ticket_triage_action(
         priority=prio_val,
         status=status_val,
         assignee_user_id=aid,
+        approver_user_id=apid,
+        collaborator_user_ids=collab_ids,
+        start_date=parse_date_opt(start_date),
+        due_date=parse_date_opt(due_date),
         root_cause=root_cause or None,
         fix_guide=fix_guide or None,
         expected_row_version=int(expected_row_version),
@@ -461,13 +475,27 @@ def save_ticket_triage_action(
     return {"ok": True, "message": f"Đã cập nhật phiếu {res.data.get('ticket_code')}.", "ticket": res.data}
 
 
-def add_ticket_comment_action(ctx: Ctx | None, *, ticket_id: int, body: str | None) -> dict[str, Any]:
+def add_ticket_comment_action(
+    ctx: Ctx | None,
+    *,
+    ticket_id: int,
+    body: str | None,
+    reply_to_comment_id: int | None = None,
+) -> dict[str, Any]:
     if ctx is None:
         return {"ok": False, "message": "Chưa đăng nhập."}
     clean_body = str(body or "").strip()
     if not clean_body:
         return {"ok": False, "message": "Vui lòng nhập nội dung bình luận."}
-    res = add_ticket_comment(ctx, OpsTicketCommentDTO(ticket_id=int(ticket_id), body=clean_body))
+    res = add_ticket_comment(
+        ctx,
+        OpsTicketCommentDTO(
+            ticket_id=int(ticket_id),
+            body=clean_body,
+            reply_to_comment_id=reply_to_comment_id,
+            silent=True,
+        ),
+    )
     if not res.ok or not isinstance(res.data, dict):
         return {"ok": False, "message": res.message or "Không thể gửi bình luận."}
     return {"ok": True, "message": "Đã thêm bình luận mới.", "ticket": res.data}
@@ -1129,12 +1157,14 @@ def handle_render_board_view_cb(
     Input({"type": "ops-tkt-row", "index": ALL}, "n_clicks"),
     Input({"type": "ops-tkt-open-drawer", "index": ALL}, "n_clicks"),
     Input("ops-tkt-view-mode", "value"),
+    State("ops-selected-ticket-store", "data"),
     prevent_initial_call=True,
 )
 def handle_select_ticket_or_drawer(
     row_clicks: list[int | None] | None,
     drawer_clicks: list[int | None] | None,
     _board_view: str | None,
+    current_selected: int | None,
 ) -> tuple[Any, Any]:
     trig = dash.callback_context.triggered_id
     if trig == "ops-tkt-view-mode":
@@ -1143,7 +1173,8 @@ def handle_select_ticket_or_drawer(
         raise dash.exceptions.PreventUpdate
     ttype = str(trig.get("type") or "")
     if ttype == "ops-tkt-row" and any(c for c in (row_clicks or []) if c):
-        return int(trig["index"]), dash.no_update
+        next_tid = int(trig["index"])
+        return (dash.no_update if current_selected == next_tid else next_tid), dash.no_update
     if ttype == "ops-tkt-open-drawer" and any(c for c in (drawer_clicks or []) if c):
         raw_idx = str(trig["index"]).split("|", 1)[0]
         return int(raw_idx), True
@@ -1312,6 +1343,10 @@ def handle_kanban_drop_or_step_cb(
     Input({"type": "ops-triage-save-btn", "index": ALL}, "n_clicks"),
     State({"type": "ops-triage-team", "index": ALL}, "value"),
     State({"type": "ops-triage-assignee", "index": ALL}, "value"),
+    State({"type": "ops-triage-approver", "index": ALL}, "value"),
+    State({"type": "ops-triage-start", "index": ALL}, "value"),
+    State({"type": "ops-triage-due", "index": ALL}, "value"),
+    State({"type": "ops-triage-collabs", "index": ALL}, "value"),
     State({"type": "ops-triage-status", "index": ALL}, "value"),
     State({"type": "ops-triage-prio", "index": ALL}, "value"),
     State({"type": "ops-triage-root-cause", "index": ALL}, "value"),
@@ -1324,6 +1359,10 @@ def handle_save_ticket_triage_cb(
     n_clicks: list[int | None] | None,
     teams_vals: list[Any],
     assignee_vals: list[Any],
+    approver_vals: list[Any],
+    start_vals: list[Any],
+    due_vals: list[Any],
+    collabs_vals: list[Any],
     status_vals: list[Any],
     prio_vals: list[Any],
     rc_vals: list[Any],
@@ -1344,6 +1383,10 @@ def handle_save_ticket_triage_cb(
         ticket_id=tid,
         team_code=teams_vals[0] if teams_vals else None,
         assignee_user_id=assignee_vals[0] if assignee_vals else None,
+        approver_user_id=approver_vals[0] if approver_vals else None,
+        start_date=start_vals[0] if start_vals else None,
+        due_date=due_vals[0] if due_vals else None,
+        collaborator_user_ids=collabs_vals[0] if collabs_vals else None,
         status=status_vals[0] if status_vals else "TRIAGED",
         priority=prio_vals[0] if prio_vals else "P3",
         root_cause=rc_vals[0] if rc_vals else None,
@@ -1360,12 +1403,14 @@ def handle_save_ticket_triage_cb(
     Output("ops-toast-slot", "sendNotifications", allow_duplicate=True),
     Input({"type": "ops-tkt-cmt-btn", "index": ALL}, "n_clicks"),
     State({"type": "ops-tkt-cmt-input", "index": ALL}, "value"),
+    State({"type": "ops-tkt-chat-reply-store", "index": ALL}, "data"),
     State("ops-tkt-refresh-store", "data"),
     prevent_initial_call=True,
 )
 def handle_add_comment_cb(
     n_clicks: list[int | None] | None,
     body_vals: list[Any],
+    reply_vals: list[Any],
     tick: int | None,
 ) -> tuple[Any, Any]:
     if not any(c for c in (n_clicks or []) if c):
@@ -1376,10 +1421,16 @@ def handle_add_comment_cb(
         raise dash.exceptions.PreventUpdate
 
     tid = int(trig["index"])
-    res = add_ticket_comment_action(ctx, ticket_id=tid, body=body_vals[0] if body_vals else "")
+    rep_id = int(reply_vals[0]) if reply_vals and reply_vals[0] else None
+    res = add_ticket_comment_action(
+        ctx,
+        ticket_id=tid,
+        body=body_vals[0] if body_vals else "",
+        reply_to_comment_id=rep_id,
+    )
     if not res["ok"]:
         return dash.no_update, [toast_error(str(res["message"]))]
-    return int(tick or 0) + 1, [toast_success(str(res["message"]))]
+    return int(tick or 0) + 1, dash.no_update
 
 
 @callback(

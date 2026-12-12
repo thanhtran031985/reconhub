@@ -7,8 +7,9 @@ Toàn bộ hàm trong module này là hàm thuần:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone, tzinfo
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.schemas.errors import ErrorCode
@@ -30,7 +31,7 @@ IMMUTABLE_STATUSES: frozenset[str] = frozenset({"VERIFIED", "CLOSED", "CANCELLED
 ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     "NEW": frozenset({"TRIAGED", "IN_PROGRESS", "BLOCKED", "CANCELLED"}),
     "TRIAGED": frozenset({"IN_PROGRESS", "BLOCKED", "CANCELLED"}),
-    "IN_PROGRESS": frozenset({"BLOCKED", "PENDING_APPROVAL", "CANCELLED"}),
+    "IN_PROGRESS": frozenset({"BLOCKED", "PENDING_APPROVAL", "VERIFIED", "CANCELLED"}),
     "BLOCKED": frozenset({"IN_PROGRESS", "PENDING_APPROVAL", "CANCELLED"}),
     "FIXED": frozenset({"PENDING_APPROVAL", "VERIFIED", "IN_PROGRESS"}),
     "PENDING_APPROVAL": frozenset({"VERIFIED", "IN_PROGRESS", "CANCELLED"}),
@@ -124,6 +125,17 @@ def validate_transition(
             "Vui lòng nhập lý do hủy phiếu.",
         )
 
+    if src == "IN_PROGRESS" and dst == "VERIFIED":
+        if (
+            assignee_user_id is None
+            or approver_user_id is None
+            or int(assignee_user_id) != int(approver_user_id)
+        ):
+            raise BugWorkflowRuleError(
+                ErrorCode.OPS_INVALID_TRANSITION,
+                "Cần gửi qua bước Chờ duyệt khi Người xử lý và Người duyệt là hai người khác nhau.",
+            )
+
     if dst == "PENDING_APPROVAL":
         if approver_user_id is None:
             raise BugWorkflowRuleError(
@@ -134,6 +146,22 @@ def validate_transition(
 
     if src == "PENDING_APPROVAL" and dst == "VERIFIED":
         validate_approver_assignee(assignee_user_id, approver_user_id)
+
+
+def compute_parent_progress_from_children(children: Sequence[Mapping[str, Any]]) -> int | None:
+    """Tính % tiến độ việc cha bằng trung bình cộng % các việc con chưa bị hủy (loại CANCELLED)."""
+    active = [
+        c
+        for c in children
+        if str(c.get("STATUS") or c.get("status") or "").upper() != "CANCELLED"
+    ]
+    if not active:
+        return None
+    total = 0
+    for c in active:
+        raw_pct = c.get("PROGRESS_PCT") if "PROGRESS_PCT" in c else c.get("progress_pct")
+        total += int(raw_pct or 0)
+    return max(0, min(100, round(total / len(active))))
 
 
 def is_overdue(

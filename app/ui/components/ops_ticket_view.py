@@ -26,6 +26,7 @@ from app.schemas.ops_incident import (
     OpsExtensionReviewDTO,
     OpsSupportTicketCreateDTO,
     OpsSupportTicketFilterDTO,
+    OpsTicketCommentDTO,
     OpsTicketTransitionDTO,
     TicketKindLit,
     TicketPriorityLit,
@@ -34,6 +35,7 @@ from app.schemas.ops_incident import (
 from app.services.ops_incident import (
     COMMENT_EDIT_WINDOW_MINUTES,
     add_checklist_item,
+    add_ticket_comment,
     create_assigned_bug_or_task,
     delete_checklist_item,
     edit_ticket_comment,
@@ -43,6 +45,7 @@ from app.services.ops_incident import (
     list_support_tickets,
     request_due_extension,
     review_due_extension,
+    soft_delete_ticket_comment,
     toggle_checklist_item,
     transfer_ticket_approver,
     transition_support_ticket,
@@ -209,7 +212,9 @@ def render_tickets_master_list(
         view_mode=view_mode or None,
         due_scope=due_scope or None,
         search=(search or "").strip() or None,
-        limit=100,
+        page=1,
+        page_size=100,
+        tree_mode=True,
     )
     res = list_support_tickets(ctx, dto, only_mine=only_mine)
     if not res.ok or not isinstance(res.data, dict):
@@ -259,19 +264,25 @@ def render_tickets_master_list(
             footer_parts.append(f"{item['comment_count']} trao đổi")
         footer_parts.append(format_short_dt(item.get("updated_at")))
 
+        depth = int(item.get("tree_depth") or 0)
+        is_child = depth > 0
+        title_text = f"↳ {item.get('title') or '(Không có tiêu đề)'}" if is_child else (item.get("title") or "(Không có tiêu đề)")
+        row_style = {"marginLeft": f"{min(depth, 4) * 14}px", "width": f"calc(100% - {min(depth, 4) * 14}px)"} if is_child else None
+
         rows.append(
             html.Button(
                 dmc.Stack(
                     [
                         dmc.Group(sub_meta, gap="xs", wrap="wrap"),
-                        dmc.Text(item.get("title") or "(Không có tiêu đề)", size="sm", fw=600, lineClamp=2),
+                        dmc.Text(title_text, size="sm", fw=600, lineClamp=2),
                         dmc.Text(" · ".join(footer_parts), size="xs", c="dimmed"),
                     ],
                     gap=4,
                 ),
                 id={"type": row_type, "index": tid},
                 n_clicks=0,
-                className=f"ops-list-item{' is-selected' if is_sel else ''}",
+                style=row_style,
+                className=f"ops-list-item{' is-selected' if is_sel else ''}{' is-child' if is_child else ''}",
             )
         )
 
@@ -289,16 +300,29 @@ def render_ticket_chat_thread(
     action_prefix: str = "ops-tkt",
     is_mutable: bool = True,
 ) -> dmc.Stack:
-    """Khung Chat trao đổi dạng hội thoại phân biệt Tôi vs Team hỗ trợ."""
+    """Khung Chat trao đổi dạng hội thoại đầy đủ (reply, upload file/ảnh, sửa/xóa, Enter gửi)."""
     now = utc_now_naive()
+    cmt_by_id = {int(c["id"]): c for c in comments}
     if comments:
         bubbles: list[Any] = []
         for c in comments:
             cid = int(c["id"])
             author = str(c.get("author_username") or "")
             is_mine = author == current_username
-            can_edit = _can_edit_comment(c, current_username=current_username, is_mutable=is_mutable, now=now)
+            is_del = bool(c.get("is_deleted"))
+            can_edit = (not is_del) and _can_edit_comment(c, current_username=current_username, is_mutable=is_mutable, now=now)
             header_right: list[Any] = [dmc.Text(format_short_dt(c.get("created_at")), size="xs", c="dimmed")]
+            if is_mutable and not is_del:
+                header_right.append(
+                    dmc.ActionIcon(
+                        DashIconify(icon="lucide:reply", width=12),
+                        id={"type": f"{action_prefix}-cmt-reply-open", "index": f"{ticket_id}|{cid}|{author}"},
+                        size="xs",
+                        variant="subtle",
+                        color="blue",
+                        **{"aria-label": "Trả lời tin nhắn"},
+                    )
+                )
             if can_edit:
                 header_right.append(
                     dmc.ActionIcon(
@@ -310,27 +334,80 @@ def render_ticket_chat_thread(
                         **{"aria-label": "Sửa bình luận"},
                     )
                 )
+            if is_mutable and not is_del and is_mine:
+                header_right.append(
+                    dmc.ActionIcon(
+                        DashIconify(icon="lucide:trash-2", width=12),
+                        id={"type": f"{action_prefix}-cmt-del-btn", "index": cid},
+                        size="xs",
+                        variant="subtle",
+                        color="red",
+                        **{"aria-label": "Thu hồi tin nhắn"},
+                    )
+                )
+
+            msg_blocks: list[Any] = [
+                dmc.Group(
+                    [
+                        dmc.Text(
+                            "Bạn" if is_mine else f"{author} (Team hỗ trợ)",
+                            size="xs",
+                            fw=600,
+                            c="blue" if is_mine else "dimmed",
+                        ),
+                        dmc.Group(header_right, gap=4),
+                    ],
+                    justify="space-between",
+                    gap="sm",
+                )
+            ]
+            rep_id = c.get("reply_to_comment_id")
+            if rep_id is not None and int(rep_id) in cmt_by_id:
+                orig = cmt_by_id[int(rep_id)]
+                msg_blocks.append(
+                    html.Div(
+                        f"Trả lời @{orig.get('author_username')}: {str(orig.get('body') or '')[:90]}",
+                        className="ops-chat-reply-quote",
+                    )
+                )
+            del_props: dict[str, Any] = {"c": "dimmed", "fs": "italic"} if is_del else {}
+            msg_blocks.append(
+                dmc.Text(
+                    str(c.get("body") or ""),
+                    size="sm",
+                    style={"whiteSpace": "pre-wrap"},
+                    **del_props,
+                )
+            )
+            att = c.get("attachment")
+            if isinstance(att, dict) and not is_del:
+                mime = str(att.get("mime_type") or "")
+                if mime.startswith("image/"):
+                    msg_blocks.append(
+                        html.Button(
+                            html.Img(
+                                src=str(att.get("preview_url") or ""),
+                                className="ops-thumb-img",
+                                alt=str(att.get("file_name") or "Ảnh"),
+                            ),
+                            id={"type": f"{action_prefix}-att-thumb" if action_prefix == "my-inc" else "ops-att-thumb", "index": int(att["id"])},
+                            n_clicks=0,
+                            className="ops-thumb-btn",
+                        )
+                    )
+                else:
+                    msg_blocks.append(
+                        html.A(
+                            [DashIconify(icon="lucide:paperclip", width=13), str(att.get("file_name") or "Tệp đính kèm")],
+                            href=str(att.get("download_url") or "#"),
+                            target="_blank",
+                            className="ops-chat-att-link",
+                        )
+                    )
+
             bubbles.append(
                 html.Div(
-                    dmc.Stack(
-                        [
-                            dmc.Group(
-                                [
-                                    dmc.Text(
-                                        "Bạn" if is_mine else f"{author} (Team hỗ trợ)",
-                                        size="xs",
-                                        fw=600,
-                                        c="blue" if is_mine else "dimmed",
-                                    ),
-                                    dmc.Group(header_right, gap=4),
-                                ],
-                                justify="space-between",
-                                gap="sm",
-                            ),
-                            dmc.Text(str(c.get("body") or ""), size="sm", style={"whiteSpace": "pre-wrap"}),
-                        ],
-                        gap=4,
-                    ),
+                    dmc.Stack(msg_blocks, gap=4),
                     className=f"ops-chat-msg {'ops-chat-msg-mine' if is_mine else 'ops-chat-msg-team'}",
                 )
             )
@@ -338,7 +415,7 @@ def render_ticket_chat_thread(
     else:
         thread_box = html.Div(
             dmc.Text(
-                "Chưa có tin nhắn trao đổi nào. Nhắn tin trực tiếp bên dưới cho bộ phận xử lý.",
+                "Chưa có tin nhắn trao đổi nào. Nhắn tin hoặc đính kèm tệp trực tiếp bên dưới.",
                 size="xs",
                 c="dimmed",
             ),
@@ -346,34 +423,61 @@ def render_ticket_chat_thread(
         )
 
     composer: Any = (
-        html.Div(
+        dmc.Stack(
             [
-                dmc.Textarea(
-                    id={"type": input_type, "index": ticket_id},
-                    placeholder="Nhập tin nhắn trao đổi với Team hỗ trợ...",
-                    variant="unstyled",
-                    minRows=1,
-                    maxRows=3,
-                    autosize=True,
-                    style={"flex": 1},
-                ),
-                dmc.Tooltip(
-                    dmc.ActionIcon(
-                        DashIconify(icon="lucide:send", width=16),
-                        id={"type": send_btn_type, "index": ticket_id},
-                        variant="filled",
-                        color="blue",
-                        radius="xl",
-                        size="lg",
-                        **{"aria-label": "Gửi tin nhắn"},
+                dcc.Store(id={"type": f"{action_prefix}-chat-reply-store", "index": ticket_id}, data=None),
+                html.Div(id={"type": f"{action_prefix}-chat-reply-banner", "index": ticket_id}),
+                dcc.Loading(
+                    html.Div(
+                        [
+                            dcc.Upload(
+                                id={"type": f"{action_prefix}-chat-upload", "index": ticket_id},
+                                children=dmc.Tooltip(
+                                    dmc.ActionIcon(
+                                        DashIconify(icon="lucide:paperclip", width=16),
+                                        variant="subtle",
+                                        color="blue",
+                                        radius="xl",
+                                        size="md",
+                                        **{"aria-label": "Đính kèm tệp / ảnh"},
+                                    ),
+                                    label="Đính kèm ảnh hoặc tài liệu",
+                                ),
+                                multiple=False,
+                            ),
+                            dmc.Textarea(
+                                id={"type": input_type, "index": ticket_id},
+                                placeholder="Nhập tin nhắn (Enter gửi, Shift+Enter xuống dòng)...",
+                                variant="unstyled",
+                                minRows=1,
+                                maxRows=3,
+                                autosize=True,
+                                className="ops-chat-enter-input",
+                                style={"flex": 1},
+                            ),
+                            dmc.Tooltip(
+                                dmc.ActionIcon(
+                                    DashIconify(icon="lucide:send", width=16),
+                                    id={"type": send_btn_type, "index": ticket_id},
+                                    variant="filled",
+                                    color="blue",
+                                    radius="xl",
+                                    size="lg",
+                                    className="ops-chat-send-btn",
+                                    **{"aria-label": "Gửi tin nhắn"},
+                                ),
+                                label="Gửi tin nhắn",
+                            ),
+                        ],
+                        className="ops-composer-bar",
                     ),
-                    label="Gửi tin nhắn",
+                    type="dot",
                 ),
             ],
-            className="ops-composer-bar",
+            gap=4,
         )
         if is_mutable
-        else dmc.Text("Phiếu đã hoàn tất/đóng nên chức năng nhắn mới đã khóa.", size="xs", c="dimmed")
+        else dmc.Text("Phiếu đã hoàn tất/đóng/hủy nên chức năng nhắn mới đã khóa.", size="xs", c="dimmed")
     )
 
     return dmc.Stack(
@@ -443,6 +547,17 @@ def _render_action_toolbar(
                     variant="filled",
                     color="indigo",
                     leftSection=DashIconify(icon="lucide:send", width=13),
+                )
+            )
+        if st == "IN_PROGRESS" and approver_uid is not None and assignee_uid is not None and approver_uid == assignee_uid and is_assignee:
+            buttons.append(
+                dmc.Button(
+                    "Hoàn tất",
+                    id={"type": f"{pfx}-act-self-complete", "index": tid},
+                    size="xs",
+                    variant="filled",
+                    color="green",
+                    leftSection=DashIconify(icon="lucide:check-circle", width=13),
                 )
             )
     if st in ("NEW", "TRIAGED", "IN_PROGRESS") and (is_assignee or is_collab or is_creator or is_adm_bug):
@@ -529,30 +644,54 @@ def _render_action_toolbar(
             )
         )
 
+    has_active_children = any(
+        str(s.get("status") or "").upper() != "CANCELLED"
+        for s in (ticket.get("subtasks") or [])
+    )
     progress_controls: Any = None
     if st in ("IN_PROGRESS", "BLOCKED") and (is_assignee or is_collab or is_creator or is_adm_bug):
-        progress_controls = dmc.Group(
-            [
-                dmc.NumberInput(
-                    id={"type": f"{pfx}-act-progress-val", "index": tid},
-                    value=int(ticket.get("progress_pct") or 0),
-                    min=0,
-                    max=100,
-                    step=10,
-                    suffix="%",
-                    size="xs",
-                    w=84,
-                    **{"aria-label": "Phần trăm tiến độ"},
-                ),
-                dmc.Button(
-                    "Lưu %",
-                    id={"type": f"{pfx}-act-progress-btn", "index": tid},
-                    size="xs",
-                    variant="light",
-                ),
-            ],
-            gap="xs",
-        )
+        pct_val = int(ticket.get("progress_pct") or 0)
+        if has_active_children:
+            progress_controls = dmc.Group(
+                [
+                    dmc.Slider(
+                        id={"type": f"{pfx}-act-progress-val", "index": tid},
+                        value=pct_val,
+                        min=0,
+                        max=100,
+                        step=5,
+                        disabled=True,
+                        size="xs",
+                        w=150,
+                    ),
+                    dmc.Text(f"Tự tính từ việc con ({pct_val}%)", size="xs", c="dimmed"),
+                ],
+                gap="xs",
+                align="center",
+            )
+        else:
+            progress_controls = dmc.Group(
+                [
+                    dmc.Slider(
+                        id={"type": f"{pfx}-act-progress-val", "index": tid},
+                        value=pct_val,
+                        min=0,
+                        max=100,
+                        step=5,
+                        size="xs",
+                        w=160,
+                        marks=[{"value": 0, "label": "0%"}, {"value": 50, "label": "50%"}, {"value": 100, "label": "100%"}],
+                    ),
+                    dmc.Button(
+                        "Lưu %",
+                        id={"type": f"{pfx}-act-progress-btn", "index": tid},
+                        size="xs",
+                        variant="light",
+                    ),
+                ],
+                gap="xs",
+                align="center",
+            )
 
     if not buttons and progress_controls is None:
         return None
@@ -860,13 +999,41 @@ def render_ticket_detail_card(
                                     value=str(t["assignee_user_id"]) if t.get("assignee_user_id") else None,
                                     clearable=True,
                                     searchable=True,
+                                    disabled=not is_mutable,
                                     placeholder="Chọn người nhận...",
+                                ),
+                                dmc.Select(
+                                    id={"type": "ops-triage-approver", "index": tid},
+                                    label="Người duyệt nghiệm thu",
+                                    data=user_options,
+                                    value=str(t["approver_user_id"]) if t.get("approver_user_id") else None,
+                                    clearable=True,
+                                    searchable=True,
+                                    disabled=not is_mutable,
+                                    placeholder="Chọn người duyệt...",
+                                ),
+                                dmc.DateInput(
+                                    id={"type": "ops-triage-start", "index": tid},
+                                    label="Ngày bắt đầu",
+                                    value=str(t.get("start_date") or ""),
+                                    valueFormat="YYYY-MM-DD",
+                                    clearable=True,
+                                    disabled=not is_mutable,
+                                ),
+                                dmc.DateInput(
+                                    id={"type": "ops-triage-due", "index": tid},
+                                    label="Hạn xử lý",
+                                    value=str(t.get("due_date") or ""),
+                                    valueFormat="YYYY-MM-DD",
+                                    clearable=True,
+                                    disabled=not is_mutable,
                                 ),
                                 dmc.Select(
                                     id={"type": "ops-triage-status", "index": tid},
                                     label="Trạng thái xử lý",
                                     data=status_options,
                                     value=st,
+                                    disabled=not is_mutable,
                                     allowDeselect=False,
                                 ),
                                 dmc.Select(
@@ -874,9 +1041,20 @@ def render_ticket_detail_card(
                                     label="Mức ưu tiên",
                                     data=prio_options,
                                     value=prio,
+                                    disabled=not is_mutable,
                                     allowDeselect=False,
                                 ),
                             ],
+                        ),
+                        dmc.MultiSelect(
+                            id={"type": "ops-triage-collabs", "index": tid},
+                            label="Người phối hợp",
+                            data=user_options,
+                            value=[str(c["user_id"]) for c in (t.get("collaborators") or [])],
+                            searchable=True,
+                            clearable=True,
+                            disabled=not is_mutable,
+                            placeholder="Chọn người phối hợp...",
                         ),
                         dmc.Textarea(
                             id={"type": "ops-triage-root-cause", "index": tid},
@@ -956,16 +1134,14 @@ def render_ticket_detail_card(
             )
         )
 
-    overview_sections.append(
-        render_ticket_chat_thread(
-            comments=list(t.get("comments") or []),
-            current_username=ctx.username,
-            ticket_id=tid,
-            input_type=cmt_input_type,
-            send_btn_type=cmt_btn_type,
-            action_prefix=pfx,
-            is_mutable=is_mutable,
-        )
+    chat_panel = render_ticket_chat_thread(
+        comments=list(t.get("comments") or []),
+        current_username=ctx.username,
+        ticket_id=tid,
+        input_type=cmt_input_type,
+        send_btn_type=cmt_btn_type,
+        action_prefix=pfx,
+        is_mutable=is_mutable,
     )
 
     # Tab 2: Checklist
@@ -1173,12 +1349,17 @@ def render_ticket_detail_card(
         gap="xs",
     )
 
-    valid_tab = active_tab if active_tab in ("overview", "checklist", "subtasks", "history") else "overview"
+    valid_tab = active_tab if active_tab in ("overview", "chat", "checklist", "subtasks", "history") else "overview"
     tabs = dmc.Tabs(
         [
             dmc.TabsList(
                 [
-                    dmc.TabsTab("Tổng quan & Chat", value="overview", leftSection=DashIconify(icon="lucide:message-square", width=14)),
+                    dmc.TabsTab("Tổng quan", value="overview", leftSection=DashIconify(icon="lucide:info", width=14)),
+                    dmc.TabsTab(
+                        f"Trao đổi ({len(t.get('comments') or [])})",
+                        value="chat",
+                        leftSection=DashIconify(icon="lucide:message-square", width=14),
+                    ),
                     dmc.TabsTab(
                         f"Checklist ({t.get('checklist_done', 0)}/{t.get('checklist_total', 0)})",
                         value="checklist",
@@ -1197,6 +1378,7 @@ def render_ticket_detail_card(
                 ]
             ),
             dmc.TabsPanel([s for s in overview_sections if s is not None], value="overview"),
+            dmc.TabsPanel(chat_panel, value="chat"),
             dmc.TabsPanel(checklist_panel, value="checklist"),
             dmc.TabsPanel(subtasks_panel, value="subtasks"),
             dmc.TabsPanel([n for n in history_panel.children if n is not None] if isinstance(history_panel.children, list) else history_panel, value="history"),
@@ -1829,6 +2011,7 @@ def register_bug_workflow_callbacks(
         Input({"type": f"{prefix}-act-resume", "index": ALL}, "n_clicks"),
         Input({"type": f"{prefix}-act-submit", "index": ALL}, "n_clicks"),
         Input({"type": f"{prefix}-act-approve", "index": ALL}, "n_clicks"),
+        Input({"type": f"{prefix}-act-self-complete", "index": ALL}, "n_clicks"),
         Input({"type": f"{prefix}-act-close", "index": ALL}, "n_clicks"),
         Input({"type": f"{prefix}-act-progress-btn", "index": ALL}, "n_clicks"),
         State({"type": f"{prefix}-act-progress-val", "index": ALL}, "value"),
@@ -1841,6 +2024,7 @@ def register_bug_workflow_callbacks(
         c_resume: list[int | None] | None,
         c_submit: list[int | None] | None,
         c_approve: list[int | None] | None,
+        c_self_comp: list[int | None] | None,
         c_close: list[int | None] | None,
         c_prog: list[int | None] | None,
         prog_vals: list[Any],
@@ -1851,7 +2035,15 @@ def register_bug_workflow_callbacks(
         trig = ctx_cb.triggered_id
         if not isinstance(trig, dict) or trig.get("index") is None:
             raise dash.exceptions.PreventUpdate
-        all_clicks = (c_start or []) + (c_resume or []) + (c_submit or []) + (c_approve or []) + (c_close or []) + (c_prog or [])
+        all_clicks = (
+            (c_start or [])
+            + (c_resume or [])
+            + (c_submit or [])
+            + (c_approve or [])
+            + (c_self_comp or [])
+            + (c_close or [])
+            + (c_prog or [])
+        )
         if not any(c for c in all_clicks if c):
             raise dash.exceptions.PreventUpdate
         tid = int(trig["index"])
@@ -1878,6 +2070,7 @@ def register_bug_workflow_callbacks(
             f"{prefix}-act-resume": "IN_PROGRESS",
             f"{prefix}-act-submit": "PENDING_APPROVAL",
             f"{prefix}-act-approve": "VERIFIED",
+            f"{prefix}-act-self-complete": "VERIFIED",
             f"{prefix}-act-close": "CLOSED",
         }
         to_status = status_map.get(ttype)
@@ -2136,15 +2329,19 @@ def register_bug_workflow_callbacks(
             return dash.no_update, dash.no_update, [toast_error(str(res["message"]))]
         return False, int(tick or 0) + 1, [toast_success(str(res["message"]))]
 
-    @callback(
+    dash.clientside_callback(
+        """
+        function(tabVals) {
+            if (!tabVals || !tabVals.length || !tabVals[0]) {
+                return window.dash_clientside.no_update;
+            }
+            return String(tabVals[0]);
+        }
+        """,
         Output(f"{prefix}-detail-tab-store", "data"),
         Input({"type": f"{prefix}-detail-tabs", "index": ALL}, "value"),
         prevent_initial_call=True,
     )
-    def _remember_detail_tab(tab_vals: list[Any]) -> Any:
-        if not tab_vals or not tab_vals[0]:
-            raise dash.exceptions.PreventUpdate
-        return str(tab_vals[0])
 
     # 9. Chỉnh sửa bình luận (trong 15 phút)
     @callback(
@@ -2182,6 +2379,115 @@ def register_bug_workflow_callbacks(
         if not res["ok"]:
             return dash.no_update, dash.no_update, [toast_error(str(res["message"]))]
         return False, int(tick or 0) + 1, [toast_success(str(res["message"]))]
+
+    # 10. Chat nâng cao dùng chung: Reply trích dẫn, Upload file/ảnh & Thu hồi (im lặng không toast khi gửi/upload)
+    @callback(
+        Output({"type": f"{prefix}-chat-reply-store", "index": ALL}, "data"),
+        Output({"type": f"{prefix}-chat-reply-banner", "index": ALL}, "children"),
+        Input({"type": f"{prefix}-cmt-reply-open", "index": ALL}, "n_clicks"),
+        Input({"type": f"{prefix}-chat-reply-cancel", "index": ALL}, "n_clicks"),
+        State({"type": f"{prefix}-chat-reply-store", "index": ALL}, "data"),
+        prevent_initial_call=True,
+    )
+    def _toggle_chat_reply(
+        open_clicks: list[int | None] | None,
+        cancel_clicks: list[int | None] | None,
+        cur_stores: list[Any],
+    ) -> tuple[list[Any], list[Any]]:
+        if not cur_stores:
+            raise dash.exceptions.PreventUpdate
+        trig = dash.callback_context.triggered_id
+        if not isinstance(trig, dict) or trig.get("index") is None:
+            raise dash.exceptions.PreventUpdate
+        ttype = str(trig.get("type") or "")
+        if ttype.endswith("-chat-reply-cancel"):
+            if not any(c for c in (cancel_clicks or []) if c):
+                raise dash.exceptions.PreventUpdate
+            return [None for _ in cur_stores], [html.Div() for _ in cur_stores]
+        if not any(c for c in (open_clicks or []) if c):
+            raise dash.exceptions.PreventUpdate
+        parts = str(trig["index"]).split("|", 2)
+        if len(parts) < 3:
+            raise dash.exceptions.PreventUpdate
+        cmt_id, author = int(parts[1]), parts[2]
+        banner = html.Div(
+            [
+                dmc.Text(f"Đang trả lời @{author}", size="xs", fw=500),
+                dmc.ActionIcon(
+                    DashIconify(icon="lucide:x", width=12),
+                    id={"type": f"{prefix}-chat-reply-cancel", "index": cmt_id},
+                    size="xs",
+                    variant="subtle",
+                    color="gray",
+                    **{"aria-label": "Hủy trả lời"},
+                ),
+            ],
+            className="ops-chat-reply-banner",
+        )
+        return [cmt_id for _ in cur_stores], [banner for _ in cur_stores]
+
+    @callback(
+        Output(refresh_store_id, "data", allow_duplicate=True),
+        Output(toast_slot_id, "sendNotifications", allow_duplicate=True),
+        Input({"type": f"{prefix}-chat-upload", "index": ALL}, "contents"),
+        State({"type": f"{prefix}-chat-upload", "index": ALL}, "filename"),
+        State({"type": f"{prefix}-chat-reply-store", "index": ALL}, "data"),
+        State(refresh_store_id, "data"),
+        prevent_initial_call=True,
+    )
+    def _upload_chat_attachment(
+        contents_list: list[str | None] | None,
+        names_list: list[str | None] | None,
+        reply_vals: list[Any],
+        tick: int | None,
+    ) -> tuple[Any, Any]:
+        trig = dash.callback_context.triggered_id
+        if not isinstance(trig, dict) or trig.get("index") is None:
+            raise dash.exceptions.PreventUpdate
+        if not contents_list or not contents_list[0]:
+            raise dash.exceptions.PreventUpdate
+        ctx = get_current_ctx()
+        if ctx is None:
+            return dash.no_update, [toast_error("Chưa đăng nhập.")]
+        tid = int(trig["index"])
+        fname = str(names_list[0] if names_list and names_list[0] else "attachment.bin")
+        rep_id = int(reply_vals[0]) if reply_vals and reply_vals[0] else None
+        res = add_ticket_comment(
+            ctx,
+            OpsTicketCommentDTO(
+                ticket_id=tid,
+                body="",
+                reply_to_comment_id=rep_id,
+                attachment_name=fname,
+                attachment_b64=str(contents_list[0]),
+                silent=True,
+            ),
+        )
+        if not res.ok:
+            return dash.no_update, [toast_error(str(res.message))]
+        return int(tick or 0) + 1, dash.no_update
+
+    @callback(
+        Output(refresh_store_id, "data", allow_duplicate=True),
+        Output(toast_slot_id, "sendNotifications", allow_duplicate=True),
+        Input({"type": f"{prefix}-cmt-del-btn", "index": ALL}, "n_clicks"),
+        State(refresh_store_id, "data"),
+        prevent_initial_call=True,
+    )
+    def _soft_delete_chat_msg(
+        n_clicks: list[int | None] | None,
+        tick: int | None,
+    ) -> tuple[Any, Any]:
+        if not any(c for c in (n_clicks or []) if c):
+            raise dash.exceptions.PreventUpdate
+        trig = dash.callback_context.triggered_id
+        ctx = get_current_ctx()
+        if not isinstance(trig, dict) or trig.get("index") is None or ctx is None:
+            raise dash.exceptions.PreventUpdate
+        res = soft_delete_ticket_comment(ctx, comment_id=int(trig["index"]))
+        if not res.ok:
+            return dash.no_update, [toast_error(str(res.message))]
+        return int(tick or 0) + 1, dash.no_update
 
 
 # ---------------------------------------------------------------------------
@@ -2246,6 +2552,7 @@ def _build_ticket_filter_dto(
     page: int | None = None,
     page_size: int = 20,
     limit: int = 120,
+    tree_mode: bool = False,
 ) -> OpsSupportTicketFilterDTO:
     st_val = cast(TicketStatusLit, status) if status in VALID_TICKET_STATUSES else None
     vm_val = view_mode if view_mode in ("all", "mine", "reported", "assigned", "pending_approval") else "all"
@@ -2261,6 +2568,7 @@ def _build_ticket_filter_dto(
         page=page,
         page_size=page_size,
         limit=limit,
+        tree_mode=tree_mode,
     )
 
 
@@ -2277,7 +2585,7 @@ def render_tickets_table_view(
     page_size: int = 20,
     row_btn_type: str = "ops-tkt-open-drawer",
 ) -> tuple[Any, dict[str, Any]]:
-    """Render danh sách phiếu dạng bảng dmc.Table có phân trang server-side."""
+    """Render danh sách phiếu dạng bảng dmc.Table có phân trang theo việc cha & thụt cấp việc con."""
     safe_page = max(1, int(page or 1))
     safe_size = max(1, min(100, int(page_size or 20)))
     if ctx is None:
@@ -2294,6 +2602,7 @@ def render_tickets_table_view(
         due_scope=due_scope,
         page=safe_page,
         page_size=safe_size,
+        tree_mode=True,
     )
     res = list_support_tickets(ctx, flt)
     if not res.ok:
@@ -2354,18 +2663,22 @@ def render_tickets_table_view(
         if sub_tot > 0:
             prog_parts.append(f"Con {sub_done}/{sub_tot}")
 
+        depth = int(item.get("tree_depth") or 0)
+        is_child = depth > 0
+        title_txt = f"↳ {item.get('title') or '(Không có tiêu đề)'}" if is_child else (item.get("title") or "(Không có tiêu đề)")
         body_rows.append(
             dmc.TableTr(
                 [
                     dmc.TableTd(dmc.Stack(code_bits, gap=2)),
                     dmc.TableTd(
                         dmc.Button(
-                            item.get("title") or "(Không có tiêu đề)",
+                            title_txt,
                             id={"type": row_btn_type, "index": tid},
                             variant="subtle",
                             color="blue",
                             size="xs",
                             justify="flex-start",
+                            style={"paddingLeft": f"{min(depth, 4) * 16 + 4}px"} if is_child else None,
                             className="ops-tbl-title-btn",
                         )
                     ),

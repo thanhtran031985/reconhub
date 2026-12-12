@@ -23,6 +23,7 @@ from app.db.metadata import (
     recon_sys_event_log,
     recon_user,
 )
+from app.engine.bug_workflow import compute_parent_progress_from_children
 
 
 def _append_recent_request_id(existing_trace_json: str | None, req_id: str | None) -> str | None:
@@ -542,6 +543,105 @@ def _hydrate_ticket_items(conn: Connection, rows: Sequence[Any]) -> list[dict[st
     return items
 
 
+def list_support_tickets_tree_paged(
+    conn: Connection,
+    *,
+    page: int = 1,
+    page_size: int = 20,
+    **filter_kwargs: Any,
+) -> tuple[list[dict[str, Any]], int]:
+    """Phân trang theo việc cha gốc (20 cha/trang) và kéo toàn bộ cây con lồng dưới cha."""
+    root_kwargs = dict(filter_kwargs)
+    if root_kwargs.get("parent_ticket_id") is None:
+        # Lấy danh sách tất cả ID khớp bộ lọc, sau đó thu gọn về các root ID nằm trong quyền xem
+        matched_stmt = _apply_ticket_list_filters(
+            select(recon_support_ticket.c.ID, recon_support_ticket.c.PARENT_TICKET_ID).order_by(
+                recon_support_ticket.c.UPDATED_AT.desc(),
+                recon_support_ticket.c.ID.desc(),
+            ),
+            **root_kwargs,
+        )
+        matched_rows = conn.execute(matched_stmt).all()
+        matched_ids = {int(r[0]) for r in matched_rows}
+        root_ids: list[int] = []
+        seen_roots: set[int] = set()
+        for r in matched_rows:
+            tid = int(r[0])
+            pid = int(r[1]) if r[1] is not None else None
+            if pid is None:
+                if tid not in seen_roots:
+                    seen_roots.add(tid)
+                    root_ids.append(tid)
+            elif pid not in matched_ids:
+                # Nếu lọc trúng việc con mà cha không khớp bộ lọc -> tìm cha gốc trực tiếp
+                chain = get_parent_ancestor_chain(conn, pid, max_hops=5)
+                top_id = chain[-1] if chain else pid
+                if top_id not in seen_roots:
+                    seen_roots.add(top_id)
+                    root_ids.append(top_id)
+        total = len(root_ids)
+        if total == 0:
+            return [], 0
+        offset = max(0, (int(page) - 1) * int(page_size))
+        page_root_ids = root_ids[offset : offset + int(page_size)]
+    else:
+        return list_support_tickets_paged(conn, page=page, page_size=page_size, **filter_kwargs)
+
+    # Kéo các root + toàn bộ hậu duệ (tối đa 5 cấp)
+    all_rows_by_id: dict[int, dict[str, Any]] = {}
+    for batch in chunked_ints(page_root_ids):
+        r_rows = conn.execute(select(recon_support_ticket).where(recon_support_ticket.c.ID.in_(batch))).mappings().all()
+        for rr in r_rows:
+            all_rows_by_id[int(rr["ID"])] = dict(rr)
+
+    frontier = list(page_root_ids)
+    for _depth in range(5):
+        if not frontier:
+            break
+        next_frontier: list[int] = []
+        for batch in chunked_ints(frontier):
+            c_rows = (
+                conn.execute(
+                    select(recon_support_ticket)
+                    .where(recon_support_ticket.c.PARENT_TICKET_ID.in_(batch))
+                    .order_by(recon_support_ticket.c.ID.asc())
+                )
+                .mappings()
+                .all()
+            )
+            for cr in c_rows:
+                cid = int(cr["ID"])
+                if cid not in all_rows_by_id:
+                    all_rows_by_id[cid] = dict(cr)
+                    next_frontier.append(cid)
+        frontier = next_frontier
+
+    hydrated = _hydrate_ticket_items(conn, list(all_rows_by_id.values()))
+    by_id = {int(it["ID"]): it for it in hydrated}
+    children_of: dict[int, list[dict[str, Any]]] = {}
+    for it in hydrated:
+        pid_raw = it.get("PARENT_TICKET_ID")
+        if pid_raw is not None and int(pid_raw) in by_id:
+            children_of.setdefault(int(pid_raw), []).append(it)
+
+    ordered: list[dict[str, Any]] = []
+
+    def _walk(node_id: int, depth: int) -> None:
+        node = by_id.get(node_id)
+        if node is None:
+            return
+        kids = sorted(children_of.get(node_id, []), key=lambda x: int(x["ID"]))
+        node["tree_depth"] = depth
+        node["has_children"] = len(kids) > 0
+        ordered.append(node)
+        for k in kids:
+            _walk(int(k["ID"]), depth + 1)
+
+    for rid in page_root_ids:
+        _walk(rid, 0)
+    return ordered, total
+
+
 def list_support_tickets_paged(
     conn: Connection,
     *,
@@ -1040,6 +1140,93 @@ def reassign_pending_extension_approver(conn: Connection, *, ticket_id: int, new
     return int(res.rowcount or 0)
 
 
+def recalculate_parent_progress_chain(
+    conn: Connection,
+    *,
+    child_ticket_id: int,
+    now: datetime,
+) -> None:
+    """Tính lại % tiến độ cho chuỗi việc cha từ trung bình cộng % con chưa hủy."""
+    cur = (
+        conn.execute(select(recon_support_ticket.c.PARENT_TICKET_ID).where(recon_support_ticket.c.ID == int(child_ticket_id)))
+        .first()
+    )
+    parent_id = int(cur[0]) if cur and cur[0] is not None else None
+    seen: set[int] = set()
+    for _ in range(5):
+        if parent_id is None or parent_id in seen:
+            break
+        seen.add(parent_id)
+        kids = (
+            conn.execute(
+                select(recon_support_ticket.c.ID, recon_support_ticket.c.STATUS, recon_support_ticket.c.PROGRESS_PCT)
+                .where(recon_support_ticket.c.PARENT_TICKET_ID == parent_id)
+            )
+            .mappings()
+            .all()
+        )
+        avg_pct = compute_parent_progress_from_children([dict(k) for k in kids])
+        if avg_pct is not None:
+            conn.execute(
+                update(recon_support_ticket)
+                .where(recon_support_ticket.c.ID == parent_id)
+                .values(PROGRESS_PCT=avg_pct, UPDATED_AT=now)
+            )
+        nxt = (
+            conn.execute(select(recon_support_ticket.c.PARENT_TICKET_ID).where(recon_support_ticket.c.ID == parent_id))
+            .first()
+        )
+        parent_id = int(nxt[0]) if nxt and nxt[0] is not None else None
+
+
+def cascade_cancel_descendants(
+    conn: Connection,
+    *,
+    root_ticket_id: int,
+    reason: str,
+    actor_username: str,
+    now: datetime,
+) -> list[dict[str, Any]]:
+    """Hủy toàn bộ việc con chưa hoàn tất (!= VERIFIED/CLOSED/CANCELLED) khi hủy việc cha."""
+    terminal = {"VERIFIED", "CLOSED", "CANCELLED"}
+    cancelled_rows: list[dict[str, Any]] = []
+    frontier = [int(root_ticket_id)]
+    seen: set[int] = {int(root_ticket_id)}
+    for _ in range(5):
+        if not frontier:
+            break
+        next_frontier: list[int] = []
+        for batch in chunked_ints(frontier):
+            kids = (
+                conn.execute(
+                    select(recon_support_ticket).where(recon_support_ticket.c.PARENT_TICKET_ID.in_(batch))
+                )
+                .mappings()
+                .all()
+            )
+            for k in kids:
+                kid = int(k["ID"])
+                if kid in seen:
+                    continue
+                seen.add(kid)
+                next_frontier.append(kid)
+                if str(k.get("STATUS") or "").upper() not in terminal:
+                    conn.execute(
+                        update(recon_support_ticket)
+                        .where(recon_support_ticket.c.ID == kid)
+                        .values(
+                            STATUS="CANCELLED",
+                            CANCEL_REASON=reason,
+                            UPDATED_AT=now,
+                            ROW_VERSION=recon_support_ticket.c.ROW_VERSION + 1,
+                        )
+                    )
+                    void_pending_extensions_for_ticket(conn, ticket_id=kid, actor_username=actor_username, now=now)
+                    cancelled_rows.append(dict(k))
+        frontier = next_frontier
+    return cancelled_rows
+
+
 def insert_ticket_comment(
     conn: Connection,
     *,
@@ -1047,12 +1234,17 @@ def insert_ticket_comment(
     author_username: str,
     body: str,
     now: datetime,
+    reply_to_comment_id: int | None = None,
+    attachment_id: int | None = None,
 ) -> int:
     res = conn.execute(
         recon_support_comment.insert().values(
             TICKET_ID=int(ticket_id),
             AUTHOR_USERNAME=author_username[:60],
             BODY=body,
+            REPLY_TO_COMMENT_ID=int(reply_to_comment_id) if reply_to_comment_id is not None else None,
+            ATTACHMENT_ID=int(attachment_id) if attachment_id is not None else None,
+            IS_DELETED="N",
             CREATED_AT=now,
         )
     )
@@ -1062,6 +1254,14 @@ def insert_ticket_comment(
         .values(UPDATED_AT=now)
     )
     return pk_from_insert(res)
+
+
+def soft_delete_ticket_comment_row(conn: Connection, *, comment_id: int) -> None:
+    conn.execute(
+        update(recon_support_comment)
+        .where(recon_support_comment.c.ID == int(comment_id))
+        .values(IS_DELETED="Y", BODY="[Tin nhắn đã thu hồi]")
+    )
 
 
 def get_ticket_comment(conn: Connection, comment_id: int) -> dict[str, Any] | None:
