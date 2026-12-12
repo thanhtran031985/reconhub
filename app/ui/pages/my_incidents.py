@@ -176,17 +176,37 @@ def layout(**kwargs: Any) -> Any:
                                         className="chat-master-title-row",
                                         children=[
                                             html.H2("Theo dõi lỗi đã gửi", className="chat-page-title"),
-                                            dmc.Tooltip(
-                                                dmc.ActionIcon(
-                                                    DashIconify(icon="lucide:refresh-cw", width=15),
-                                                    id="my-inc-refresh-btn",
-                                                    variant="light",
-                                                    color="blue",
-                                                    radius="xl",
-                                                    size="md",
-                                                    **{"aria-label": "Tải lại danh sách"},
-                                                ),
-                                                label="Tải lại danh sách",
+                                            dmc.Group(
+                                                [
+                                                    dmc.Tooltip(
+                                                        dcc.Link(
+                                                            dmc.ActionIcon(
+                                                                DashIconify(icon="lucide:calendar-days", width=15),
+                                                                id="my-inc-cal-link-btn",
+                                                                variant="light",
+                                                                color="blue",
+                                                                radius="xl",
+                                                                size="md",
+                                                                **{"aria-label": "Mở Lịch tháng xử lý"},
+                                                            ),
+                                                            href="/ops-incidents?view=calendar",
+                                                        ),
+                                                        label="Lịch tháng",
+                                                    ),
+                                                    dmc.Tooltip(
+                                                        dmc.ActionIcon(
+                                                            DashIconify(icon="lucide:refresh-cw", width=15),
+                                                            id="my-inc-refresh-btn",
+                                                            variant="light",
+                                                            color="blue",
+                                                            radius="xl",
+                                                            size="md",
+                                                            **{"aria-label": "Tải lại danh sách"},
+                                                        ),
+                                                        label="Tải lại danh sách",
+                                                    ),
+                                                ],
+                                                gap="xs",
                                             ),
                                         ],
                                     ),

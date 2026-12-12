@@ -12,6 +12,7 @@ from sqlalchemy import Connection, case, delete, exists, func, or_, select, upda
 
 from app.db.helpers import chunked_ints, pk_from_insert
 from app.db.metadata import (
+    recon_notification,
     recon_support_attachment,
     recon_support_checklist,
     recon_support_collab,
@@ -1117,6 +1118,69 @@ def get_users_summary_map(conn: Connection, user_ids: list[int]) -> dict[int, di
 
 def get_user_summary(conn: Connection, user_id: int) -> dict[str, Any] | None:
     return get_users_summary_map(conn, [user_id]).get(int(user_id))
+
+
+def list_active_tickets_with_due(
+    conn: Connection,
+    *,
+    terminal_statuses: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Lấy danh sách phiếu còn mở có Hạn xử lý (phục vụ Worker nhắc hạn SLA)."""
+    stmt = (
+        select(
+            recon_support_ticket.c.ID,
+            recon_support_ticket.c.TICKET_CODE,
+            recon_support_ticket.c.TITLE,
+            recon_support_ticket.c.STATUS,
+            recon_support_ticket.c.PRIORITY,
+            recon_support_ticket.c.DUE_DATE,
+            recon_support_ticket.c.ASSIGNEE_USER_ID,
+            recon_support_ticket.c.APPROVER_USER_ID,
+            recon_support_ticket.c.REPORTER_USERNAME,
+        )
+        .where(
+            recon_support_ticket.c.DUE_DATE.is_not(None),
+            recon_support_ticket.c.STATUS.notin_(list(terminal_statuses)),
+        )
+        .order_by(recon_support_ticket.c.DUE_DATE.asc(), recon_support_ticket.c.ID.asc())
+    )
+    rows = conn.execute(stmt).mappings().all()
+    out = [dict(r) for r in rows]
+    if not out:
+        return out
+    uids: list[int] = []
+    for r in out:
+        if r.get("ASSIGNEE_USER_ID") is not None:
+            uids.append(int(r["ASSIGNEE_USER_ID"]))
+        if r.get("APPROVER_USER_ID") is not None:
+            uids.append(int(r["APPROVER_USER_ID"]))
+    umap = get_users_summary_map(conn, uids)
+    for r in out:
+        aid = int(r["ASSIGNEE_USER_ID"]) if r.get("ASSIGNEE_USER_ID") is not None else None
+        apid = int(r["APPROVER_USER_ID"]) if r.get("APPROVER_USER_ID") is not None else None
+        r["assignee_username"] = umap[aid]["USERNAME"] if (aid is not None and aid in umap) else None
+        r["approver_username"] = umap[apid]["USERNAME"] if (apid is not None and apid in umap) else None
+    return out
+
+
+def list_sent_bug_sla_notifications(
+    conn: Connection,
+    *,
+    related_type: str,
+) -> set[tuple[int, str, int]]:
+    """Tập `(USER_ID, TYPE, RELATED_ID)` đã bắn thông báo SLA Bug trong ngày để chống trùng."""
+    rows = conn.execute(
+        select(
+            recon_notification.c.USER_ID,
+            recon_notification.c.TYPE,
+            recon_notification.c.RELATED_ID,
+        ).where(
+            recon_notification.c.RELATED_TYPE == related_type,
+            recon_notification.c.TYPE.in_(["OPS_BUG_DUE_SOON", "OPS_BUG_OVERDUE"]),
+            recon_notification.c.RELATED_ID.is_not(None),
+        )
+    ).all()
+    return {(int(r[0]), str(r[1]), int(r[2])) for r in rows}
 
 
 def list_active_users_for_assign(conn: Connection) -> list[dict[str, Any]]:

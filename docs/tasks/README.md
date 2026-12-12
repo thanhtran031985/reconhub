@@ -88,7 +88,7 @@ Bảng tổng các task, chia theo giai đoạn GĐ0–GĐ3 (docs/PRD.md Phần 
 | 1006 | [1006-bug-state-machine-approval-and-subtask-service](1006-bug-state-machine-approval-and-subtask-service/task.md) — GĐ1 (2/4): Nghiệp vụ State Machine chặt, Chống tự duyệt, Checklist, Sub-task ≤ 5 cấp & Xin gia hạn Bug | ✅ | 1004, 1005 | feat/1006-bug-state-machine-approval-and-subtask-service |
 | 1007 | [1007-bug-assignee-workspace-and-approval-ui](1007-bug-assignee-workspace-and-approval-ui/task.md) — GĐ1 (3/4): Giao diện Việc tôi xử lý, Chờ tôi duyệt, Sub-task, Checklist & Xin gia hạn Bug | ✅ | 1004, 1006 | feat/1007-bug-assignee-workspace-and-approval-ui |
 | 1008 | [1008-bug-kanban-and-table-dispatch](1008-bug-kanban-and-table-dispatch/task.md) — GĐ1 (4/4): Chế độ xem Bảng quản trị & Kanban Điều phối Bug tuân thủ State Machine | ✅ | 1006, 1007 | feat/1008-bug-kanban-and-table-dispatch |
-| 1009 | [1009-bug-calendar-and-sla-reminder](1009-bug-calendar-and-sla-reminder/task.md) — GĐ2 (1/2): Lịch tháng xử lý Bug (7 cột), Nhắc hạn SLA tự động qua Worker & Cảnh báo Quá hạn | ⬜ | 1005, 1006, 1007 | feat/1009-bug-calendar-and-sla-reminder |
+| 1009 | [1009-bug-calendar-and-sla-reminder](1009-bug-calendar-and-sla-reminder/task.md) — GĐ2 (1/2): Lịch tháng xử lý Bug (7 cột), Nhắc hạn SLA tự động qua Worker & Cảnh báo Quá hạn | ✅ | 1005, 1006, 1007 | feat/1009-bug-calendar-and-sla-reminder |
 | 1010 | [1010-bug-analytics-report-and-safe-export](1010-bug-analytics-report-and-safe-export/task.md) — GĐ2 (2/2): Dashboard KPI & Báo cáo Tiến độ Fix Bug theo Team + Xuất CSV/Excel an toàn | ⬜ | 1006, 1008, 1009 | feat/1010-bug-analytics-report-and-safe-export |
 
 Thiết kế: 11 màn (designs/components/Screen01–Screen11), 13 thành phần, Gallery. Giao diện dựng bằng Dash Mantine Components.
