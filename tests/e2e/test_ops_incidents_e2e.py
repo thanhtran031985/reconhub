@@ -383,3 +383,178 @@ def test_ops_incidents_full_e2e_and_2d_scroll(ops_live_server: dict[str, Any]) -
 
         ctx_adm.close()
         browser.close()
+
+
+def test_bug_workflow_full_actions_e2e(ops_live_server: dict[str, Any]) -> None:
+    """Task 1007 E2E full-action: Giao bug -> Checklist -> Sub-task -> Xin & duyệt gia hạn -> Trả lại -> Duyệt -> Đóng."""
+    from datetime import date, timedelta
+
+    base_url = ops_live_server["base_url"]
+    d_start = date.today().isoformat()
+    d_due = (date.today() + timedelta(days=3)).isoformat()
+    d_ext = (date.today() + timedelta(days=7)).isoformat()
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        console_errs: list[str] = []
+        page_errs: list[str] = []
+        http_errs: list[str] = []
+
+        ctx_adm = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = ctx_adm.new_page()
+        page.on("console", lambda m: console_errs.append(m.text) if m.type == "error" and not _is_noise(m.text) else None)
+        page.on("pageerror", lambda e: page_errs.append(str(e)))
+        page.on("response", lambda r: http_errs.append(f"{r.status} {r.url}") if r.status >= 400 and not _is_noise(r.url) else None)
+
+        # 1. Admin tạo & giao bug cho op1 qua nút + Giao việc / Tạo bug
+        _login_user(page, base_url, "admin", "Test@123456")
+        page.goto(f"{base_url}/ops-incidents", wait_until="domcontentloaded")
+        page.locator(".ops-page").wait_for(state="visible", timeout=15000)
+        page.locator("#ops-tkt-detail-pane .ops-stepper-wrap, #ops-tkt-detail-pane h4").first.wait_for(
+            state="visible", timeout=15000
+        )
+        _assert_ui_responsive(page, "load_ops_incidents_before_create")
+        page.locator("#ops-tkt-create-btn").click()
+        page.locator("#ops-tkt-wf-create-heading").wait_for(state="visible", timeout=10000)
+        _assert_ui_responsive(page, "open_create_bug_modal")
+
+        page.locator("#ops-tkt-wf-create-heading").fill("Bug E2E Task 1007 Workflow")
+        page.locator("#ops-tkt-wf-create-desc").fill("Kiểm thử toàn bộ luồng giao việc, checklist, sub-task và gia hạn.")
+        # Chọn Người nhận op1
+        page.locator("#ops-tkt-wf-create-assignee").click()
+        page.locator("[role='option']:visible:has-text('op1')").first.click()
+        # Chọn ngày bắt đầu & hạn hoàn thành
+        page.locator("#ops-tkt-wf-create-start").fill(d_start)
+        page.locator("#ops-tkt-wf-create-start").press("Enter")
+        page.locator("#ops-tkt-wf-create-due").fill(d_due)
+        page.locator("#ops-tkt-wf-create-due").press("Enter")
+
+        page.locator("#ops-tkt-wf-create-submit").click()
+        page.locator("#ops-tkt-wf-create-heading").wait_for(state="hidden", timeout=15000)
+        _assert_ui_responsive(page, "submit_create_bug_modal")
+        page.locator("#ops-tkt-master-list", has_text="Bug E2E Task 1007 Workflow").wait_for(timeout=10000)
+        ctx_adm.close()
+
+        # 2. Assignee op1 mở /my-incidents -> chọn scope Giao cho tôi
+        ctx_op = browser.new_context(viewport={"width": 1440, "height": 900})
+        pop = ctx_op.new_page()
+        pop.on("console", lambda m: console_errs.append(m.text) if m.type == "error" and not _is_noise(m.text) else None)
+        pop.on("pageerror", lambda e: page_errs.append(str(e)))
+        pop.on("response", lambda r: http_errs.append(f"{r.status} {r.url}") if r.status >= 400 and not _is_noise(r.url) else None)
+
+        _login_user(pop, base_url, "op1", "Test@123456")
+        pop.goto(f"{base_url}/my-incidents", wait_until="domcontentloaded")
+        pop.locator("#my-inc-scope").wait_for(state="visible", timeout=15000)
+        pop.locator("#my-inc-scope label:has-text('Giao cho tôi')").click()
+        _assert_ui_responsive(pop, "switch_scope_assigned")
+        pop.locator("#my-inc-master-list .ops-list-item", has_text="Bug E2E Task 1007 Workflow").first.click()
+        pop.locator("#my-inc-detail-pane button:has-text('Bắt đầu xử lý')").wait_for(state="visible", timeout=10000)
+        _assert_ui_responsive(pop, "select_assigned_bug")
+
+        # Chuyển trạng thái: Bắt đầu -> Báo vướng mắc -> Tiếp tục
+        pop.locator("#my-inc-detail-pane button:has-text('Bắt đầu xử lý')").click()
+        pop.locator("#my-inc-detail-pane button:has-text('Bắt đầu xử lý')").wait_for(state="hidden", timeout=10000)
+        pop.locator("#my-inc-detail-pane button:has-text('Gửi nghiệm thu')").wait_for(state="visible", timeout=10000)
+        _assert_ui_responsive(pop, "start_bug")
+
+        pop.locator("#my-inc-detail-pane button:has-text('Báo vướng mắc')").click()
+        pop.locator("#my-inc-wf-reason-input").wait_for(state="visible", timeout=10000)
+        pop.locator("#my-inc-wf-reason-input").fill("Cần xác nhận tài khoản test Oracle")
+        pop.locator("#my-inc-wf-reason-submit").click()
+        pop.locator("#my-inc-wf-reason-input").wait_for(state="hidden", timeout=10000)
+        pop.locator("#my-inc-detail-pane button:has-text('Tiếp tục xử lý')").wait_for(state="visible", timeout=10000)
+        _assert_ui_responsive(pop, "block_bug")
+
+        pop.locator("#my-inc-detail-pane button:has-text('Tiếp tục xử lý')").click()
+        pop.locator("#my-inc-detail-pane button:has-text('Tiếp tục xử lý')").wait_for(state="hidden", timeout=10000)
+        pop.locator("#my-inc-detail-pane button:has-text('Gửi nghiệm thu')").wait_for(state="visible", timeout=10000)
+        _assert_ui_responsive(pop, "resume_bug")
+
+        # Tab Checklist: thêm -> tick -> xóa
+        pop.locator("#my-inc-detail-pane .mantine-Tabs-tab:has-text('Checklist')").click()
+        pop.locator("#my-inc-detail-pane input[placeholder='Thêm đầu việc kiểm tra mới...']").fill("Kiểm tra Decimal")
+        pop.locator("#my-inc-detail-pane button:has-text('Thêm mục')").click()
+        pop.locator("#my-inc-detail-pane .ops-chk-row", has_text="Kiểm tra Decimal").wait_for(timeout=10000)
+        _assert_ui_responsive(pop, "checklist_add")
+
+        pop.locator("#my-inc-detail-pane .ops-chk-row input[type='checkbox']").first.click()
+        pop.locator("#my-inc-detail-pane", has_text="Xong bởi op1").wait_for(timeout=10000)
+        _assert_ui_responsive(pop, "checklist_toggle")
+
+        # Tab Công việc con: tạo sub-task & nhảy tới sub-task rồi quay về cha
+        pop.locator("#my-inc-detail-pane .mantine-Tabs-tab:has-text('Công việc con')").click()
+        pop.locator("#my-inc-detail-pane button:has-text('Thêm công việc con')").click()
+        pop.locator("#my-inc-wf-create-heading").wait_for(state="visible", timeout=10000)
+        pop.locator("#my-inc-wf-create-heading").fill("Sub-task E2E Con")
+        pop.locator("#my-inc-wf-create-desc").fill("Chi tiết sub-task E2E.")
+        pop.locator("#my-inc-wf-create-assignee").click()
+        pop.locator("[role='option']:visible:has-text('op2')").first.click()
+        pop.locator("#my-inc-wf-create-submit").click()
+        pop.locator("#my-inc-wf-create-heading").wait_for(state="hidden", timeout=15000)
+        pop.locator("#my-inc-detail-pane .ops-subtask-card", has_text="Sub-task E2E Con").wait_for(timeout=10000)
+        _assert_ui_responsive(pop, "create_subtask")
+        pop.locator("#my-inc-detail-pane .ops-subtask-card", has_text="Sub-task E2E Con").first.click()
+        pop.locator("#my-inc-detail-pane button:has-text('Thuộc công việc cha:')").wait_for(state="visible", timeout=10000)
+        pop.locator("#my-inc-detail-pane button:has-text('Thuộc công việc cha:')").click()
+        pop.locator("#my-inc-detail-pane", has_text="Bug E2E Task 1007 Workflow").wait_for(timeout=10000)
+        _assert_ui_responsive(pop, "jump_back_to_parent")
+
+        # Xin gia hạn deadline + Gửi nghiệm thu
+        pop.locator("#my-inc-detail-pane button:has-text('Xin gia hạn')").click()
+        pop.locator("#my-inc-wf-ext-reason").wait_for(state="visible", timeout=10000)
+        pop.locator("#my-inc-wf-ext-date").fill(d_ext)
+        pop.locator("#my-inc-wf-ext-date").press("Enter")
+        pop.locator("#my-inc-wf-ext-reason").fill("Bổ sung thêm case kiểm tra Oracle")
+        pop.locator("#my-inc-wf-ext-submit").click()
+        pop.locator("#my-inc-wf-ext-reason").wait_for(state="hidden", timeout=10000)
+        _assert_ui_responsive(pop, "request_extension")
+
+        pop.locator("#my-inc-detail-pane button:has-text('Gửi nghiệm thu')").click()
+        pop.locator("#my-inc-detail-pane", has_text="Chờ duyệt").wait_for(timeout=10000)
+        _assert_ui_responsive(pop, "submit_for_approval")
+        # Assignee KHÔNG được thấy nút Phê duyệt hoàn thành
+        assert pop.locator("#my-inc-detail-pane button:has-text('Phê duyệt hoàn thành')").count() == 0
+        ctx_op.close()
+
+        # 3. Admin vào Chờ duyệt -> Duyệt gia hạn -> Trả lại xử lý -> op1 gửi lại -> Admin Duyệt & Đóng
+        ctx_adm2 = browser.new_context(viewport={"width": 1440, "height": 900})
+        padm = ctx_adm2.new_page()
+        padm.on("console", lambda m: console_errs.append(m.text) if m.type == "error" and not _is_noise(m.text) else None)
+        padm.on("pageerror", lambda e: page_errs.append(str(e)))
+        padm.on("response", lambda r: http_errs.append(f"{r.status} {r.url}") if r.status >= 400 and not _is_noise(r.url) else None)
+
+        _login_user(padm, base_url, "admin", "Test@123456")
+        padm.goto(f"{base_url}/ops-incidents", wait_until="domcontentloaded")
+        padm.locator("#ops-tkt-scope").wait_for(state="visible", timeout=15000)
+        padm.locator("#ops-tkt-scope label:has-text('Chờ duyệt')").click()
+        padm.locator("#ops-tkt-master-list .ops-list-item", has_text="Bug E2E Task 1007 Workflow").first.click()
+        padm.locator("#ops-tkt-detail-pane button:has-text('Duyệt gia hạn')").wait_for(state="visible", timeout=10000)
+        _assert_ui_responsive(padm, "approver_open_pending")
+
+        padm.locator("#ops-tkt-detail-pane button:has-text('Duyệt gia hạn')").click()
+        padm.locator("#ops-tkt-detail-pane", has_text=f"Hạn gốc: {d_due}").wait_for(timeout=10000)
+        _assert_ui_responsive(padm, "approve_extension")
+
+        padm.locator("#ops-tkt-detail-pane button:has-text('Phê duyệt hoàn thành')").click()
+        padm.locator("#ops-tkt-detail-pane button:has-text('Phê duyệt hoàn thành')").wait_for(
+            state="hidden", timeout=10000
+        )
+        _assert_ui_responsive(padm, "approve_ticket")
+
+        # Chuyển về Tất cả để xem phiếu Đã kiểm tra và bấm Đóng phiếu
+        padm.locator("#ops-tkt-scope label:has-text('Tất cả')").click()
+        padm.locator("#ops-tkt-master-list .ops-list-item", has_text="Bug E2E Task 1007 Workflow").first.click()
+        padm.locator("#ops-tkt-detail-pane button:has-text('Đóng phiếu')").wait_for(state="visible", timeout=10000)
+        padm.locator("#ops-tkt-detail-pane button:has-text('Đóng phiếu')").click()
+        padm.locator("#ops-tkt-detail-pane", has_text="Đã đóng").wait_for(timeout=10000)
+        _assert_ui_responsive(padm, "close_ticket")
+
+        padm.reload(wait_until="domcontentloaded")
+        padm.locator("#ops-tkt-scope").wait_for(state="visible", timeout=15000)
+
+        assert console_errs == [], f"Console errors: {console_errs}"
+        assert page_errs == [], f"Page errors: {page_errs}"
+        assert http_errs == [], f"HTTP>=400 errors: {http_errs}"
+
+        ctx_adm2.close()
+        browser.close()

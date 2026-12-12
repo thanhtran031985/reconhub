@@ -1,18 +1,54 @@
-"""Component dùng chung hiển thị Phiếu sự cố: Stepper tiến độ, Chi tiết, Lightbox & Chat hội thoại (Task 1004)."""
+"""Component dùng chung hiển thị Phiếu sự cố & Luồng Bug/Giao việc (Tasks 1004–1007)."""
 
 from __future__ import annotations
 
-from typing import Any
+from datetime import date, datetime, timedelta
+from typing import Any, Literal, cast
 
+import dash
 import dash_mantine_components as dmc
-from dash import dcc, html
+from dash import ALL, Input, Output, State, callback, dcc, html
 from dash_iconify import DashIconify
 
 from app.core.context import Ctx
-from app.schemas.ops_incident import VALID_TICKET_PRIORITIES, VALID_TICKET_STATUSES, OpsSupportTicketFilterDTO
-from app.services.ops_incident import get_support_ticket_detail, list_support_tickets
+from app.core.session import get_current_ctx
+from app.core.time import utc_now_naive
+from app.engine.bug_workflow import IMMUTABLE_STATUSES, parse_date_opt
+from app.schemas.ops_incident import (
+    VALID_TICKET_KINDS,
+    VALID_TICKET_PRIORITIES,
+    VALID_TICKET_STATUSES,
+    OpsApproverTransferDTO,
+    OpsChecklistItemDTO,
+    OpsChecklistToggleDTO,
+    OpsCommentUpdateDTO,
+    OpsExtensionRequestDTO,
+    OpsExtensionReviewDTO,
+    OpsSupportTicketCreateDTO,
+    OpsSupportTicketFilterDTO,
+    OpsTicketTransitionDTO,
+    TicketKindLit,
+    TicketPriorityLit,
+    TicketStatusLit,
+)
+from app.services.ops_incident import (
+    COMMENT_EDIT_WINDOW_MINUTES,
+    add_checklist_item,
+    create_assigned_bug_or_task,
+    delete_checklist_item,
+    edit_ticket_comment,
+    get_support_ticket_detail,
+    list_support_tickets,
+    request_due_extension,
+    review_due_extension,
+    toggle_checklist_item,
+    transfer_ticket_approver,
+    transition_support_ticket,
+)
+from app.services.perm import is_admin as _is_admin
 from app.ui.components.empty_state import empty_state
 from app.ui.components.error_state import error_state
+from app.ui.components.notification import toast_error, toast_success
 from app.ui.formatters import format_bytes, format_short_dt
 
 PRIORITY_META: dict[str, tuple[str, str, str]] = {
@@ -39,7 +75,29 @@ SOURCE_LABEL: dict[str, str] = {
     "FROM_EVENT_LOG": "Từ nhật ký hệ thống",
 }
 
-_STEP_ORDER: tuple[str, ...] = ("NEW", "TRIAGED", "IN_PROGRESS", "FIXED", "VERIFIED", "CLOSED")
+KIND_META: dict[str, tuple[str, str, str]] = {
+    "BUG": ("Bug", "red", "lucide:bug"),
+    "TASK": ("Công việc", "violet", "lucide:check-square"),
+}
+
+_EVENT_LABEL_VI: dict[str, str] = {
+    "TICKET_CREATED": "Tạo phiếu mới",
+    "TICKET_UPDATED": "Cập nhật thông tin",
+    "TRIAGE_UPDATED": "Phân công & xử lý",
+    "STATUS_CHANGED": "Chuyển trạng thái",
+    "APPROVAL_VOIDED_ON_EDIT": "Tự mở lại do sửa phạm vi",
+    "CHECKLIST_ADDED": "Thêm mục checklist",
+    "CHECKLIST_TOGGLED": "Cập nhật checklist",
+    "CHECKLIST_DELETED": "Xóa mục checklist",
+    "COLLABORATORS_UPDATED": "Cập nhật người phối hợp",
+    "EXTENSION_REQUESTED": "Xin gia hạn deadline",
+    "EXTENSION_APPROVED": "Chấp thuận gia hạn",
+    "EXTENSION_REJECTED": "Từ chối gia hạn",
+    "APPROVER_TRANSFERRED": "Chuyển người duyệt",
+    "COMMENT_EDITED": "Chỉnh sửa bình luận",
+}
+
+_STEP_ORDER: tuple[str, ...] = ("NEW", "TRIAGED", "IN_PROGRESS", "PENDING_APPROVAL", "VERIFIED", "CLOSED")
 
 
 def meta_badge(text: str, color: str, icon: str) -> dmc.Badge:
@@ -53,16 +111,24 @@ def meta_badge(text: str, color: str, icon: str) -> dmc.Badge:
 
 
 def render_status_stepper(status: str) -> dmc.Box:
-    """Hiển thị thanh tiến độ 6 bước trực quan cho người dùng & admin."""
-    active_idx = _STEP_ORDER.index(status) if status in _STEP_ORDER else 0
-    if status == "CLOSED":
+    """Hiển thị thanh tiến độ trực quan theo trạng thái hiện tại."""
+    st = str(status or "NEW").upper()
+    if st == "FIXED":
+        active_idx = 3
+    elif st == "BLOCKED":
+        active_idx = 2
+    elif st in _STEP_ORDER:
+        active_idx = _STEP_ORDER.index(st)
+    else:
+        active_idx = 0
+    if st == "CLOSED":
         active_idx = len(_STEP_ORDER)
     steps = [
         dmc.StepperStep(label="Tiếp nhận", description="Mới gửi"),
         dmc.StepperStep(label="Phân loại", description="Chia team"),
         dmc.StepperStep(label="Đang xử lý", description="Kỹ thuật sửa"),
-        dmc.StepperStep(label="Đã sửa", description="Hoàn tất fix"),
-        dmc.StepperStep(label="Kiểm tra", description="Xác nhận OK"),
+        dmc.StepperStep(label="Nghiệm thu", description="Chờ duyệt"),
+        dmc.StepperStep(label="Hoàn tất", description="Xác nhận OK"),
     ]
     return dmc.Box(
         dmc.Stack(
@@ -70,7 +136,7 @@ def render_status_stepper(status: str) -> dmc.Box:
                 dmc.Group(
                     [
                         dmc.Text("Tiến độ xử lý", size="xs", fw=600, c="dimmed"),
-                        meta_badge(*STATUS_META.get(status, (status, "gray", "lucide:circle"))),
+                        meta_badge(*STATUS_META.get(st, (st, "gray", "lucide:circle"))),
                     ],
                     justify="space-between",
                 ),
@@ -87,6 +153,26 @@ def render_status_stepper(status: str) -> dmc.Box:
     )
 
 
+def _parse_int_opt(raw: Any) -> int | None:
+    if raw is None or raw == "":
+        return None
+    s = str(raw).strip()
+    return int(s) if s.isdigit() else None
+
+
+def _can_edit_comment(cmt: dict[str, Any], *, current_username: str, is_mutable: bool, now: datetime) -> bool:
+    if not is_mutable or str(cmt.get("author_username") or "") != current_username:
+        return False
+    raw_at = cmt.get("created_at")
+    if not raw_at:
+        return False
+    try:
+        dt = datetime.fromisoformat(str(raw_at))
+    except ValueError:
+        return False
+    return (now - dt) <= timedelta(minutes=COMMENT_EDIT_WINDOW_MINUTES)
+
+
 def render_tickets_master_list(
     ctx: Ctx | None,
     *,
@@ -96,18 +182,28 @@ def render_tickets_master_list(
     search: str | None,
     selected_id: int | None,
     only_mine: bool = False,
+    view_mode: str | None = None,
+    ticket_kind: str | None = None,
+    due_scope: str | None = None,
     row_type: str = "ops-tkt-row",
     retry_id: str = "ops-tkt-refresh-btn",
     empty_title: str = "Chưa có phiếu báo lỗi nào",
+    empty_description: str = "Dùng nút Báo lỗi trên thanh tiêu đề hoặc Tạo mới để gửi yêu cầu.",
 ) -> tuple[Any, dict[str, Any]]:
-    """Dựng danh sách phiếu sự cố dùng chung cho /ops-incidents và /my-incidents."""
+    """Dựng danh sách phiếu dùng chung cho /ops-incidents, /my-incidents và các view điều phối."""
     if ctx is None:
         return empty_state("Chưa đăng nhập", "Vui lòng đăng nhập để xem phản hồi lỗi."), {"count": 0}
 
+    kind_lit: TicketKindLit | None = (
+        cast(TicketKindLit, ticket_kind) if ticket_kind in VALID_TICKET_KINDS else None
+    )
     dto = OpsSupportTicketFilterDTO(
         team_code=team_code or None,
         status=status or None,
         source=source or None,
+        ticket_kind=kind_lit,
+        view_mode=view_mode or None,
+        due_scope=due_scope or None,
         search=(search or "").strip() or None,
         limit=100,
     )
@@ -118,11 +214,7 @@ def render_tickets_master_list(
     items = list(res.data.get("items") or [])
     if not items:
         return (
-            empty_state(
-                empty_title,
-                "Dùng nút Báo lỗi trên thanh tiêu đề để gửi phản hồi kèm ảnh chụp màn hình.",
-                icon="lucide:life-buoy",
-            ),
+            empty_state(empty_title, empty_description, icon="lucide:life-buoy"),
             {"count": 0, "first_id": None, "visible_ids": []},
         )
 
@@ -132,6 +224,7 @@ def render_tickets_master_list(
         is_sel = selected_id is not None and tid == int(selected_id)
         prio = str(item.get("priority") or "P3")
         st = str(item.get("status") or "NEW")
+        kind = str(item.get("ticket_kind") or "BUG")
         p_label, p_color, p_icon = PRIORITY_META.get(prio, (prio, "gray", "lucide:circle"))
         s_label, s_color, s_icon = STATUS_META.get(st, (st, "gray", "lucide:circle"))
 
@@ -140,16 +233,24 @@ def render_tickets_master_list(
             meta_badge(p_label, p_color, p_icon),
             meta_badge(s_label, s_color, s_icon),
         ]
+        if kind == "TASK":
+            sub_meta.append(meta_badge(*KIND_META["TASK"]))
         if item.get("team_code"):
             sub_meta.append(dmc.Badge(f"Team {item['team_code']}", size="xs", variant="outline", color="blue"))
+        if item.get("is_overdue"):
+            sub_meta.append(meta_badge("Quá hạn", "red", "lucide:alarm-clock"))
 
-        footer_parts = [f"Gửi bởi {item.get('reporter_username') or '—'}"]
+        footer_parts = [f"Gửi: {item.get('reporter_username') or '—'}"]
         if item.get("assignee_username"):
             footer_parts.append(f"Xử lý: {item['assignee_username']}")
-        if item.get("request_id"):
-            footer_parts.append(f"Mã lỗi: {item['request_id']}")
-        if int(item.get("attachment_count") or 0) > 0:
-            footer_parts.append(f"{item['attachment_count']} ảnh")
+        if item.get("approver_username"):
+            footer_parts.append(f"Duyệt: {item['approver_username']}")
+        if item.get("due_date"):
+            footer_parts.append(f"Hạn: {item['due_date']}")
+        if int(item.get("checklist_total") or 0) > 0:
+            footer_parts.append(f"Checklist {item.get('checklist_done', 0)}/{item['checklist_total']}")
+        if int(item.get("subtask_total") or 0) > 0:
+            footer_parts.append(f"Con {item.get('subtask_done', 0)}/{item['subtask_total']}")
         if int(item.get("comment_count") or 0) > 0:
             footer_parts.append(f"{item['comment_count']} trao đổi")
         footer_parts.append(format_short_dt(item.get("updated_at")))
@@ -181,13 +282,30 @@ def render_ticket_chat_thread(
     ticket_id: int,
     input_type: str,
     send_btn_type: str,
+    action_prefix: str = "ops-tkt",
+    is_mutable: bool = True,
 ) -> dmc.Stack:
     """Khung Chat trao đổi dạng hội thoại phân biệt Tôi vs Team hỗ trợ."""
+    now = utc_now_naive()
     if comments:
         bubbles: list[Any] = []
         for c in comments:
+            cid = int(c["id"])
             author = str(c.get("author_username") or "")
             is_mine = author == current_username
+            can_edit = _can_edit_comment(c, current_username=current_username, is_mutable=is_mutable, now=now)
+            header_right: list[Any] = [dmc.Text(format_short_dt(c.get("created_at")), size="xs", c="dimmed")]
+            if can_edit:
+                header_right.append(
+                    dmc.ActionIcon(
+                        DashIconify(icon="lucide:pencil", width=12),
+                        id={"type": f"{action_prefix}-cmt-edit-open", "index": cid},
+                        size="xs",
+                        variant="subtle",
+                        color="blue",
+                        **{"aria-label": "Sửa bình luận"},
+                    )
+                )
             bubbles.append(
                 html.Div(
                     dmc.Stack(
@@ -200,7 +318,7 @@ def render_ticket_chat_thread(
                                         fw=600,
                                         c="blue" if is_mine else "dimmed",
                                     ),
-                                    dmc.Text(format_short_dt(c.get("created_at")), size="xs", c="dimmed"),
+                                    dmc.Group(header_right, gap=4),
                                 ],
                                 justify="space-between",
                                 gap="sm",
@@ -215,9 +333,44 @@ def render_ticket_chat_thread(
         thread_box: Any = html.Div(bubbles, className="ops-chat-thread")
     else:
         thread_box = html.Div(
-            dmc.Text("Chưa có tin nhắn trao đổi nào. Nhắn tin trực tiếp bên dưới cho bộ phận xử lý.", size="xs", c="dimmed"),
+            dmc.Text(
+                "Chưa có tin nhắn trao đổi nào. Nhắn tin trực tiếp bên dưới cho bộ phận xử lý.",
+                size="xs",
+                c="dimmed",
+            ),
             className="ops-chat-thread",
         )
+
+    composer: Any = (
+        html.Div(
+            [
+                dmc.Textarea(
+                    id={"type": input_type, "index": ticket_id},
+                    placeholder="Nhập tin nhắn trao đổi với Team hỗ trợ...",
+                    variant="unstyled",
+                    minRows=1,
+                    maxRows=3,
+                    autosize=True,
+                    style={"flex": 1},
+                ),
+                dmc.Tooltip(
+                    dmc.ActionIcon(
+                        DashIconify(icon="lucide:send", width=16),
+                        id={"type": send_btn_type, "index": ticket_id},
+                        variant="filled",
+                        color="blue",
+                        radius="xl",
+                        size="lg",
+                        **{"aria-label": "Gửi tin nhắn"},
+                    ),
+                    label="Gửi tin nhắn",
+                ),
+            ],
+            className="ops-composer-bar",
+        )
+        if is_mutable
+        else dmc.Text("Phiếu đã hoàn tất/đóng nên chức năng nhắn mới đã khóa.", size="xs", c="dimmed")
+    )
 
     return dmc.Stack(
         [
@@ -229,34 +382,188 @@ def render_ticket_chat_thread(
                 gap="xs",
             ),
             thread_box,
-            html.Div(
-                [
-                    dmc.Textarea(
-                        id={"type": input_type, "index": ticket_id},
-                        placeholder="Nhập tin nhắn trao đổi với Team hỗ trợ...",
-                        variant="unstyled",
-                        minRows=1,
-                        maxRows=3,
-                        autosize=True,
-                        style={"flex": 1},
-                    ),
-                    dmc.Tooltip(
-                        dmc.ActionIcon(
-                            DashIconify(icon="lucide:send", width=16),
-                            id={"type": send_btn_type, "index": ticket_id},
-                            variant="filled",
-                            color="blue",
-                            radius="xl",
-                            size="lg",
-                            **{"aria-label": "Gửi tin nhắn"},
-                        ),
-                        label="Gửi tin nhắn",
-                    ),
-                ],
-                className="ops-composer-bar",
-            ),
+            composer,
         ],
         gap="xs",
+    )
+
+
+def _render_action_toolbar(
+    ctx: Ctx,
+    ticket: dict[str, Any],
+    *,
+    pfx: str,
+) -> Any:
+    tid = int(ticket["id"])
+    st = str(ticket.get("status") or "NEW").upper()
+    kind = str(ticket.get("ticket_kind") or "BUG").upper()
+    is_adm_bug = _is_admin(ctx) and kind == "BUG"
+    is_creator = str(ticket.get("reporter_username") or "") == ctx.username
+    assignee_uid = ticket.get("assignee_user_id")
+    approver_uid = ticket.get("approver_user_id")
+    is_assignee = assignee_uid is not None and int(assignee_uid) == ctx.user_id
+    is_approver = approver_uid is not None and int(approver_uid) == ctx.user_id
+    is_collab = any(int(c.get("user_id") or -1) == ctx.user_id for c in (ticket.get("collaborators") or []))
+    is_mutable = st not in IMMUTABLE_STATUSES
+
+    buttons: list[Any] = []
+    if st in ("NEW", "TRIAGED") and (is_assignee or is_collab or is_creator or is_adm_bug):
+        buttons.append(
+            dmc.Button(
+                "Bắt đầu xử lý",
+                id={"type": f"{pfx}-act-start", "index": tid},
+                size="xs",
+                variant="filled",
+                color="blue",
+                leftSection=DashIconify(icon="lucide:play", width=13),
+            )
+        )
+    if st in ("IN_PROGRESS", "BLOCKED", "FIXED") and (is_assignee or is_collab or is_creator or is_adm_bug):
+        if st == "BLOCKED":
+            buttons.append(
+                dmc.Button(
+                    "Tiếp tục xử lý",
+                    id={"type": f"{pfx}-act-resume", "index": tid},
+                    size="xs",
+                    variant="filled",
+                    color="blue",
+                    leftSection=DashIconify(icon="lucide:rotate-cw", width=13),
+                )
+            )
+        if approver_uid is not None and not is_approver:
+            buttons.append(
+                dmc.Button(
+                    "Gửi nghiệm thu",
+                    id={"type": f"{pfx}-act-submit", "index": tid},
+                    size="xs",
+                    variant="filled",
+                    color="indigo",
+                    leftSection=DashIconify(icon="lucide:send", width=13),
+                )
+            )
+    if st in ("NEW", "TRIAGED", "IN_PROGRESS") and (is_assignee or is_collab or is_creator or is_adm_bug):
+        buttons.append(
+            dmc.Button(
+                "Báo vướng mắc",
+                id={"type": f"{pfx}-act-open-block", "index": tid},
+                size="xs",
+                variant="light",
+                color="red",
+                leftSection=DashIconify(icon="lucide:ban", width=13),
+            )
+        )
+    if st == "PENDING_APPROVAL" and (is_approver or is_adm_bug) and not is_assignee:
+        buttons.extend(
+            [
+                dmc.Button(
+                    "Phê duyệt hoàn thành",
+                    id={"type": f"{pfx}-act-approve", "index": tid},
+                    size="xs",
+                    variant="filled",
+                    color="green",
+                    leftSection=DashIconify(icon="lucide:check-circle", width=13),
+                ),
+                dmc.Button(
+                    "Trả lại xử lý",
+                    id={"type": f"{pfx}-act-open-reject", "index": tid},
+                    size="xs",
+                    variant="light",
+                    color="orange",
+                    leftSection=DashIconify(icon="lucide:undo-2", width=13),
+                ),
+            ]
+        )
+    if st == "VERIFIED" and (is_creator or is_approver or is_adm_bug):
+        buttons.append(
+            dmc.Button(
+                "Đóng phiếu",
+                id={"type": f"{pfx}-act-close", "index": tid},
+                size="xs",
+                variant="light",
+                color="gray",
+                leftSection=DashIconify(icon="lucide:lock", width=13),
+            )
+        )
+    if (
+        is_mutable
+        and ticket.get("due_date")
+        and approver_uid is not None
+        and (is_assignee or is_collab or is_creator)
+        and not is_approver
+        and int(ticket.get("pending_extension_count") or 0) == 0
+    ):
+        buttons.append(
+            dmc.Button(
+                "Xin gia hạn",
+                id={"type": f"{pfx}-act-open-ext", "index": tid},
+                size="xs",
+                variant="light",
+                color="blue",
+                leftSection=DashIconify(icon="lucide:calendar-plus", width=13),
+            )
+        )
+    if is_mutable and _is_admin(ctx):
+        buttons.append(
+            dmc.Button(
+                "Chuyển người duyệt",
+                id={"type": f"{pfx}-act-open-transfer", "index": tid},
+                size="xs",
+                variant="subtle",
+                color="indigo",
+                leftSection=DashIconify(icon="lucide:user-check", width=13),
+            )
+        )
+    if is_mutable and (is_creator or is_approver or is_adm_bug):
+        buttons.append(
+            dmc.Button(
+                "Hủy phiếu",
+                id={"type": f"{pfx}-act-open-cancel", "index": tid},
+                size="xs",
+                variant="subtle",
+                color="red",
+                leftSection=DashIconify(icon="lucide:x-circle", width=13),
+            )
+        )
+
+    progress_controls: Any = None
+    if st in ("IN_PROGRESS", "BLOCKED") and (is_assignee or is_collab or is_creator or is_adm_bug):
+        progress_controls = dmc.Group(
+            [
+                dmc.NumberInput(
+                    id={"type": f"{pfx}-act-progress-val", "index": tid},
+                    value=int(ticket.get("progress_pct") or 0),
+                    min=0,
+                    max=100,
+                    step=10,
+                    suffix="%",
+                    size="xs",
+                    w=84,
+                    **{"aria-label": "Phần trăm tiến độ"},
+                ),
+                dmc.Button(
+                    "Lưu %",
+                    id={"type": f"{pfx}-act-progress-btn", "index": tid},
+                    size="xs",
+                    variant="light",
+                ),
+            ],
+            gap="xs",
+        )
+
+    if not buttons and progress_controls is None:
+        return None
+    return dmc.Box(
+        dmc.Group(
+            [
+                dmc.Group(buttons, gap="xs", wrap="wrap"),
+                progress_controls,
+            ],
+            justify="space-between",
+            align="center",
+            wrap="wrap",
+            gap="xs",
+        ),
+        className="ops-action-bar",
     )
 
 
@@ -270,15 +577,17 @@ def render_ticket_detail_card(
     thumb_type: str = "ops-att-thumb",
     cmt_input_type: str = "ops-tkt-cmt-input",
     cmt_btn_type: str = "ops-tkt-cmt-btn",
+    action_prefix: str | None = None,
+    active_tab: str = "overview",
 ) -> Any:
-    """Chi tiết phiếu sự cố chuẩn dùng chung cho Admin (/ops-incidents) và End-user (/my-incidents)."""
+    """Chi tiết phiếu 4 Tab dùng chung cho Admin (/ops-incidents) và Workspace (/my-incidents)."""
     if ctx is None:
         return empty_state("Chưa đăng nhập", "Vui lòng đăng nhập lại.")
     if not ticket_id:
         return dmc.Box(
             empty_state(
                 "Chọn một phiếu để xem chi tiết",
-                "Chọn phiếu ở cột bên trái để theo dõi tiến độ xử lý, phản hồi của Team và chat trao đổi.",
+                "Chọn phiếu ở cột bên trái để theo dõi tiến độ xử lý, checklist, công việc con và chat trao đổi.",
                 icon="lucide:mouse-pointer-click",
             ),
             p="md",
@@ -290,16 +599,25 @@ def render_ticket_detail_card(
 
     t = res.data
     tid = int(t["id"])
+    pfx = action_prefix or ("my-inc" if str(cmt_btn_type).startswith("my-inc") else "ops-tkt")
     prio = str(t.get("priority") or "P3")
     st = str(t.get("status") or "NEW")
+    kind = str(t.get("ticket_kind") or "BUG")
+    is_mutable = st.upper() not in IMMUTABLE_STATUSES
     p_label, p_color, p_icon = PRIORITY_META.get(prio, (prio, "gray", "lucide:circle"))
     s_label, s_color, s_icon = STATUS_META.get(st, (st, "gray", "lucide:circle"))
+    k_label, k_color, k_icon = KIND_META.get(kind, (kind, "gray", "lucide:tag"))
 
     ctx_badges: list[Any] = [
+        meta_badge(k_label, k_color, k_icon),
         meta_badge(p_label, p_color, p_icon),
         meta_badge(s_label, s_color, s_icon),
         dmc.Badge(SOURCE_LABEL.get(str(t.get("source")), str(t.get("source"))), variant="light", color="gray", size="sm"),
     ]
+    if t.get("is_overdue"):
+        ctx_badges.append(meta_badge("Quá hạn", "red", "lucide:alarm-clock"))
+    elif t.get("is_due_soon"):
+        ctx_badges.append(meta_badge("Sắp đến hạn", "orange", "lucide:clock"))
     if t.get("page_path"):
         ctx_badges.append(dmc.Badge(f"Trang: {t['page_path']}", variant="light", color="blue", size="sm"))
     if t.get("request_id"):
@@ -318,32 +636,151 @@ def render_ticket_detail_card(
         if t.get("assignee_username")
         else "Chưa gán người phụ trách"
     )
+    approver_display = (
+        f"{t.get('approver_full_name') or t.get('approver_username')} (@{t.get('approver_username')})"
+        if t.get("approver_username")
+        else "Chưa gán người duyệt"
+    )
+    collabs = list(t.get("collaborators") or [])
+    collab_display = ", ".join(str(c.get("username") or "") for c in collabs) if collabs else "Không có"
 
-    sections: list[Any] = [
-        dmc.Stack(
-            [
-                dmc.Group(
-                    [
-                        dmc.Text(t.get("ticket_code") or f"INC-{tid}", size="sm", fw=700, className="rh-code"),
-                        dmc.Text(
-                            f"· Gửi bởi {t.get('reporter_username')} lúc {format_short_dt(t.get('created_at'))}",
-                            size="xs",
-                            c="dimmed",
-                        ),
-                    ],
-                    gap="xs",
-                ),
-                dmc.Title(t.get("title") or "", order=5),
-            ],
-            gap=2,
-        ),
-        dmc.Group(ctx_badges, gap="xs", wrap="wrap"),
+    parent_t = t.get("parent_ticket")
+    parent_crumb = (
+        dmc.Button(
+            f"Thuộc công việc cha: {parent_t['ticket_code']} · {parent_t['title']}",
+            id={"type": f"{pfx}-open-subtask-btn", "index": int(parent_t["id"])},
+            size="xs",
+            variant="subtle",
+            leftSection=DashIconify(icon="lucide:corner-left-up", width=13),
+        )
+        if isinstance(parent_t, dict)
+        else None
+    )
+
+    progress_pct = int(t.get("progress_pct") or 0)
+    due_line_parts: list[str] = []
+    if t.get("start_date"):
+        due_line_parts.append(f"Bắt đầu: {t['start_date']}")
+    if t.get("due_date"):
+        due_line_parts.append(f"Hạn xử lý: {t['due_date']}")
+    if t.get("original_due_date") and t.get("original_due_date") != t.get("due_date"):
+        due_line_parts.append(f"Hạn gốc: {t['original_due_date']}")
+    due_summary = " · ".join(due_line_parts) if due_line_parts else "Chưa đặt hạn xử lý"
+
+    # Tab 1: Tổng quan & Chat
+    overview_sections: list[Any] = [
         render_status_stepper(st),
         dmc.Paper(
             dmc.Stack(
                 [
-                    dmc.Text("Mô tả sự cố", size="xs", fw=600, c="dimmed"),
+                    dmc.Group(
+                        [
+                            dmc.Text(f"Tiến độ thực hiện: {progress_pct}%", size="xs", fw=600),
+                            dmc.Text(due_summary, size="xs", c="red" if t.get("is_overdue") else "dimmed"),
+                        ],
+                        justify="space-between",
+                    ),
+                    dmc.Progress(value=progress_pct, size="sm", radius="xl", color="green" if progress_pct == 100 else "blue"),
+                    dmc.SimpleGrid(
+                        cols={"base": 1, "sm": 3},
+                        spacing="xs",
+                        children=[
+                            dmc.Text(f"Người xử lý: {assignee_display}", size="xs"),
+                            dmc.Text(f"Người duyệt: {approver_display}", size="xs"),
+                            dmc.Text(f"Phối hợp: {collab_display}", size="xs"),
+                        ],
+                    ),
+                ],
+                gap="xs",
+            ),
+            withBorder=True,
+            p="sm",
+            radius="sm",
+            bg="var(--surface)",
+        ),
+    ]
+
+    # Thẻ Yêu cầu gia hạn đang chờ duyệt (hiển thị cho Approver hoặc Admin BUG không phải assignee)
+    ext_reqs = list(t.get("extension_requests") or [])
+    pending_exts = [er for er in ext_reqs if str(er.get("status") or "") == "PENDING"]
+    is_adm_bug = _is_admin(ctx) and kind.upper() == "BUG"
+    is_approver = t.get("approver_user_id") is not None and int(t["approver_user_id"]) == ctx.user_id
+    is_assignee = t.get("assignee_user_id") is not None and int(t["assignee_user_id"]) == ctx.user_id
+    for er in pending_exts:
+        er_id = int(er["id"])
+        can_review_ext = (
+            (is_approver or is_adm_bug)
+            and not is_assignee
+            and int(er["requester_user_id"]) != ctx.user_id
+        )
+        ext_actions = (
+            dmc.Group(
+                [
+                    dmc.Button(
+                        "Duyệt gia hạn",
+                        id={"type": f"{pfx}-ext-approve-btn", "index": er_id},
+                        size="xs",
+                        color="green",
+                        leftSection=DashIconify(icon="lucide:check", width=13),
+                    ),
+                    dmc.Button(
+                        "Từ chối gia hạn",
+                        id={"type": f"{pfx}-ext-open-reject-btn", "index": er_id},
+                        size="xs",
+                        variant="light",
+                        color="red",
+                        leftSection=DashIconify(icon="lucide:x", width=13),
+                    ),
+                ],
+                gap="xs",
+            )
+            if can_review_ext
+            else meta_badge("Đang chờ người duyệt", "indigo", "lucide:clock")
+        )
+        overview_sections.append(
+            dmc.Paper(
+                dmc.Group(
+                    [
+                        dmc.Stack(
+                            [
+                                dmc.Text(
+                                    f"Yêu cầu gia hạn từ {er.get('requester_username')}: {er.get('old_due_date')} -> {er.get('requested_due_date')}",
+                                    size="xs",
+                                    fw=600,
+                                ),
+                                dmc.Text(f"Lý do: {er.get('reason')}", size="xs", c="dimmed"),
+                            ],
+                            gap=2,
+                        ),
+                        ext_actions,
+                    ],
+                    justify="space-between",
+                    align="center",
+                    wrap="wrap",
+                    gap="xs",
+                ),
+                withBorder=True,
+                p="sm",
+                radius="sm",
+                bg="var(--surface)",
+            )
+        )
+
+    extra_notes: list[Any] = []
+    if t.get("blocked_reason"):
+        extra_notes.append(dmc.Text(f"Lý do vướng mắc: {t['blocked_reason']}", size="xs", c="red", fw=500))
+    if t.get("reject_note"):
+        extra_notes.append(dmc.Text(f"Ghi chú trả lại: {t['reject_note']}", size="xs", c="orange", fw=500))
+    if t.get("cancel_reason"):
+        extra_notes.append(dmc.Text(f"Lý do hủy phiếu: {t['cancel_reason']}", size="xs", c="dimmed", fw=500))
+
+    overview_sections.append(
+        dmc.Paper(
+            dmc.Stack(
+                [
+                    dmc.Text("Mô tả chi tiết", size="xs", fw=600, c="dimmed"),
                     dmc.Text(t.get("description") or "", size="sm", style={"whiteSpace": "pre-wrap"}),
+                    *extra_notes,
                     dmc.Text(f"Ngữ cảnh trình duyệt: {t['browser_info']}", size="xs", c="dimmed")
                     if (allow_admin_triage and t.get("browser_info"))
                     else None,
@@ -354,8 +791,8 @@ def render_ticket_detail_card(
             p="sm",
             radius="sm",
             bg="var(--surface)",
-        ),
-    ]
+        )
+    )
 
     attachments = list(t.get("attachments") or [])
     if attachments:
@@ -373,7 +810,7 @@ def render_ticket_detail_card(
             )
             for att in attachments
         ]
-        sections.append(
+        overview_sections.append(
             dmc.Stack(
                 [
                     dmc.Text(f"Ảnh chụp màn hình đính kèm ({len(attachments)})", size="xs", fw=600, c="dimmed"),
@@ -389,14 +826,14 @@ def render_ticket_detail_card(
         status_options = [{"value": s, "label": STATUS_META[s][0]} for s in VALID_TICKET_STATUSES]
         prio_options = [{"value": p, "label": PRIORITY_META[p][0]} for p in VALID_TICKET_PRIORITIES]
 
-        sections.append(
+        overview_sections.append(
             dmc.Paper(
                 dmc.Stack(
                     [
                         dmc.Group(
                             [
                                 DashIconify(icon="lucide:users-round", width=16),
-                                dmc.Text("Phân chia Team xử lý & Kết luận kỹ thuật (Admin)", size="sm", fw=600),
+                                dmc.Text("Phân chia Team xử lý & Kết luận kỹ thuật", size="sm", fw=600),
                             ],
                             gap="xs",
                         ),
@@ -439,7 +876,7 @@ def render_ticket_detail_card(
                         ),
                         dmc.Textarea(
                             id={"type": "ops-triage-root-cause", "index": tid},
-                            label="Nguyên nhân gốc (Root Cause)",
+                            label="Nguyên nhân gốc",
                             value=t.get("root_cause") or "",
                             placeholder="Ghi nhận nguyên nhân kỹ thuật gây ra sự cố...",
                             minRows=2,
@@ -448,7 +885,7 @@ def render_ticket_detail_card(
                         ),
                         dmc.Textarea(
                             id={"type": "ops-triage-fix-guide", "index": tid},
-                            label="Hướng khắc phục / Hướng dẫn xử lý (Fix Guide)",
+                            label="Hướng khắc phục / Hướng dẫn xử lý",
                             value=t.get("fix_guide") or "",
                             placeholder="Mô tả bước sửa lỗi hoặc hướng dẫn phản hồi cho người dùng...",
                             minRows=2,
@@ -463,6 +900,7 @@ def render_ticket_detail_card(
                                     id={"type": "ops-triage-save-btn", "index": tid},
                                     leftSection=DashIconify(icon="lucide:save", width=15),
                                     size="sm",
+                                    disabled=not is_mutable,
                                 ),
                             ],
                             justify="space-between",
@@ -479,7 +917,7 @@ def render_ticket_detail_card(
             )
         )
     else:
-        sections.append(
+        overview_sections.append(
             dmc.Paper(
                 dmc.Stack(
                     [
@@ -514,14 +952,1229 @@ def render_ticket_detail_card(
             )
         )
 
-    sections.append(
+    overview_sections.append(
         render_ticket_chat_thread(
             comments=list(t.get("comments") or []),
             current_username=ctx.username,
             ticket_id=tid,
             input_type=cmt_input_type,
             send_btn_type=cmt_btn_type,
+            action_prefix=pfx,
+            is_mutable=is_mutable,
         )
     )
 
-    return dmc.Stack([s for s in sections if s is not None], gap="sm", p="md")
+    # Tab 2: Checklist
+    checklist_items = list(t.get("checklist") or [])
+    chk_rows = [
+        html.Div(
+            [
+                dcc.Store(id={"type": f"{pfx}-chk-state", "index": int(item["id"])}, data=bool(item.get("is_done"))),
+                dmc.Checkbox(
+                    id={"type": f"{pfx}-chk-toggle", "index": int(item["id"])},
+                    label=str(item.get("title") or ""),
+                    checked=bool(item.get("is_done")),
+                    disabled=not is_mutable,
+                    size="sm",
+                ),
+                dmc.Group(
+                    [
+                        dmc.Text(
+                            f"Xong bởi {item['done_by']}" if item.get("done_by") else "",
+                            size="xs",
+                            c="dimmed",
+                        ),
+                        dmc.ActionIcon(
+                            DashIconify(icon="lucide:trash-2", width=14),
+                            id={"type": f"{pfx}-chk-del-btn", "index": int(item["id"])},
+                            variant="subtle",
+                            color="red",
+                            size="sm",
+                            disabled=not is_mutable,
+                            **{"aria-label": "Xóa mục checklist"},
+                        ),
+                    ],
+                    gap="xs",
+                ),
+            ],
+            className="ops-chk-row",
+        )
+        for item in checklist_items
+    ]
+    chk_add_bar = (
+        dmc.Group(
+            [
+                dmc.TextInput(
+                    id={"type": f"{pfx}-chk-input", "index": tid},
+                    placeholder="Thêm đầu việc kiểm tra mới...",
+                    size="xs",
+                    style={"flex": 1},
+                ),
+                dmc.Button(
+                    "Thêm mục",
+                    id={"type": f"{pfx}-chk-add-btn", "index": tid},
+                    size="xs",
+                    leftSection=DashIconify(icon="lucide:plus", width=13),
+                ),
+            ],
+            gap="xs",
+        )
+        if is_mutable
+        else None
+    )
+    checklist_panel = dmc.Stack(
+        [
+            chk_add_bar,
+            *(
+                chk_rows
+                if chk_rows
+                else [empty_state("Chưa có checklist", "Thêm các bước kiểm tra xử lý cho phiếu này.", icon="lucide:list-checks")]
+            ),
+        ],
+        gap="xs",
+    )
+
+    # Tab 3: Công việc con (Sub-tasks)
+    subtasks = list(t.get("subtasks") or [])
+    subtask_cards = [
+        html.Button(
+            dmc.Group(
+                [
+                    dmc.Stack(
+                        [
+                            dmc.Group(
+                                [
+                                    dmc.Text(st_row["ticket_code"], size="xs", fw=600, className="rh-code"),
+                                    meta_badge(*STATUS_META.get(str(st_row["status"]), (st_row["status"], "gray", "lucide:circle"))),
+                                    meta_badge(*PRIORITY_META.get(str(st_row["priority"]), (st_row["priority"], "gray", "lucide:circle"))),
+                                    meta_badge("Quá hạn", "red", "lucide:alarm-clock") if st_row.get("is_overdue") else None,
+                                ],
+                                gap="xs",
+                                wrap="wrap",
+                            ),
+                            dmc.Text(st_row["title"], size="sm", fw=600),
+                        ],
+                        gap=4,
+                    ),
+                    dmc.Text(
+                        f"{st_row.get('assignee_username') or 'Chưa giao'} · {st_row.get('progress_pct', 0)}%",
+                        size="xs",
+                        c="dimmed",
+                    ),
+                ],
+                justify="space-between",
+                align="center",
+            ),
+            id={"type": f"{pfx}-open-subtask-btn", "index": int(st_row["id"])},
+            n_clicks=0,
+            className="ops-subtask-card",
+        )
+        for st_row in subtasks
+    ]
+    subtask_header = dmc.Group(
+        [
+            dmc.Text(f"Công việc con ({t.get('subtask_done', 0)}/{t.get('subtask_total', 0)} hoàn thành)", size="xs", fw=600, c="dimmed"),
+            dmc.Button(
+                "Thêm công việc con",
+                id={"type": f"{pfx}-subtask-open-btn", "index": tid},
+                size="xs",
+                variant="light",
+                leftSection=DashIconify(icon="lucide:git-branch-plus", width=13),
+                disabled=not is_mutable,
+            ),
+        ],
+        justify="space-between",
+        align="center",
+    )
+    subtasks_panel = dmc.Stack(
+        [
+            subtask_header,
+            *(
+                subtask_cards
+                if subtask_cards
+                else [empty_state("Chưa có công việc con", "Tạo công việc con để chia nhỏ tác vụ xử lý.", icon="lucide:git-branch")]
+            ),
+        ],
+        gap="xs",
+    )
+
+    # Tab 4: Lịch sử & Gia hạn
+    events = list(t.get("events") or [])
+    ext_history_rows = [
+        dmc.Paper(
+            dmc.Group(
+                [
+                    dmc.Stack(
+                        [
+                            dmc.Text(
+                                f"{er.get('requester_username')} xin gia hạn {er.get('old_due_date')} -> {er.get('requested_due_date')}",
+                                size="xs",
+                                fw=600,
+                            ),
+                            dmc.Text(f"Lý do: {er.get('reason')}", size="xs", c="dimmed"),
+                            dmc.Text(f"Ghi chú duyệt: {er.get('review_note')}", size="xs", c="dimmed")
+                            if er.get("review_note")
+                            else None,
+                        ],
+                        gap=2,
+                    ),
+                    dmc.Badge(str(er.get("status") or ""), size="xs", variant="light"),
+                ],
+                justify="space-between",
+            ),
+            withBorder=True,
+            p="xs",
+            radius="sm",
+            bg="var(--surface)",
+        )
+        for er in ext_reqs
+    ]
+    event_nodes = [
+        html.Div(
+            dmc.Group(
+                [
+                    dmc.Stack(
+                        [
+                            dmc.Text(
+                                f"{ev.get('actor_username')} · {_EVENT_LABEL_VI.get(str(ev.get('event_code')), str(ev.get('event_code')))}",
+                                size="xs",
+                                fw=600,
+                            ),
+                            dmc.Text(str(ev.get("detail")), size="xs", c="dimmed") if ev.get("detail") else None,
+                        ],
+                        gap=2,
+                    ),
+                    dmc.Text(format_short_dt(ev.get("created_at")), size="xs", c="dimmed"),
+                ],
+                justify="space-between",
+                align="flex-start",
+            ),
+            className="ops-evt-item",
+        )
+        for ev in events
+    ]
+    history_panel = dmc.Stack(
+        [
+            dmc.Text(f"Lịch sử xin gia hạn ({len(ext_history_rows)})", size="xs", fw=600, c="dimmed")
+            if ext_history_rows
+            else None,
+            *ext_history_rows,
+            dmc.Text(f"Nhật ký sự kiện ({len(event_nodes)})", size="xs", fw=600, c="dimmed"),
+            *(
+                event_nodes
+                if event_nodes
+                else [empty_state("Chưa có lịch sử", "Các thao tác chuyển trạng thái và gia hạn sẽ lưu tại đây.", icon="lucide:history")]
+            ),
+        ],
+        gap="xs",
+    )
+
+    valid_tab = active_tab if active_tab in ("overview", "checklist", "subtasks", "history") else "overview"
+    tabs = dmc.Tabs(
+        [
+            dmc.TabsList(
+                [
+                    dmc.TabsTab("Tổng quan & Chat", value="overview", leftSection=DashIconify(icon="lucide:message-square", width=14)),
+                    dmc.TabsTab(
+                        f"Checklist ({t.get('checklist_done', 0)}/{t.get('checklist_total', 0)})",
+                        value="checklist",
+                        leftSection=DashIconify(icon="lucide:check-square", width=14),
+                    ),
+                    dmc.TabsTab(
+                        f"Công việc con ({t.get('subtask_total', 0)})",
+                        value="subtasks",
+                        leftSection=DashIconify(icon="lucide:git-branch", width=14),
+                    ),
+                    dmc.TabsTab(
+                        f"Lịch sử ({len(events)})",
+                        value="history",
+                        leftSection=DashIconify(icon="lucide:history", width=14),
+                    ),
+                ]
+            ),
+            dmc.TabsPanel([s for s in overview_sections if s is not None], value="overview"),
+            dmc.TabsPanel(checklist_panel, value="checklist"),
+            dmc.TabsPanel(subtasks_panel, value="subtasks"),
+            dmc.TabsPanel([n for n in history_panel.children if n is not None] if isinstance(history_panel.children, list) else history_panel, value="history"),
+        ],
+        id={"type": f"{pfx}-detail-tabs", "index": tid},
+        value=valid_tab,
+        keepMounted=True,
+        className="ops-detail-tabs",
+    )
+
+    header = dmc.Stack(
+        [
+            parent_crumb,
+            dmc.Group(
+                [
+                    dmc.Text(t.get("ticket_code") or f"INC-{tid}", size="sm", fw=700, className="rh-code"),
+                    dmc.Text(
+                        f"· Gửi bởi {t.get('reporter_username')} lúc {format_short_dt(t.get('created_at'))}",
+                        size="xs",
+                        c="dimmed",
+                    ),
+                ],
+                gap="xs",
+            ),
+            dmc.Title(t.get("title") or "", order=5),
+            dmc.Group(ctx_badges, gap="xs", wrap="wrap"),
+        ],
+        gap="xs",
+    )
+
+    action_bar = _render_action_toolbar(ctx, t, pfx=pfx)
+    return dmc.Stack(
+        [
+            dcc.Store(id={"type": f"{pfx}-tkt-rowver-store", "index": tid}, data=int(t.get("row_version") or 1)),
+            header,
+            action_bar,
+            tabs,
+        ],
+        gap="sm",
+        p="md",
+    )
+
+
+def build_bug_workflow_modals(
+    prefix: str,
+    *,
+    teams: list[dict[str, str]],
+    users: list[dict[str, Any]],
+) -> html.Div:
+    """Dựng các Modal tĩnh (CAND-UI-004 & CAND-UI-005 safe) dùng chung giữa các màn hình."""
+    team_options = [{"value": tm["code"], "label": f"{tm['code']} — {tm['label']}"} for tm in teams]
+    user_options = [{"value": str(u["id"]), "label": f"{u['username']} ({u['full_name']})"} for u in users]
+    prio_options = [{"value": p, "label": PRIORITY_META[p][0]} for p in VALID_TICKET_PRIORITIES]
+    kind_options = [
+        {"value": "BUG", "label": "Bug hệ thống"},
+        {"value": "TASK", "label": "Công việc nội bộ"},
+    ]
+
+    return html.Div(
+        [
+            dcc.Store(id=f"{prefix}-detail-tab-store", data="overview"),
+            dcc.Store(id=f"{prefix}-wf-create-parent-store", data=None),
+            dcc.Store(id=f"{prefix}-wf-reason-ctx-store", data=None),
+            dcc.Store(id=f"{prefix}-wf-ext-tkt-store", data=None),
+            dcc.Store(id=f"{prefix}-wf-transfer-tkt-store", data=None),
+            dcc.Store(id=f"{prefix}-wf-cmtedit-id-store", data=None),
+            dmc.Modal(
+                id=f"{prefix}-wf-create-modal",
+                title="Tạo mới & Giao xử lý Bug / Công việc",
+                size="lg",
+                radius="lg",
+                centered=True,
+                opened=False,
+                children=[
+                    dmc.Stack(
+                        [
+                            dmc.SimpleGrid(
+                                cols={"base": 1, "sm": 3},
+                                spacing="sm",
+                                children=[
+                                    dmc.Select(
+                                        id=f"{prefix}-wf-create-kind",
+                                        label="Loại phiếu",
+                                        data=kind_options,
+                                        value="BUG",
+                                        allowDeselect=False,
+                                    ),
+                                    dmc.Select(
+                                        id=f"{prefix}-wf-create-prio",
+                                        label="Mức ưu tiên",
+                                        data=prio_options,
+                                        value="P2",
+                                        allowDeselect=False,
+                                    ),
+                                    dmc.Select(
+                                        id=f"{prefix}-wf-create-team",
+                                        label="Team phụ trách",
+                                        data=team_options,
+                                        clearable=True,
+                                        placeholder="Chọn team...",
+                                    ),
+                                ],
+                            ),
+                            dmc.TextInput(
+                                id=f"{prefix}-wf-create-heading",
+                                label="Tiêu đề công việc / lỗi",
+                                placeholder="Mô tả ngắn gọn vấn đề cần xử lý",
+                            ),
+                            dmc.Textarea(
+                                id=f"{prefix}-wf-create-desc",
+                                label="Nội dung mô tả",
+                                placeholder="Chi tiết bước tái hiện hoặc yêu cầu công việc...",
+                                minRows=3,
+                                maxRows=6,
+                                autosize=True,
+                            ),
+                            dmc.SimpleGrid(
+                                cols={"base": 1, "sm": 2},
+                                spacing="sm",
+                                children=[
+                                    dmc.Select(
+                                        id=f"{prefix}-wf-create-assignee",
+                                        label="Người nhận xử lý",
+                                        data=user_options,
+                                        searchable=True,
+                                        clearable=True,
+                                        placeholder="Chọn thành viên...",
+                                    ),
+                                    dmc.Select(
+                                        id=f"{prefix}-wf-create-approver",
+                                        label="Người duyệt nghiệm thu",
+                                        data=user_options,
+                                        searchable=True,
+                                        clearable=True,
+                                        placeholder="Mặc định là người giao việc",
+                                    ),
+                                ],
+                            ),
+                            dmc.MultiSelect(
+                                id=f"{prefix}-wf-create-collabs",
+                                label="Người phối hợp theo dõi",
+                                data=user_options,
+                                searchable=True,
+                                clearable=True,
+                                placeholder="Chọn thêm người phối hợp nếu cần...",
+                            ),
+                            dmc.SimpleGrid(
+                                cols={"base": 1, "sm": 2},
+                                spacing="sm",
+                                children=[
+                                    dmc.DateInput(
+                                        id=f"{prefix}-wf-create-start",
+                                        label="Ngày bắt đầu",
+                                        value="",
+                                        valueFormat="YYYY-MM-DD",
+                                        clearable=True,
+                                    ),
+                                    dmc.DateInput(
+                                        id=f"{prefix}-wf-create-due",
+                                        label="Hạn hoàn thành",
+                                        value="",
+                                        valueFormat="YYYY-MM-DD",
+                                        clearable=True,
+                                    ),
+                                ],
+                            ),
+                            dmc.Group(
+                                [
+                                    dmc.Button("Hủy", id=f"{prefix}-wf-create-cancel", variant="default"),
+                                    dmc.Button("Tạo & Giao việc", id=f"{prefix}-wf-create-submit", color="blue"),
+                                ],
+                                justify="flex-end",
+                                gap="sm",
+                            ),
+                        ],
+                        gap="sm",
+                    )
+                ],
+            ),
+            dmc.Modal(
+                id=f"{prefix}-wf-reason-modal",
+                title="Xác nhận lý do thao tác",
+                size="md",
+                radius="lg",
+                centered=True,
+                opened=False,
+                children=[
+                    dmc.Stack(
+                        [
+                            dmc.Textarea(
+                                id=f"{prefix}-wf-reason-input",
+                                label="Lý do chi tiết",
+                                placeholder="Nhập lý do rõ ràng...",
+                                minRows=3,
+                                maxRows=5,
+                                autosize=True,
+                            ),
+                            dmc.Group(
+                                [
+                                    dmc.Button("Hủy", id=f"{prefix}-wf-reason-cancel", variant="default"),
+                                    dmc.Button("Xác nhận", id=f"{prefix}-wf-reason-submit", color="blue"),
+                                ],
+                                justify="flex-end",
+                                gap="sm",
+                            ),
+                        ],
+                        gap="sm",
+                    )
+                ],
+            ),
+            dmc.Modal(
+                id=f"{prefix}-wf-ext-modal",
+                title="Yêu cầu xin gia hạn xử lý",
+                size="md",
+                radius="lg",
+                centered=True,
+                opened=False,
+                children=[
+                    dmc.Stack(
+                        [
+                            dmc.DateInput(
+                                id=f"{prefix}-wf-ext-date",
+                                label="Ngày hạn đề xuất mới",
+                                value="",
+                                valueFormat="YYYY-MM-DD",
+                                clearable=True,
+                            ),
+                            dmc.Textarea(
+                                id=f"{prefix}-wf-ext-reason",
+                                label="Lý do xin gia hạn",
+                                placeholder="Nêu rõ nguyên nhân và kế hoạch xử lý...",
+                                minRows=3,
+                                maxRows=5,
+                                autosize=True,
+                            ),
+                            dmc.Group(
+                                [
+                                    dmc.Button("Hủy", id=f"{prefix}-wf-ext-cancel", variant="default"),
+                                    dmc.Button("Gửi xin gia hạn", id=f"{prefix}-wf-ext-submit", color="blue"),
+                                ],
+                                justify="flex-end",
+                                gap="sm",
+                            ),
+                        ],
+                        gap="sm",
+                    )
+                ],
+            ),
+            dmc.Modal(
+                id=f"{prefix}-wf-transfer-modal",
+                title="Chuyển Người duyệt nghiệm thu",
+                size="md",
+                radius="lg",
+                centered=True,
+                opened=False,
+                children=[
+                    dmc.Stack(
+                        [
+                            dmc.Select(
+                                id=f"{prefix}-wf-transfer-user",
+                                label="Người duyệt mới",
+                                data=user_options,
+                                searchable=True,
+                                placeholder="Chọn người duyệt mới...",
+                            ),
+                            dmc.Textarea(
+                                id=f"{prefix}-wf-transfer-reason",
+                                label="Lý do chuyển người duyệt",
+                                placeholder="Ghi chú lý do bàn giao quyền duyệt...",
+                                minRows=2,
+                                maxRows=4,
+                                autosize=True,
+                            ),
+                            dmc.Group(
+                                [
+                                    dmc.Button("Hủy", id=f"{prefix}-wf-transfer-cancel", variant="default"),
+                                    dmc.Button("Chuyển quyền duyệt", id=f"{prefix}-wf-transfer-submit", color="indigo"),
+                                ],
+                                justify="flex-end",
+                                gap="sm",
+                            ),
+                        ],
+                        gap="sm",
+                    )
+                ],
+            ),
+            dmc.Modal(
+                id=f"{prefix}-wf-cmtedit-modal",
+                title="Chỉnh sửa bình luận",
+                size="md",
+                radius="lg",
+                centered=True,
+                opened=False,
+                children=[
+                    dmc.Stack(
+                        [
+                            dmc.Textarea(
+                                id=f"{prefix}-wf-cmtedit-input",
+                                label="Nội dung bình luận",
+                                minRows=3,
+                                maxRows=6,
+                                autosize=True,
+                            ),
+                            dmc.Group(
+                                [
+                                    dmc.Button("Hủy", id=f"{prefix}-wf-cmtedit-cancel", variant="default"),
+                                    dmc.Button("Lưu bình luận", id=f"{prefix}-wf-cmtedit-submit", color="blue"),
+                                ],
+                                justify="flex-end",
+                                gap="sm",
+                            ),
+                        ],
+                        gap="sm",
+                    )
+                ],
+            ),
+        ]
+    )
+
+
+# ---------------------------------------------------------------------------
+# Action Dispatchers (thuần Python dùng chung cho test & Dash callbacks)
+# ---------------------------------------------------------------------------
+
+
+def create_bug_or_subtask_action(
+    ctx: Ctx | None,
+    *,
+    title: str | None,
+    description: str | None,
+    ticket_kind: str = "BUG",
+    priority: str = "P2",
+    team_code: str | None = None,
+    parent_ticket_id: int | None = None,
+    assignee_user_id: str | int | None = None,
+    approver_user_id: str | int | None = None,
+    collaborator_ids: list[str | int] | None = None,
+    start_date: str | date | None = None,
+    due_date: str | date | None = None,
+) -> dict[str, Any]:
+    if ctx is None:
+        return {"ok": False, "message": "Chưa đăng nhập."}
+    clean_title = str(title or "").strip()
+    clean_desc = str(description or "").strip()
+    if len(clean_title) < 3 or len(clean_desc) < 3:
+        return {"ok": False, "message": "Tiêu đề và mô tả cần tối thiểu 3 ký tự."}
+
+    s_date = parse_date_opt(start_date)
+    d_date = parse_date_opt(due_date)
+    if s_date and d_date and d_date < s_date:
+        return {"ok": False, "message": "Hạn hoàn thành không được nhỏ hơn ngày bắt đầu."}
+
+    collabs = [int(c) for c in (collaborator_ids or []) if str(c).isdigit()]
+    kind_lit: TicketKindLit = cast(TicketKindLit, ticket_kind if ticket_kind in VALID_TICKET_KINDS else "BUG")
+    prio_lit: TicketPriorityLit = cast(TicketPriorityLit, priority if priority in VALID_TICKET_PRIORITIES else "P2")
+
+    dto = OpsSupportTicketCreateDTO(
+        title=clean_title,
+        description=clean_desc,
+        ticket_kind=kind_lit,
+        priority=prio_lit,
+        team_code=team_code or None,
+        parent_ticket_id=int(parent_ticket_id) if parent_ticket_id else None,
+        assignee_user_id=_parse_int_opt(assignee_user_id),
+        approver_user_id=_parse_int_opt(approver_user_id),
+        collaborator_ids=collabs,
+        start_date=s_date,
+        due_date=d_date,
+    )
+    res = create_assigned_bug_or_task(ctx, dto)
+    if not res.ok or not isinstance(res.data, dict):
+        return {"ok": False, "message": res.message or "Không thể tạo phiếu."}
+    return {"ok": True, "message": f"Đã tạo phiếu {res.data.get('ticket_code')}.", "ticket": res.data}
+
+
+def execute_bug_transition_action(
+    ctx: Ctx | None,
+    *,
+    ticket_id: int,
+    to_status: str,
+    expected_row_version: int,
+    progress_pct: int | None = None,
+    blocked_reason: str | None = None,
+    reject_note: str | None = None,
+    cancel_reason: str | None = None,
+) -> dict[str, Any]:
+    if ctx is None:
+        return {"ok": False, "message": "Chưa đăng nhập."}
+    st_lit: TicketStatusLit = cast(
+        TicketStatusLit, to_status if to_status in VALID_TICKET_STATUSES else "IN_PROGRESS"
+    )
+    dto = OpsTicketTransitionDTO(
+        ticket_id=int(ticket_id),
+        to_status=st_lit,
+        progress_pct=progress_pct,
+        blocked_reason=blocked_reason,
+        reject_note=reject_note,
+        cancel_reason=cancel_reason,
+        expected_row_version=int(expected_row_version),
+    )
+    res = transition_support_ticket(ctx, dto)
+    if not res.ok or not isinstance(res.data, dict):
+        return {"ok": False, "message": res.message or "Không thể chuyển trạng thái phiếu."}
+    return {"ok": True, "message": f"Đã chuyển {res.data.get('ticket_code')} sang {st_lit}.", "ticket": res.data}
+
+
+def checklist_add_action(ctx: Ctx | None, *, ticket_id: int, title: str | None) -> dict[str, Any]:
+    if ctx is None:
+        return {"ok": False, "message": "Chưa đăng nhập."}
+    clean = str(title or "").strip()
+    if not clean:
+        return {"ok": False, "message": "Vui lòng nhập nội dung checklist."}
+    res = add_checklist_item(ctx, OpsChecklistItemDTO(ticket_id=int(ticket_id), title=clean))
+    if not res.ok or not isinstance(res.data, dict):
+        return {"ok": False, "message": res.message or "Không thể thêm mục checklist."}
+    return {"ok": True, "message": "Đã thêm mục checklist.", "ticket": res.data}
+
+
+def checklist_toggle_action(ctx: Ctx | None, *, item_id: int, is_done: bool) -> dict[str, Any]:
+    if ctx is None:
+        return {"ok": False, "message": "Chưa đăng nhập."}
+    res = toggle_checklist_item(ctx, OpsChecklistToggleDTO(item_id=int(item_id), is_done=bool(is_done)))
+    if not res.ok or not isinstance(res.data, dict):
+        return {"ok": False, "message": res.message or "Không thể cập nhật checklist."}
+    return {"ok": True, "message": "Đã cập nhật checklist.", "ticket": res.data}
+
+
+def checklist_delete_action(ctx: Ctx | None, *, item_id: int) -> dict[str, Any]:
+    if ctx is None:
+        return {"ok": False, "message": "Chưa đăng nhập."}
+    res = delete_checklist_item(ctx, int(item_id))
+    if not res.ok or not isinstance(res.data, dict):
+        return {"ok": False, "message": res.message or "Không thể xóa mục checklist."}
+    return {"ok": True, "message": "Đã xóa mục checklist.", "ticket": res.data}
+
+
+def extension_request_action(
+    ctx: Ctx | None, *, ticket_id: int, requested_due_date: str | date | None, reason: str | None
+) -> dict[str, Any]:
+    if ctx is None:
+        return {"ok": False, "message": "Chưa đăng nhập."}
+    parsed = parse_date_opt(requested_due_date)
+    clean_reason = str(reason or "").strip()
+    if parsed is None or len(clean_reason) < 3:
+        return {"ok": False, "message": "Vui lòng chọn ngày gia hạn mới và nhập lý do (tối thiểu 3 ký tự)."}
+    res = request_due_extension(
+        ctx,
+        OpsExtensionRequestDTO(ticket_id=int(ticket_id), requested_due_date=parsed, reason=clean_reason),
+    )
+    if not res.ok or not isinstance(res.data, dict):
+        return {"ok": False, "message": res.message or "Không thể gửi yêu cầu gia hạn."}
+    return {"ok": True, "message": "Đã gửi yêu cầu xin gia hạn tới Người duyệt.", "extension": res.data}
+
+
+def extension_review_action(
+    ctx: Ctx | None, *, ext_req_id: int, decision: str, review_note: str | None = None
+) -> dict[str, Any]:
+    if ctx is None:
+        return {"ok": False, "message": "Chưa đăng nhập."}
+    dec: Literal["APPROVED", "REJECTED"] = (
+        "APPROVED" if str(decision).upper() == "APPROVED" else "REJECTED"
+    )
+    res = review_due_extension(
+        ctx,
+        OpsExtensionReviewDTO(ext_req_id=int(ext_req_id), decision=dec, review_note=review_note),
+    )
+    if not res.ok or not isinstance(res.data, dict):
+        return {"ok": False, "message": res.message or "Không thể xử lý yêu cầu gia hạn."}
+    msg = "Đã phê duyệt gia hạn deadline." if dec == "APPROVED" else "Đã từ chối yêu cầu gia hạn."
+    return {"ok": True, "message": msg, "extension": res.data}
+
+
+def transfer_approver_action(
+    ctx: Ctx | None, *, ticket_id: int, new_approver_user_id: str | int | None, reason: str | None = None
+) -> dict[str, Any]:
+    if ctx is None:
+        return {"ok": False, "message": "Chưa đăng nhập."}
+    uid = _parse_int_opt(new_approver_user_id)
+    if uid is None:
+        return {"ok": False, "message": "Vui lòng chọn Người duyệt mới."}
+    res = transfer_ticket_approver(
+        ctx,
+        OpsApproverTransferDTO(ticket_id=int(ticket_id), new_approver_user_id=uid, reason=reason),
+    )
+    if not res.ok or not isinstance(res.data, dict):
+        return {"ok": False, "message": res.message or "Không thể chuyển Người duyệt."}
+    return {"ok": True, "message": f"Đã chuyển Người duyệt cho {res.data.get('ticket_code')}.", "ticket": res.data}
+
+
+def edit_comment_action(ctx: Ctx | None, *, comment_id: int, body: str | None) -> dict[str, Any]:
+    if ctx is None:
+        return {"ok": False, "message": "Chưa đăng nhập."}
+    clean = str(body or "").strip()
+    if not clean:
+        return {"ok": False, "message": "Nội dung bình luận không được rỗng."}
+    res = edit_ticket_comment(ctx, OpsCommentUpdateDTO(comment_id=int(comment_id), body=clean))
+    if not res.ok or not isinstance(res.data, dict):
+        return {"ok": False, "message": res.message or "Không thể chỉnh sửa bình luận."}
+    return {"ok": True, "message": "Đã cập nhật bình luận.", "ticket": res.data}
+
+
+# ---------------------------------------------------------------------------
+# Callback registration helper (dùng chung cho /my-incidents & /ops-incidents)
+# ---------------------------------------------------------------------------
+
+
+def register_bug_workflow_callbacks(
+    *,
+    prefix: str,
+    selected_store_id: str,
+    refresh_store_id: str,
+    toast_slot_id: str,
+    create_btn_id: str | None = None,
+) -> None:
+    """Đăng ký trọn bộ callbacks xử lý State Machine, Sub-task, Checklist, Gia hạn cho 1 màn hình."""
+
+    # 1. Mở/đóng Modal Tạo & Giao việc (từ nút Header nếu có hoặc nút Thêm sub-task)
+    create_inputs: list[Any] = [
+        Input({"type": f"{prefix}-subtask-open-btn", "index": ALL}, "n_clicks"),
+        Input(f"{prefix}-wf-create-cancel", "n_clicks"),
+    ]
+    if create_btn_id:
+        create_inputs.append(Input(create_btn_id, "n_clicks"))
+
+    @callback(
+        Output(f"{prefix}-wf-create-modal", "opened"),
+        Output(f"{prefix}-wf-create-parent-store", "data"),
+        *create_inputs,
+        prevent_initial_call=True,
+    )
+    def _open_create_modal(*args: Any) -> tuple[Any, Any]:
+        ctx_cb = dash.callback_context
+        trig = ctx_cb.triggered_id
+        sub_clicks = args[0] if args else []
+        if trig == f"{prefix}-wf-create-cancel":
+            return False, None
+        if create_btn_id and trig == create_btn_id:
+            clicks = args[-1]
+            if not clicks:
+                raise dash.exceptions.PreventUpdate
+            parent_id = None
+        elif isinstance(trig, dict) and trig.get("index") is not None:
+            if not any(c for c in (sub_clicks or []) if c):
+                raise dash.exceptions.PreventUpdate
+            parent_id = int(trig["index"])
+        else:
+            raise dash.exceptions.PreventUpdate
+        return True, parent_id
+
+    # 2. Submit Tạo Bug / Sub-task
+    @callback(
+        Output(f"{prefix}-wf-create-modal", "opened", allow_duplicate=True),
+        Output(refresh_store_id, "data", allow_duplicate=True),
+        Output(selected_store_id, "data", allow_duplicate=True),
+        Output(toast_slot_id, "sendNotifications", allow_duplicate=True),
+        Output(f"{prefix}-wf-create-heading", "value"),
+        Output(f"{prefix}-wf-create-desc", "value"),
+        Input(f"{prefix}-wf-create-submit", "n_clicks"),
+        State(f"{prefix}-wf-create-kind", "value"),
+        State(f"{prefix}-wf-create-prio", "value"),
+        State(f"{prefix}-wf-create-team", "value"),
+        State(f"{prefix}-wf-create-heading", "value"),
+        State(f"{prefix}-wf-create-desc", "value"),
+        State(f"{prefix}-wf-create-assignee", "value"),
+        State(f"{prefix}-wf-create-approver", "value"),
+        State(f"{prefix}-wf-create-collabs", "value"),
+        State(f"{prefix}-wf-create-start", "value"),
+        State(f"{prefix}-wf-create-due", "value"),
+        State(f"{prefix}-wf-create-parent-store", "data"),
+        State(refresh_store_id, "data"),
+        prevent_initial_call=True,
+    )
+    def _submit_create_modal(
+        n_clicks: int | None,
+        kind: str | None,
+        prio: str | None,
+        team: str | None,
+        heading: str | None,
+        desc: str | None,
+        assignee: str | None,
+        approver: str | None,
+        collabs: list[str] | None,
+        start_val: str | None,
+        due_val: str | None,
+        parent_id: int | None,
+        tick: int | None,
+    ) -> tuple[Any, Any, Any, Any, Any, Any]:
+        if not n_clicks:
+            raise dash.exceptions.PreventUpdate
+        ctx = get_current_ctx()
+        res = create_bug_or_subtask_action(
+            ctx,
+            title=heading,
+            description=desc,
+            ticket_kind=str(kind or "BUG"),
+            priority=str(prio or "P2"),
+            team_code=team,
+            parent_ticket_id=parent_id,
+            assignee_user_id=assignee,
+            approver_user_id=approver,
+            collaborator_ids=list(collabs or []),
+            start_date=start_val or None,
+            due_date=due_val or None,
+        )
+        if not res["ok"]:
+            return dash.no_update, dash.no_update, dash.no_update, [toast_error(str(res["message"]))], dash.no_update, dash.no_update
+        new_tid = int(res["ticket"]["id"])
+        next_sel: Any = dash.no_update if parent_id else new_tid
+        return False, int(tick or 0) + 1, next_sel, [toast_success(str(res["message"]))], "", ""
+
+    # 3. Nhảy tới Sub-task hoặc Parent ticket
+    @callback(
+        Output(selected_store_id, "data", allow_duplicate=True),
+        Input({"type": f"{prefix}-open-subtask-btn", "index": ALL}, "n_clicks"),
+        prevent_initial_call=True,
+    )
+    def _jump_to_related_ticket(n_clicks: list[int | None] | None) -> int:
+        if not any(c for c in (n_clicks or []) if c):
+            raise dash.exceptions.PreventUpdate
+        trig = dash.callback_context.triggered_id
+        if not isinstance(trig, dict) or trig.get("index") is None:
+            raise dash.exceptions.PreventUpdate
+        return int(trig["index"])
+
+    # 4. Chuyển trạng thái trực tiếp (Start, Resume, Submit, Approve, Close, Progress)
+    @callback(
+        Output(refresh_store_id, "data", allow_duplicate=True),
+        Output(toast_slot_id, "sendNotifications", allow_duplicate=True),
+        Input({"type": f"{prefix}-act-start", "index": ALL}, "n_clicks"),
+        Input({"type": f"{prefix}-act-resume", "index": ALL}, "n_clicks"),
+        Input({"type": f"{prefix}-act-submit", "index": ALL}, "n_clicks"),
+        Input({"type": f"{prefix}-act-approve", "index": ALL}, "n_clicks"),
+        Input({"type": f"{prefix}-act-close", "index": ALL}, "n_clicks"),
+        Input({"type": f"{prefix}-act-progress-btn", "index": ALL}, "n_clicks"),
+        State({"type": f"{prefix}-act-progress-val", "index": ALL}, "value"),
+        State({"type": f"{prefix}-tkt-rowver-store", "index": ALL}, "data"),
+        State(refresh_store_id, "data"),
+        prevent_initial_call=True,
+    )
+    def _direct_transition(
+        c_start: list[int | None] | None,
+        c_resume: list[int | None] | None,
+        c_submit: list[int | None] | None,
+        c_approve: list[int | None] | None,
+        c_close: list[int | None] | None,
+        c_prog: list[int | None] | None,
+        prog_vals: list[Any],
+        rowver_vals: list[Any],
+        tick: int | None,
+    ) -> tuple[Any, Any]:
+        ctx_cb = dash.callback_context
+        trig = ctx_cb.triggered_id
+        if not isinstance(trig, dict) or trig.get("index") is None:
+            raise dash.exceptions.PreventUpdate
+        all_clicks = (c_start or []) + (c_resume or []) + (c_submit or []) + (c_approve or []) + (c_close or []) + (c_prog or [])
+        if not any(c for c in all_clicks if c):
+            raise dash.exceptions.PreventUpdate
+        tid = int(trig["index"])
+        ttype = str(trig.get("type") or "")
+        rowver = int(rowver_vals[0]) if rowver_vals and rowver_vals[0] else 1
+        ctx = get_current_ctx()
+
+        if ttype.endswith("-act-progress-btn"):
+            pct = int(prog_vals[0]) if prog_vals and prog_vals[0] is not None else 0
+            from app.schemas.ops_incident import OpsTicketUpdateDTO
+            from app.services.ops_incident import update_support_ticket_details
+
+            if ctx is None:
+                return dash.no_update, [toast_error("Chưa đăng nhập.")]
+            r = update_support_ticket_details(
+                ctx, OpsTicketUpdateDTO(ticket_id=tid, progress_pct=pct, expected_row_version=rowver)
+            )
+            if not r.ok:
+                return dash.no_update, [toast_error(str(r.message))]
+            return int(tick or 0) + 1, [toast_success(f"Đã cập nhật tiến độ {pct}%.")]
+
+        status_map = {
+            f"{prefix}-act-start": "IN_PROGRESS",
+            f"{prefix}-act-resume": "IN_PROGRESS",
+            f"{prefix}-act-submit": "PENDING_APPROVAL",
+            f"{prefix}-act-approve": "VERIFIED",
+            f"{prefix}-act-close": "CLOSED",
+        }
+        to_status = status_map.get(ttype)
+        if not to_status:
+            raise dash.exceptions.PreventUpdate
+        res = execute_bug_transition_action(
+            ctx,
+            ticket_id=tid,
+            to_status=to_status,
+            expected_row_version=rowver,
+        )
+        if not res["ok"]:
+            return dash.no_update, [toast_error(str(res["message"]))]
+        return int(tick or 0) + 1, [toast_success(str(res["message"]))]
+
+    # 5. Mở/đóng Modal Lý do (BLOCKED, REJECT_APPROVAL, CANCELLED, REJECT_EXT)
+    @callback(
+        Output(f"{prefix}-wf-reason-modal", "opened"),
+        Output(f"{prefix}-wf-reason-ctx-store", "data"),
+        Output(f"{prefix}-wf-reason-input", "value"),
+        Input({"type": f"{prefix}-act-open-block", "index": ALL}, "n_clicks"),
+        Input({"type": f"{prefix}-act-open-reject", "index": ALL}, "n_clicks"),
+        Input({"type": f"{prefix}-act-open-cancel", "index": ALL}, "n_clicks"),
+        Input({"type": f"{prefix}-ext-open-reject-btn", "index": ALL}, "n_clicks"),
+        Input(f"{prefix}-wf-reason-cancel", "n_clicks"),
+        State({"type": f"{prefix}-tkt-rowver-store", "index": ALL}, "data"),
+        prevent_initial_call=True,
+    )
+    def _open_reason_modal(
+        c_blk: list[int | None] | None,
+        c_rej: list[int | None] | None,
+        c_can: list[int | None] | None,
+        c_ext_rej: list[int | None] | None,
+        _cancel: int | None,
+        rowver_vals: list[Any],
+    ) -> tuple[bool, Any, str]:
+        trig = dash.callback_context.triggered_id
+        if trig == f"{prefix}-wf-reason-cancel":
+            return False, None, ""
+        if not isinstance(trig, dict) or trig.get("index") is None:
+            raise dash.exceptions.PreventUpdate
+        all_clicks = (c_blk or []) + (c_rej or []) + (c_can or []) + (c_ext_rej or [])
+        if not any(c for c in all_clicks if c):
+            raise dash.exceptions.PreventUpdate
+        ttype = str(trig.get("type") or "")
+        mode_map = {
+            f"{prefix}-act-open-block": "BLOCKED",
+            f"{prefix}-act-open-reject": "REJECT_APPROVAL",
+            f"{prefix}-act-open-cancel": "CANCELLED",
+            f"{prefix}-ext-open-reject-btn": "REJECT_EXT",
+        }
+        mode = mode_map.get(ttype)
+        if not mode:
+            raise dash.exceptions.PreventUpdate
+        rowver = int(rowver_vals[0]) if rowver_vals and rowver_vals[0] else 1
+        return True, {"mode": mode, "target_id": int(trig["index"]), "row_version": rowver}, ""
+
+    @callback(
+        Output(f"{prefix}-wf-reason-modal", "opened", allow_duplicate=True),
+        Output(refresh_store_id, "data", allow_duplicate=True),
+        Output(toast_slot_id, "sendNotifications", allow_duplicate=True),
+        Input(f"{prefix}-wf-reason-submit", "n_clicks"),
+        State(f"{prefix}-wf-reason-ctx-store", "data"),
+        State(f"{prefix}-wf-reason-input", "value"),
+        State({"type": f"{prefix}-tkt-rowver-store", "index": ALL}, "data"),
+        State(refresh_store_id, "data"),
+        prevent_initial_call=True,
+    )
+    def _submit_reason_modal(
+        n_clicks: int | None,
+        ctx_data: dict[str, Any] | None,
+        reason_text: str | None,
+        live_rowver_vals: list[Any],
+        tick: int | None,
+    ) -> tuple[Any, Any, Any]:
+        if not n_clicks or not isinstance(ctx_data, dict):
+            raise dash.exceptions.PreventUpdate
+        ctx = get_current_ctx()
+        mode = str(ctx_data.get("mode") or "")
+        target_id = int(ctx_data["target_id"])
+        rowver = (
+            int(live_rowver_vals[0])
+            if live_rowver_vals and live_rowver_vals[0]
+            else int(ctx_data.get("row_version") or 1)
+        )
+        clean_reason = str(reason_text or "").strip()
+
+        if mode == "REJECT_EXT":
+            res = extension_review_action(ctx, ext_req_id=target_id, decision="REJECTED", review_note=clean_reason)
+        elif mode == "BLOCKED":
+            res = execute_bug_transition_action(
+                ctx, ticket_id=target_id, to_status="BLOCKED", blocked_reason=clean_reason, expected_row_version=rowver
+            )
+        elif mode == "REJECT_APPROVAL":
+            res = execute_bug_transition_action(
+                ctx, ticket_id=target_id, to_status="IN_PROGRESS", reject_note=clean_reason, expected_row_version=rowver
+            )
+        elif mode == "CANCELLED":
+            res = execute_bug_transition_action(
+                ctx, ticket_id=target_id, to_status="CANCELLED", cancel_reason=clean_reason, expected_row_version=rowver
+            )
+        else:
+            raise dash.exceptions.PreventUpdate
+
+        if not res["ok"]:
+            return dash.no_update, dash.no_update, [toast_error(str(res["message"]))]
+        return False, int(tick or 0) + 1, [toast_success(str(res["message"]))]
+
+    # 6. Checklist Add / Toggle / Delete
+    @callback(
+        Output(refresh_store_id, "data", allow_duplicate=True),
+        Output(toast_slot_id, "sendNotifications", allow_duplicate=True),
+        Input({"type": f"{prefix}-chk-add-btn", "index": ALL}, "n_clicks"),
+        Input({"type": f"{prefix}-chk-toggle", "index": ALL}, "checked"),
+        Input({"type": f"{prefix}-chk-del-btn", "index": ALL}, "n_clicks"),
+        State({"type": f"{prefix}-chk-input", "index": ALL}, "value"),
+        State({"type": f"{prefix}-chk-toggle", "index": ALL}, "id"),
+        State({"type": f"{prefix}-chk-state", "index": ALL}, "data"),
+        State(refresh_store_id, "data"),
+        prevent_initial_call=True,
+    )
+    def _checklist_callbacks(
+        add_clicks: list[int | None] | None,
+        toggle_vals: list[bool] | None,
+        del_clicks: list[int | None] | None,
+        input_vals: list[Any],
+        toggle_ids: list[Any],
+        prev_states: list[Any],
+        tick: int | None,
+    ) -> tuple[Any, Any]:
+        trig = dash.callback_context.triggered_id
+        if not isinstance(trig, dict) or trig.get("index") is None:
+            raise dash.exceptions.PreventUpdate
+        ttype = str(trig.get("type") or "")
+        ctx = get_current_ctx()
+
+        if ttype == f"{prefix}-chk-add-btn":
+            if not any(c for c in (add_clicks or []) if c):
+                raise dash.exceptions.PreventUpdate
+            res = checklist_add_action(ctx, ticket_id=int(trig["index"]), title=input_vals[0] if input_vals else "")
+        elif ttype == f"{prefix}-chk-toggle":
+            pos = 0
+            for i, item_id in enumerate(toggle_ids or []):
+                if isinstance(item_id, dict) and item_id.get("index") == trig["index"]:
+                    pos = i
+                    break
+            checked_val = bool((toggle_vals or [])[pos]) if toggle_vals and pos < len(toggle_vals) else False
+            prev_val = bool((prev_states or [])[pos]) if prev_states and pos < len(prev_states) else checked_val
+            if checked_val == prev_val:
+                raise dash.exceptions.PreventUpdate
+            res = checklist_toggle_action(ctx, item_id=int(trig["index"]), is_done=checked_val)
+        elif ttype == f"{prefix}-chk-del-btn":
+            if not any(c for c in (del_clicks or []) if c):
+                raise dash.exceptions.PreventUpdate
+            res = checklist_delete_action(ctx, item_id=int(trig["index"]))
+        else:
+            raise dash.exceptions.PreventUpdate
+
+        if not res["ok"]:
+            return dash.no_update, [toast_error(str(res["message"]))]
+        return int(tick or 0) + 1, [toast_success(str(res["message"]))]
+
+    # 7. Xin gia hạn (Mở modal & Submit) + Duyệt nhanh gia hạn
+    @callback(
+        Output(f"{prefix}-wf-ext-modal", "opened"),
+        Output(f"{prefix}-wf-ext-tkt-store", "data"),
+        Output(f"{prefix}-wf-ext-reason", "value"),
+        Input({"type": f"{prefix}-act-open-ext", "index": ALL}, "n_clicks"),
+        Input(f"{prefix}-wf-ext-cancel", "n_clicks"),
+        prevent_initial_call=True,
+    )
+    def _open_ext_modal(open_clicks: list[int | None] | None, _cancel: int | None) -> tuple[bool, Any, str]:
+        trig = dash.callback_context.triggered_id
+        if trig == f"{prefix}-wf-ext-cancel":
+            return False, None, ""
+        if not any(c for c in (open_clicks or []) if c) or not isinstance(trig, dict) or trig.get("index") is None:
+            raise dash.exceptions.PreventUpdate
+        return True, int(trig["index"]), ""
+
+    @callback(
+        Output(f"{prefix}-wf-ext-modal", "opened", allow_duplicate=True),
+        Output(refresh_store_id, "data", allow_duplicate=True),
+        Output(toast_slot_id, "sendNotifications", allow_duplicate=True),
+        Input(f"{prefix}-wf-ext-submit", "n_clicks"),
+        State(f"{prefix}-wf-ext-tkt-store", "data"),
+        State(f"{prefix}-wf-ext-date", "value"),
+        State(f"{prefix}-wf-ext-reason", "value"),
+        State(refresh_store_id, "data"),
+        prevent_initial_call=True,
+    )
+    def _submit_ext_modal(
+        n_clicks: int | None, tid: int | None, req_date: str | None, reason: str | None, tick: int | None
+    ) -> tuple[Any, Any, Any]:
+        if not n_clicks or not tid:
+            raise dash.exceptions.PreventUpdate
+        res = extension_request_action(get_current_ctx(), ticket_id=int(tid), requested_due_date=req_date, reason=reason)
+        if not res["ok"]:
+            return dash.no_update, dash.no_update, [toast_error(str(res["message"]))]
+        return False, int(tick or 0) + 1, [toast_success(str(res["message"]))]
+
+    @callback(
+        Output(refresh_store_id, "data", allow_duplicate=True),
+        Output(toast_slot_id, "sendNotifications", allow_duplicate=True),
+        Input({"type": f"{prefix}-ext-approve-btn", "index": ALL}, "n_clicks"),
+        State(refresh_store_id, "data"),
+        prevent_initial_call=True,
+    )
+    def _approve_ext_direct(n_clicks: list[int | None] | None, tick: int | None) -> tuple[Any, Any]:
+        if not any(c for c in (n_clicks or []) if c):
+            raise dash.exceptions.PreventUpdate
+        trig = dash.callback_context.triggered_id
+        if not isinstance(trig, dict) or trig.get("index") is None:
+            raise dash.exceptions.PreventUpdate
+        res = extension_review_action(get_current_ctx(), ext_req_id=int(trig["index"]), decision="APPROVED")
+        if not res["ok"]:
+            return dash.no_update, [toast_error(str(res["message"]))]
+        return int(tick or 0) + 1, [toast_success(str(res["message"]))]
+
+    # 8. Chuyển Người duyệt (Admin)
+    @callback(
+        Output(f"{prefix}-wf-transfer-modal", "opened"),
+        Output(f"{prefix}-wf-transfer-tkt-store", "data"),
+        Output(f"{prefix}-wf-transfer-reason", "value"),
+        Input({"type": f"{prefix}-act-open-transfer", "index": ALL}, "n_clicks"),
+        Input(f"{prefix}-wf-transfer-cancel", "n_clicks"),
+        prevent_initial_call=True,
+    )
+    def _open_transfer_modal(open_clicks: list[int | None] | None, _cancel: int | None) -> tuple[bool, Any, str]:
+        trig = dash.callback_context.triggered_id
+        if trig == f"{prefix}-wf-transfer-cancel":
+            return False, None, ""
+        if not any(c for c in (open_clicks or []) if c) or not isinstance(trig, dict) or trig.get("index") is None:
+            raise dash.exceptions.PreventUpdate
+        return True, int(trig["index"]), ""
+
+    @callback(
+        Output(f"{prefix}-wf-transfer-modal", "opened", allow_duplicate=True),
+        Output(refresh_store_id, "data", allow_duplicate=True),
+        Output(toast_slot_id, "sendNotifications", allow_duplicate=True),
+        Input(f"{prefix}-wf-transfer-submit", "n_clicks"),
+        State(f"{prefix}-wf-transfer-tkt-store", "data"),
+        State(f"{prefix}-wf-transfer-user", "value"),
+        State(f"{prefix}-wf-transfer-reason", "value"),
+        State(refresh_store_id, "data"),
+        prevent_initial_call=True,
+    )
+    def _submit_transfer_modal(
+        n_clicks: int | None, tid: int | None, uid: str | None, reason: str | None, tick: int | None
+    ) -> tuple[Any, Any, Any]:
+        if not n_clicks or not tid:
+            raise dash.exceptions.PreventUpdate
+        res = transfer_approver_action(
+            get_current_ctx(), ticket_id=int(tid), new_approver_user_id=uid, reason=reason
+        )
+        if not res["ok"]:
+            return dash.no_update, dash.no_update, [toast_error(str(res["message"]))]
+        return False, int(tick or 0) + 1, [toast_success(str(res["message"]))]
+
+    @callback(
+        Output(f"{prefix}-detail-tab-store", "data"),
+        Input({"type": f"{prefix}-detail-tabs", "index": ALL}, "value"),
+        prevent_initial_call=True,
+    )
+    def _remember_detail_tab(tab_vals: list[Any]) -> Any:
+        if not tab_vals or not tab_vals[0]:
+            raise dash.exceptions.PreventUpdate
+        return str(tab_vals[0])
+
+    # 9. Chỉnh sửa bình luận (trong 15 phút)
+    @callback(
+        Output(f"{prefix}-wf-cmtedit-modal", "opened"),
+        Output(f"{prefix}-wf-cmtedit-id-store", "data"),
+        Output(f"{prefix}-wf-cmtedit-input", "value"),
+        Input({"type": f"{prefix}-cmt-edit-open", "index": ALL}, "n_clicks"),
+        Input(f"{prefix}-wf-cmtedit-cancel", "n_clicks"),
+        prevent_initial_call=True,
+    )
+    def _open_cmtedit_modal(open_clicks: list[int | None] | None, _cancel: int | None) -> tuple[bool, Any, str]:
+        trig = dash.callback_context.triggered_id
+        if trig == f"{prefix}-wf-cmtedit-cancel":
+            return False, None, ""
+        if not any(c for c in (open_clicks or []) if c) or not isinstance(trig, dict) or trig.get("index") is None:
+            raise dash.exceptions.PreventUpdate
+        return True, int(trig["index"]), ""
+
+    @callback(
+        Output(f"{prefix}-wf-cmtedit-modal", "opened", allow_duplicate=True),
+        Output(refresh_store_id, "data", allow_duplicate=True),
+        Output(toast_slot_id, "sendNotifications", allow_duplicate=True),
+        Input(f"{prefix}-wf-cmtedit-submit", "n_clicks"),
+        State(f"{prefix}-wf-cmtedit-id-store", "data"),
+        State(f"{prefix}-wf-cmtedit-input", "value"),
+        State(refresh_store_id, "data"),
+        prevent_initial_call=True,
+    )
+    def _submit_cmtedit_modal(
+        n_clicks: int | None, cmt_id: int | None, body: str | None, tick: int | None
+    ) -> tuple[Any, Any, Any]:
+        if not n_clicks or not cmt_id:
+            raise dash.exceptions.PreventUpdate
+        res = edit_comment_action(get_current_ctx(), comment_id=int(cmt_id), body=body)
+        if not res["ok"]:
+            return dash.no_update, dash.no_update, [toast_error(str(res["message"]))]
+        return False, int(tick or 0) + 1, [toast_success(str(res["message"]))]

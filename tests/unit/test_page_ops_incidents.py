@@ -293,3 +293,22 @@ def test_my_incidents_portal_isolation_stepper_and_chat(
     detail_after = str(my_page.render_my_ticket_detail(page_ops_env["op1"], t1_id, teams=[{"code": "UI", "label": "UI / Giao diện"}]))
     assert "Cảm ơn team đã hỗ trợ!" in detail_after
     assert "ops-chat-msg-mine" in detail_after
+
+    # Task 1007: kiểm tra pill scope Tôi gửi / Giao cho tôi / Chờ tôi duyệt & nút Tạo trên /ops-incidents
+    assert "my-inc-scope" in my_layout_str
+    master_assigned, meta_assigned = my_page.render_my_tickets_master(
+        page_ops_env["op1"], None, "", None, view_mode="assigned"
+    )
+    assert meta_assigned["count"] == 1
+    assert "Lỗi của op1" in str(master_assigned)
+
+    master_pending, meta_pending = my_page.render_my_tickets_master(
+        page_ops_env["op1"], None, "", None, view_mode="pending_approval"
+    )
+    assert meta_pending["count"] == 0
+
+    monkeypatch.setattr(ops_page, "get_current_ctx", lambda: page_ops_env["admin"])
+    monkeypatch.setattr(ops_page, "effective_menus", lambda ctx, engine=None: {"ops_incidents"})
+    ops_layout_str = str(ops_page.layout())
+    assert "ops-tkt-create-btn" in ops_layout_str
+    assert "ops-tkt-scope" in ops_layout_str
