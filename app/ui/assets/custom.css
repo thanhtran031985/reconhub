@@ -8518,3 +8518,33 @@ tr.menus-drop-into > td {
   border-color: var(--mantine-color-red-6);
   background-color: color-mix(in srgb, var(--mantine-color-red-6) 10%, var(--surface));
 }
+
+/* Task 1010 — Tab Báo cáo tiến độ & KPI */
+.ops-rpt-body {
+  flex: 1 1 0;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
+}
+
+.ops-rpt-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-10);
+}
+
+.ops-rpt-charts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-10);
+}
+
+@media (max-width: 1024px) {
+  .ops-rpt-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .ops-rpt-charts-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

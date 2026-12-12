@@ -38,6 +38,7 @@ from app.services.ops_incident import (
     delete_checklist_item,
     edit_ticket_comment,
     get_bug_calendar_month,
+    get_bug_report_summary,
     get_support_ticket_detail,
     list_support_tickets,
     request_due_extension,
@@ -49,7 +50,9 @@ from app.services.ops_incident import (
 from app.services.perm import is_admin as _is_admin
 from app.ui.components.empty_state import empty_state
 from app.ui.components.error_state import error_state
+from app.ui.components.kpi_card import kpi_card
 from app.ui.components.notification import toast_error, toast_success
+from app.ui.components.semantic_visuals import render_semantic_visual
 from app.ui.formatters import format_bytes, format_short_dt
 
 PRIORITY_META: dict[str, tuple[str, str, str]] = {
@@ -2850,3 +2853,225 @@ def render_tickets_calendar_view(
         "month_ticket_count": int(cal.get("month_ticket_count") or 0),
         "status_counts": status_counts,
     }
+
+
+# ---------------------------------------------------------------------------
+# Task 1010 — Tab Báo cáo tiến độ & KPI luồng Bug (tuân thủ BR-14)
+# ---------------------------------------------------------------------------
+
+
+def render_bug_report_dashboard_content(
+    ctx: Ctx | None,
+    *,
+    team_code: str | None = None,
+    status: str | None = None,
+    source: str | None = None,
+    view_mode: str | None = "all",
+    from_date: str | None = None,
+    to_date: str | None = None,
+    dark_mode: bool = False,
+    open_btn_type: str = "ops-rpt-open-tkt",
+) -> Any:
+    """Render 4 thẻ KPI, biểu đồ Team/Status và danh sách quá hạn click mở chi tiết."""
+    if ctx is None:
+        return empty_state("Chưa đăng nhập", description="Vui lòng đăng nhập để xem báo cáo.")
+
+    vm_val = view_mode if view_mode in ("all", "mine", "reported", "assigned", "pending_approval") else "all"
+    res = get_bug_report_summary(
+        ctx,
+        team_code=team_code or None,
+        status=status if status in VALID_TICKET_STATUSES else None,
+        source=source or None,
+        view_mode=vm_val,
+        from_date=from_date or None,
+        to_date=to_date or None,
+    )
+    if not res.ok:
+        return error_state(res.message or "Không tải được báo cáo tiến độ.")
+
+    data = res.data or {}
+    kpi = data.get("kpi") or {}
+    by_team: list[dict[str, Any]] = list(data.get("by_team") or [])
+    by_status: list[dict[str, Any]] = list(data.get("by_status") or [])
+    overdue_items: list[dict[str, Any]] = list(data.get("overdue_items") or [])
+
+    total = int(kpi.get("total") or 0)
+    completed_cnt = int(kpi.get("completed_cnt") or 0)
+    completion_pct = float(kpi.get("completion_pct") or 0.0)
+    overdue_cnt = int(kpi.get("overdue_cnt") or 0)
+    mttr = float(kpi.get("avg_resolution_hours") or 0.0)
+
+    kpi_grid = html.Div(
+        [
+            kpi_card("Tổng số phiếu", total, tone="primary", icon="lucide:layers", size="sm"),
+            kpi_card(
+                "Đã nghiệm thu",
+                completed_cnt,
+                tone="green",
+                meta=f"MTTR TB: {mttr} giờ",
+                icon="lucide:check-circle-2",
+                size="sm",
+            ),
+            kpi_card(
+                "Tỷ lệ hoàn thành",
+                f"{completion_pct}%",
+                tone="blue",
+                meta="VERIFIED / CLOSED",
+                icon="lucide:percent",
+                size="sm",
+            ),
+            kpi_card(
+                "Đang quá hạn",
+                overdue_cnt,
+                tone="crit" if overdue_cnt > 0 else "primary",
+                meta="Theo ngày giờ VN",
+                icon="lucide:alarm-clock",
+                size="sm",
+            ),
+        ],
+        className="ops-rpt-kpi-grid",
+    )
+
+    team_preview = {
+        "columns": [
+            {"name": "team", "label": "Team", "well_role": "X", "data_type": "STRING"},
+            {"name": "total", "label": "Tổng phiếu", "well_role": "Y", "data_type": "NUMBER"},
+            {"name": "completed", "label": "Hoàn thành", "well_role": "Y", "data_type": "NUMBER"},
+            {"name": "overdue", "label": "Quá hạn", "well_role": "Y", "data_type": "NUMBER"},
+        ],
+        "rows": [
+            {
+                "team": str(r.get("team_label") or r.get("team_code") or "—"),
+                "total": int(r.get("total") or 0),
+                "completed": int(r.get("completed") or 0),
+                "overdue": int(r.get("overdue") or 0),
+            }
+            for r in by_team
+        ],
+    }
+    status_preview = {
+        "columns": [
+            {"name": "status_label", "label": "Trạng thái", "well_role": "X", "data_type": "STRING"},
+            {"name": "count", "label": "Số phiếu", "well_role": "Y", "data_type": "NUMBER"},
+        ],
+        "rows": [
+            {
+                "status_label": STATUS_META.get(str(r.get("status")), (str(r.get("status")),))[0],
+                "count": int(r.get("count") or 0),
+            }
+            for r in by_status
+        ],
+    }
+
+    charts_grid = html.Div(
+        [
+            dmc.Paper(
+                dmc.Stack(
+                    [
+                        dmc.Text("Phân bổ tiến độ theo Team", size="sm", fw=600),
+                        render_semantic_visual(
+                            {"visual_type": "BAR", "height_preset": "S", "code": "ops_rpt_team"},
+                            team_preview,
+                            dark_mode=dark_mode,
+                        ),
+                    ],
+                    gap="xs",
+                ),
+                withBorder=True,
+                p="sm",
+                radius="md",
+            ),
+            dmc.Paper(
+                dmc.Stack(
+                    [
+                        dmc.Text("Tỷ trọng theo Trạng thái", size="sm", fw=600),
+                        render_semantic_visual(
+                            {"visual_type": "DONUT", "height_preset": "S", "code": "ops_rpt_status"},
+                            status_preview,
+                            dark_mode=dark_mode,
+                        ),
+                    ],
+                    gap="xs",
+                ),
+                withBorder=True,
+                p="sm",
+                radius="md",
+            ),
+        ],
+        className="ops-rpt-charts-grid",
+    )
+
+    if overdue_items:
+        over_rows = [
+            dmc.TableTr(
+                [
+                    dmc.TableTd(dmc.Text(str(it.get("ticket_code") or f"INC-{it['id']}"), size="xs", fw=600, className="rh-code")),
+                    dmc.TableTd(
+                        dmc.Button(
+                            str(it.get("title") or "(Không có tiêu đề)"),
+                            id={"type": open_btn_type, "index": int(it["id"])},
+                            variant="subtle",
+                            size="xs",
+                            justify="flex-start",
+                            className="ops-tbl-title-btn",
+                        )
+                    ),
+                    dmc.TableTd(dmc.Badge(str(it.get("team_code") or "—"), size="xs", variant="outline", color="blue")),
+                    dmc.TableTd(meta_badge(*PRIORITY_META.get(str(it.get("priority") or "P3"), ("P3", "blue", "lucide:minus")))),
+                    dmc.TableTd(dmc.Text(str(it.get("assignee_username") or "Chưa giao"), size="xs")),
+                    dmc.TableTd(dmc.Text(str(it.get("due_date") or "—"), size="xs", className="rh-code")),
+                ]
+            )
+            for it in overdue_items
+        ]
+        overdue_node: Any = html.Div(
+            dmc.Table(
+                [
+                    dmc.TableThead(
+                        dmc.TableTr(
+                            [
+                                dmc.TableTh("Mã phiếu"),
+                                dmc.TableTh("Tiêu đề (bấm để xem chi tiết)"),
+                                dmc.TableTh("Team"),
+                                dmc.TableTh("Ưu tiên"),
+                                dmc.TableTh("Người xử lý"),
+                                dmc.TableTh("Hạn xử lý"),
+                            ]
+                        )
+                    ),
+                    dmc.TableTbody(over_rows),
+                ],
+                striped=True,
+                highlightOnHover=True,
+                withTableBorder=True,
+                verticalSpacing="xs",
+                horizontalSpacing="sm",
+            ),
+            className="ops-table-wrap",
+        )
+    else:
+        overdue_node = empty_state(
+            "Không có phiếu quá hạn",
+            description="Không có phiếu nào trễ hạn theo điều kiện lọc hiện tại.",
+        )
+
+    overdue_panel = dmc.Paper(
+        dmc.Stack(
+            [
+                dmc.Group(
+                    [
+                        dmc.Text("Danh sách phiếu đang quá hạn", size="sm", fw=600),
+                        dmc.Badge(str(len(overdue_items)), size="xs", color="red" if overdue_items else "gray", variant="light"),
+                    ],
+                    justify="space-between",
+                ),
+                overdue_node,
+            ],
+            gap="xs",
+        ),
+        withBorder=True,
+        p="sm",
+        radius="md",
+    )
+
+    return dmc.Stack([kpi_grid, charts_grid, overdue_panel], gap="sm")

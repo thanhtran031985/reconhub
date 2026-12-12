@@ -15,7 +15,14 @@ from app.core.context import Ctx
 from app.core.time import utc_now_naive
 from app.db.engine import get_recon_engine
 from app.db.helpers import get_app_setting
+from app.engine.bug_analytics import compute_bug_report_summary
 from app.engine.bug_calendar import summarize_month_calendar
+from app.engine.bug_export import (
+    EXPORT_MAX_ROWS_SETTING_KEY,
+    build_bug_report_csv,
+    build_bug_report_excel,
+    parse_export_max_rows,
+)
 from app.engine.bug_sla import (
     REMINDER_SETTING_KEY,
     evaluate_bug_sla_candidates,
@@ -2168,3 +2175,146 @@ def process_due_bug_slas(
                 stats["overdue"] += 1
 
     return stats
+
+
+# ---------------------------------------------------------------------------
+# Task 1010 — Báo cáo tiến độ & KPI luồng Bug + Xuất CSV/Excel an toàn
+# ---------------------------------------------------------------------------
+
+
+def _load_scoped_tickets_for_report(
+    ctx: Ctx,
+    *,
+    team_code: str | None = None,
+    status: str | None = None,
+    source: str | None = None,
+    view_mode: str | None = None,
+    from_date: date | str | None = None,
+    to_date: date | str | None = None,
+    limit: int = 10000,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    adm = _is_admin(ctx)
+    mode_norm = str(view_mode or "").strip().lower()
+    if not adm and mode_norm == "all":
+        mode_norm = "mine"
+
+    d_from = parse_date_opt(from_date)
+    d_to = parse_date_opt(to_date)
+    if d_from and d_to and d_from > d_to:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, "Từ ngày phải nhỏ hơn hoặc bằng Đến ngày.")
+
+    meta = get_support_metadata_options(ctx)
+    teams = list(meta.data.get("teams") or []) if (meta.ok and isinstance(meta.data, dict)) else []
+    eng = get_recon_engine()
+    with eng.connect() as conn:
+        raw_rows = repo_list_support_tickets(
+            conn,
+            limit=max(1, min(20000, int(limit))),
+            team_code=team_code or None,
+            status=status or None,
+            source=source if adm else None,
+            only_user_id=None if adm else ctx.user_id,
+            only_reporter_username=None if adm else ctx.username,
+            viewer_user_id=ctx.user_id,
+            viewer_username=ctx.username,
+            is_admin=adm,
+            view_mode=mode_norm or None,
+        )
+    serialized = [_serialize_ticket(r, include_detail=False) for r in raw_rows]
+    summary = compute_bug_report_summary(
+        serialized,
+        teams=teams,
+        from_date=d_from,
+        to_date=d_to,
+    )
+    return list(summary.get("filtered_items") or []), summary
+
+
+@service
+@requires_menu("ops_incidents", "my_incidents", any_of=True)
+def get_bug_report_summary(
+    ctx: Ctx,
+    *,
+    team_code: str | None = None,
+    status: str | None = None,
+    source: str | None = None,
+    view_mode: str | None = None,
+    from_date: date | str | None = None,
+    to_date: date | str | None = None,
+) -> dict[str, Any]:
+    """Lấy toàn bộ KPI, breakdown theo Trạng thái/Team/Ưu tiên và danh sách quá hạn theo ACL."""
+    _items, summary = _load_scoped_tickets_for_report(
+        ctx,
+        team_code=team_code,
+        status=status,
+        source=source,
+        view_mode=view_mode,
+        from_date=from_date,
+        to_date=to_date,
+    )
+    summary.pop("filtered_items", None)
+    return summary
+
+
+@service
+@requires_menu("ops_incidents", "my_incidents", any_of=True)
+def export_bug_report(
+    ctx: Ctx,
+    *,
+    fmt: str = "xlsx",
+    team_code: str | None = None,
+    status: str | None = None,
+    source: str | None = None,
+    view_mode: str | None = None,
+    from_date: date | str | None = None,
+    to_date: date | str | None = None,
+) -> dict[str, Any]:
+    """Xuất báo cáo tiến độ Bug dạng CSV (UTF-8 BOM) hoặc Excel (.xlsx) chống formula injection."""
+    fmt_norm = str(fmt or "xlsx").strip().lower()
+    if fmt_norm not in ("csv", "xlsx"):
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, "Định dạng xuất chỉ hỗ trợ csv hoặc xlsx.")
+
+    eng = get_recon_engine()
+    with eng.connect() as conn:
+        max_rows = parse_export_max_rows(get_app_setting(conn, EXPORT_MAX_ROWS_SETTING_KEY))
+
+    items, _summary = _load_scoped_tickets_for_report(
+        ctx,
+        team_code=team_code,
+        status=status,
+        source=source,
+        view_mode=view_mode,
+        from_date=from_date,
+        to_date=to_date,
+        limit=max_rows,
+    )
+
+    stamp = today_vn().strftime("%Y%m%d")
+    if fmt_norm == "csv":
+        payload = build_bug_report_csv(items, max_rows=max_rows)
+        return {
+            "bytes": payload,
+            "file_name": f"bao_cao_bug_{stamp}.csv",
+            "media_type": "text/csv; charset=utf-8",
+            "count": min(len(items), max_rows),
+        }
+
+    flt_parts: list[str] = []
+    if from_date or to_date:
+        flt_parts.append(f"Khoảng ngày: {from_date or '...'} → {to_date or '...'}")
+    if team_code:
+        flt_parts.append(f"Team: {team_code}")
+    if status:
+        flt_parts.append(f"Trạng thái: {status}")
+    payload = build_bug_report_excel(
+        items,
+        exported_by=ctx.username,
+        filters_info=" · ".join(flt_parts),
+        max_rows=max_rows,
+    )
+    return {
+        "bytes": payload,
+        "file_name": f"bao_cao_bug_{stamp}.xlsx",
+        "media_type": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "count": min(len(items), max_rows),
+    }
