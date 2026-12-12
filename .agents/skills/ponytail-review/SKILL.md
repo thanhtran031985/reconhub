@@ -48,7 +48,9 @@ This is a report the user asked for, so give it in full.
 5. **Speed:** big slowdowns are problems. Small wins (work repeated in a hot
    loop) are suggestions; some software counts every millisecond.
 6. **Lean:** code that should not exist or should be smaller.
-   - delete: dead code, unused options, speculative features
+   - delete: dead code, unused options, speculative features, and orphaned
+     imports, variables or helpers left behind by this edit (while leaving
+     unrelated neighbor code untouched)
    - reuse: the repo already has this helper (name the path)
    - stdlib / native: the standard library or platform already does it; a
      new dependency for a few lines
