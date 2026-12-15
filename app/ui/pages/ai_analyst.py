@@ -415,9 +415,9 @@ def _render_trace_steps_block(msg: dict[str, Any], *, open_by_default: bool = Fa
     )
 
 
-def _preview_data_for_msg(msg: dict[str, Any]) -> dict[str, Any] | None:
+def _preview_data_for_msg(msg: dict[str, Any], username: str = "") -> dict[str, Any] | None:
     mid = int(msg["id"])
-    cached = get_cached_query_result(mid)
+    cached = get_cached_query_result(mid, username)
     if cached is not None:
         return cached
     trace = msg.get("trace") or {}
@@ -582,7 +582,22 @@ def _render_sidebar_sessions(sessions: list[dict[str, Any]], active_sess_id: int
     return html.Div(rows, className="ai-analyst-session-list")
 
 
-def _render_single_message_item(msg: dict[str, Any], active_msg_id: int | None) -> Any:
+def _render_msg_warnings_block(msg: dict[str, Any]) -> Any:
+    """Hiện warnings minh bạch + trạng thái CLARIFY/UNSUPPORTED ngay trong bong bóng (TC-UI-01)."""
+    trace = msg.get("trace") or {}
+    warnings = [str(w) for w in (trace.get("warnings") or []) if str(w).strip()]
+    intent_status = str(trace.get("intent_status") or "").upper()
+    if not warnings and intent_status not in ("CLARIFY", "UNSUPPORTED"):
+        return None
+    children: list[Any] = []
+    if intent_status in ("CLARIFY", "UNSUPPORTED"):
+        label = "Cần làm rõ thêm" if intent_status == "CLARIFY" else "Ngoài khả năng hiện tại"
+        children.append(dmc.Badge(label, color="yellow" if intent_status == "CLARIFY" else "gray", size="xs", variant="light"))
+    for w in warnings:
+        children.append(dmc.Text(w, size="xs", c="dimmed"))
+    return html.Div(children, className="ai-analyst-msg-warnings")
+
+def _render_single_message_item(msg: dict[str, Any], active_msg_id: int | None, *, username: str = "") -> Any:
     """Dựng 1 bong bóng tin nhắn (USER hoặc ASSISTANT kèm trace/visual/footer)."""
     is_user = str(msg.get("role") or "") == "USER"
     mid = int(msg["id"])
@@ -622,7 +637,7 @@ def _render_single_message_item(msg: dict[str, Any], active_msg_id: int | None) 
     inline_card: Any = None
 
     if status == "OK" and msg.get("intent"):
-        qdata = _preview_data_for_msg(msg)
+        qdata = _preview_data_for_msg(msg, username)
         chart_spec = msg.get("chart_spec") or {}
         if qdata is not None:
             raw_total = qdata.get("total")
@@ -687,6 +702,7 @@ def _render_single_message_item(msg: dict[str, Any], active_msg_id: int | None) 
                                 children=[
                                     html.Div("Trợ lý AI Dữ liệu", className="chat-msg-sender"),
                                     html.Div(str(msg.get("content") or ""), className="chat-msg-body"),
+                                    _render_msg_warnings_block(msg),
                                     _render_trace_steps_block(
                                         msg, open_by_default=(status in ("RUNNING", "ERROR") or is_selected)
                                     ),
@@ -702,13 +718,13 @@ def _render_single_message_item(msg: dict[str, Any], active_msg_id: int | None) 
     )
 
 
-def _render_live_progress_bubbles(user_msg: dict[str, Any] | None, asst_msg: dict[str, Any] | None) -> Any:
+def _render_live_progress_bubbles(user_msg: dict[str, Any] | None, asst_msg: dict[str, Any] | None, *, username: str = "") -> Any:
     """Chỉ dựng luồng đang xử lý ở cuối chat để polling không re-render toàn bộ biểu đồ/bảng cũ."""
     live_items: list[Any] = []
     if user_msg is not None:
-        live_items.append(_render_single_message_item(user_msg, None))
+        live_items.append(_render_single_message_item(user_msg, None, username=username))
     if asst_msg is not None:
-        live_items.append(_render_single_message_item(asst_msg, None))
+        live_items.append(_render_single_message_item(asst_msg, None, username=username))
     if not live_items:
         return None
     return html.Div(
@@ -717,7 +733,7 @@ def _render_live_progress_bubbles(user_msg: dict[str, Any] | None, asst_msg: dic
     )
 
 
-def _render_chat_messages(messages: list[dict[str, Any]], active_msg_id: int | None, *, user_name: str = "") -> Any:
+def _render_chat_messages(messages: list[dict[str, Any]], active_msg_id: int | None, *, user_name: str = "", username: str = "") -> Any:
     if not messages:
         hello_name = (user_name or "").strip() or "bạn"
         return html.Div(
@@ -752,7 +768,7 @@ def _render_chat_messages(messages: list[dict[str, Any]], active_msg_id: int | N
             ],
         )
 
-    items = [_render_single_message_item(msg, active_msg_id) for msg in messages]
+    items = [_render_single_message_item(msg, active_msg_id, username=username) for msg in messages]
 
     return html.Div(
         className="chat-stream-inner",
@@ -1148,6 +1164,7 @@ def layout(**_kwargs: Any) -> Any:
                                                             init_messages,
                                                             init_active_mid,
                                                             user_name=ctx.full_name or ctx.username,
+                                                            username=ctx.username,
                                                         ),
                                                     ),
                                                     html.Div(id="ai-analyst-live-progress-host"),
@@ -1547,7 +1564,7 @@ def on_analyst_action(
         pres = get_running_message_progress(ctx, int(running_msg_id))
         if pres.ok and isinstance(pres.data, dict) and str(pres.data.get("status") or "") == "RUNNING":
             live_msg = pres.data
-            live_dom = _render_live_progress_bubbles(live_user_msg, live_msg)
+            live_dom = _render_live_progress_bubbles(live_user_msg, live_msg, username=ctx.username)
             return (
                 no_update,
                 False,
@@ -1675,7 +1692,7 @@ def on_analyst_action(
                 sb_update,
                 no_update,
                 hist_update,
-                _render_live_progress_bubbles(live_user_msg, live_asst_msg),
+                _render_live_progress_bubbles(live_user_msg, live_asst_msg, username=ctx.username),
                 _render_sql_panel(live_asst_msg) if slider_open else no_update,
                 True,
                 True,
@@ -1714,7 +1731,7 @@ def on_analyst_action(
             "ai-analyst-sql-slider",
             no_update,
             _render_top_toolbar(inspected_msg, preferred_view=preferred_view),
-            _render_chat_messages(messages_insp, active_msg_id, user_name=ctx.full_name or ctx.username),
+            _render_chat_messages(messages_insp, active_msg_id, user_name=ctx.full_name or ctx.username, username=ctx.username),
             no_update,
             _render_sql_panel(inspected_msg),
             can_retest,
@@ -1733,7 +1750,7 @@ def on_analyst_action(
         if pg_res.ok and isinstance(pg_res.data, dict):
             from app.services.ai_analyst import _cache_live_query_result
 
-            _cache_live_query_result(target_mid, pg_res.data)
+            _cache_live_query_result(target_mid, ctx.username, pg_res.data)
             table_pages[str(target_mid)] = int(pg_res.data.get("page") or target_page)
             active_msg_id = target_mid
         else:
@@ -1808,7 +1825,7 @@ def on_analyst_action(
         sl_cls,
         _render_sidebar_sessions(sessions, final_sess_id),
         _render_top_toolbar(active_msg, preferred_view=preferred_view),
-        _render_chat_messages(messages, active_msg_id, user_name=ctx.full_name or ctx.username),
+        _render_chat_messages(messages, active_msg_id, user_name=ctx.full_name or ctx.username, username=ctx.username),
         None,
         _render_sql_panel(active_msg),
         can_retest,

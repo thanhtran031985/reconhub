@@ -149,6 +149,7 @@ TABLE_DESCRIPTIONS: dict[str, str] = {
     "RECON_SUPPORT_CHECKLIST": "Danh sách đầu việc kiểm tra (checklist) gắn với từng phiếu hoặc sub-task",
     "RECON_SUPPORT_EXT_REQ": "Yêu cầu xin gia hạn hạn xử lý (deadline) chờ Người duyệt phê duyệt",
     "RECON_SUPPORT_EVENT": "Nhật ký dòng thời gian các sự kiện chuyển trạng thái, gia hạn và kiểm duyệt phiếu",
+    "RECON_AI_ANALYST_VERIFIED_Q": "Câu hỏi mẫu đã kiểm chứng cho AI Analyst (few-shot theo Semantic Model)",
 }
 
 _SQLITE_DIALECT = sqlite_dialect.dialect()

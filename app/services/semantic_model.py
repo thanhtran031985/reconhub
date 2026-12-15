@@ -147,6 +147,7 @@ def _field_dict(row: Any) -> dict[str, Any]:
         "enable_date_hierarchy": row["ENABLE_DATE_HIERARCHY"] == "Y",
         "sensitivity": str(row["SENSITIVITY"]),
         "display_order": int(row["DISPLAY_ORDER"]),
+        "ai_synonyms": row.get("AI_SYNONYMS"),
     }
 
 
@@ -204,6 +205,7 @@ def _measure_dict(row: Any) -> dict[str, Any]:
         "format_mask": row["FORMAT_MASK"],
         "folder": row["FOLDER"],
         "description": row["DESCRIPTION"],
+        "ai_synonyms": row.get("AI_SYNONYMS"),
     }
 
 
@@ -1450,6 +1452,8 @@ def update_field_props(ctx: Ctx, field_id: int, payload: dict[str, Any]) -> dict
             updates["ENABLE_DATE_HIERARCHY"] = "Y" if dto.enable_date_hierarchy else "N"
         if dto.sensitivity is not None:
             updates["SENSITIVITY"] = dto.sensitivity
+        if "ai_synonyms" in dto.model_fields_set:
+            updates["AI_SYNONYMS"] = dto.ai_synonyms.strip() if dto.ai_synonyms else None
         if dto.clear_sort_by:
             updates["SORT_BY_FIELD_ID"] = None
         elif dto.sort_by_field_id is not None:
@@ -1678,6 +1682,7 @@ def upsert_measure(ctx: Ctx, version_id: int, payload: dict[str, Any]) -> dict[s
             "FORMAT_MASK": dto.format_mask.strip() if dto.format_mask else None,
             "FOLDER": dto.folder.strip() if dto.folder else None,
             "DESCRIPTION": dto.description.strip() if dto.description else None,
+            "AI_SYNONYMS": dto.ai_synonyms.strip() if dto.ai_synonyms else None,
         }
         if dto.id is not None:
             if dto.id not in measures_by_id:

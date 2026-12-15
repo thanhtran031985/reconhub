@@ -99,6 +99,15 @@ class TableUpdateDTO(BaseModel):
 class FieldUpdateDTO(BaseModel):
     field_code: str | None = Field(default=None, min_length=1, max_length=128, pattern=FIELD_CODE_RE)
     display_name: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = Field(default=None, max_length=500)
+    field_role: Literal["DIMENSION", "MEASURE_CANDIDATE", "KEY", "HIDDEN"] | None = None
+    default_agg: Literal["NONE", "SUM", "AVG", "MIN", "MAX", "COUNT", "COUNT_DISTINCT"] | None = None
+    format_mask: str | None = Field(default=None, max_length=100)
+    is_visible: bool | None = None
+    is_filterable: bool | None = None
+    sort_by_field_id: int | None = Field(default=None, ge=1)
+    clear_sort_by: bool = False
+    folder: str | None = Field(default=None, max_length=100)
     enable_date_hierarchy: bool | None = None
     sensitivity: Literal["NORMAL", "INTERNAL", "RESTRICTED"] | None = None
     ai_synonyms: str | None = Field(default=None, max_length=500)
@@ -117,12 +126,6 @@ class MeasureUpsertDTO(BaseModel):
     folder: str | None = Field(default=None, max_length=100)
     description: str | None = Field(default=None, max_length=500)
     ai_synonyms: str | None = Field(default=None, max_length=500)
-    base_field_id: int | None = Field(default=None, ge=1)
-    aggregation: Literal["SUM", "AVG", "MIN", "MAX", "COUNT", "COUNT_DISTINCT"] | None = None
-    expr_json: dict[str, Any] | None = None
-    format_mask: str | None = Field(default=None, max_length=100)
-    folder: str | None = Field(default=None, max_length=100)
-    description: str | None = Field(default=None, max_length=500)
 
 
 class RelationshipUpsertDTO(BaseModel):

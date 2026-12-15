@@ -104,9 +104,7 @@ def analyst_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, An
 
     # Tạo bảng dữ liệu nguồn mẫu ngay trong SQLite
     with eng.begin() as conn:
-        conn.exec_driver_sql(
-            "CREATE TABLE FACT_SALES_DEMO (ID INTEGER PRIMARY KEY, BRANCH_NAME TEXT, AMOUNT INTEGER)"
-        )
+        conn.exec_driver_sql("CREATE TABLE FACT_SALES_DEMO (ID INTEGER PRIMARY KEY, BRANCH_NAME TEXT, AMOUNT INTEGER)")
         conn.exec_driver_sql(
             "INSERT INTO FACT_SALES_DEMO (ID, BRANCH_NAME, AMOUNT) VALUES (1, 'Hà Nội', 100), (2, 'Đà Nẵng', 250)"
         )
@@ -296,7 +294,9 @@ def test_ai_analyst_service_flow_anti_idor_and_audit(analyst_env: dict[str, Any]
     # Phương án B: cấu hình field gửi LLM theo MODEL_ID
     cfg0 = get_model_ai_fields_config(op1, 10, 100)
     assert cfg0.ok and cfg0.data["total_fields"] == 2
-    save_cfg = save_model_ai_fields_config(op1, AiAnalystModelFieldCfgDTO(model_id=10, field_codes=["BRANCH_NAME", "AMOUNT"]))
+    save_cfg = save_model_ai_fields_config(
+        op1, AiAnalystModelFieldCfgDTO(model_id=10, field_codes=["BRANCH_NAME", "AMOUNT"])
+    )
     assert save_cfg.ok
     cfg1 = get_model_ai_fields_config(op1, 10, 100)
     assert cfg1.data["selected_codes"] == ["BRANCH_NAME", "AMOUNT"]
@@ -344,11 +344,15 @@ def test_ai_analyst_service_flow_anti_idor_and_audit(analyst_env: dict[str, Any]
     # Tạo 2 phiên trùng tiêu đề mặc định -> tự đánh số tránh trùng tên & tự đổi theo câu hỏi đầu
     s_dup1 = create_session(
         op1,
-        AiAnalystSessionCreateDTO(title="Phân tích dữ liệu mới", model_id=10, model_version_id=100, ollama_model="qwen2.5:7b"),
+        AiAnalystSessionCreateDTO(
+            title="Phân tích dữ liệu mới", model_id=10, model_version_id=100, ollama_model="qwen2.5:7b"
+        ),
     )
     s_dup2 = create_session(
         op1,
-        AiAnalystSessionCreateDTO(title="Phân tích dữ liệu mới", model_id=10, model_version_id=100, ollama_model="qwen2.5:7b"),
+        AiAnalystSessionCreateDTO(
+            title="Phân tích dữ liệu mới", model_id=10, model_version_id=100, ollama_model="qwen2.5:7b"
+        ),
     )
     assert s_dup1.ok and s_dup2.ok
     assert s_dup1.data["title"] != s_dup2.data["title"]
@@ -396,9 +400,7 @@ def test_ai_analyst_service_flow_anti_idor_and_audit(analyst_env: dict[str, Any]
 
     # Kiểm tra audit log đã ghi export
     with eng.connect() as conn:
-        audits = conn.execute(
-            select(recon_audit_log).where(recon_audit_log.c.ENTITY == "AI_ANALYST_MSG")
-        ).all()
+        audits = conn.execute(select(recon_audit_log).where(recon_audit_log.c.ENTITY == "AI_ANALYST_MSG")).all()
         assert len(audits) >= 2
 
     # op2 không được xóa phiên của op1
@@ -438,7 +440,9 @@ def test_stale_orphaned_running_message_auto_recovered(analyst_env: dict[str, An
     eng = analyst_env["engine"]
     sres = create_session(
         op1,
-        AiAnalystSessionCreateDTO(title="Phiên gián đoạn", model_id=10, model_version_id=100, ollama_model="qwen2.5:7b"),
+        AiAnalystSessionCreateDTO(
+            title="Phiên gián đoạn", model_id=10, model_version_id=100, ollama_model="qwen2.5:7b"
+        ),
     )
     assert sres.ok
     sid = int(sres.data["id"])
@@ -566,3 +570,330 @@ def test_ai_analyst_multi_llm_from_ocr_provider(analyst_env: dict[str, Any]) -> 
     raw_txt, metrics = prov_oai.chat_completion([{"role": "user", "content": "test"}])
     assert '"summary":"ok"' in raw_txt
     assert metrics == {"prompt_tokens": 12, "eval_tokens": 8}
+
+
+_FAKE_REPLY_OK = (
+    '{"intent":{"dimensions":[{"field_id":11}],"measures":[{"measure_id":21}],'
+    '"visual_type":"BAR","limit":50},'
+    '"chart_spec":{"chart_type":"bar","title":"Doanh thu theo chi nhánh","x_field":"BRANCH_NAME","y_fields":["TOTAL_AMOUNT"]},'
+    '"summary":"Tổng doanh thu theo chi nhánh."}'
+)
+
+
+def _create_demo_session(op1: Any, title: str) -> int:
+    from app.schemas.ai_analyst import AiAnalystSessionCreateDTO
+    from app.services.ai_analyst import create_session
+
+    res = create_session(
+        op1,
+        AiAnalystSessionCreateDTO(title=title, model_id=10, model_version_id=100, ollama_model="qwen2.5:7b"),
+    )
+    assert res.ok, res.message
+    return int(res.data["id"])
+
+
+def test_tc_fn_04_tc_sec_03_live_cache_isolated_by_msg_and_username(analyst_env: dict[str, Any]) -> None:
+    """TC-FN-04/TC-SEC-03: cache khóa (msg_id, username) — user B không đọc được cache user A."""
+    from app.schemas.ai_analyst import AiAnalystAskDTO
+    from app.services.ai_analyst import (
+        _LIVE_QUERY_RESULTS,
+        _cache_live_query_result,
+        ask_question,
+        delete_session,
+        get_cached_query_result,
+        get_message_table_page,
+    )
+
+    # Cô lập trực tiếp ở tầng cache.
+    _cache_live_query_result(999001, "op1", {"rows": [{"BRANCH_NAME": "Hà Nội"}], "total": 1})
+    try:
+        assert get_cached_query_result(999001, "op1") is not None
+        assert get_cached_query_result(999001, "op2") is None
+        assert get_cached_query_result(999001, "") is None
+        assert get_cached_query_result(999001) is None
+    finally:
+        _LIVE_QUERY_RESULTS.pop((999001, "op1"), None)
+
+    # Qua luồng ask thật: cache ghi dưới username của người hỏi.
+    op1, op2 = analyst_env["op1"], analyst_env["op2"]
+    sess_id = _create_demo_session(op1, "Phiên kiểm tra cache")
+    ask_res = ask_question(
+        op1,
+        AiAnalystAskDTO(session_id=sess_id, question="Doanh thu theo chi nhánh?"),
+        ollama_client=_FakeOllamaClient(_FAKE_REPLY_OK),  # type: ignore[arg-type]
+    )
+    assert ask_res.ok, ask_res.message
+    msg_id = int(ask_res.data["assistant_message"]["id"])
+    cached_a = get_cached_query_result(msg_id, "op1")
+    assert cached_a is not None and int(cached_a.get("total") or 0) == 2
+    assert get_cached_query_result(msg_id, "op2") is None
+
+    # User B cũng không lấy được trang bảng của message thuộc user A.
+    page_b = get_message_table_page(op2, msg_id, page=1, page_size=20)
+    assert not page_b.ok and page_b.code == ErrorCode.FORBIDDEN
+    delete_session(op1, sess_id)
+
+
+def test_tc_fn_04_fallback_provider_on_429_and_timeout(analyst_env: dict[str, Any]) -> None:
+    """TC-FN-04: provider chính lỗi 429/timeout -> tự chuyển FALLBACK_PROVIDER_ID; lỗi khác không fallback."""
+    from app.core.crypto import encrypt_secret
+    from app.core.time import utc_now_naive
+    from app.db.metadata import recon_ocr_provider
+    from app.engine.ollama_client import OllamaClientError
+    from app.schemas.errors import ServiceError
+    from app.services.ai_analyst import _build_llm_client_with_fallback, _run_planner_with_optional_fallback
+
+    eng = analyst_env["engine"]
+    now = utc_now_naive()
+    with eng.begin() as conn:
+        r_fb = conn.execute(
+            recon_ocr_provider.insert().values(
+                CODE="FB_PROVIDER",
+                NAME="Provider Dự Phòng",
+                PROVIDER_TYPE="OPENAI_COMPATIBLE",
+                BASE_URL="https://api.openai.com/v1",
+                MODEL_NAME="gpt-4o-mini",
+                EXEC_MODE="TEXT_ONLY",
+                API_KEY_ENC=encrypt_secret("secret-fallback-key"),
+                TIMEOUT_SEC=90,
+                PRIORITY=2,
+                ALLOW_PRIVATE_NET="N",
+                IS_DEFAULT="N",
+                IS_ACTIVE="Y",
+                CREATED_BY="admin",
+                CREATED_AT=now,
+                UPDATED_BY="admin",
+                UPDATED_AT=now,
+                ROW_VERSION=1,
+            )
+        )
+        fb_id = int(r_fb.inserted_primary_key[0])
+        r_main = conn.execute(
+            recon_ocr_provider.insert().values(
+                CODE="MAIN_PROVIDER",
+                NAME="Provider Chính",
+                PROVIDER_TYPE="OPENAI_COMPATIBLE",
+                BASE_URL="https://api.openai.com/v1",
+                MODEL_NAME="gpt-4o",
+                EXEC_MODE="TEXT_ONLY",
+                API_KEY_ENC=encrypt_secret("secret-main-key"),
+                TIMEOUT_SEC=90,
+                PRIORITY=1,
+                ALLOW_PRIVATE_NET="N",
+                IS_DEFAULT="Y",
+                IS_ACTIVE="Y",
+                FALLBACK_PROVIDER_ID=fb_id,
+                CREATED_BY="admin",
+                CREATED_AT=now,
+                UPDATED_BY="admin",
+                UPDATED_AT=now,
+                ROW_VERSION=1,
+            )
+        )
+        main_id = int(r_main.inserted_primary_key[0])
+
+    _primary, display_name, _lock, fallback_tuple = _build_llm_client_with_fallback(f"provider:{main_id}")
+    assert "Provider Chính" in display_name
+    assert fallback_tuple is not None
+    assert "Provider Dự Phòng" in fallback_tuple[1]
+
+    bundle: dict[str, Any] = {
+        "model": {"id": 10, "code": "DEMO_SALES", "name": "Doanh thu Demo"},
+        "version": {"id": 100, "version_no": 1, "status": "ACTIVE"},
+        "tables": [
+            {
+                "id": 1,
+                "alias": "fact",
+                "source_object": "FACT_SALES_DEMO",
+                "table_role": "FACT",
+                "is_visible": True,
+                "fields": [
+                    {
+                        "id": 11,
+                        "table_id": 1,
+                        "field_code": "BRANCH_NAME",
+                        "source_column": "BRANCH_NAME",
+                        "display_name": "Chi nhánh",
+                        "data_type": "STRING",
+                        "field_role": "DIMENSION",
+                        "is_visible": True,
+                        "default_agg": None,
+                    },
+                    {
+                        "id": 12,
+                        "table_id": 1,
+                        "field_code": "AMOUNT",
+                        "source_column": "AMOUNT",
+                        "display_name": "Doanh thu",
+                        "data_type": "NUMBER",
+                        "field_role": "MEASURE_SOURCE",
+                        "is_visible": True,
+                        "default_agg": "SUM",
+                    },
+                ],
+            }
+        ],
+        "relationships": [],
+        "measures": [
+            {
+                "id": 21,
+                "code": "TOTAL_AMOUNT",
+                "name": "Tổng doanh thu",
+                "measure_type": "SIMPLE",
+                "table_id": 1,
+                "base_field_id": 12,
+                "aggregation": "SUM",
+                "is_visible": True,
+            }
+        ],
+        "rls_policies": [],
+    }
+
+    class _FailingClient:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+            self.calls = 0
+
+        def chat(self, **_kwargs: Any) -> Any:
+            self.calls += 1
+            raise self._exc
+
+    def _run_with_primary(primary: Any, fallback_client: Any) -> Any:
+        return _run_planner_with_optional_fallback(
+            primary,
+            (fallback_client, "Provider Dự Phòng · gpt-4o-mini", False),
+            model_name="Provider Chính · gpt-4o",
+            question="Doanh thu theo chi nhánh?",
+            bundle=bundle,
+            history_ctx=[],
+            previous_intent=None,
+            allowed_field_codes=None,
+            sample_values_map=None,
+            verified_queries=None,
+            needs_cpu_lock=False,
+            on_progress=None,
+        )
+
+    # 429 (mã OCR_PROVIDER_CALL_FAILED) và timeout (OCR_OLLAMA_UNREACHABLE) đều fallback.
+    for exc in (
+        OllamaClientError("Provider trả về HTTP 429 Too Many Requests", details={"status_code": 429}),
+        OllamaClientError("Hết thời gian chờ khi gọi nhà cung cấp.", code=ErrorCode.OCR_OLLAMA_UNREACHABLE.value),
+    ):
+        plan, used_model = _run_with_primary(_FailingClient(exc), _FakeOllamaClient(_FAKE_REPLY_OK))
+        assert used_model == "Provider Dự Phòng · gpt-4o-mini"
+        assert plan.intent["dimensions"][0]["field_id"] == 11
+        assert plan.trace_steps[0]["key"] == "fallback_provider"
+
+    # Lỗi kiểm chứng intent (không phải lỗi provider) thì không gọi fallback.
+    fallback_must_not_run = _FailingClient(AssertionError("fallback không được gọi cho lỗi validation"))
+    with pytest.raises(ServiceError):
+        _run_with_primary(_FakeOllamaClient("không phải JSON"), fallback_must_not_run)
+    assert fallback_must_not_run.calls == 0
+
+
+def test_tc_fn_07_zero_row_value_suggestion(analyst_env: dict[str, Any]) -> None:
+    """TC-FN-07: gợi ý giá trị gần khớp khi 0 dòng — trực tiếp và qua luồng ask."""
+    from app.schemas.ai_analyst import AiAnalystAskDTO
+    from app.schemas.semantic_query import SemanticQueryIntent
+    from app.services.ai_analyst import _build_zero_row_suggestion, ask_question, delete_session
+
+    bundle = {
+        "tables": [
+            {
+                "id": 1,
+                "fields": [
+                    {"id": 11, "field_code": "BRANCH_NAME", "display_name": "Chi nhánh"},
+                ],
+            }
+        ]
+    }
+    samples = {11: ["Hà Nội", "Đà Nẵng"]}
+
+    def _intent(value: str) -> SemanticQueryIntent:
+        return SemanticQueryIntent(
+            model_version_id=100,
+            dimensions=[{"field_id": 11}],
+            measures=[{"measure_id": 21}],
+            filters=[{"field_id": 11, "operator": "=", "value": value}],
+        )
+
+    hint = _build_zero_row_suggestion(_intent("Ha Noi"), samples, bundle)
+    assert hint is not None
+    assert "Chi nhánh" in hint and "Hà Nội" in hint
+    # Giá trị đã đúng chính xác hoặc không gần giá trị nào thì không gợi ý.
+    assert _build_zero_row_suggestion(_intent("Hà Nội"), samples, bundle) is None
+    assert _build_zero_row_suggestion(_intent("Cần Thơ"), samples, bundle) is None
+    assert _build_zero_row_suggestion(_intent("Ha Noi"), {}, bundle) is None
+
+    # Qua luồng ask: filter 'Ha Noi' (thiếu dấu) trả 0 dòng + gợi ý 'Hà Nội' trong nội dung/warnings.
+    op1 = analyst_env["op1"]
+    sess_id = _create_demo_session(op1, "Phiên gợi ý 0 dòng")
+    reply_zero = (
+        '{"intent":{"dimensions":[{"field_id":11}],"measures":[{"measure_id":21}],'
+        '"filters":[{"field_id":11,"operator":"=","value":"Ha Noi"}],'
+        '"visual_type":"BAR","limit":50},'
+        '"chart_spec":{"chart_type":"bar","title":"Doanh thu Hà Nội","x_field":"BRANCH_NAME","y_fields":["TOTAL_AMOUNT"]},'
+        '"summary":"Doanh thu chi nhánh Ha Noi."}'
+    )
+    ask_res = ask_question(
+        op1,
+        AiAnalystAskDTO(session_id=sess_id, question="Doanh thu chi nhánh Ha Noi?"),
+        ollama_client=_FakeOllamaClient(reply_zero),  # type: ignore[arg-type]
+    )
+    assert ask_res.ok, ask_res.message
+    asst = ask_res.data["assistant_message"]
+    assert asst["row_count"] == 0
+    assert "Gợi ý:" in asst["content"]
+    assert "Hà Nội" in asst["content"]
+    assert any("Hà Nội" in w for w in (asst["trace"].get("warnings") or []))
+    delete_session(op1, sess_id)
+
+
+def test_tc_fn_10_verified_query_upsert_list_delete_via_service(analyst_env: dict[str, Any]) -> None:
+    """TC-FN-10: verified query upsert/list/delete qua service; user khác không lưu mẫu từ phiên không phải của mình."""
+    from app.schemas.ai_analyst import AiAnalystAskDTO
+    from app.services.ai_analyst import (
+        ask_question,
+        delete_session,
+        list_model_verified_queries,
+        remove_verified_query,
+        verify_analyst_message_query,
+    )
+
+    op1, op2 = analyst_env["op1"], analyst_env["op2"]
+    sess_id = _create_demo_session(op1, "Phiên verified query")
+    ask_res = ask_question(
+        op1,
+        AiAnalystAskDTO(session_id=sess_id, question="Doanh thu theo chi nhánh?"),
+        ollama_client=_FakeOllamaClient(_FAKE_REPLY_OK),  # type: ignore[arg-type]
+    )
+    assert ask_res.ok, ask_res.message
+    msg_id = int(ask_res.data["assistant_message"]["id"])
+
+    # Anti-IDOR: op2 không lưu mẫu từ message của op1.
+    idor = verify_analyst_message_query(op2, msg_id)
+    assert not idor.ok and idor.code == ErrorCode.FORBIDDEN
+
+    saved = verify_analyst_message_query(op1, msg_id)
+    assert saved.ok, saved.message
+    vq_id = int(saved.data["verified_query_id"])
+    assert saved.data["question_pattern"] == "Doanh thu theo chi nhánh?"
+
+    listed = list_model_verified_queries(op1, 10)
+    assert listed.ok
+    assert [int(v["id"]) for v in listed.data] == [vq_id]
+    assert listed.data[0]["question_pattern"] == "Doanh thu theo chi nhánh?"
+    assert '"field_id": 11' in listed.data[0]["intent_json"]
+    assert listed.data[0]["use_count"] == 1
+
+    # Lưu lại cùng câu hỏi -> upsert cùng bản ghi, use_count tăng, không nhân bản.
+    saved_again = verify_analyst_message_query(op1, msg_id)
+    assert saved_again.ok and int(saved_again.data["verified_query_id"]) == vq_id
+    listed2 = list_model_verified_queries(op1, 10)
+    assert len(listed2.data) == 1
+    assert listed2.data[0]["use_count"] == 2
+
+    removed = remove_verified_query(op1, vq_id)
+    assert removed.ok and int(removed.data["deleted_id"]) == vq_id
+    assert list_model_verified_queries(op1, 10).data == []
+    delete_session(op1, sess_id)

@@ -183,7 +183,9 @@ def sample_dimension_values(
                 if dialect == "ORACLE":
                     sql = f"SELECT DISTINCT {col_sql} FROM {tbl_sql} WHERE {col_sql} IS NOT NULL AND ROWNUM <= {int(max_values)}"
                 else:
-                    sql = f"SELECT DISTINCT {col_sql} FROM {tbl_sql} WHERE {col_sql} IS NOT NULL LIMIT {int(max_values)}"
+                    sql = (
+                        f"SELECT DISTINCT {col_sql} FROM {tbl_sql} WHERE {col_sql} IS NOT NULL LIMIT {int(max_values)}"
+                    )
                 ok, _r, _d = check_report_sql(sql)
                 if not ok:
                     continue
@@ -246,7 +248,9 @@ def _build_zero_row_suggestion(
             close = [s for s in samples if rv_norm in _strip_accents(s) or _strip_accents(s) in rv_norm]
             if close:
                 lbl = field_labels.get(int(flt.field_id), str(flt.field_id))
-                hints.append(f"Trường '{lbl}' không có '{rv}'; giá trị gần giống trong dữ liệu: {', '.join(close[:5])}.")
+                hints.append(
+                    f"Trường '{lbl}' không có '{rv}'; giá trị gần giống trong dữ liệu: {', '.join(close[:5])}."
+                )
     return " ".join(hints) if hints else None
 
 
@@ -294,7 +298,9 @@ def _mark_orphaned_running_messages(eng: Any, msgs: list[dict[str, Any]]) -> lis
                 s = dict(st)
                 if str(s.get("status") or "").upper() == "RUNNING":
                     s["status"] = "ERROR"
-                    s["detail"] = "Tác vụ xử lý bị gián đoạn (server khởi động lại hoặc dừng giữa chừng). Vui lòng gửi lại câu hỏi."
+                    s["detail"] = (
+                        "Tác vụ xử lý bị gián đoạn (server khởi động lại hoặc dừng giữa chừng). Vui lòng gửi lại câu hỏi."
+                    )
                 clean_steps.append(s)
             trace["steps"] = clean_steps
             update_message_execution(
@@ -342,7 +348,9 @@ def resolve_ollama_runtime_config(timeout_override: int | None = None) -> dict[s
     import os
 
     settings = get_settings()
-    base_url = os.environ.get("OLLAMA_BASE_URL") or getattr(settings, "OLLAMA_BASE_URL", None) or DEFAULT_OLLAMA_BASE_URL
+    base_url = (
+        os.environ.get("OLLAMA_BASE_URL") or getattr(settings, "OLLAMA_BASE_URL", None) or DEFAULT_OLLAMA_BASE_URL
+    )
     env_timeout = os.environ.get("OLLAMA_TIMEOUT_SEC")
     timeout_sec = int(env_timeout) if env_timeout and env_timeout.isdigit() else DEFAULT_AI_ANALYST_TIMEOUT_SEC
     allow_private_net = False
@@ -416,11 +424,7 @@ def _instantiate_provider_row(
 
     ptype = str(prov["PROVIDER_TYPE"] or "OPENAI_COMPATIBLE").upper()
     default_t = int(prov.get("TIMEOUT_SEC") or DEFAULT_AI_ANALYST_TIMEOUT_SEC)
-    eff_timeout = (
-        max(15, min(1800, int(timeout_override)))
-        if timeout_override is not None
-        else max(30, default_t)
-    )
+    eff_timeout = max(15, min(1800, int(timeout_override))) if timeout_override is not None else max(30, default_t)
     provider = build_llm_provider(
         {
             "id": int(prov["ID"]),
@@ -607,20 +611,22 @@ def _enrich_column_labels(
 
     enriched: list[dict[str, Any]] = []
     for col in columns:
-        c = dict(col)
-        raw_name = str(c.get("name") or c.get("key") or "")
+        col_dict = dict(col)
+        raw_name = str(col_dict.get("name") or col_dict.get("key") or "")
         up = raw_name.upper()
         if up in alias_label_map:
-            c["label"] = alias_label_map[up]
+            col_dict["label"] = alias_label_map[up]
         elif up in measure_by_code:
-            c["label"] = str(measure_by_code[up].get("name") or raw_name)
+            col_dict["label"] = str(measure_by_code[up].get("name") or raw_name)
         elif up in field_by_code:
-            c["label"] = str(field_by_code[up].get("display_name") or raw_name)
-        enriched.append(c)
+            col_dict["label"] = str(field_by_code[up].get("display_name") or raw_name)
+        enriched.append(col_dict)
     return enriched
 
 
-def _compile_sql_preview(bundle: dict[str, Any], intent: SemanticQueryIntent, *, username: str) -> tuple[str, dict[str, Any], str]:
+def _compile_sql_preview(
+    bundle: dict[str, Any], intent: SemanticQueryIntent, *, username: str
+) -> tuple[str, dict[str, Any], str]:
     ds_info = bundle.get("data_source") or {}
     db_type = str(ds_info.get("db_type") or "SQLITE").upper()
     resolved = resolve_semantic_plan(intent, bundle)
@@ -782,7 +788,9 @@ def list_sessions(ctx: Ctx) -> list[dict[str, Any]]:
 @service
 @requires_menu("ai_analyst")
 def create_session(ctx: Ctx, payload: AiAnalystSessionCreateDTO | dict[str, Any]) -> dict[str, Any]:
-    dto = payload if isinstance(payload, AiAnalystSessionCreateDTO) else AiAnalystSessionCreateDTO.model_validate(payload)
+    dto = (
+        payload if isinstance(payload, AiAnalystSessionCreateDTO) else AiAnalystSessionCreateDTO.model_validate(payload)
+    )
     eng = get_recon_engine()
     now = utc_now_naive()
     with eng.begin() as conn:
@@ -868,7 +876,10 @@ def verify_analyst_message_query(ctx: Ctx, msg_id: int) -> dict[str, Any]:
         if msg is None:
             raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy tin nhắn cần lưu mẫu.")
         sess = _check_session_owner(ctx, get_session(conn, int(msg["SESSION_ID"])))
+        if not msg.get("INTENT_JSON"):
+            raise ServiceError(ErrorCode.VALIDATION_ERROR, "Tin nhắn này chưa có truy vấn để lưu làm mẫu kiểm chứng.")
         question_text = str(sess["TITLE"])
+        msgs = list_messages_for_session(conn, int(sess["ID"]))
         for idx, m in enumerate(msgs):
             if int(m["ID"]) == int(msg_id) and idx > 0 and str(msgs[idx - 1]["ROLE"]) == "USER":
                 question_text = str(msgs[idx - 1]["CONTENT"])
@@ -963,7 +974,10 @@ def _run_planner_with_optional_fallback(
     try:
         return _invoke(client, model_name, needs_cpu_lock), model_name
     except ServiceError as exc:
-        if fallback is None or exc.code not in (ErrorCode.OCR_PROVIDER_CALL_FAILED, ErrorCode.OLLAMA_UNAVAILABLE):
+        if fallback is None or exc.code not in (
+            ErrorCode.OCR_PROVIDER_CALL_FAILED,  # gồm HTTP 429 từ provider
+            ErrorCode.OCR_OLLAMA_UNREACHABLE,  # gồm timeout/không kết nối được
+        ):
             raise
         fb_client, fb_name, fb_lock = fallback
         plan_fb = _invoke(fb_client, fb_name, fb_lock)
@@ -1087,7 +1101,11 @@ def _execute_ask_pipeline(
                 )
                 asst_row = get_message(conn, asst_msg_id)
             assert asst_row is not None
-            return _serialize_message(asst_row), {"columns": [], "rows": [], "row_count": 0, "total": 0}, plan_dto.attempts
+            return (
+                _serialize_message(asst_row),
+                {"columns": [], "rows": [], "row_count": 0, "total": 0},
+                plan_dto.attempts,
+            )
 
         intent = SemanticQueryIntent.model_validate(plan_dto.intent)
         t_comp = time.perf_counter()
@@ -1144,7 +1162,7 @@ def _execute_ask_pipeline(
         if total_rows == 0:
             zero_hint = _build_zero_row_suggestion(intent, sample_values_map or {}, bundle)
             if zero_hint:
-                summary_text = f"{summary_text}\n💡 Gợi ý: {zero_hint}"
+                summary_text = f"{summary_text}\nGợi ý: {zero_hint}"
                 trace_extra["warnings"] = [*list(trace_extra.get("warnings") or []), zero_hint]
 
         duration_ms = int((time.perf_counter() - started) * 1000)
@@ -1452,7 +1470,9 @@ def get_model_ai_fields_config(ctx: Ctx, model_id: int, version_id: int) -> dict
 @requires_menu("ai_analyst")
 def save_model_ai_fields_config(ctx: Ctx, payload: AiAnalystModelFieldCfgDTO | dict[str, Any]) -> dict[str, Any]:
     """Lưu danh sách trường được phép gửi LLM cho một Semantic Model (Phương án B)."""
-    dto = payload if isinstance(payload, AiAnalystModelFieldCfgDTO) else AiAnalystModelFieldCfgDTO.model_validate(payload)
+    dto = (
+        payload if isinstance(payload, AiAnalystModelFieldCfgDTO) else AiAnalystModelFieldCfgDTO.model_validate(payload)
+    )
     eng = get_recon_engine()
     now = utc_now_naive()
     with eng.begin() as conn:

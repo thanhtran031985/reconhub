@@ -100,6 +100,7 @@ class ResolvedCalculation(BaseModel):
     time_dim_alias: str | None = None
     compare_mode: Literal["PREVIOUS_PERIOD", "SAME_PERIOD_LAST_YEAR"] = "PREVIOUS_PERIOD"
     output_metric: Literal["PREVIOUS_VALUE", "DIFF", "PCT_CHANGE"] = "PCT_CHANGE"
+    lag_offset: int = 1
 
 
 class ResolvedRankSpec(BaseModel):
@@ -643,6 +644,19 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
             time_dim_alias = date_dims[-1].output_alias
             if not part_cols:
                 part_cols = [d.output_alias for d in selected_dims if d.output_alias != time_dim_alias]
+            if (calc.compare_mode or "PREVIOUS_PERIOD") == "SAME_PERIOD_LAST_YEAR":
+                lag_by_part = {"MONTH": 12, "QUARTER": 4, "YEAR": 1}
+                date_part = str(date_dims[-1].date_part or "").upper()
+                if date_part not in lag_by_part:
+                    _fail(
+                        ErrorCode.VALIDATION_ERROR,
+                        "So sánh cùng kỳ năm trước cần dimension thời gian theo tháng/quý/năm.",
+                    )
+                lag_offset = lag_by_part[date_part]
+            else:
+                lag_offset = 1
+        else:
+            lag_offset = 1
 
         resolved_calculations.append(
             ResolvedCalculation(
@@ -653,6 +667,7 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
                 time_dim_alias=time_dim_alias,
                 compare_mode=calc.compare_mode or "PREVIOUS_PERIOD",
                 output_metric=calc.output_metric,
+                lag_offset=lag_offset,
             )
         )
 

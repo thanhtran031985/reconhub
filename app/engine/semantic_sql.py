@@ -389,9 +389,13 @@ class _Compiler:
             else:
                 _fail(ErrorCode.MODEL_INVALID, f"Loại chính sách RLS '{policy.policy_type}' không hỗ trợ.")
         return predicates
+
     @staticmethod
     def _escape_like(text: str) -> str:
         return text.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
+
+    def _filter_predicate(self, flt: ResolvedFilter) -> str:
+        col = self._col(flt.table_id, flt.source_column)
         op = str(flt.operator).upper()
         dtype = str(flt.data_type).upper()
         bind_dtype = dtype if dtype in ("DATE", "DATETIME") else None
@@ -484,18 +488,23 @@ class _Compiler:
 
     # -- CTE Calculations & RankSpec (A1, A2) -----------------------------
     def _calc_select_expr(self, calc: ResolvedCalculation, src_alias: str) -> str:
-        q = lambda name: f"{src_alias}.{quote_identifier(name, self.dialect)}"
-        m_col = q(calc.measure_alias)
-    # -- CTE Calculations & RankSpec (A1, A2) -----------------------------
-    def _calc_select_expr(self, calc: ResolvedCalculation, src_alias: str) -> str:
         def q(name: str) -> str:
             return f"{src_alias}.{quote_identifier(name, self.dialect)}"
+
+        m_col = q(calc.measure_alias)
+        part_clause = ""
+        if calc.partition_by:
+            part_list = ", ".join(q(p) for p in calc.partition_by)
+            part_clause = f"PARTITION BY {part_list}"
+
+        if calc.calc_type == "PCT_OF_TOTAL":
+            over_sql = f"OVER ({part_clause})" if part_clause else "OVER ()"
             denom = f"SUM({m_col}) {over_sql}"
             return f"ROUND({safe_divide(f'({m_col} * 100.0)', denom)}, 2)"
 
         time_col = q(str(calc.time_dim_alias))
         order_part = f"{part_clause} ORDER BY {time_col} ASC" if part_clause else f"ORDER BY {time_col} ASC"
-        prev_expr = f"LAG({m_col}, 1) OVER ({order_part})"
+        prev_expr = f"LAG({m_col}, {int(calc.lag_offset)}) OVER ({order_part})"
         if calc.output_metric == "PREVIOUS_VALUE":
             return prev_expr
         if calc.output_metric == "DIFF":
@@ -593,9 +602,10 @@ class _Compiler:
             ord_col = f"r.{quote_identifier(rk.order_by_alias, self.dialect)}"
             rn_expr = f"ROW_NUMBER() OVER ({part_sql}ORDER BY {ord_col} {rk.direction})"
             top_bind = self.binder.add(int(rk.top_n))
+            outer_cols = ", ".join(f"ranked.{quote_identifier(str(c['name']), self.dialect)}" for c in output_columns)
             query_core = (
-                f"SELECT {rk_cols} FROM (SELECT {rk_cols}, {rn_expr} AS \"_RN\" FROM ({query_core}) r) ranked "
-                f"WHERE ranked.\"_RN\" <= {top_bind}"
+                f'SELECT {outer_cols} FROM (SELECT {rk_cols}, {rn_expr} AS "_RN" FROM ({query_core}) r) ranked '
+                f'WHERE ranked."_RN" <= {top_bind}'
             )
 
         order_aliases_upper = {s.output_alias.upper() for s in plan.resolved_sorts}

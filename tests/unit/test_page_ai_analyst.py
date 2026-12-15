@@ -166,3 +166,64 @@ def test_ai_analyst_render_chart_and_table_helpers() -> None:
     assert badge_txt == "Đã chọn: 1 / 2 trường"
     assert "Bảng A" in str(tree_nodes)
     assert "1/2" in str(tree_nodes)
+
+
+def test_tc_ui_01_message_bubble_shows_warnings_and_clarify_unsupported_badges() -> None:
+    """TC-UI-01: bong bóng assistant hiện warnings[] + badge CLARIFY/UNSUPPORTED; READY không cảnh báo thì ẩn khối."""
+    import app.ui.pages.ai_analyst as page
+
+    warning_text = "Đã chuyển toán tử lọc 'LIKE' trên trường 'Chi nhánh' sang 'CONTAINS'."
+
+    # Khối warnings độc lập.
+    block = page._render_msg_warnings_block({"trace": {"warnings": [warning_text], "intent_status": "READY"}})
+    assert block is not None
+    assert "ai-analyst-msg-warnings" in str(block)
+    assert warning_text in str(block)
+    assert "Cần làm rõ thêm" not in str(block)
+
+    # Không warnings + READY -> không render khối.
+    assert page._render_msg_warnings_block({"trace": {"warnings": [], "intent_status": "READY"}}) is None
+    assert page._render_msg_warnings_block({}) is None
+
+    # Bong bóng đầy đủ với CLARIFY + warnings.
+    clarify_msg = {
+        "id": 501,
+        "role": "ASSISTANT",
+        "status": "OK",
+        "content": "Bạn muốn xem doanh thu theo tháng hay theo quý?",
+        "row_count": 0,
+        "trace": {"warnings": [warning_text], "intent_status": "CLARIFY"},
+    }
+    rendered = str(page._render_single_message_item(clarify_msg, None, username="op1"))
+    assert "Cần làm rõ thêm" in rendered
+    assert warning_text in rendered
+    assert "ai-analyst-msg-warnings" in rendered
+    assert "Bạn muốn xem doanh thu theo tháng hay theo quý?" in rendered
+
+    # Bong bóng UNSUPPORTED (không warnings vẫn hiện badge).
+    unsupported_msg = {
+        "id": 502,
+        "role": "ASSISTANT",
+        "status": "OK",
+        "content": "Mô hình hiện tại không có dữ liệu tồn kho để trả lời.",
+        "row_count": 0,
+        "trace": {"warnings": [], "intent_status": "UNSUPPORTED"},
+    }
+    rendered2 = str(page._render_single_message_item(unsupported_msg, None, username="op1"))
+    assert "Ngoài khả năng hiện tại" in rendered2
+    assert "ai-analyst-msg-warnings" in rendered2
+
+    # Bong bóng READY có warnings (vd gợi ý 0 dòng) hiện text, không hiện badge trạng thái.
+    zero_hint = "Trường 'Chi nhánh' không có 'Ha Noi'; giá trị gần giống trong dữ liệu: Hà Nội."
+    ready_msg = {
+        "id": 503,
+        "role": "ASSISTANT",
+        "status": "OK",
+        "content": f"Doanh thu chi nhánh Ha Noi.\nGợi ý: {zero_hint}",
+        "row_count": 0,
+        "trace": {"warnings": [zero_hint], "intent_status": "READY"},
+    }
+    rendered3 = str(page._render_single_message_item(ready_msg, None, username="op1"))
+    assert zero_hint in rendered3
+    assert "Cần làm rõ thêm" not in rendered3
+    assert "Ngoài khả năng hiện tại" not in rendered3

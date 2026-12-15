@@ -112,6 +112,8 @@ def select_relevant_fields_for_question(
             score += 3
         if "FACT" in str(f.get("table") or "").upper():
             score += 2
+        if f.get("ai_preferred"):
+            score += 5
         scored.append((score, -idx, f))
 
     scored.sort(reverse=True)
@@ -138,6 +140,7 @@ def _compact_field_entry(
     syn = str(f.get("ai_synonyms") or "").strip()
     if syn:
         out["synonyms"] = syn
+        out["ai_preferred"] = True
     if sample_values:
         out["samples"] = [str(v) for v in sample_values[:15] if str(v).strip()]
     return out
@@ -275,6 +278,8 @@ def _build_system_prompt(
         line = f"{f['field_id']}|{f['code']}|{f['label']}|{f['type']}|{f.get('table', '')}"
         if f.get("synonyms"):
             line += f"|syn:{f['synonyms']}"
+        if f.get("ai_preferred"):
+            line += "|ai_preferred"
         if f.get("samples"):
             line += f"|samples:{','.join(f['samples'][:10])}"
         return line
@@ -308,7 +313,7 @@ def _build_system_prompt(
     vq_block = ""
     if verified_queries:
         examples_txt = "\n".join(
-            f"- Câu hỏi: \"{vq.get('question_pattern', '')}\" -> intent: {vq.get('intent_json', '{}')}"
+            f'- Câu hỏi: "{vq.get("question_pattern", "")}" -> intent: {vq.get("intent_json", "{}")}'
             for vq in verified_queries[:5]
         )
         vq_block = f"\nVÍ DỤ MẪU ĐÃ KIỂM CHỨNG (Verified Queries - ưu tiên tham khảo cách ánh xạ):\n{examples_txt}\n"
@@ -338,6 +343,7 @@ def _build_system_prompt(
         "}\n"
         f"Quy tắc lọc ngày: RELATIVE_DATE hỗ trợ {rel_dates_str}. BETWEEN dùng value là mảng 2 phần tử [from, to] (vd ['2026-12-01','2026-12-31']). "
         "Nếu cột có 'samples:', ưu tiên khớp đúng giá trị mẫu thực tế trong DB. "
+        "Khi hai cột trùng nhãn, ưu tiên cột có 'ai_preferred' và khớp 'synonyms' với cách gọi trong câu hỏi. "
         "Dùng filter_group với logic='OR' khi câu hỏi yêu cầu 'hoặc' giữa các điều kiện. Dùng having khi lọc tổng sau nhóm (vd 'tổng doanh thu > 1 tỷ'). "
         "Dùng calculations (PCT_OF_TOTAL hoặc PERIOD_OVER_PERIOD) khi hỏi tỉ trọng % hoặc tăng trưởng so với kỳ trước. "
         "Dùng rank_spec khi hỏi 'Top N mỗi <nhóm>'. "
@@ -361,6 +367,8 @@ def _normalize_single_filter_dict(
         return None
     fid = int(f["field_id"])
     op = str(f["operator"]).strip().upper()
+    orig_op = op
+    warnings_before = len(warnings)
     val = f.get("value")
 
     if field_types.get(fid) == "STRING":
@@ -401,7 +409,9 @@ def _normalize_single_filter_dict(
         op = "BETWEEN"
     elif op == "BETWEEN" and isinstance(val, str):
         val = [val, val]
-        warnings.append(f"Đã mở rộng điều kiện BETWEEN trên '{field_labels.get(fid, fid)}' thành khoảng [{val[0]}, {val[1]}].")
+        warnings.append(
+            f"Đã mở rộng điều kiện BETWEEN trên '{field_labels.get(fid, fid)}' thành khoảng [{val[0]}, {val[1]}]."
+        )
     elif op in ("IN", "NOT_IN") and val is not None and not isinstance(val, list):
         val = [val]
     if op in ("=", "!=", ">", "<", ">=", "<=") and isinstance(val, list):
@@ -413,6 +423,9 @@ def _normalize_single_filter_dict(
         elif len(val) > 2 and op == "=":
             op = "IN"
             warnings.append(f"Đã chuyển bộ lọc '=' với {len(val)} giá trị trên '{field_labels.get(fid, fid)}' sang IN.")
+    if op != orig_op and len(warnings) == warnings_before:
+        # Không âm thầm đổi nghĩa: mọi chuẩn hóa toán tử đều minh bạch qua warnings[] (TC-FN-03).
+        warnings.append(f"Đã chuyển toán tử lọc '{orig_op}' trên trường '{field_labels.get(fid, fid)}' sang '{op}'.")
     return {"field_id": fid, "operator": op, "value": val}
 
 
@@ -495,7 +508,11 @@ def _sanitize_intent_dict(
         m_fid = m.get("field_id")
         agg = str(m.get("aggregation") or "").strip().upper()
         m_alias_raw = str(m["alias"]).strip() if m.get("alias") else None
-        norm_m_flt = _normalize_filter_group_dict(m.get("filter"), field_types, field_labels, warnings) if m.get("filter") else None
+        norm_m_flt = (
+            _normalize_filter_group_dict(m.get("filter"), field_types, field_labels, warnings)
+            if m.get("filter")
+            else None
+        )
 
         if m_mid is not None and int(m_mid) in valid_measure_ids:
             if m_fid is not None:
@@ -505,9 +522,7 @@ def _sanitize_intent_dict(
         elif m_fid is not None:
             eff_agg = agg if agg in AGGREGATIONS else "SUM"
             if agg not in AGGREGATIONS:
-                warnings.append(
-                    f"Đã mặc định hàm tổng hợp SUM cho trường '{field_labels.get(int(m_fid), m_fid)}'."
-                )
+                warnings.append(f"Đã mặc định hàm tổng hợp SUM cho trường '{field_labels.get(int(m_fid), m_fid)}'.")
             mkey = (None, int(m_fid), eff_agg, m_alias_raw)
             clean_m = {"field_id": int(m_fid), "aggregation": eff_agg}
         elif m_mid is not None:
@@ -626,7 +641,11 @@ def _sanitize_intent_dict(
         if dir_val not in ("ASC", "DESC"):
             dir_val = "DESC" if "DESC" in dir_val else "ASC"
         tt = str(s.get("target_type") or "").strip().upper()
-        ref_raw = s.get("id") if s.get("id") is not None else (s.get("measure_id") if s.get("measure_id") is not None else s.get("field_id"))
+        ref_raw = (
+            s.get("id")
+            if s.get("id") is not None
+            else (s.get("measure_id") if s.get("measure_id") is not None else s.get("field_id"))
+        )
         ref_id = int(ref_raw) if ref_raw is not None and str(ref_raw).isdigit() else None
         alias_val = str(s["alias"]).strip() if s.get("alias") else None
 
@@ -766,8 +785,7 @@ def explain_compiled_sql(
         parts.append(f"nối (JOIN) qua {len(resolved.join_steps)} quan hệ: {joins}")
     if resolved.selected_dims:
         dims = ", ".join(
-            f"{d.source_column}" + (f" ({d.date_part})" if d.date_part else "")
-            for d in resolved.selected_dims
+            f"{d.source_column}" + (f" ({d.date_part})" if d.date_part else "") for d in resolved.selected_dims
         )
         parts.append(f"nhóm theo chiều: {dims}")
     if resolved.selected_measures:
@@ -777,7 +795,9 @@ def explain_compiled_sql(
         )
         parts.append(f"tính chỉ số: {meas}")
     if resolved.resolved_filter_group is not None:
-        parts.append(f"lọc theo cây điều kiện {resolved.resolved_filter_group.logic} ({len(resolved.resolved_filters)} điều kiện)")
+        parts.append(
+            f"lọc theo cây điều kiện {resolved.resolved_filter_group.logic} ({len(resolved.resolved_filters)} điều kiện)"
+        )
     elif resolved.resolved_filters:
         flts = ", ".join(f"{f.source_column} {f.operator}" for f in resolved.resolved_filters)
         parts.append(f"lọc theo: {flts}")
@@ -787,7 +807,9 @@ def explain_compiled_sql(
         calcs = ", ".join(f"{c.output_alias} ({c.calc_type})" for c in resolved.resolved_calculations)
         parts.append(f"tính hậu tổng hợp: {calcs}")
     if resolved.resolved_rank_spec is not None:
-        parts.append(f"lấy Top {resolved.resolved_rank_spec.top_n} mỗi nhóm theo {resolved.resolved_rank_spec.order_by_alias}")
+        parts.append(
+            f"lấy Top {resolved.resolved_rank_spec.top_n} mỗi nhóm theo {resolved.resolved_rank_spec.order_by_alias}"
+        )
     if resolved.resolved_rls:
         parts.append(f"áp dụng {len(resolved.resolved_rls)} chính sách bảo mật dòng (RLS)")
     if binds:
@@ -921,7 +943,9 @@ def plan_question_with_ollama(
                 resp = client.chat(**chat_kwargs)
                 raw_content = resp.content
                 metrics_obj = getattr(resp, "metrics", None)
-                metrics_dict = metrics_obj.to_dict() if metrics_obj is not None and hasattr(metrics_obj, "to_dict") else {}
+                metrics_dict = (
+                    metrics_obj.to_dict() if metrics_obj is not None and hasattr(metrics_obj, "to_dict") else {}
+                )
         except (OllamaClientError, OcrLlmError) as exc:
             call_ms = int((time.perf_counter() - t_call) * 1000)
             err_msg = getattr(exc, "message", str(exc))
@@ -961,10 +985,14 @@ def plan_question_with_ollama(
             summary = str(parsed.get("summary") or "").strip()[:4000]
 
             if intent_status in ("CLARIFY", "UNSUPPORTED"):
-                msg_out = clarify_msg or summary or (
-                    "Vui lòng làm rõ thêm tiêu chí phân tích (khoảng thời gian, chỉ số hoặc đơn vị cần xem)."
-                    if intent_status == "CLARIFY"
-                    else "Yêu cầu này hiện nằm ngoài phạm vi dữ liệu của Semantic Model đang chọn."
+                msg_out = (
+                    clarify_msg
+                    or summary
+                    or (
+                        "Vui lòng làm rõ thêm tiêu chí phân tích (khoảng thời gian, chỉ số hoặc đơn vị cần xem)."
+                        if intent_status == "CLARIFY"
+                        else "Yêu cầu này hiện nằm ngoài phạm vi dữ liệu của Semantic Model đang chọn."
+                    )
                 )
                 trace_steps[-1] = {
                     "step": step_idx,

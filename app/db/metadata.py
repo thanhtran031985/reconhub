@@ -1479,6 +1479,7 @@ recon_rpt_model_field = Table(
     Column("ENABLE_DATE_HIERARCHY", String(1), nullable=False, default="N"),
     Column("SENSITIVITY", String(20), nullable=False, default="NORMAL"),
     Column("DISPLAY_ORDER", Integer, nullable=False, default=10),
+    Column("AI_SYNONYMS", String(500), nullable=True),
     UniqueConstraint("TABLE_ID", "FIELD_CODE", name="uq_recon_rpt_model_fld_code"),
     UniqueConstraint("TABLE_ID", "SOURCE_COLUMN", name="uq_recon_rpt_model_fld_col"),
     CheckConstraint(
@@ -1531,6 +1532,7 @@ recon_rpt_model_measure = Table(
     Column("FORMAT_MASK", String(100), nullable=True),
     Column("FOLDER", String(100), nullable=True),
     Column("DESCRIPTION", String(500), nullable=True),
+    Column("AI_SYNONYMS", String(500), nullable=True),
     UniqueConstraint("MODEL_VERSION_ID", "CODE", name="uq_recon_rpt_model_meas_code"),
     UniqueConstraint("MODEL_VERSION_ID", "NAME", name="uq_recon_rpt_model_meas_name"),
     CheckConstraint("MEASURE_TYPE IN ('SIMPLE', 'CALCULATED')", name="ck_recon_rpt_model_meas_type"),
@@ -2930,6 +2932,30 @@ recon_ai_analyst_model_cfg = Table(
     Column("ALLOWED_FIELD_CODES_JSON", Text, nullable=False),
     Column("UPDATED_BY", String(60), nullable=False),
     Column("UPDATED_AT", DateTime, nullable=False),
+)
+
+# Task 1012 Đợt 3: Verified Queries (few-shot intent chuẩn theo Semantic Model).
+recon_ai_analyst_verified_q = Table(
+    "RECON_AI_ANALYST_VERIFIED_Q",
+    metadata,
+    pk_id_column(),
+    Column(
+        "MODEL_ID",
+        BigInteger().with_variant(Integer, "sqlite"),
+        ForeignKey("RECON_RPT_MODEL.ID", name="fk_ai_analyst_vq_model", ondelete="CASCADE"),
+        nullable=False,
+    ),
+    Column("QUESTION_PATTERN", String(500), nullable=False),
+    Column("NORMALIZED_KEY", String(500), nullable=False),
+    Column("INTENT_JSON", Text, nullable=False),
+    Column("CHART_SPEC_JSON", Text, nullable=True),
+    Column("USE_COUNT", Integer, nullable=False, default=1, server_default="1"),
+    Column("IS_ACTIVE", String(1), nullable=False, default="Y", server_default="Y"),
+    Column("CREATED_BY", String(60), nullable=False),
+    Column("CREATED_AT", DateTime, nullable=False),
+    Column("UPDATED_AT", DateTime, nullable=False),
+    CheckConstraint("IS_ACTIVE IN ('Y', 'N')", name="ck_ai_analyst_vq_active"),
+    Index("ix_ai_analyst_vq_model_act", "MODEL_ID", "IS_ACTIVE"),
 )
 
 

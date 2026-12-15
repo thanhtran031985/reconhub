@@ -1852,5 +1852,32 @@
     "migration_id": "0046_ops_comment_chat_ext",
     "task_id": null,
     "timestamp": "2026-12-12T16:16:58.437707+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_AI_ANALYST_VERIFIED_Q",
+    "migration_id": "0047_ai_analyst_verified_queries",
+    "task_id": null,
+    "timestamp": "2026-12-15T05:47:29.052264+00:00"
+  },
+  {
+    "after": "VARCHAR(500), nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_RPT_MODEL_FIELD.AI_SYNONYMS",
+    "migration_id": "0047_ai_analyst_verified_queries",
+    "task_id": null,
+    "timestamp": "2026-12-15T05:47:29.052264+00:00"
+  },
+  {
+    "after": "VARCHAR(500), nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_RPT_MODEL_MEASURE.AI_SYNONYMS",
+    "migration_id": "0047_ai_analyst_verified_queries",
+    "task_id": null,
+    "timestamp": "2026-12-15T05:47:29.052264+00:00"
   }
 ]

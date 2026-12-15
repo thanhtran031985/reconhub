@@ -161,7 +161,12 @@ def test_plan_question_valid_json() -> None:
     # Khi người dùng nêu rõ biểu đồ cột & LLM bỏ qua limit -> dùng limit=10000 và chart_type='bar'
     payload_no_limit = {
         "intent": {"dimensions": [{"field_id": 11}], "measures": [{"measure_id": 21}], "visual_type": "BAR"},
-        "chart_spec": {"chart_type": "bar", "title": "Biểu đồ cột", "x_field": "BRANCH_NAME", "y_fields": ["TOTAL_AMOUNT"]},
+        "chart_spec": {
+            "chart_type": "bar",
+            "title": "Biểu đồ cột",
+            "x_field": "BRANCH_NAME",
+            "y_fields": ["TOTAL_AMOUNT"],
+        },
         "summary": "Biểu đồ cột tổng doanh thu.",
     }
     client2 = _FakeOllamaClient([json.dumps(payload_no_limit, ensure_ascii=False)])
@@ -209,6 +214,7 @@ def test_plan_question_self_correction_on_hidden_or_bad_field() -> None:
     # Prompt sửa lỗi ở lượt 2 phải chứa thông báo lỗi của lượt 1
     assert any("lỗi" in str(m.get("content", "")).lower() for m in client.calls[1]["messages"])
 
+
 def test_plan_question_blocks_hidden_field_after_max_retries() -> None:
     bad_payload = {
         "intent": {
@@ -230,6 +236,7 @@ def test_plan_question_blocks_hidden_field_after_max_retries() -> None:
         )
     assert exc_info.value.message
     assert len(client.calls) == 2
+
 
 def test_plan_question_rejects_raw_sql_injection_output() -> None:
     client = _FakeOllamaClient(["DROP TABLE RECON_USER; SELECT * FROM RECON_USER;"])
@@ -294,7 +301,10 @@ def test_sanitize_normalizes_llm_sort_field_id_and_display_chart_labels() -> Non
         "intent": {
             "dimensions": [{"field_id": 11, "date_part": "DAY"}, {"field_id": 12, "date_part": "DAY"}],
             "measures": [{"field_id": 14, "aggregation": "SUM"}],
-            "filters": [{"field_id": 11, "operator": "IN", "value": "HN"}, {"field_id": 12, "operator": "BETWEEN", "value": ["2026-10-10", "2026-10-10"]}],
+            "filters": [
+                {"field_id": 11, "operator": "IN", "value": "HN"},
+                {"field_id": 12, "operator": "BETWEEN", "value": ["2026-10-10", "2026-10-10"]},
+            ],
             "sorts": [{"field_id": 14, "direction": "DESC"}],
             "visual_type": "TABLE",
             "limit": 10,
@@ -445,7 +455,12 @@ def test_sanitize_handles_sort_zero_id_and_single_list_scalar_filter() -> None:
 
     # Với câu hỏi Top N (limit < 10000) -> giải thích rõ giới hạn Top N dòng
     payload_top5 = {
-        "intent": {"dimensions": [{"field_id": 11}], "measures": [{"field_id": 14, "aggregation": "SUM"}], "limit": 5, "visual_type": "TABLE"},
+        "intent": {
+            "dimensions": [{"field_id": 11}],
+            "measures": [{"field_id": 14, "aggregation": "SUM"}],
+            "limit": 5,
+            "visual_type": "TABLE",
+        },
         "chart_spec": {"chart_type": "table", "title": "Top 5"},
         "summary": "Top 5",
     }
@@ -456,3 +471,265 @@ def test_sanitize_handles_sort_zero_id_and_single_list_scalar_filter() -> None:
         bundle=_sample_bundle(),
     )
     assert "giới hạn Top 5 dòng" in plan_top5.sql_explanation
+
+
+def _ready_payload(intent: dict[str, Any], chart_type: str = "bar") -> str:
+    return json.dumps(
+        {
+            "intent_status": "READY",
+            "intent": intent,
+            "chart_spec": {
+                "chart_type": chart_type,
+                "title": "Doanh thu",
+                "x_field": "BRANCH_NAME",
+                "y_fields": ["TOTAL_AMOUNT"],
+            },
+            "summary": "Tổng doanh thu theo chi nhánh.",
+        },
+        ensure_ascii=False,
+    )
+
+
+def _system_prompt_of(client: _FakeOllamaClient) -> str:
+    messages = client.calls[0]["messages"]
+    return str(next(m["content"] for m in messages if m.get("role") == "system"))
+
+
+def test_tc_fn_01_prompt_has_vn_today_and_all_16_relative_dates() -> None:
+    """TC-FN-01: prompt chứa ngày hiện tại giờ VN + đủ 16 RELATIVE_DATE_VALUES."""
+    from datetime import datetime, timezone
+
+    from app.schemas.semantic_query import RELATIVE_DATE_VALUES
+
+    assert len(RELATIVE_DATE_VALUES) == 16
+    payload = _ready_payload({"dimensions": [{"field_id": 11}], "measures": [{"measure_id": 21}], "visual_type": "BAR"})
+    client = _FakeOllamaClient([payload])
+    # 18:30 UTC ngày 15/12 = 01:30 giờ VN ngày 16/12 -> TODAY phải là 2026-12-16.
+    plan_question_with_ollama(
+        client,  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Doanh thu quý này theo chi nhánh?",
+        bundle=_sample_bundle(),
+        now=datetime(2026, 12, 15, 18, 30, tzinfo=timezone.utc),
+    )
+    prompt = _system_prompt_of(client)
+    assert "Hôm nay là 2026-12-16" in prompt
+    assert "Tháng 2026-12" in prompt
+    assert "Quý 2026-Q4" in prompt
+    assert "giờ Việt Nam" in prompt
+    for value in RELATIVE_DATE_VALUES:
+        assert value in prompt, value
+
+
+def test_tc_fn_01_relative_date_ranges_are_half_open() -> None:
+    """TC-FN-01: THIS_QUARTER/LAST_QUARTER/LAST_30_DAYS/MTD/YTD biên dịch khoảng nửa mở [start, end)."""
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+
+    from app.engine.semantic_planner import resolve_semantic_plan
+    from app.engine.semantic_sql import compile_semantic_query
+    from app.schemas.semantic_query import SemanticQueryIntent
+    from app.services.semantic_query import _prepare_binds
+
+    now_vn = datetime(2026, 12, 15, 10, 0, tzinfo=timezone(timedelta(hours=7)))
+    expected = {
+        "THIS_QUARTER": (datetime(2026, 10, 1), datetime(2027, 1, 1)),
+        "LAST_QUARTER": (datetime(2026, 7, 1), datetime(2026, 10, 1)),
+        "LAST_30_DAYS": (datetime(2026, 11, 16), datetime(2026, 12, 16)),
+        "MTD": (datetime(2026, 12, 1), datetime(2026, 12, 16)),
+        "YTD": (datetime(2026, 1, 1), datetime(2026, 12, 16)),
+    }
+    for value, (start, end) in expected.items():
+        intent = SemanticQueryIntent(
+            model_version_id=100,
+            dimensions=[{"field_id": 11}],
+            measures=[{"measure_id": 21}],
+            filters=[{"field_id": 12, "operator": "RELATIVE_DATE", "value": value}],
+            visual_type="TABLE",
+        )
+        resolved = resolve_semantic_plan(intent, _sample_bundle())
+        for dialect in ("SQLITE", "ORACLE"):
+            plan = compile_semantic_query(resolved, intent, username="admin", dialect=dialect, now=now_vn)  # type: ignore[arg-type]
+            assert sorted(v for v in plan.binds.values() if isinstance(v, datetime)) == [start, end], (value, dialect)
+            assert ">=" in plan.sql and "<" in plan.sql
+
+    # Thực thi thật: THIS_QUARTER gồm mốc đầu quý, loại mốc đầu quý sau và ngày trước quý.
+    intent = SemanticQueryIntent(
+        model_version_id=100,
+        dimensions=[{"field_id": 11}],
+        measures=[{"measure_id": 21}],
+        filters=[{"field_id": 12, "operator": "RELATIVE_DATE", "value": "THIS_QUARTER"}],
+        visual_type="TABLE",
+    )
+    plan_sq = compile_semantic_query(
+        resolve_semantic_plan(intent, _sample_bundle()), intent, username="admin", dialect="SQLITE", now=now_vn
+    )
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE FACT_SALES (BRANCH_NAME TEXT, TX_DATE TEXT, AMOUNT NUMBER)")
+    con.executemany(
+        "INSERT INTO FACT_SALES VALUES (?, ?, ?)",
+        [
+            ("HN", "2026-09-30 23:59:59", 1),
+            ("HN", "2026-10-01 00:00:00", 100),
+            ("HN", "2026-12-31 23:59:59", 200),
+            ("HN", "2027-01-01 00:00:00", 999),
+        ],
+    )
+    rows = con.execute(plan_sq.sql, _prepare_binds("SQLITE", plan_sq.binds, plan_sq.bind_types)).fetchall()
+    assert rows == [("HN", 300)]
+
+
+def test_tc_fn_02_previous_intent_in_prompt_and_followup_inherits() -> None:
+    """TC-FN-02: previous_intent vào prompt; câu nối tiếp kế thừa dim/measure, thay filter."""
+    previous = {
+        "model_version_id": 100,
+        "dimensions": [{"field_id": 11}],
+        "measures": [{"measure_id": 21}],
+        "filters": [{"field_id": 11, "operator": "=", "value": "HN"}],
+        "visual_type": "BAR",
+        "limit": 10000,
+    }
+    followup = _ready_payload(
+        {
+            "dimensions": [{"field_id": 11}],
+            "measures": [{"measure_id": 21}],
+            "filters": [{"field_id": 11, "operator": "=", "value": "GML"}],
+            "visual_type": "BAR",
+        }
+    )
+    client = _FakeOllamaClient([followup])
+    plan = plan_question_with_ollama(
+        client,  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Còn đơn vị GML thì sao?",
+        bundle=_sample_bundle(),
+        previous_intent=previous,
+    )
+    prompt = _system_prompt_of(client)
+    assert "previous_intent" in prompt
+    assert '"HN"' in prompt  # trạng thái lượt trước được bơm nguyên vẹn cho LLM
+    assert "KẾ THỪA previous_intent" in prompt
+    assert plan.intent["dimensions"] == [{"field_id": 11, "date_part": None, "alias": None}]
+    assert plan.intent["measures"][0]["measure_id"] == 21
+    assert plan.intent["filters"] == [{"field_id": 11, "operator": "=", "value": "GML"}]
+
+    # Không có previous_intent -> prompt không chứa khối trạng thái.
+    client2 = _FakeOllamaClient([followup])
+    plan_question_with_ollama(
+        client2,  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Doanh thu theo chi nhánh?",
+        bundle=_sample_bundle(),
+    )
+    assert "TRẠNG THÁI TRUY VẤN LIỀN TRƯỚC" not in _system_prompt_of(client2)
+
+
+def test_tc_fn_03_sanitize_warnings_and_clarify_unsupported() -> None:
+    """TC-FN-03: sanitize ghi warnings khi đổi toán tử/ép aggregation/bỏ date_part; CLARIFY/UNSUPPORTED."""
+    payload = _ready_payload(
+        {
+            "dimensions": [{"field_id": 11, "date_part": "DAY"}],
+            "measures": [{"field_id": 14, "aggregation": "MEDIAN"}],
+            "filters": [
+                {"field_id": 11, "operator": "STARTS_WITH", "value": "HN"},
+                {"field_id": 11, "operator": "LIKE", "value": "N"},
+            ],
+            "visual_type": "TABLE",
+        },
+        chart_type="table",
+    )
+    plan = plan_question_with_ollama(
+        _FakeOllamaClient([payload]),  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Doanh thu chi nhánh bắt đầu bằng HN?",
+        bundle=_sample_bundle(),
+    )
+    assert plan.intent["dimensions"][0]["date_part"] is None
+    assert plan.intent["measures"][0]["aggregation"] == "SUM"
+    assert [f["operator"] for f in plan.intent["filters"]] == ["LIKE_PREFIX", "CONTAINS"]
+    joined = "\n".join(plan.warnings)
+    assert "date_part='DAY'" in joined
+    assert "mặc định hàm tổng hợp SUM" in joined
+    assert "'STARTS_WITH'" in joined and "'LIKE_PREFIX'" in joined
+    assert "'LIKE'" in joined and "'CONTAINS'" in joined
+
+    for status, message in (
+        ("CLARIFY", "Bạn muốn xem doanh thu theo tháng hay theo quý?"),
+        ("UNSUPPORTED", "Mô hình hiện tại không có dữ liệu tồn kho để trả lời."),
+    ):
+        reply = json.dumps(
+            {"intent_status": status, "clarify_message": message, "summary": message},
+            ensure_ascii=False,
+        )
+        plan_status = plan_question_with_ollama(
+            _FakeOllamaClient([reply]),  # type: ignore[arg-type]
+            model_name="qwen2.5:7b",
+            question="Doanh thu và tồn kho theo chi nhánh?",
+            bundle=_sample_bundle(),
+        )
+        assert plan_status.intent_status == status
+        assert plan_status.clarify_message == message
+        assert plan_status.intent == {}
+        assert plan_status.attempts == 1
+
+
+def test_tc_fn_04_llm_chart_type_not_overridden_by_keywords() -> None:
+    """TC-FN-04: chart_type hợp lệ của LLM được giữ nguyên dù câu hỏi chứa từ khóa biểu đồ khác."""
+    intent = {"dimensions": [{"field_id": 11}], "measures": [{"measure_id": 21}], "visual_type": "LINE"}
+    plan = plan_question_with_ollama(
+        _FakeOllamaClient([_ready_payload(intent, chart_type="line")]),  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Vẽ biểu đồ tròn tỉ trọng doanh thu theo chi nhánh",
+        bundle=_sample_bundle(),
+    )
+    assert plan.chart_spec.chart_type == "line"
+
+    intent2 = {"dimensions": [{"field_id": 11}], "measures": [{"measure_id": 21}], "visual_type": "BAR"}
+    plan2 = plan_question_with_ollama(
+        _FakeOllamaClient([_ready_payload(intent2, chart_type="bar")]),  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Xem xu hướng biểu đồ đường doanh thu theo chi nhánh",
+        bundle=_sample_bundle(),
+    )
+    assert plan2.chart_spec.chart_type == "bar"
+
+
+def test_tc_fn_10_synonyms_ai_preferred_samples_and_verified_few_shot_in_prompt() -> None:
+    """TC-FN-10 (+TC-FN-07 prompt): synonyms/ai_preferred/sample_values/verified queries vào summary+prompt."""
+    bundle = _sample_bundle()
+    bundle["tables"][0]["fields"][0]["ai_synonyms"] = "đơn vị, chi nhánh phụ"
+    bundle["measures"][0]["ai_synonyms"] = "doanh số"
+
+    summary = summarize_semantic_model_for_ai(bundle, sample_values_map={11: ["Hà Nội", "GML"]})
+    branch_entry = next(f for f in summary["fields"] if f["code"] == "BRANCH_NAME")
+    assert branch_entry["synonyms"] == "đơn vị, chi nhánh phụ"
+    assert branch_entry["ai_preferred"] is True
+    assert branch_entry["samples"] == ["Hà Nội", "GML"]
+    assert summary["measures"][0]["synonyms"] == "doanh số"
+    # Field không khai synonyms thì không bị gắn ai_preferred.
+    date_entry = next(f for f in summary["fields"] if f["code"] == "TX_DATE")
+    assert "ai_preferred" not in date_entry
+
+    payload = _ready_payload({"dimensions": [{"field_id": 11}], "measures": [{"measure_id": 21}], "visual_type": "BAR"})
+    client = _FakeOllamaClient([payload])
+    plan_question_with_ollama(
+        client,  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Doanh số theo đơn vị?",
+        bundle=bundle,
+        sample_values_map={11: ["Hà Nội", "GML"]},
+        verified_queries=[
+            {
+                "question_pattern": "Doanh thu theo đơn vị?",
+                "intent_json": '{"dimensions": [{"field_id": 11}], "measures": [{"measure_id": 21}]}',
+            }
+        ],
+    )
+    prompt = _system_prompt_of(client)
+    assert "syn:đơn vị, chi nhánh phụ" in prompt
+    assert "ai_preferred" in prompt
+    assert "syn:doanh số" in prompt
+    assert "samples:Hà Nội,GML" in prompt
+    assert "VÍ DỤ MẪU ĐÃ KIỂM CHỨNG" in prompt
+    assert "Doanh thu theo đơn vị?" in prompt
+    assert '{"dimensions": [{"field_id": 11}], "measures": [{"measure_id": 21}]}' in prompt

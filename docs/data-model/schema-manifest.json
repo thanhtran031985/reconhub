@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-12T16:16:58.279808+00:00",
+  "generated_at": "2026-12-15T06:42:24.818384+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -356,6 +356,140 @@
       ],
       "source": {
         "migration": "0041_ai_analyst",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": []
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_RPT_MODEL.ID",
+          "name": "MODEL_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "QUESTION_PATTERN",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "NORMALIZED_KEY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "INTENT_JSON",
+          "nullable": false,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CHART_SPEC_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "USE_COUNT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "Y",
+          "foreign_key": null,
+          "name": "IS_ACTIVE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_BY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(60)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Câu hỏi mẫu đã kiểm chứng cho AI Analyst (few-shot theo Semantic Model)",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [
+        {
+          "column": "MODEL_ID",
+          "constraint_name": "fk_ai_analyst_vq_model",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_RPT_MODEL"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "MODEL_ID",
+            "IS_ACTIVE"
+          ],
+          "name": "ix_ai_analyst_vq_model_act",
+          "unique": false
+        }
+      ],
+      "name": "RECON_AI_ANALYST_VERIFIED_Q",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0047_ai_analyst_verified_queries",
         "model": "app/db/metadata.py"
       },
       "unique_constraints": []
@@ -11531,6 +11665,15 @@
           "primary_key": false,
           "type": "INTEGER",
           "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "AI_SYNONYMS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
         }
       ],
       "description": "Trường dữ liệu, định dạng và hiển thị trong mô hình",
@@ -11691,6 +11834,15 @@
           "default": null,
           "foreign_key": null,
           "name": "DESCRIPTION",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "AI_SYNONYMS",
           "nullable": true,
           "primary_key": false,
           "type": "VARCHAR(500)",
@@ -17129,6 +17281,6 @@
       ]
     }
   ],
-  "version": "0046_ops_comment_chat_ext",
+  "version": "0047_ai_analyst_verified_queries",
   "warnings": []
 }
