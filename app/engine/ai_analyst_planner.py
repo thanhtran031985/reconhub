@@ -71,6 +71,24 @@ def _strip_accents(text: str) -> str:
     return s.replace("đ", "d").replace("Đ", "D").lower()
 
 
+_ALIAS_VALID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,127}$")
+
+
+def _normalize_alias(raw: str, fallback: str) -> str:
+    """Chuẩn hóa alias LLM đặt về ASCII snake_case hợp lệ FIELD_CODE_RE; alias đã hợp lệ giữ nguyên."""
+    text = str(raw or "").strip()
+    if _ALIAS_VALID_RE.match(text):
+        return text
+    slug = re.sub(r"_+", "_", re.sub(r"[^a-z0-9_]+", "_", _strip_accents(text))).strip("_")
+    if not slug:
+        slug = re.sub(r"_+", "_", re.sub(r"[^a-z0-9_]+", "_", _strip_accents(str(fallback or "")))).strip("_")
+    if not slug:
+        slug = "alias"
+    if slug[0].isdigit():
+        slug = f"a_{slug}"
+    return slug[:128].rstrip("_") or "alias"
+
+
 def _question_tokens(question: str) -> set[str]:
     norm = _strip_accents(question)
     raw_tokens = {t for t in re.split(r"[^a-z0-9]+", norm) if len(t) >= 2}
@@ -420,8 +438,9 @@ def _build_system_prompt(
         '"chart_spec":{"chart_type":"table|matrix|bar|line|pie|kpi","title":"ngắn","x_field":"code|null","y_fields":[]},'
         '"summary":"tối đa 1 câu"}\n'
         "limit mặc định 10000; chỉ đặt nhỏ hơn khi user hỏi rõ Top N hoặc giới hạn số dòng. "
+        "alias ASCII không dấu (vd tong_doanh_thu). "
         "MATRIX/matrix khi hỏi ma trận/bảng chéo (≥2 dimension + measure). "
-        "Bỏ khóa tùy chọn/rỗng/null. Chỉ thêm khi câu hỏi cần: "
+        "Bỏ khóa rỗng/null. Chỉ thêm khi cần: "
         'filter_group={"logic":"AND|OR","conditions":[filter|filter_group]} cho điều kiện HOẶC; '
         'having=[{"measure_id":1,"operator":">","value":1}] (hoặc field_id+aggregation thay measure_id) lọc sau tổng hợp; '
         'calculations=[{"calc_type":"PCT_OF_TOTAL|PERIOD_OVER_PERIOD","measure_alias":"a","alias":"b","partition_by":[],"output_metric":"PCT_CHANGE|DIFF|PREVIOUS_VALUE"}] cho tỉ trọng/so kỳ; '
@@ -429,7 +448,7 @@ def _build_system_prompt(
         "measure.filter cho tổng/đếm có điều kiện.\n"
         f"RELATIVE_DATE value: {relative_dates}. BETWEEN value=[from,to]. "
         "date_part chỉ cho DATE/DATETIME; không lặp field measure vào dimensions. "
-        "Ưu tiên khớp samples đúng giá trị DB; trùng nhãn thì ưu tiên ai_preferred/synonyms. "
+        "Khớp samples đúng giá trị DB; trùng nhãn ưu tiên ai_preferred/synonyms. "
         "Mơ hồ hoặc ngoài mô hình: intent_status=CLARIFY/UNSUPPORTED, giải thích ở clarify_message. "
         "Chỉ dùng id dưới đây:\n"
         f"FIELDS id|code|label|type (bảng trong []):\n{_fields_block(list(model_summary.get('fields') or []))}\n"
@@ -558,6 +577,14 @@ def _sanitize_intent_dict(
             field_codes[fid_k] = str(fld.get("field_code") or fld.get("source_column") or f"F_{fid_k}")
             field_labels[fid_k] = str(fld.get("display_name") or field_codes[fid_k])
 
+    alias_map: dict[str, str] = {}
+
+    def _warn_alias_changed(old: str, new: str) -> None:
+        if old.strip() != new:
+            warnings.append(
+                f"Đã chuẩn hóa bí danh '{old.strip()}' thành '{new}' (chỉ chữ không dấu, số và dấu gạch dưới)."
+            )
+
     clean_dims: list[dict[str, Any]] = []
     seen_dims: set[tuple[int, str | None]] = set()
     for d in out.get("dimensions") or []:
@@ -578,7 +605,13 @@ def _sanitize_intent_dict(
         if dp_val:
             item["date_part"] = dp_val
         if d.get("alias"):
-            item["alias"] = str(d["alias"])
+            raw_alias = str(d["alias"])
+            fallback = field_codes.get(fid, f"F_{fid}")
+            if dp_val:
+                fallback = f"{fallback}_{dp_val}"
+            item["alias"] = _normalize_alias(raw_alias, fallback)
+            item["_raw_alias"] = raw_alias
+            _warn_alias_changed(raw_alias, item["alias"])
         clean_dims.append(item)
 
     clean_measures: list[dict[str, Any]] = []
@@ -589,7 +622,15 @@ def _sanitize_intent_dict(
         m_mid = m.get("measure_id")
         m_fid = m.get("field_id")
         agg = str(m.get("aggregation") or "").strip().upper()
-        m_alias_raw = str(m["alias"]).strip() if m.get("alias") else None
+        m_alias_orig = str(m["alias"]).strip() if m.get("alias") else None
+        m_fallback = (
+            measure_codes.get(int(m_mid), "")
+            if m_mid is not None
+            else (field_codes.get(int(m_fid), "") if m_fid is not None else "")
+        ) or "measure"
+        m_alias_raw = _normalize_alias(m_alias_orig, m_fallback) if m_alias_orig else None
+        if m_alias_orig and m_alias_raw:
+            _warn_alias_changed(m_alias_orig, m_alias_raw)
         norm_m_flt = (
             _normalize_filter_group_dict(m.get("filter"), field_types, field_labels, warnings)
             if m.get("filter")
@@ -617,6 +658,8 @@ def _sanitize_intent_dict(
         seen_measures.add(mkey)
         if m_alias_raw:
             clean_m["alias"] = m_alias_raw
+        if m_alias_orig:
+            clean_m["_raw_alias"] = m_alias_orig
         if norm_m_flt is not None:
             clean_m["filter"] = norm_m_flt
         clean_measures.append(clean_m)
@@ -637,22 +680,30 @@ def _sanitize_intent_dict(
             warnings.append(f"Đã loại cột số liệu trùng lặp ({names}) khỏi danh sách nhóm chiều (dimensions).")
 
     used_aliases: set[str] = set()
+
+    def _dedupe_alias(item: dict[str, Any], effective: str) -> str:
+        if effective.upper() in used_aliases:
+            seq = 2
+            while f"{effective}_{seq}".upper() in used_aliases:
+                seq += 1
+            effective = f"{effective}_{seq}"
+            item["alias"] = effective
+        used_aliases.add(effective.upper())
+        raw = str(item.pop("_raw_alias", "") or "")
+        if raw:
+            alias_map.setdefault(raw.strip().upper(), effective)
+        return effective
+
     for d in clean_dims:
         base_code = field_codes.get(int(d["field_id"]), f"F_{d['field_id']}")
         d_alias = str(d.get("alias") or (f"{base_code}_{d['date_part']}" if d.get("date_part") else base_code))
-        if d_alias.upper() in used_aliases:
-            seq = 2
-            while f"{d_alias}_{seq}".upper() in used_aliases:
-                seq += 1
-            d["alias"] = f"{d_alias}_{seq}"
-            d_alias = d["alias"]
-        used_aliases.add(d_alias.upper())
+        _dedupe_alias(d, d_alias)
 
     adhoc_aliases_by_field: dict[int, list[str]] = {}
     for m in clean_measures:
         if m.get("measure_id") is not None:
             m_alias = str(m.get("alias") or measure_codes.get(int(m["measure_id"]), f"M_{m['measure_id']}"))
-            used_aliases.add(m_alias.upper())
+            _dedupe_alias(m, m_alias)
             continue
         fid = int(m["field_id"])
         base_code = field_codes.get(fid, f"F_{fid}")
@@ -668,8 +719,12 @@ def _sanitize_intent_dict(
             m["alias"] = candidate
             m_alias = candidate
             warnings.append(f"Đã gán bí danh '{m_alias}' để phân biệt chỉ số trùng tên cột.")
-        used_aliases.add(m_alias.upper())
+        m_alias = _dedupe_alias(m, m_alias)
         adhoc_aliases_by_field.setdefault(fid, []).append(m_alias)
+
+    def _remap_alias(raw: str) -> str:
+        text = str(raw or "").strip()
+        return alias_map.get(text.upper()) or _normalize_alias(text, text)
 
     out["dimensions"] = clean_dims
     out["measures"] = clean_measures
@@ -711,6 +766,39 @@ def _sanitize_intent_dict(
         clean_having.append(item_h)
     out["having"] = clean_having
 
+    if out.get("calculations"):
+        clean_calcs: list[dict[str, Any]] = []
+        for c in out.get("calculations") or []:
+            if not isinstance(c, dict):
+                continue
+            item_c = dict(c)
+            if item_c.get("measure_alias"):
+                item_c["measure_alias"] = _remap_alias(str(item_c["measure_alias"]))
+            if item_c.get("alias"):
+                raw_calc_alias = str(item_c["alias"])
+                calc_alias = _normalize_alias(raw_calc_alias, "calc")
+                _warn_alias_changed(raw_calc_alias, calc_alias)
+                if calc_alias.upper() in used_aliases:
+                    seq = 2
+                    while f"{calc_alias}_{seq}".upper() in used_aliases:
+                        seq += 1
+                    calc_alias = f"{calc_alias}_{seq}"
+                used_aliases.add(calc_alias.upper())
+                alias_map.setdefault(raw_calc_alias.strip().upper(), calc_alias)
+                item_c["alias"] = calc_alias
+            if isinstance(item_c.get("partition_by"), list):
+                item_c["partition_by"] = [_remap_alias(str(p)) for p in item_c["partition_by"] if str(p).strip()]
+            clean_calcs.append(item_c)
+        out["calculations"] = clean_calcs
+
+    if isinstance(out.get("rank_spec"), dict):
+        rank = dict(out["rank_spec"])
+        if isinstance(rank.get("partition_by"), list):
+            rank["partition_by"] = [_remap_alias(str(p)) for p in rank["partition_by"] if str(p).strip()]
+        if rank.get("order_by_alias"):
+            rank["order_by_alias"] = _remap_alias(str(rank["order_by_alias"]))
+        out["rank_spec"] = rank
+
     sel_measure_ids = {int(m["measure_id"]) for m in clean_measures if m.get("measure_id")}
     sel_measure_field_ids = {int(m["field_id"]) for m in clean_measures if m.get("field_id")}
     sel_dim_field_ids = {int(d["field_id"]) for d in clean_dims}
@@ -729,7 +817,7 @@ def _sanitize_intent_dict(
             else (s.get("measure_id") if s.get("measure_id") is not None else s.get("field_id"))
         )
         ref_id = int(ref_raw) if ref_raw is not None and str(ref_raw).isdigit() else None
-        alias_val = str(s["alias"]).strip() if s.get("alias") else None
+        alias_val = _remap_alias(str(s["alias"])) if s.get("alias") else None
 
         if tt not in ("FIELD", "MEASURE"):
             if alias_val and alias_val.upper() in calc_aliases:

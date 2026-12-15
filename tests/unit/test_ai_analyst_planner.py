@@ -845,3 +845,76 @@ def test_matrix_visual_type_prompt_and_llm_choice_preserved() -> None:
     assert "TABLE|MATRIX|BAR|LINE|PIE|KPI" in prompt
     assert "table|matrix|bar|line|pie|kpi" in prompt
     assert "MATRIX/matrix khi hỏi ma trận/bảng chéo" in prompt
+
+
+def test_vietnamese_aliases_normalized_and_references_remapped() -> None:
+    """LLM đặt alias tiếng Việt có dấu: sanitize tự chuẩn hóa ASCII, remap mọi tham chiếu, không cần self-correction."""
+    intent = {
+        "dimensions": [
+            {"field_id": 11, "alias": "chi nhánh"},
+            {"field_id": 12, "date_part": "MONTH", "alias": "ngày giao dịch"},
+        ],
+        "measures": [
+            {"field_id": 14, "aggregation": "SUM", "alias": "tổng doanh thu"},
+            {"field_id": 14, "aggregation": "COUNT", "alias": "1số lượng"},
+        ],
+        "calculations": [
+            {
+                "calc_type": "PCT_OF_TOTAL",
+                "measure_alias": "tổng doanh thu",
+                "alias": "tỉ trọng %",
+                "partition_by": ["chi nhánh"],
+            }
+        ],
+        "rank_spec": {
+            "partition_by": ["chi nhánh"],
+            "order_by_alias": "tổng doanh thu",
+            "direction": "DESC",
+            "top_n": 3,
+        },
+        "sorts": [{"target_type": "MEASURE", "alias": "tổng doanh thu", "direction": "DESC"}],
+        "visual_type": "TABLE",
+    }
+    client = _FakeOllamaClient([_ready_payload(intent)])
+    plan = plan_question_with_ollama(
+        client,  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Bảng tổng hợp doanh thu theo chi nhánh và tháng",
+        bundle=_sample_bundle(),
+    )
+    assert plan.attempts == 1
+    assert len(client.calls) == 1
+    assert [d["alias"] for d in plan.intent["dimensions"]] == ["chi_nhanh", "ngay_giao_dich"]
+    assert [m["alias"] for m in plan.intent["measures"]] == ["tong_doanh_thu", "a_1so_luong"]
+    calc = plan.intent["calculations"][0]
+    assert calc["measure_alias"] == "tong_doanh_thu"
+    assert calc["alias"] == "ti_trong"
+    assert calc["partition_by"] == ["chi_nhanh"]
+    assert plan.intent["rank_spec"]["partition_by"] == ["chi_nhanh"]
+    assert plan.intent["rank_spec"]["order_by_alias"] == "tong_doanh_thu"
+    assert plan.intent["sorts"][0]["alias"] == "tong_doanh_thu"
+    assert any("chuẩn hóa bí danh" in w for w in plan.warnings)
+    assert "alias ASCII không dấu" in _system_prompt_of(client)
+
+
+def test_alias_collision_after_normalization_gets_suffix() -> None:
+    """Hai alias khác nhau nhưng chuẩn hóa trùng nhau phải được dedupe hậu tố, tham chiếu trỏ về alias đầu."""
+    intent = {
+        "dimensions": [
+            {"field_id": 11, "alias": "chi nhánh"},
+            {"field_id": 12, "date_part": "MONTH", "alias": "chi nhanh"},
+        ],
+        "measures": [{"measure_id": 21, "alias": "chi nhánh"}],
+        "sorts": [{"target_type": "FIELD", "alias": "chi nhánh", "direction": "ASC"}],
+        "visual_type": "TABLE",
+    }
+    client = _FakeOllamaClient([_ready_payload(intent)])
+    plan = plan_question_with_ollama(
+        client,  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Doanh thu theo chi nhánh và tháng",
+        bundle=_sample_bundle(),
+    )
+    aliases = [d["alias"] for d in plan.intent["dimensions"]] + [plan.intent["measures"][0]["alias"]]
+    assert aliases == ["chi_nhanh", "chi_nhanh_2", "chi_nhanh_3"]
+    assert plan.intent["sorts"][0]["alias"] == "chi_nhanh"
