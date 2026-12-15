@@ -945,13 +945,21 @@ def layout(**_kwargs: Any) -> Any:
     default_model_val = model_options[0]["value"] if model_options else None
 
     ollama_res = list_ollama_models_for_analyst(ctx)
-    ollama_info = ollama_res.data if ollama_res.ok and isinstance(ollama_res.data, dict) else {"online": False, "models": [], "timeout_sec": 300}
+    ollama_info = ollama_res.data if ollama_res.ok and isinstance(ollama_res.data, dict) else {"online": False, "models": [], "choices": [], "timeout_sec": 300}
     ollama_models = list(cast(list[str], ollama_info.get("models") or []))
+    llm_choices = list(cast(list[dict[str, Any]], ollama_info.get("choices") or []))
     default_timeout_sec = int(cast(Any, ollama_info.get("timeout_sec") or 300))
-    ollama_options = [{"value": m, "label": m} for m in ollama_models]
-    default_ollama = ollama_models[0] if ollama_models else "qwen2.5:7b"
-    if default_ollama and not any(o["value"] == default_ollama for o in ollama_options):
-        ollama_options.append({"value": default_ollama, "label": f"{default_ollama} (mặc định)"})
+    if llm_choices:
+        ollama_options = [{"value": str(c["value"]), "label": str(c["label"])} for c in llm_choices]
+        def_choice = next((c for c in llm_choices if c.get("is_default")), llm_choices[0])
+        default_ollama = str(def_choice["value"])
+        if def_choice.get("timeout_sec"):
+            default_timeout_sec = max(30, int(def_choice["timeout_sec"]))
+    else:
+        ollama_options = [{"value": m, "label": m} for m in ollama_models]
+        default_ollama = ollama_models[0] if ollama_models else "qwen2.5:7b"
+        if default_ollama and not any(o["value"] == default_ollama for o in ollama_options):
+            ollama_options.append({"value": default_ollama, "label": f"{default_ollama} (mặc định)"})
 
     sess_res = list_sessions(ctx)
     raw_sessions = sess_res.data if sess_res.ok and isinstance(sess_res.data, list) else []
@@ -970,7 +978,7 @@ def layout(**_kwargs: Any) -> Any:
     init_active_mid = int(init_active_msg["id"]) if init_active_msg else None
     ollama_online = bool(ollama_info.get("online"))
     conn_badge_cls = "chat-conn-badge " + ("chat-conn-online" if ollama_online else "chat-conn-offline")
-    conn_label = "Ollama sẵn sàng" if ollama_online else "Ollama ngoại tuyến"
+    conn_label = "LLM sẵn sàng" if ollama_online else "LLM ngoại tuyến"
     fields_btn_label = _field_btn_label(ctx, default_model_val)
 
     return html.Div(
@@ -1058,8 +1066,54 @@ def layout(**_kwargs: Any) -> Any:
                                         ],
                                     ),
                                     html.Div(
-                                        className="chat-detail-actions",
+                                        className="chat-detail-actions ai-analyst-header-controls",
                                         children=[
+                                            dmc.Tooltip(
+                                                html.Div(
+                                                    dmc.Select(
+                                                        id="ai-analyst-model-select",
+                                                        data=model_options,
+                                                        value=default_model_val,
+                                                        placeholder="Semantic Model...",
+                                                        size="xs",
+                                                        searchable=True,
+                                                        w=185,
+                                                        **cast(dict[str, Any], {"aria-label": "Semantic Model"}),
+                                                    ),
+                                                ),
+                                                label="Semantic Model",
+                                            ),
+                                            dmc.Tooltip(
+                                                html.Div(
+                                                    dmc.Select(
+                                                        id="ai-analyst-ollama-select",
+                                                        data=ollama_options,
+                                                        value=default_ollama,
+                                                        placeholder="Chọn Model LLM (Multi-LLM)...",
+                                                        size="xs",
+                                                        searchable=True,
+                                                        w=230,
+                                                        **cast(dict[str, Any], {"aria-label": "Model LLM"}),
+                                                    ),
+                                                ),
+                                                label="Model LLM (lấy từ cấu hình Multi-LLM OCR)",
+                                            ),
+                                            dmc.Tooltip(
+                                                html.Div(
+                                                    dmc.NumberInput(
+                                                        id="ai-analyst-timeout-input",
+                                                        value=default_timeout_sec,
+                                                        min=15,
+                                                        max=1800,
+                                                        step=30,
+                                                        size="xs",
+                                                        suffix="s",
+                                                        w=78,
+                                                        **cast(dict[str, Any], {"aria-label": "Timeout (s)"}),
+                                                    ),
+                                                ),
+                                                label="Timeout gọi LLM (giây)",
+                                            ),
                                             dmc.Button(
                                                 fields_btn_label,
                                                 id="ai-analyst-btn-open-fields",
@@ -1069,37 +1123,6 @@ def layout(**_kwargs: Any) -> Any:
                                                 disabled=default_model_val is None,
                                             ),
                                         ],
-                                    ),
-                                ],
-                            ),
-                            html.Div(
-                                className="ai-analyst-controls-bar",
-                                children=[
-                                    dmc.Select(
-                                        id="ai-analyst-model-select",
-                                        label="Semantic Model",
-                                        data=model_options,
-                                        value=default_model_val,
-                                        placeholder="Chọn mô hình...",
-                                        size="xs",
-                                        searchable=True,
-                                    ),
-                                    dmc.Select(
-                                        id="ai-analyst-ollama-select",
-                                        label="Model Ollama",
-                                        data=ollama_options,
-                                        value=default_ollama,
-                                        size="xs",
-                                        searchable=True,
-                                    ),
-                                    dmc.NumberInput(
-                                        id="ai-analyst-timeout-input",
-                                        label="Timeout (s)",
-                                        value=default_timeout_sec,
-                                        min=15,
-                                        max=1800,
-                                        step=30,
-                                        size="xs",
                                     ),
                                 ],
                             ),

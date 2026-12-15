@@ -18,6 +18,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from app.engine.ocr_llm import BaseLLMProvider, OcrLlmError
 from app.engine.ollama_client import OllamaClientError, OllamaRuntimeClient
 from app.engine.semantic_planner import ResolvedSemanticPlan, resolve_semantic_plan
 from app.schemas.ai_analyst import VALID_ANALYST_CHART_TYPES, AiAnalystChartSpecDTO, AiAnalystQueryPlanDTO
@@ -576,7 +577,7 @@ def explain_compiled_sql(
 
 
 def plan_question_with_ollama(
-    client: OllamaRuntimeClient,
+    client: OllamaRuntimeClient | BaseLLMProvider,
     *,
     model_name: str,
     question: str,
@@ -666,38 +667,48 @@ def plan_question_with_ollama(
 
         t_call = time.perf_counter()
         try:
-            chat_kwargs: dict[str, Any] = {
-                "model": model_name,
-                "messages": messages,
-                "format_schema": "json",
-                "options": {"temperature": 0.1, "num_predict": 400, "num_ctx": 4096},
-                "keep_alive": "10m",
-            }
-            if disable_think is not None:
-                chat_kwargs["think"] = disable_think
-            resp = client.chat(**chat_kwargs)
-        except OllamaClientError as exc:
+            if isinstance(client, BaseLLMProvider):
+                raw_content, metrics_dict = client.chat_completion(
+                    messages,
+                    temperature=0.1,
+                    max_tokens=4096,
+                )
+            else:
+                chat_kwargs: dict[str, Any] = {
+                    "model": model_name,
+                    "messages": messages,
+                    "format_schema": "json",
+                    "options": {"temperature": 0.1, "num_predict": 400, "num_ctx": 4096},
+                    "keep_alive": "10m",
+                }
+                if disable_think is not None:
+                    chat_kwargs["think"] = disable_think
+                resp = client.chat(**chat_kwargs)
+                raw_content = resp.content
+                metrics_obj = getattr(resp, "metrics", None)
+                metrics_dict = metrics_obj.to_dict() if metrics_obj is not None and hasattr(metrics_obj, "to_dict") else {}
+        except (OllamaClientError, OcrLlmError) as exc:
             call_ms = int((time.perf_counter() - t_call) * 1000)
+            err_msg = getattr(exc, "message", str(exc))
+            err_code = getattr(exc, "code", ErrorCode.OCR_PROVIDER_CALL_FAILED.value)
+            err_details = getattr(exc, "details", {}) or {}
             trace_steps[-1] = {
                 "step": step_idx,
                 "key": f"ollama_attempt_{attempt}",
-                "title": f"Gọi Ollama Local ({model_name})",
+                "title": f"Gọi LLM ({model_name})",
                 "status": "ERROR",
                 "duration_ms": call_ms,
-                "detail": exc.message,
+                "detail": err_msg,
             }
             if on_progress:
                 on_progress(list(trace_steps), dict(trace_extra))
             raise ServiceError(
-                exc.code,
-                exc.message,
-                {"trace_steps": trace_steps, **trace_extra, **exc.details},
+                err_code,
+                err_msg,
+                {"trace_steps": trace_steps, **trace_extra, **err_details},
             ) from exc
 
         call_ms = int((time.perf_counter() - t_call) * 1000)
-        raw_content = resp.content
-        metrics_obj = getattr(resp, "metrics", None)
-        metrics_dict = metrics_obj.to_dict() if metrics_obj is not None and hasattr(metrics_obj, "to_dict") else {}
         trace_extra["llm_raw_output"] = (raw_content or "")[:6000]
         trace_extra["llm_metrics"] = metrics_dict
         tok_note = ""

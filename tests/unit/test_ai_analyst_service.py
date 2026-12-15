@@ -471,3 +471,98 @@ def test_stale_orphaned_running_message_auto_recovered(analyst_env: dict[str, An
     prog_idor = pytest.importorskip("app.services.ai_analyst").get_running_message_progress(op2, int(msg["id"]))
     assert not prog_idor.ok and prog_idor.code == ErrorCode.FORBIDDEN
     delete_session(op1, sid)
+
+
+def test_ai_analyst_multi_llm_from_ocr_provider(analyst_env: dict[str, Any]) -> None:
+    import httpx
+
+    from app.core.crypto import encrypt_secret
+    from app.core.time import utc_now_naive
+    from app.db.metadata import recon_ocr_provider
+    from app.engine.ocr_llm import GeminiNativeProvider, OpenAICompatibleProvider
+    from app.services.ai_analyst import _build_llm_client_for_selection, list_ollama_models_for_analyst
+
+    eng = analyst_env["engine"]
+    op1 = analyst_env["op1"]
+    now = utc_now_naive()
+    with eng.begin() as conn:
+        r1 = conn.execute(
+            recon_ocr_provider.insert().values(
+                CODE="GEM_FLASH",
+                NAME="Gemini Flash",
+                PROVIDER_TYPE="GEMINI",
+                BASE_URL="https://generativelanguage.googleapis.com",
+                MODEL_NAME="gemini-2.5-flash",
+                EXEC_MODE="TEXT_ONLY",
+                API_KEY_ENC=encrypt_secret("secret-gemini-key"),
+                TIMEOUT_SEC=120,
+                PRIORITY=1,
+                ALLOW_PRIVATE_NET="N",
+                IS_DEFAULT="Y",
+                IS_ACTIVE="Y",
+                CREATED_BY="admin",
+                CREATED_AT=now,
+                UPDATED_BY="admin",
+                UPDATED_AT=now,
+                ROW_VERSION=1,
+            )
+        )
+        gem_id = int(r1.inserted_primary_key[0])
+        r2 = conn.execute(
+            recon_ocr_provider.insert().values(
+                CODE="OAI_4O",
+                NAME="GPT-4o Mini",
+                PROVIDER_TYPE="OPENAI_COMPATIBLE",
+                BASE_URL="https://api.openai.com/v1",
+                MODEL_NAME="gpt-4o-mini",
+                EXEC_MODE="TEXT_ONLY",
+                API_KEY_ENC=encrypt_secret("secret-openai-key"),
+                TIMEOUT_SEC=90,
+                PRIORITY=2,
+                ALLOW_PRIVATE_NET="N",
+                IS_DEFAULT="N",
+                IS_ACTIVE="Y",
+                CREATED_BY="admin",
+                CREATED_AT=now,
+                UPDATED_BY="admin",
+                UPDATED_AT=now,
+                ROW_VERSION=1,
+            )
+        )
+        oai_id = int(r2.inserted_primary_key[0])
+
+    res = list_ollama_models_for_analyst(op1, ollama_client=_FakeOllamaClient("{}"))  # type: ignore[arg-type]
+    assert res.ok
+    choices = res.data["choices"]
+    assert len(choices) == 2
+    assert choices[0]["value"] == f"provider:{gem_id}"
+    assert "[Gemini]" in choices[0]["label"]
+    assert choices[1]["value"] == f"provider:{oai_id}"
+    assert "[OpenAI]" in choices[1]["label"]
+    assert "secret-gemini-key" not in str(res.data)
+    assert "secret-openai-key" not in str(res.data)
+
+    prov_gem, _, lock_gem = _build_llm_client_for_selection(f"provider:{gem_id}", timeout_override=150)
+    assert isinstance(prov_gem, GeminiNativeProvider)
+    assert prov_gem.config.timeout_sec == 150
+    assert lock_gem is False
+
+    prov_oai, _, lock_oai = _build_llm_client_for_selection(f"provider:{oai_id}", timeout_override=75)
+    assert isinstance(prov_oai, OpenAICompatibleProvider)
+    assert prov_oai.config.timeout_sec == 75
+    assert lock_oai is False
+
+    # Kiểm tra chat_completion hoạt động với MockTransport
+    prov_oai._transport = httpx.MockTransport(  # type: ignore[attr-defined]
+        lambda _req: httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": '{"intent":{},"chart_spec":{},"summary":"ok"}'}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 8},
+            },
+        )
+    )
+    prov_oai._resolver = lambda _host, _port: ["93.184.216.34"]  # type: ignore[attr-defined]
+    raw_txt, metrics = prov_oai.chat_completion([{"role": "user", "content": "test"}])
+    assert '"summary":"ok"' in raw_txt
+    assert metrics == {"prompt_tokens": 12, "eval_tokens": 8}

@@ -14,11 +14,13 @@ from sqlalchemy import select
 from app.core.audit import write_audit_log
 from app.core.config import get_settings
 from app.core.context import Ctx
+from app.core.crypto import decrypt_secret
 from app.core.time import utc_now_naive
 from app.db.engine import get_recon_engine
 from app.db.metadata import recon_ocr_provider, recon_rpt_model, recon_rpt_model_ver
 from app.engine.ai_analyst_export import export_ai_analyst_docx, export_ai_analyst_xlsx
 from app.engine.ai_analyst_planner import explain_compiled_sql, plan_question_with_ollama
+from app.engine.ocr_llm import BaseLLMProvider, build_llm_provider
 from app.engine.ollama_client import DEFAULT_OLLAMA_BASE_URL, OllamaClientError, OllamaRuntimeClient
 from app.engine.semantic_planner import resolve_semantic_plan
 from app.engine.semantic_sql import compile_semantic_query
@@ -209,6 +211,76 @@ def _default_ollama_client(timeout_override: int | None = None) -> OllamaRuntime
     )
 
 
+def _build_llm_client_for_selection(
+    selection: str,
+    *,
+    timeout_override: int | None = None,
+) -> tuple[OllamaRuntimeClient | BaseLLMProvider, str, bool]:
+    """Khởi tạo client LLM từ lựa chọn `provider:<id>` (RECON_OCR_PROVIDER) hoặc tên model Ollama."""
+    sel = (selection or "").strip()
+    if not sel.startswith("provider:"):
+        return _default_ollama_client(timeout_override=timeout_override), (sel or "qwen2.5:7b"), True
+
+    try:
+        prov_id = int(sel.split(":", 1)[1])
+    except (TypeError, ValueError) as exc:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, f"Mã nhà cung cấp LLM không hợp lệ: {sel}") from exc
+
+    eng = get_recon_engine()
+    with eng.connect() as conn:
+        prov = (
+            conn.execute(
+                select(recon_ocr_provider).where(
+                    recon_ocr_provider.c.ID == prov_id,
+                    recon_ocr_provider.c.IS_ACTIVE == "Y",
+                )
+            )
+            .mappings()
+            .first()
+        )
+    if prov is None:
+        raise ServiceError(
+            ErrorCode.NOT_FOUND,
+            "Nhà cung cấp LLM đã chọn không tồn tại hoặc đang bị vô hiệu hóa.",
+        )
+
+    api_key = decrypt_secret(str(prov["API_KEY_ENC"])) if prov.get("API_KEY_ENC") else None
+    headers: dict[str, str] | None = None
+    if prov.get("HEADERS_ENC"):
+        raw_hdr = decrypt_secret(str(prov["HEADERS_ENC"]))
+        headers = json.loads(raw_hdr) if raw_hdr else None
+    extra_cfg: dict[str, Any] = {}
+    if prov.get("EXTRA_CONFIG_JSON"):
+        raw_ex = prov["EXTRA_CONFIG_JSON"]
+        extra_cfg = json.loads(str(raw_ex)) if isinstance(raw_ex, str) else dict(raw_ex)
+
+    ptype = str(prov["PROVIDER_TYPE"] or "OPENAI_COMPATIBLE").upper()
+    default_t = int(prov.get("TIMEOUT_SEC") or DEFAULT_AI_ANALYST_TIMEOUT_SEC)
+    eff_timeout = (
+        max(15, min(1800, int(timeout_override)))
+        if timeout_override is not None
+        else max(30, default_t)
+    )
+    provider = build_llm_provider(
+        {
+            "id": int(prov["ID"]),
+            "code": str(prov["CODE"]),
+            "name": str(prov["NAME"]),
+            "provider_type": ptype,
+            "base_url": str(prov.get("BASE_URL") or ""),
+            "model_name": str(prov.get("MODEL_NAME") or ""),
+            "exec_mode": str(prov.get("EXEC_MODE") or "TEXT_ONLY"),
+            "timeout_sec": eff_timeout,
+            "allow_private_net": str(prov.get("ALLOW_PRIVATE_NET") or "N") == "Y",
+            "extra_config": extra_cfg,
+        },
+        api_key=api_key,
+        headers=headers,
+    )
+    display_name = f"{prov['NAME']} · {prov.get('MODEL_NAME') or ptype}"
+    return provider, display_name, (ptype == "OLLAMA_LOCAL")
+
+
 def _serialize_session(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": int(row["ID"]),
@@ -382,24 +454,86 @@ def list_ollama_models_for_analyst(
     *,
     ollama_client: OllamaRuntimeClient | None = None,
 ) -> dict[str, Any]:
-    """Lấy danh sách model Ollama Local từ /api/tags (không crash nếu Ollama chưa bật)."""
+    """Lấy danh sách Multi-LLM từ RECON_OCR_PROVIDER (fallback sang Ollama Local /api/tags nếu chưa cấu hình)."""
     cfg = resolve_ollama_runtime_config()
+    choices: list[dict[str, Any]] = []
+    try:
+        eng = get_recon_engine()
+        with eng.connect() as conn:
+            rows = (
+                conn.execute(
+                    select(
+                        recon_ocr_provider.c.ID,
+                        recon_ocr_provider.c.CODE,
+                        recon_ocr_provider.c.NAME,
+                        recon_ocr_provider.c.PROVIDER_TYPE,
+                        recon_ocr_provider.c.MODEL_NAME,
+                        recon_ocr_provider.c.TIMEOUT_SEC,
+                        recon_ocr_provider.c.IS_DEFAULT,
+                    )
+                    .where(recon_ocr_provider.c.IS_ACTIVE == "Y")
+                    .order_by(
+                        recon_ocr_provider.c.IS_DEFAULT.desc(),
+                        recon_ocr_provider.c.PRIORITY.asc(),
+                        recon_ocr_provider.c.ID.asc(),
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        type_short = {
+            "OLLAMA_LOCAL": "Ollama",
+            "OPENAI_COMPATIBLE": "OpenAI",
+            "GEMINI": "Gemini",
+            "ANTHROPIC": "Claude",
+        }
+        for r in rows:
+            ptype = str(r["PROVIDER_TYPE"] or "OPENAI_COMPATIBLE").upper()
+            mname = str(r.get("MODEL_NAME") or "").strip() or str(r.get("CODE") or "")
+            choices.append(
+                {
+                    "value": f"provider:{int(r['ID'])}",
+                    "label": f"[{type_short.get(ptype, ptype)}] {r['NAME']} · {mname}",
+                    "provider_type": ptype,
+                    "is_default": str(r.get("IS_DEFAULT") or "N") == "Y",
+                    "timeout_sec": int(r.get("TIMEOUT_SEC") or cfg["timeout_sec"]),
+                }
+            )
+    except Exception:
+        choices = []
+
     client = ollama_client or _default_ollama_client()
+    tags_names: list[str] = []
+    ollama_online = False
+    warning: str | None = None
     try:
         tags = client.list_installed_models()
-        return {
-            "online": True,
-            "models": [m.name for m in tags],
-            "timeout_sec": cfg["timeout_sec"],
-            "warning": None,
-        }
+        tags_names = [m.name for m in tags]
+        ollama_online = True
     except OllamaClientError as exc:
-        return {
-            "online": False,
-            "models": [],
-            "timeout_sec": cfg["timeout_sec"],
-            "warning": exc.message,
-        }
+        warning = exc.message
+
+    if not choices and tags_names:
+        choices = [
+            {
+                "value": m,
+                "label": f"[Ollama] {m}",
+                "provider_type": "OLLAMA_LOCAL",
+                "is_default": idx == 0,
+                "timeout_sec": cfg["timeout_sec"],
+            }
+            for idx, m in enumerate(tags_names)
+        ]
+
+    has_remote_provider = any(c.get("provider_type") != "OLLAMA_LOCAL" for c in choices)
+    return {
+        "online": ollama_online or has_remote_provider or bool(choices),
+        "ollama_online": ollama_online,
+        "models": tags_names,
+        "choices": choices,
+        "timeout_sec": cfg["timeout_sec"],
+        "warning": None if (ollama_online or choices) else warning,
+    }
 
 
 @service
@@ -502,7 +636,8 @@ def _execute_ask_pipeline(
     allowed_field_codes: list[str] | None,
     asst_msg_id: int,
     started_at_ms: int,
-    client: OllamaRuntimeClient,
+    client: OllamaRuntimeClient | BaseLLMProvider,
+    needs_cpu_lock: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any], int]:
     """Thực thi trọn pipeline AI Analyst và cập nhật từng bước realtime vào RECON_AI_ANALYST_MSG."""
     eng = get_recon_engine()
@@ -539,7 +674,19 @@ def _execute_ask_pipeline(
 
     _register_active_job(asst_msg_id)
     try:
-        with _AI_ANALYST_OLLAMA_LOCK:
+        if needs_cpu_lock:
+            with _AI_ANALYST_OLLAMA_LOCK:
+                plan_dto = plan_question_with_ollama(
+                    client,
+                    model_name=ollama_model,
+                    question=question,
+                    bundle=bundle,
+                    history=history_ctx,
+                    max_corrections=1,
+                    allowed_field_codes=allowed_field_codes,
+                    on_progress=lambda st, ex: _save_progress(st, ex),
+                )
+        else:
             plan_dto = plan_question_with_ollama(
                 client,
                 model_name=ollama_model,
@@ -813,7 +960,11 @@ def _prepare_ask_records(
         user_row = get_message(conn, user_msg_id)
         asst_row = get_message(conn, asst_msg_id)
     assert user_row is not None and asst_row is not None
-    history_ctx = [{"role": str(m["ROLE"]).lower(), "content": str(m["CONTENT"])} for m in prev_msgs[-6:]]
+    history_ctx = [
+        {"role": str(m["ROLE"]).lower(), "content": str(m["CONTENT"])}
+        for m in prev_msgs[-6:]
+        if str(m.get("STATUS") or "OK").upper() == "OK"
+    ]
     return (
         sess,
         ollama_model,
@@ -946,7 +1097,14 @@ def start_ask_job(
     """Khởi chạy tác vụ hỏi đáp AI ở luồng nền, trả về ngay message RUNNING để UI theo dõi realtime."""
     dto = payload if isinstance(payload, AiAnalystAskDTO) else AiAnalystAskDTO.model_validate(payload)
     _sess, ollama_model, bundle, history_ctx, allowed_codes, user_msg, asst_msg_id, started_at_ms = _prepare_ask_records(ctx, dto)
-    client = ollama_client or _default_ollama_client(timeout_override=dto.timeout_sec)
+    if ollama_client is not None:
+        client: OllamaRuntimeClient | BaseLLMProvider = ollama_client
+        display_model = ollama_model
+        needs_lock = True
+    else:
+        client, display_model, needs_lock = _build_llm_client_for_selection(
+            ollama_model, timeout_override=dto.timeout_sec
+        )
 
     def _worker() -> None:
         try:
@@ -954,7 +1112,7 @@ def start_ask_job(
                 ctx,
                 session_id=dto.session_id,
                 question=dto.question,
-                ollama_model=ollama_model,
+                ollama_model=display_model,
                 timeout_sec=dto.timeout_sec,
                 bundle=bundle,
                 history_ctx=history_ctx,
@@ -962,6 +1120,7 @@ def start_ask_job(
                 asst_msg_id=asst_msg_id,
                 started_at_ms=started_at_ms,
                 client=client,
+                needs_cpu_lock=needs_lock,
             )
         except ServiceError:
             # Lỗi đã được ghi vào RECON_AI_ANALYST_MSG (STATUS='ERROR', TRACE_JSON)
@@ -996,12 +1155,19 @@ def ask_question(
     """Đặt câu hỏi tiếng Việt (đồng bộ): gọi Ollama (khóa tuần tự CPU) -> Semantic Engine -> lưu lịch sử."""
     dto = payload if isinstance(payload, AiAnalystAskDTO) else AiAnalystAskDTO.model_validate(payload)
     _sess, ollama_model, bundle, history_ctx, allowed_codes, user_msg, asst_msg_id, started_at_ms = _prepare_ask_records(ctx, dto)
-    client = ollama_client or _default_ollama_client(timeout_override=dto.timeout_sec)
+    if ollama_client is not None:
+        client: OllamaRuntimeClient | BaseLLMProvider = ollama_client
+        display_model = ollama_model
+        needs_lock = True
+    else:
+        client, display_model, needs_lock = _build_llm_client_for_selection(
+            ollama_model, timeout_override=dto.timeout_sec
+        )
     asst_msg, qdata, attempts = _execute_ask_pipeline(
         ctx,
         session_id=dto.session_id,
         question=dto.question,
-        ollama_model=ollama_model,
+        ollama_model=display_model,
         timeout_sec=dto.timeout_sec,
         bundle=bundle,
         history_ctx=history_ctx,
@@ -1009,6 +1175,7 @@ def ask_question(
         asst_msg_id=asst_msg_id,
         started_at_ms=started_at_ms,
         client=client,
+        needs_cpu_lock=needs_lock,
     )
     return {
         "user_message": user_msg,

@@ -131,6 +131,16 @@ class BaseLLMProvider(ABC):
     def ping(self) -> LlmPingResult:
         """Kiểm tra kết nối và xác thực tới LLM Provider."""
 
+    def chat_completion(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float = 0.1,
+        max_tokens: int = 800,
+    ) -> tuple[str, dict[str, Any]]:
+        """Gửi hội thoại multi-turn (system/user/assistant) và trả về (raw_text, metrics)."""
+        raise OcrLlmError(f"Provider {self.config.provider_type} chưa hỗ trợ chat_completion.")
+
     def _validate_endpoint_url(self, url: str) -> None:
         """Kiểm tra URL đích qua SSRF guard trước khi gửi HTTP request."""
         try:
@@ -341,6 +351,44 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             content_str = str(raw_content or "")
         return self._parse_json_object(content_str)
 
+    def chat_completion(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float = 0.1,
+        max_tokens: int = 800,
+    ) -> tuple[str, dict[str, Any]]:
+        payload: dict[str, Any] = {
+            "model": self.config.model_name,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max(2048, max_tokens),
+            "response_format": {"type": "json_object"},
+        }
+        data = self._request_json("POST", self._chat_url(), headers=self._auth_headers(), json_body=payload)
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise OcrLlmError("Phản hồi OpenAI-compatible thiếu trường choices.")
+        message = choices[0].get("message") if isinstance(choices[0], dict) else None
+        if not isinstance(message, dict):
+            raise OcrLlmError("Phản hồi OpenAI-compatible thiếu nội dung message.")
+        raw_content = message.get("content")
+        if isinstance(raw_content, list):
+            content_str = "\n".join(
+                str(block.get("text", ""))
+                for block in raw_content
+                if isinstance(block, dict) and block.get("type") == "text"
+            )
+        else:
+            content_str = str(raw_content or "")
+        raw_usage = data.get("usage")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        metrics = {
+            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+            "eval_tokens": int(usage.get("completion_tokens") or 0),
+        }
+        return content_str, metrics
+
     def ping(self) -> LlmPingResult:
         models_url = self._models_url()
         self._validate_endpoint_url(models_url)
@@ -446,6 +494,49 @@ class GeminiNativeProvider(BaseLLMProvider):
         text_chunks = [str(part.get("text", "")) for part in resp_parts if isinstance(part, dict) and "text" in part]
         return self._parse_json_object("\n".join(text_chunks))
 
+    def chat_completion(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float = 0.1,
+        max_tokens: int = 800,
+    ) -> tuple[str, dict[str, Any]]:
+        sys_parts = [str(m.get("content") or "") for m in messages if m.get("role") == "system"]
+        contents = [
+            {
+                "role": "model" if m.get("role") == "assistant" else "user",
+                "parts": [{"text": str(m.get("content") or "")}],
+            }
+            for m in messages
+            if m.get("role") != "system"
+        ]
+        payload: dict[str, Any] = {
+            "contents": contents,
+            "generationConfig": {
+                "temperature": temperature,
+                "maxOutputTokens": max(4096, max_tokens),
+                "responseMimeType": "application/json",
+            },
+        }
+        if sys_parts:
+            payload["systemInstruction"] = {"parts": [{"text": "\n".join(sys_parts)}]}
+        data = self._request_json("POST", self._generate_url(), headers=self._auth_headers(), json_body=payload)
+        candidates = data.get("candidates")
+        if not isinstance(candidates, list) or not candidates:
+            raise OcrLlmError("Phản hồi Gemini thiếu trường candidates.")
+        content = candidates[0].get("content") if isinstance(candidates[0], dict) else None
+        resp_parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(resp_parts, list) or not resp_parts:
+            raise OcrLlmError("Phản hồi Gemini thiếu nội dung parts.")
+        text_chunks = [str(part.get("text", "")) for part in resp_parts if isinstance(part, dict) and "text" in part]
+        raw_usage = data.get("usageMetadata")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        metrics = {
+            "prompt_tokens": int(usage.get("promptTokenCount") or 0),
+            "eval_tokens": int(usage.get("candidatesTokenCount") or 0),
+        }
+        return "\n".join(text_chunks), metrics
+
     def ping(self) -> LlmPingResult:
         url = self._model_info_url()
         self._validate_endpoint_url(url)
@@ -542,6 +633,44 @@ class AnthropicProvider(BaseLLMProvider):
             if isinstance(block, dict) and block.get("type") == "text"
         ]
         return self._parse_json_object("\n".join(text_chunks))
+
+    def chat_completion(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float = 0.1,
+        max_tokens: int = 800,
+    ) -> tuple[str, dict[str, Any]]:
+        sys_parts = [str(m.get("content") or "") for m in messages if m.get("role") == "system"]
+        chat_msgs = [
+            {"role": "assistant" if m.get("role") == "assistant" else "user", "content": str(m.get("content") or "")}
+            for m in messages
+            if m.get("role") != "system"
+        ]
+        payload: dict[str, Any] = {
+            "model": self.config.model_name,
+            "max_tokens": max(2048, max_tokens),
+            "temperature": temperature,
+            "messages": chat_msgs,
+        }
+        if sys_parts:
+            payload["system"] = "\n".join(sys_parts)
+        data = self._request_json("POST", self._messages_url(), headers=self._auth_headers(), json_body=payload)
+        content_blocks = data.get("content")
+        if not isinstance(content_blocks, list) or not content_blocks:
+            raise OcrLlmError("Phản hồi Anthropic thiếu trường content.")
+        text_chunks = [
+            str(block.get("text", ""))
+            for block in content_blocks
+            if isinstance(block, dict) and block.get("type") == "text"
+        ]
+        raw_usage = data.get("usage")
+        usage = raw_usage if isinstance(raw_usage, dict) else {}
+        metrics = {
+            "prompt_tokens": int(usage.get("input_tokens") or 0),
+            "eval_tokens": int(usage.get("output_tokens") or 0),
+        }
+        return "\n".join(text_chunks), metrics
 
     def ping(self) -> LlmPingResult:
         url = self._messages_url()
@@ -694,6 +823,40 @@ class OllamaLocalProvider(BaseLLMProvider):
 
         self.last_metrics = resp.metrics
         return self._parse_json_object(resp.content)
+
+    def chat_completion(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        temperature: float = 0.1,
+        max_tokens: int = 800,
+    ) -> tuple[str, dict[str, Any]]:
+        extra = self.config.extra_config or {}
+        local_privacy = _coerce_bool_flag(extra.get("local_privacy_mode", True))
+        client = self._make_client(local_privacy_mode=local_privacy)
+        model_name = (self.config.model_name or "").strip() or "qwen2.5:7b"
+        disable_thinking = _coerce_bool_flag(extra.get("disable_thinking", True))
+        num_ctx = 4096
+        if extra.get("num_ctx"):
+            try:
+                num_ctx = max(1024, int(extra["num_ctx"]))
+            except (TypeError, ValueError):
+                pass
+        keep_alive = extra.get("keep_alive") or "10m"
+        try:
+            resp = client.chat(
+                model=model_name,
+                messages=messages,
+                format_schema="json",
+                options={"temperature": temperature, "num_predict": max(1024, max_tokens), "num_ctx": num_ctx},
+                keep_alive=keep_alive,
+                think=False if disable_thinking else None,
+            )
+        except OllamaClientError as exc:
+            raise OcrLlmError(exc.message, code=exc.code, details=exc.details) from exc
+        self.last_metrics = resp.metrics
+        metrics_dict = resp.metrics.to_dict() if resp.metrics is not None and hasattr(resp.metrics, "to_dict") else {}
+        return resp.content, metrics_dict
 
     def ping(self) -> LlmPingResult:
         local_privacy = self._resolve_local_privacy(None)
