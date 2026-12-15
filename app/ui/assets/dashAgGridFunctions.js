@@ -183,6 +183,12 @@ dagfuncs.reconSemanticFormat = function (params) {
       return dec > 0 ? parts[0] + ',' + parts[1] : parts[0];
     };
     if (mask === '#,##0%') return fmtNum(num * 100, 2) + '%';
+    if (mask === '#,##0.##') {
+      var fixedTrim = num.toFixed(2).replace(/\.?0+$/, '');
+      var trimParts = fixedTrim.split('.');
+      trimParts[0] = trimParts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+      return trimParts.join('.');
+    }
     if (mask === '#,##0.00') return fmtNum(num, 2);
     if (mask === '#,##0') return fmtNum(num, 0);
     return fmtNum(num, 0);

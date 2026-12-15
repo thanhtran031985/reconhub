@@ -251,9 +251,11 @@ def test_matrix_toolbar_and_render_pivot_or_table_fallback() -> None:
     pivot = {
         "row_headers": ["Hà Nội"],
         "col_headers": ["2026-01"],
-        "cells": [[100]],
+        "cells": [[1000000]],
         "truncated": False,
         "row_label": "Chi nhánh",
+        "col_label": "Tháng",
+        "orientation": "Hàng: Chi nhánh · Cột: Tháng · Giá trị: Doanh thu",
     }
     vis = page.render_output_visual(
         chart_spec={"chart_type": "matrix", "title": "Ma trận doanh thu"},
@@ -265,6 +267,11 @@ def test_matrix_toolbar_and_render_pivot_or_table_fallback() -> None:
     assert "AgGrid" in str(vis)
     assert "Hà Nội" in str(vis)
     assert "2026-01" in str(vis)
+    assert "1 dòng × 1 cột" in str(vis)
+    assert "Hàng: Chi nhánh · Cột: Tháng" in str(vis)
+    assert "'floatingFilter': True" in str(vis)
+    assert "'textAlign': 'right'" in str(vis)
+    assert "#,##0.##" in str(vis)
 
     fallback = page.render_output_visual(
         chart_spec={"chart_type": "matrix", "title": "Ma trận doanh thu"},

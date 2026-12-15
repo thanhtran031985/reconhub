@@ -868,6 +868,8 @@ def pivot_visual_rows(
     rows: list[dict[str, Any]],
     *,
     unbounded: bool = False,
+    max_rows: int = _MATRIX_MAX_ROWS,
+    max_cols: int = _MATRIX_MAX_COLS,
 ) -> dict[str, Any]:
     """Dựng bảng pivot server-side cho visual MATRIX theo well ROWS/COLUMNS/VALUES."""
     by_role: dict[str, str] = {}
@@ -877,11 +879,28 @@ def pivot_visual_rows(
             by_role[role] = str(col.get("name") or "")
     col_names = [str(c.get("name")) for c in columns]
     if not col_names:
-        return {"row_headers": [], "col_headers": [], "cells": [], "truncated": False}
+        return {
+            "row_headers": [],
+            "col_headers": [],
+            "cells": [],
+            "truncated": False,
+            "total_row_headers": 0,
+            "total_col_headers": 0,
+            "display_max_rows": max_rows,
+            "display_max_cols": max_cols,
+        }
     row_field = by_role.get("ROWS") or col_names[0]
     col_field = by_role.get("COLUMNS") or (col_names[1] if len(col_names) > 1 else col_names[0])
     value_field = by_role.get("VALUES") or col_names[-1]
-    return _pivot_matrix(rows, row_field, col_field, value_field, unbounded=unbounded)
+    return _pivot_matrix(
+        rows,
+        row_field,
+        col_field,
+        value_field,
+        unbounded=unbounded,
+        max_rows=max_rows,
+        max_cols=max_cols,
+    )
 
 
 _QUERY_FILTER_OPERATORS = ("=", ">=", "<=", "BETWEEN", "IN", "LIKE_PREFIX", "IS_NULL", "RELATIVE_DATE")
@@ -1089,8 +1108,10 @@ def _pivot_matrix(
     value_field: str,
     *,
     unbounded: bool = False,
+    max_rows: int = _MATRIX_MAX_ROWS,
+    max_cols: int = _MATRIX_MAX_COLS,
 ) -> dict[str, Any]:
-    """Pivot kết quả ma trận; Studio dùng giới hạn an toàn (50x20), Viewer truyền unbounded=True để lấy đủ."""
+    """Pivot kết quả ma trận; caller có thể nới giới hạn hiển thị, Viewer truyền unbounded=True để lấy đủ."""
     row_headers: list[Any] = []
     col_headers: list[Any] = []
     seen_rows: set[Any] = set()
@@ -1105,12 +1126,14 @@ def _pivot_matrix(
             seen_cols.add(ck)
             col_headers.append(ck)
         cells_map[(rk, ck)] = r.get(value_field)
+    total_row_headers = len(row_headers)
+    total_col_headers = len(col_headers)
     if unbounded:
         truncated = False
     else:
-        truncated = len(row_headers) > _MATRIX_MAX_ROWS or len(col_headers) > _MATRIX_MAX_COLS
-        row_headers = row_headers[:_MATRIX_MAX_ROWS]
-        col_headers = col_headers[:_MATRIX_MAX_COLS]
+        truncated = total_row_headers > max_rows or total_col_headers > max_cols
+        row_headers = row_headers[:max_rows]
+        col_headers = col_headers[:max_cols]
     cells = [
         [cells_map.get((rk, ck)) for ck in col_headers] for rk in row_headers
     ]
@@ -1119,6 +1142,10 @@ def _pivot_matrix(
         "col_headers": col_headers,
         "cells": cells,
         "truncated": truncated,
+        "total_row_headers": total_row_headers,
+        "total_col_headers": total_col_headers,
+        "display_max_rows": max_rows,
+        "display_max_cols": max_cols,
     }
 
 

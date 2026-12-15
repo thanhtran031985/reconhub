@@ -86,9 +86,18 @@ def _truncated_banner(preview: dict[str, Any] | None, *, matrix: bool = False) -
     if not preview or not preview.get("truncated"):
         return None
     if matrix:
+        pivot = preview.get("pivot") or {}
+        shown_rows = len(list(pivot.get("row_headers") or []))
+        shown_cols = len(list(pivot.get("col_headers") or []))
+        total_rows = int(pivot.get("total_row_headers") or shown_rows)
+        total_cols = int(pivot.get("total_col_headers") or shown_cols)
+        max_rows = int(pivot.get("display_max_rows") or 50)
+        max_cols = int(pivot.get("display_max_cols") or 20)
         message = (
-            "Ma trận vượt giới hạn an toàn (50 hàng × 20 cột), chỉ hiển thị phần đầu. "
-            "Thu hẹp bộ lọc để xem đủ dữ liệu."
+            f"Ma trận vượt giới hạn hiển thị ({max_rows} hàng × {max_cols} cột): "
+            f"chỉ hiển thị {shown_rows:,}/{total_rows:,} hàng và {shown_cols:,}/{total_cols:,} cột "
+            f"(đã cắt {max(0, total_rows - shown_rows):,} hàng, {max(0, total_cols - shown_cols):,} cột). "
+            "Thu hẹp bộ lọc hoặc dùng dạng Bảng để xem đủ dữ liệu."
         )
     else:
         message = (
@@ -172,34 +181,61 @@ def _render_matrix(visual: dict[str, Any], preview: dict[str, Any]) -> Any:
     col_headers = list(pivot.get("col_headers") or [])
     cells = list(pivot.get("cells") or [])
     cols = _columns_of(preview)
-    row_label = str((cols[0].get("label") if cols else "") or "")
-    val_mask = _visual_value_mask(visual, cols)
+    row_label = str(pivot.get("row_label") or (cols[0].get("label") if cols else "") or "")
+    # Mẫu Matrix Report Studio/Viewer: số căn phải, dấu phân cách nghìn,
+    # hàng filter dưới header và nhãn đếm dòng × cột.
+    val_mask = _visual_value_mask(visual, cols) or "#,##0.##"
     col_defs: list[dict[str, Any]] = [
-        {"field": "__row_key", "headerName": row_label, "filter": "agTextColumnFilter"}
+        {
+            "field": "__row_key",
+            "headerName": row_label,
+            "filter": "agTextColumnFilter",
+            "floatingFilter": True,
+            "cellStyle": {"textAlign": "left"},
+            "headerStyle": {"textAlign": "center"},
+        }
     ]
     for h in col_headers:
-        cdef: dict[str, Any] = {"field": str(h), "headerName": str(h), "filter": "agNumberColumnFilter"}
-        if val_mask:
-            _attach_formatter(cdef, val_mask, "NUMBER")
+        cdef: dict[str, Any] = {
+            "field": str(h),
+            "headerName": str(h),
+            "filter": "agNumberColumnFilter",
+            "floatingFilter": True,
+            "cellStyle": {"textAlign": "right"},
+            "headerStyle": {"textAlign": "center"},
+        }
+        _attach_formatter(cdef, val_mask, "NUMBER")
         col_defs.append(cdef)
     rows = [
         {"__row_key": rh, **{str(ch): (cells[i][j] if j < len(cells[i]) else None) for j, ch in enumerate(col_headers)}}
         for i, rh in enumerate(row_headers)
     ]
-    grid_kwargs: dict[str, Any] = {}
-    if val_mask:
-        grid_kwargs["dangerously_allow_code"] = True
+    grid_options = {
+        **GRID_DEFAULTS,
+        "defaultColDef": {**dict(GRID_DEFAULTS.get("defaultColDef") or {}), "floatingFilter": True},
+    }
+    orientation = str(pivot.get("orientation") or "").strip()
+    caption_left = orientation or (f"Hàng: {row_label}" if row_label else "Bảng xoay chiều (Matrix)")
     return dmc.Stack(
         [
             _truncated_banner(preview, matrix=True),
             _warning_banner(preview),
+            dmc.Group(
+                [
+                    dmc.Text(caption_left, size="xs", c="dimmed"),
+                    dmc.Text(f"{len(row_headers):,} dòng × {len(col_headers):,} cột", size="xs", c="dimmed"),
+                ],
+                justify="space-between",
+                align="center",
+                gap="xs",
+            ),
             dag.AgGrid(
                 columnDefs=col_defs,
                 rowData=rows,
-                dashGridOptions=GRID_DEFAULTS,
+                dashGridOptions=grid_options,
                 className="ag-theme-quartz-auto-dark",
                 style={"height": _height_px(visual)},
-                **grid_kwargs,
+                dangerously_allow_code=True,
             ),
         ],
         gap="xs",

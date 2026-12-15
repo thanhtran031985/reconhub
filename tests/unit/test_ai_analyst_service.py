@@ -970,3 +970,188 @@ def test_matrix_export_table_is_pivoted_not_flat() -> None:
     assert qdata is not None
     assert [c["label"] for c in qdata["columns"]] == ["Chi nhánh", "2026-01", "2026-02"]
     assert qdata["rows"] == [{"__row_key": "Hà Nội", "__col_0": 100, "__col_1": 150}]
+
+
+def test_matrix_chooses_unit_rows_and_date_columns_like_report_studio() -> None:
+    """Mẫu reports/16: đơn vị làm hàng, ngày làm cột, một measure doanh thu."""
+    from app.schemas.semantic_query import SemanticQueryIntent
+    from app.services.ai_analyst import build_ai_analyst_matrix_preview
+
+    columns = [
+        {"name": "ORG_CODE", "label": "Đơn vị", "data_type": "STRING"},
+        {"name": "INVOICE_DATE", "label": "Ngày hóa đơn", "data_type": "DATE"},
+        {"name": "TOTAL", "label": "Doanh thu", "data_type": "NUMBER"},
+    ]
+    rows = [
+        {"ORG_CODE": "BDP", "INVOICE_DATE": "2026-12-01", "TOTAL": 2743106006},
+        {"ORG_CODE": "BDP", "INVOICE_DATE": "2026-12-02", "TOTAL": 6395137294},
+        {"ORG_CODE": "GML", "INVOICE_DATE": "2026-12-01", "TOTAL": 1103533042},
+    ]
+    intent = SemanticQueryIntent.model_validate(
+        {
+            "model_version_id": 100,
+            "dimensions": [{"field_id": 11}, {"field_id": 12}],
+            "measures": [{"measure_id": 21}],
+            "visual_type": "MATRIX",
+        }
+    )
+    pivot, warning = build_ai_analyst_matrix_preview(columns, rows, intent)
+    assert warning is None
+    assert pivot is not None
+    assert pivot["row_headers"] == ["BDP", "GML"]
+    assert pivot["col_headers"] == ["2026-12-01", "2026-12-02"]
+    assert pivot["row_label"] == "Đơn vị"
+    assert pivot["col_label"] == "Ngày hóa đơn"
+    assert "Hàng: Đơn vị" in pivot["orientation"]
+    assert "Cột: Ngày hóa đơn" in pivot["orientation"]
+
+
+def test_matrix_does_not_use_mst_as_columns_when_date_dimension_exists() -> None:
+    """Ca user gửi: MST/số hóa đơn/tên người thanh toán ở hàng, ngày làm cột."""
+    from app.schemas.semantic_query import SemanticQueryIntent
+    from app.services.ai_analyst import build_ai_analyst_matrix_preview
+
+    columns = [
+        {"name": "ORG_CODE", "label": "Mã đơn vị", "data_type": "STRING"},
+        {"name": "INVOICE_NO", "label": "Số hóa đơn", "data_type": "STRING"},
+        {"name": "PAYER_NAME", "label": "Tên người thanh toán", "data_type": "STRING"},
+        {"name": "MST", "label": "MST", "data_type": "STRING"},
+        {"name": "INVOICE_DATE", "label": "Ngày hóa đơn", "data_type": "DATE"},
+        {"name": "TOTAL", "label": "Tổng tiền", "data_type": "NUMBER"},
+        {"name": "CONT_COUNT", "label": "Số container", "data_type": "NUMBER"},
+        {"name": "TEU", "label": "Teu (SUM)", "data_type": "NUMBER"},
+    ]
+    rows = [
+        {
+            "ORG_CODE": "GML",
+            "INVOICE_NO": f"C26TGN{idx:07d}",
+            "PAYER_NAME": f"Công ty {idx}",
+            "MST": f"370245{idx:04d}",
+            "INVOICE_DATE": "2026-12-01",
+            "TOTAL": 1000 + idx,
+            "CONT_COUNT": idx,
+            "TEU": idx * 2,
+        }
+        for idx in range(60)
+    ]
+    intent = SemanticQueryIntent.model_validate(
+        {
+            "model_version_id": 100,
+            "dimensions": [{"field_id": idx} for idx in range(11, 16)],
+            "measures": [{"measure_id": idx} for idx in range(21, 24)],
+            "visual_type": "MATRIX",
+        }
+    )
+    pivot, warning = build_ai_analyst_matrix_preview(columns, rows, intent)
+    assert warning is None
+    assert pivot is not None
+    assert pivot["col_label"] == "Ngày hóa đơn"
+    assert pivot["col_headers"] == [
+        "2026-12-01 · Tổng tiền",
+        "2026-12-01 · Số container",
+        "2026-12-01 · Teu (SUM)",
+    ]
+    assert "MST" in pivot["row_label"]
+    assert len(pivot["row_headers"]) == 60
+    assert pivot["truncated"] is False
+
+
+def test_matrix_display_limit_200_by_36_reports_exact_truncation() -> None:
+    """Giới hạn hiển thị mới 200x36; vượt thì warning ghi số hàng/cột đã cắt thật."""
+    from app.schemas.semantic_query import SemanticQueryIntent
+    from app.services.ai_analyst import build_ai_analyst_matrix_preview
+
+    columns = [
+        {"name": "BRANCH", "label": "Chi nhánh", "data_type": "STRING"},
+        {"name": "MONTH", "label": "Tháng", "data_type": "STRING"},
+        {"name": "TOTAL", "label": "Doanh thu", "data_type": "NUMBER"},
+    ]
+    rows = [
+        {"BRANCH": f"CN{branch:03d}", "MONTH": f"M{month:02d}", "TOTAL": branch * 100 + month}
+        for branch in range(250)
+        for month in range(40)
+        if branch == month or month == 0
+    ]
+    intent = SemanticQueryIntent.model_validate(
+        {
+            "model_version_id": 100,
+            "dimensions": [{"field_id": 11}, {"field_id": 12, "date_part": "MONTH"}],
+            "measures": [{"measure_id": 21}],
+            "visual_type": "MATRIX",
+        }
+    )
+    pivot, warning = build_ai_analyst_matrix_preview(columns, rows, intent)
+    assert pivot is not None
+    assert len(pivot["row_headers"]) == 200
+    assert len(pivot["col_headers"]) == 36
+    assert pivot["total_row_headers"] == 250
+    assert pivot["total_col_headers"] == 40
+    assert pivot["truncated"] is True
+    assert warning is not None
+    assert "200 hàng × 36 cột" in warning
+    assert "200/250 hàng" in warning
+    assert "36/40 cột" in warning
+    assert "đã cắt 50 hàng, 4 cột" in warning
+
+
+def test_matrix_all_identifier_dimensions_warns_instead_of_exploding_silently() -> None:
+    """Mọi chiều đều là định danh nhiều giá trị: chọn ít xấu nhất kèm warning rõ."""
+    from app.schemas.semantic_query import SemanticQueryIntent
+    from app.services.ai_analyst import build_ai_analyst_matrix_preview
+
+    columns = [
+        {"name": "INVOICE_NO", "label": "Số hóa đơn", "data_type": "STRING"},
+        {"name": "MST", "label": "MST", "data_type": "STRING"},
+        {"name": "TOTAL", "label": "Doanh thu", "data_type": "NUMBER"},
+    ]
+    rows = [
+        {"INVOICE_NO": f"HD{idx:04d}", "MST": f"3702{idx:06d}", "TOTAL": idx}
+        for idx in range(80)
+    ]
+    intent = SemanticQueryIntent.model_validate(
+        {
+            "model_version_id": 100,
+            "dimensions": [{"field_id": 11}, {"field_id": 12}],
+            "measures": [{"measure_id": 21}],
+            "visual_type": "MATRIX",
+        }
+    )
+    pivot, warning = build_ai_analyst_matrix_preview(columns, rows, intent)
+    assert pivot is not None
+    assert len(pivot["col_headers"]) == 36
+    assert warning is not None
+    assert "80 giá trị phân biệt" in warning
+    assert "dạng Bảng" in warning
+
+
+def test_compile_sql_preview_uses_intent_limit_not_export_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SQL preview mặc định LIMIT 10000, không bị export cap biến thành 100000."""
+    from types import SimpleNamespace
+
+    import app.services.ai_analyst as svc
+    from app.schemas.semantic_query import SemanticQueryIntent
+
+    captured: dict[str, Any] = {}
+
+    def fake_compile(resolved: Any, intent: Any, **kwargs: Any) -> Any:
+        captured.update(kwargs)
+        captured["intent_limit"] = intent.limit
+        return SimpleNamespace(sql=f"SELECT 1 LIMIT {intent.limit}", binds={})
+
+    monkeypatch.setattr(svc, "resolve_semantic_plan", lambda intent, bundle: object())
+    monkeypatch.setattr(svc, "compile_semantic_query", fake_compile)
+    monkeypatch.setattr(svc, "explain_compiled_sql", lambda *args: "ok")
+    intent = SemanticQueryIntent.model_validate(
+        {
+            "model_version_id": 100,
+            "dimensions": [{"field_id": 11}],
+            "measures": [{"measure_id": 21}],
+            "limit": 10000,
+        }
+    )
+    sql, _binds, _explanation = svc._compile_sql_preview(
+        {"data_source": {"db_type": "SQLITE"}}, intent, username="op1"
+    )
+    assert sql.endswith("LIMIT 10000")
+    assert captured["intent_limit"] == 10000
+    assert "export_max_rows" not in captured

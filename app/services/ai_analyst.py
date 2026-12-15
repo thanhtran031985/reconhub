@@ -627,10 +627,195 @@ def _enrich_column_labels(
 
 
 _MATRIX_FETCH_ROWS = 1000
+_MATRIX_DISPLAY_MAX_ROWS = 200
+_MATRIX_DISPLAY_MAX_COLS = 36
 _MATRIX_FALLBACK_WARNING = (
     "Không hiển thị được dạng Ma trận vì kết quả cần ít nhất 2 chiều (dimension) và 1 chỉ số; "
     "đã hiển thị dạng Bảng."
 )
+
+_MATRIX_IDENTIFIER_HINTS = (
+    "invoice_no",
+    "so_hoa_don",
+    "so hoa don",
+    "mst",
+    "ma_so_thue",
+    "ma so thue",
+    "tax_code",
+    "tax_id",
+    "payer_code",
+    "ma_nguoi_thanh_toan",
+    "ma nguoi thanh toan",
+    "ma_khach",
+    "ma khach",
+    "customer_code",
+    "customer_name",
+    "ten_khach",
+    "ten khach",
+    "ten_nguoi",
+    "ten nguoi",
+    "ptnr_lnm_name",
+    "partner_name",
+    "address",
+    "dia_chi",
+    "dia chi",
+    "phone",
+    "dien_thoai",
+    "email",
+    "cont_no",
+    "so_container",
+    "so container",
+    "ma_chung_tu",
+    "ma chung tu",
+)
+_MATRIX_CATEGORICAL_HINTS = (
+    "don_vi",
+    "don vi",
+    "org_code",
+    "org",
+    "chi_nhanh",
+    "chi nhanh",
+    "branch",
+    "trang_thai",
+    "trang thai",
+    "status",
+    "loai",
+    "type",
+    "category",
+    "kenh",
+    "channel",
+    "khu_vuc",
+    "khu vuc",
+    "region",
+    "tinh",
+    "province",
+    "phuong_thuc",
+    "phuong thuc",
+    "method",
+)
+_MATRIX_DATE_HINTS = (
+    "ngay",
+    "thang",
+    "quy",
+    "nam",
+    "date",
+    "month",
+    "quarter",
+    "year",
+)
+
+
+def _choose_matrix_column_dimension(
+    columns: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+    intent: SemanticQueryIntent,
+    *,
+    keys: list[str],
+    labels: list[str],
+    value_count: int,
+    unbounded: bool,
+) -> tuple[int, str | None]:
+    """Chọn chiều làm cột Ma trận theo số giá trị phân biệt và ngữ nghĩa chiều.
+
+    Chiều ngày/tháng trong trần cột được ưu tiên như mẫu Report Studio
+    (đơn vị làm hàng, ngày làm cột), tiếp theo là chiều phân loại ít giá trị
+    như đơn vị/trạng thái. Chiều định danh như số hóa đơn, MST, tên khách
+    hàng chỉ được chọn khi không còn lựa chọn nào khác.
+    """
+    candidates: list[dict[str, Any]] = []
+    for idx, dim in enumerate(intent.dimensions):
+        distinct = {(type(row.get(keys[idx])).__name__, str(row.get(keys[idx]))) for row in rows}
+        text = _strip_accents(f"{keys[idx]} {labels[idx]} {dim.alias or ''}")
+        dtype = str(columns[idx].get("data_type") or "").upper()
+        text_tokens = {token for token in re.split(r"[^a-z0-9]+", text) if token}
+        is_date = bool(dim.date_part) or dtype in ("DATE", "DATETIME") or bool(
+            text_tokens.intersection(_MATRIX_DATE_HINTS)
+        )
+        is_identifier = any(hint in text for hint in _MATRIX_IDENTIFIER_HINTS)
+        # Ngày hóa đơn là chiều thời gian hợp lệ, không phải định danh hóa đơn.
+        if is_date and "invoice_date" in text:
+            is_identifier = False
+        is_categorical = any(hint in text for hint in _MATRIX_CATEGORICAL_HINTS)
+        candidates.append(
+            {
+                "idx": idx,
+                "distinct": len(distinct),
+                "effective_cols": max(1, len(distinct)) * max(1, value_count),
+                "is_date": is_date,
+                "date_part": str(dim.date_part or ""),
+                "is_identifier": is_identifier,
+                "is_categorical": is_categorical,
+            }
+        )
+
+    def _date_rank(candidate: dict[str, Any]) -> int:
+        return {"MONTH": 0, "QUARTER": 0, "YEAR": 0, "DAY": 1}.get(str(candidate["date_part"]), 1)
+
+    chosen: dict[str, Any] | None = None
+    date_candidates = [
+        c
+        for c in candidates
+        if c["is_date"]
+        and not c["is_identifier"]
+        and int(c["distinct"]) <= 31
+        and int(c["effective_cols"]) <= _MATRIX_DISPLAY_MAX_COLS
+    ]
+    if date_candidates:
+        chosen = min(
+            date_candidates,
+            key=lambda c: (_date_rank(c), int(c["effective_cols"]), int(c["idx"])),
+        )
+    if chosen is None:
+        categorical_candidates = [
+            c
+            for c in candidates
+            if c["is_categorical"]
+            and not c["is_identifier"]
+            and int(c["effective_cols"]) <= _MATRIX_DISPLAY_MAX_COLS
+        ]
+        if categorical_candidates:
+            chosen = min(
+                categorical_candidates,
+                key=lambda c: (int(c["effective_cols"]), int(c["idx"])),
+            )
+    if chosen is None:
+        other_candidates = [
+            c
+            for c in candidates
+            if not c["is_identifier"] and int(c["effective_cols"]) <= _MATRIX_DISPLAY_MAX_COLS
+        ]
+        if other_candidates:
+            chosen = min(
+                other_candidates,
+                key=lambda c: (int(c["effective_cols"]), int(c["idx"])),
+            )
+    if chosen is None:
+        # Mọi chiều đều vượt trần hoặc là định danh: chọn ít xấu nhất và cảnh báo rõ.
+        chosen = min(
+            candidates,
+            key=lambda c: (
+                bool(c["is_identifier"]),
+                int(c["effective_cols"]),
+                int(c["distinct"]),
+                int(c["idx"]),
+            ),
+        )
+
+    warning: str | None = None
+    if bool(chosen["is_identifier"]) or int(chosen["effective_cols"]) > _MATRIX_DISPLAY_MAX_COLS:
+        label = labels[int(chosen["idx"])]
+        if unbounded:
+            warning = (
+                f"Ma trận dùng chiều '{label}' làm cột với {int(chosen['distinct']):,} giá trị phân biệt; "
+                "chiều này có thể làm bảng rất rộng, cân nhắc dùng dạng Bảng hoặc thu hẹp bộ lọc."
+            )
+        else:
+            warning = (
+                f"Ma trận dùng chiều '{label}' làm cột với {int(chosen['distinct']):,} giá trị phân biệt, "
+                f"vượt giới hạn hiển thị {_MATRIX_DISPLAY_MAX_COLS} cột; "
+                "cân nhắc dùng dạng Bảng hoặc thu hẹp bộ lọc."
+            )
+    return int(chosen["idx"]), warning
 
 
 def build_ai_analyst_matrix_preview(
@@ -640,10 +825,11 @@ def build_ai_analyst_matrix_preview(
     *,
     unbounded: bool = False,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Pivot kết quả AI Analyst như Matrix Report Studio: chiều 1+ làm hàng, chiều 2 làm cột.
+    """Pivot kết quả AI Analyst như Matrix Report Studio theo chiều cột ít giá trị nhất.
 
-    Tái sử dụng ``pivot_visual_rows`` (giới hạn an toàn 50 hàng x 20 cột khi hiển thị;
-    ``unbounded=True`` cho export). Chiều thứ 3 trở đi gộp vào nhãn hàng và nhiều
+    Tái sử dụng ``pivot_visual_rows`` với giới hạn hiển thị 200 hàng x 36 cột;
+    ``unbounded=True`` cho export. Chiều ngày/tháng, đơn vị hoặc trạng thái ít
+    giá trị được ưu tiên làm cột, các chiều còn lại gộp vào nhãn hàng và nhiều
     measure/calculation thành cột riêng để không làm mất hoặc cộng dồn sai số liệu.
     """
     dim_count = len(intent.dimensions)
@@ -653,8 +839,16 @@ def build_ai_analyst_matrix_preview(
 
     keys = [str(c.get("key") or c.get("name") or "") for c in columns]
     labels = [str(c.get("label") or c.get("display_name") or k) for c, k in zip(columns, keys, strict=False)]
-    row_idx = [0, *range(2, dim_count)]
-    col_idx = 1
+    col_idx, orientation_warning = _choose_matrix_column_dimension(
+        columns,
+        rows,
+        intent,
+        keys=keys,
+        labels=labels,
+        value_count=value_count,
+        unbounded=unbounded,
+    )
+    row_idx = [idx for idx in range(dim_count) if idx != col_idx]
     value_idx = list(range(dim_count, dim_count + value_count))
 
     def _cell_text(val: Any) -> str:
@@ -681,11 +875,31 @@ def build_ai_analyst_matrix_preview(
         ],
         transformed,
         unbounded=unbounded,
+        max_rows=_MATRIX_DISPLAY_MAX_ROWS,
+        max_cols=_MATRIX_DISPLAY_MAX_COLS,
     )
     pivot["row_label"] = " · ".join(labels[i] for i in row_idx)
     pivot["col_label"] = labels[col_idx]
     pivot["value_label"] = " · ".join(labels[i] for i in value_idx)
-    return pivot, None
+    pivot["row_dimension_labels"] = [labels[i] for i in row_idx]
+    pivot["col_dimension_label"] = labels[col_idx]
+    pivot["orientation"] = (
+        f"Hàng: {pivot['row_label']} · Cột: {labels[col_idx]} · Giá trị: {pivot['value_label']}"
+    )
+    warnings = [orientation_warning] if orientation_warning else []
+    if not unbounded and pivot.get("truncated"):
+        shown_rows = len(list(pivot.get("row_headers") or []))
+        shown_cols = len(list(pivot.get("col_headers") or []))
+        total_rows = int(pivot.get("total_row_headers") or shown_rows)
+        total_cols = int(pivot.get("total_col_headers") or shown_cols)
+        warnings.append(
+            "Ma trận vượt giới hạn hiển thị "
+            f"{_MATRIX_DISPLAY_MAX_ROWS} hàng × {_MATRIX_DISPLAY_MAX_COLS} cột: "
+            f"chỉ hiển thị {shown_rows:,}/{total_rows:,} hàng và {shown_cols:,}/{total_cols:,} cột "
+            f"(đã cắt {max(0, total_rows - shown_rows):,} hàng, {max(0, total_cols - shown_cols):,} cột). "
+            "Thu hẹp bộ lọc hoặc dùng dạng Bảng để xem đủ dữ liệu."
+        )
+    return pivot, " ".join(warnings) if warnings else None
 
 
 def _apply_matrix_preview(
@@ -707,12 +921,13 @@ def _apply_matrix_preview(
     qdata["row_count"] = len(qdata["rows"])
     qdata["page"] = 1
     qdata["page_size"] = 20
+    warnings = [warning] if warning else []
     if total_rows > len(rows):
-        return (
+        warnings.append(
             f"Ma trận được dựng từ {len(rows):,} dòng tổng hợp đầu tiên trong tổng {total_rows:,} dòng; "
             "thu hẹp bộ lọc để xem đủ dữ liệu."
         )
-    return None
+    return " ".join(warnings) if warnings else None
 
 
 def _matrix_export_table(
@@ -720,7 +935,7 @@ def _matrix_export_table(
     rows: list[dict[str, Any]],
     intent: SemanticQueryIntent,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Biến kết quả phẳng thành bảng Ma trận để xuất Excel/Word không bị giới hạn 50x20."""
+    """Biến kết quả phẳng thành bảng Ma trận để xuất Excel/Word không bị giới hạn hiển thị."""
     pivot, warning = build_ai_analyst_matrix_preview(columns, rows, intent, unbounded=True)
     if pivot is None:
         return None, warning
@@ -758,8 +973,10 @@ def _compile_sql_preview(
         run_intent,
         username=username,
         dialect=dialect,
+        # SQL preview phải phản ánh đúng limit của intent (mặc định 10.000);
+        # không truyền export_max_rows vì compiler ưu tiên trần export và sẽ
+        # biến SQL hiển thị thành LIMIT 100000 dù truy vấn thật không chạy như vậy.
         preview_max_rows=max(eff_limit, 10000),
-        export_max_rows=100_000 if eff_limit >= 10000 else eff_limit,
     )
     explanation = explain_compiled_sql(resolved, run_intent, plan.sql, dict(plan.binds))
     return plan.sql, dict(plan.binds), explanation
