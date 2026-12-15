@@ -44,6 +44,7 @@ from app.services.ai_analyst import (
     switch_message_chart_view,
 )
 from app.services.perm import effective_menus
+from app.ui.components.alert_box import alert_box
 from app.ui.components.empty_state import empty_state
 from app.ui.components.error_state import error_state
 from app.ui.components.kpi_card import kpi_card
@@ -52,7 +53,6 @@ from app.ui.components.semantic_visuals import (
     _CHART_LIGHT,
     _CHART_SERIES,
     _CHART_SERIES_DARK,
-    render_semantic_visual,
 )
 
 MENU_CODE = "ai_analyst"
@@ -192,6 +192,97 @@ def _render_dmc_table(
     return html.Div([html.Div(tbl, className="ai-analyst-chat-table-wrap"), pager])
 
 
+def _render_matrix_dmc_table(pivot: dict[str, Any], *, truncated: bool = False) -> Any:
+    """Vẽ Ma trận bằng dmc.Table (không AG Grid), đồng nhất bảng kết quả thường.
+
+    Header cột căn giữa, số căn phải có dấu phân cách nghìn; cột hàng đầu
+    tiên dính trái và header dính trên khi cuộn trong bong bóng chat (CSS
+    ``.ai-analyst-matrix-table``), cuộn ngang nằm trong khung bảng.
+    """
+    row_headers = list(pivot.get("row_headers") or [])
+    col_headers = list(pivot.get("col_headers") or [])
+    cells = list(pivot.get("cells") or [])
+    if not row_headers or not col_headers:
+        return empty_state(title="Chưa có dữ liệu ma trận", description="Không có dòng dữ liệu nào phù hợp.")
+
+    row_label = str(pivot.get("row_label") or "")
+    orientation = str(pivot.get("orientation") or "").strip()
+    caption_left = orientation or (f"Hàng: {row_label}" if row_label else "Bảng xoay chiều (Matrix)")
+
+    banner = None
+    if truncated or pivot.get("truncated"):
+        shown_rows = len(row_headers)
+        shown_cols = len(col_headers)
+        total_rows = int(pivot.get("total_row_headers") or shown_rows)
+        total_cols = int(pivot.get("total_col_headers") or shown_cols)
+        max_rows = int(pivot.get("display_max_rows") or 200)
+        max_cols = int(pivot.get("display_max_cols") or 36)
+        banner = alert_box(
+            title="Kết quả đã bị cắt ngắn",
+            message=(
+                f"Ma trận vượt giới hạn hiển thị ({max_rows} hàng × {max_cols} cột): "
+                f"chỉ hiển thị {shown_rows:,}/{total_rows:,} hàng và {shown_cols:,}/{total_cols:,} cột "
+                f"(đã cắt {max(0, total_rows - shown_rows):,} hàng, {max(0, total_cols - shown_cols):,} cột). "
+                "Thu hẹp bộ lọc hoặc dùng dạng Bảng để xem đủ dữ liệu."
+            ),
+            tone="warn",
+        )
+
+    header = dmc.TableThead(
+        dmc.TableTr(
+            [
+                dmc.TableTh(row_label, style={"textAlign": "center", "whiteSpace": "nowrap"}),
+                *[
+                    dmc.TableTh(str(h), style={"textAlign": "center", "whiteSpace": "nowrap"})
+                    for h in col_headers
+                ],
+            ]
+        )
+    )
+    body_rows = []
+    for i, rh in enumerate(row_headers):
+        row_cells = list(cells[i]) if i < len(cells) and isinstance(cells[i], (list, tuple)) else []
+        body_rows.append(
+            dmc.TableTr(
+                [
+                    dmc.TableTd(str(rh), style={"textAlign": "left", "whiteSpace": "nowrap"}),
+                    *[
+                        dmc.TableTd(
+                            _format_num(row_cells[j] if j < len(row_cells) else None),
+                            style={
+                                "textAlign": "right",
+                                "whiteSpace": "nowrap",
+                                "fontVariantNumeric": "tabular-nums",
+                            },
+                        )
+                        for j in range(len(col_headers))
+                    ],
+                ]
+            )
+        )
+
+    tbl = dmc.Table(
+        striped=True,
+        highlightOnHover=True,
+        withTableBorder=True,
+        withColumnBorders=True,
+        stickyHeader=True,
+        className="ai-analyst-matrix-table",
+        children=[header, dmc.TableTbody(body_rows)],
+    )
+    caption = dmc.Group(
+        [
+            dmc.Text(caption_left, size="xs", c="dimmed"),
+            dmc.Text(f"{len(row_headers):,} dòng × {len(col_headers):,} cột", size="xs", c="dimmed"),
+        ],
+        justify="space-between",
+        align="center",
+        gap="xs",
+    )
+    children = [c for c in (banner, caption, html.Div(tbl, className="ai-analyst-chat-table-wrap ai-analyst-matrix-wrap")) if c is not None]
+    return dmc.Stack(children, gap="xs")
+
+
 def render_output_visual(
     *,
     chart_spec: dict[str, Any] | None,
@@ -218,22 +309,7 @@ def render_output_visual(
     col_keys = [str(c.get("key") or c.get("name") or "") for c in columns]
 
     if ctype == "matrix" and pivot:
-        matrix_columns = [
-            {**c, "name": str(c.get("key") or c.get("name") or "")} for c in columns
-        ]
-        if matrix_columns and pivot.get("row_label"):
-            matrix_columns[0] = {**matrix_columns[0], "label": str(pivot["row_label"])}
-        return render_semantic_visual(
-            {"visual_type": "MATRIX", "height_size": "M", "fields": []},
-            {
-                "columns": matrix_columns,
-                "rows": rows,
-                "pivot": pivot,
-                "truncated": truncated,
-                "row_count": total_rows or len(rows),
-            },
-            dark_mode=dark_mode,
-        )
+        return _render_matrix_dmc_table(pivot, truncated=truncated)
 
     if ctype in ("table", "matrix"):
         return _render_dmc_table(

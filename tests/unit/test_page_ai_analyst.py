@@ -230,7 +230,7 @@ def test_tc_ui_01_message_bubble_shows_warnings_and_clarify_unsupported_badges()
 
 
 def test_matrix_toolbar_and_render_pivot_or_table_fallback() -> None:
-    """Follow-up 1012: toolbar có nút Ma trận; có pivot render AG Grid, thiếu pivot fallback Bảng."""
+    """Follow-up 1012: toolbar có nút Ma trận; có pivot render bảng Mantine (không AG Grid), thiếu pivot fallback Bảng."""
     import app.ui.pages.ai_analyst as page
 
     toolbar = page._render_top_toolbar(
@@ -264,14 +264,18 @@ def test_matrix_toolbar_and_render_pivot_or_table_fallback() -> None:
         pivot=pivot,
         total_rows=1,
     )
-    assert "AgGrid" in str(vis)
-    assert "Hà Nội" in str(vis)
-    assert "2026-01" in str(vis)
-    assert "1 dòng × 1 cột" in str(vis)
-    assert "Hàng: Chi nhánh · Cột: Tháng" in str(vis)
-    assert "'floatingFilter': True" in str(vis)
-    assert "'textAlign': 'right'" in str(vis)
-    assert "#,##0.##" in str(vis)
+    vis_str = str(vis)
+    assert "AgGrid" not in vis_str
+    assert "Table(" in vis_str
+    assert "ai-analyst-matrix-table" in vis_str
+    assert "ai-analyst-matrix-wrap" in vis_str
+    assert "Hà Nội" in vis_str
+    assert "2026-01" in vis_str
+    assert "1,000,000" in vis_str
+    assert "1 dòng × 1 cột" in vis_str
+    assert "Hàng: Chi nhánh · Cột: Tháng" in vis_str
+    assert "'textAlign': 'center'" in vis_str
+    assert "'textAlign': 'right'" in vis_str
 
     fallback = page.render_output_visual(
         chart_spec={"chart_type": "matrix", "title": "Ma trận doanh thu"},
