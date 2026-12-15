@@ -646,3 +646,61 @@ def test_http_errors_never_leak_api_key(status_code: int) -> None:
     assert secret_key not in err.message
     assert secret_key not in str(err)
     assert secret_key not in json.dumps(err.details or {}, ensure_ascii=False)
+
+
+@pytest.mark.parametrize(
+    ("model_name", "extra_config", "expected_budget", "expected_max_output"),
+    [
+        ("gemini-flash-latest", {}, 0, 1536),
+        ("gemini-2.5-flash", {}, 0, 1536),
+        ("gemini-2.5-pro", {}, 512, 2048),
+        ("gemini-2.0-flash", {}, None, 1536),
+        ("gemini-2.5-flash", {"thinking_budget": 256}, 256, 1792),
+        ("gemini-2.5-flash", {"thinking_budget": "off"}, None, 1536),
+    ],
+)
+def test_gemini_chat_thinking_budget_by_model_and_override(
+    model_name: str,
+    extra_config: dict[str, Any],
+    expected_budget: int | None,
+    expected_max_output: int,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [{"content": {"parts": [{"text": "{}"}]}}],
+                "usageMetadata": {
+                    "promptTokenCount": 100,
+                    "candidatesTokenCount": 20,
+                    "thoughtsTokenCount": 7,
+                },
+            },
+        )
+
+    provider = GeminiNativeProvider(
+        LlmProviderConfig(
+            code="GEMINI_TRIAL",
+            name="GEMINI_TRIAL",
+            provider_type="GEMINI",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            model_name=model_name,
+            extra_config=extra_config,
+        ),
+        transport=httpx.MockTransport(handler),
+        resolver=_PUBLIC_IP_RESOLVER,
+    )
+    _text, metrics = provider.chat_completion(
+        [{"role": "user", "content": "test"}],
+        max_tokens=1536,
+    )
+    generation = captured[0]["generationConfig"]
+    assert generation["maxOutputTokens"] == expected_max_output
+    if expected_budget is None:
+        assert "thinkingConfig" not in generation
+    else:
+        assert generation["thinkingConfig"] == {"thinkingBudget": expected_budget}
+    assert metrics["thoughts_tokens"] == 7

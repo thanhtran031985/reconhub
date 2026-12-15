@@ -732,4 +732,87 @@ def test_tc_fn_10_synonyms_ai_preferred_samples_and_verified_few_shot_in_prompt(
     assert "samples:Hà Nội,GML" in prompt
     assert "VÍ DỤ MẪU ĐÃ KIỂM CHỨNG" in prompt
     assert "Doanh thu theo đơn vị?" in prompt
-    assert '{"dimensions": [{"field_id": 11}], "measures": [{"measure_id": 21}]}' in prompt
+    assert '{"dimensions":[{"field_id":11}],"measures":[{"measure_id":21}]}' in prompt
+
+
+def test_prompt_budget_22_fields_and_optional_blocks_are_capped() -> None:
+    """Follow-up 1012: prompt 22 field phải gọn, sample/VQ/previous/history đều có ngân sách."""
+    fields = []
+    for i in range(22):
+        fields.append(
+            {
+                "id": 100 + i,
+                "field_code": f"FIELD_{i:02d}",
+                "display_name": f"Trường dữ liệu {i:02d}",
+                "data_type": "STRING" if i % 3 else "NUMBER",
+                "field_role": "DIMENSION",
+                "is_visible": True,
+                "default_agg": "SUM" if i % 3 == 0 else None,
+            }
+        )
+    bundle = {
+        "model": {"name": "Doanh Thu"},
+        "version": {"id": 1, "status": "ACTIVE"},
+        "tables": [{"display_name": "Doanh thu hóa đơn", "fields": fields}],
+        "measures": [],
+    }
+    samples = {100 + i: [f"giá-trị-{i}-{j}-rất-dài" for j in range(15)] for i in range(22)}
+    summary = summarize_semantic_model_for_ai(
+        bundle,
+        allowed_field_codes=[f["field_code"] for f in fields],
+        sample_values_map=samples,
+    )
+    from app.engine.ai_analyst_planner import _build_system_prompt
+
+    prompt = _build_system_prompt(summary)
+    assert len(prompt) < 3600
+    assert prompt.count("Doanh thu hóa đơn") == 1
+    assert "giá-trị-0-5" not in prompt  # tối đa 5 sample/field trong prompt
+    for token in ("filter_group", "having", "calculations", "rank_spec", "RELATIVE_DATE", "CLARIFY"):
+        assert token in prompt
+    assert "limit mặc định 10000; chỉ đặt nhỏ hơn khi user hỏi rõ Top N hoặc giới hạn số dòng" in prompt
+
+    previous = {
+        "model_version_id": 1,
+        "dimensions": [{"field_id": 101}],
+        "measures": [{"field_id": 100, "aggregation": "SUM"}],
+        "filters": [],
+        "filter_group": None,
+        "having": [],
+        "calculations": [],
+        "rank_spec": None,
+        "sorts": [],
+        "visual_type": "BAR",
+        "limit": 10000,
+    }
+    vqs = [
+        {
+            "question_pattern": "Doanh thu tháng này theo đơn vị " + "x" * 200,
+            "intent_json": json.dumps(previous, ensure_ascii=False),
+        }
+        for _ in range(5)
+    ]
+    prompt_optional = _build_system_prompt(summary, previous_intent=previous, verified_queries=vqs)
+    assert len(prompt_optional) - len(prompt) < 1800
+    assert '"model_version_id"' not in prompt_optional
+    assert '"filter_group":null' not in prompt_optional
+
+    payload = _ready_payload(
+        {"dimensions": [{"field_id": 11}], "measures": [{"measure_id": 21}], "visual_type": "BAR"}
+    )
+    client = _FakeOllamaClient([payload])
+    history = [
+        {"role": "user", "content": "u" * 3000},
+        {"role": "assistant", "content": "a" * 3000},
+        {"role": "user", "content": "u2" * 1500},
+        {"role": "assistant", "content": "a2" * 1500},
+    ]
+    plan_question_with_ollama(
+        client,  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Doanh thu theo chi nhánh?",
+        bundle=_sample_bundle(),
+        history=history,
+    )
+    sent_history = client.calls[0]["messages"][1:-1]
+    assert sum(len(m["content"]) for m in sent_history) <= 1800

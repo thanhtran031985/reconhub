@@ -127,7 +127,9 @@ def sample_dimension_values(
     allowed_set = {str(c).strip() for c in (allowed_field_codes or []) if str(c).strip()}
     if allowed_set:
         cand_fields = [f for f in cand_fields if f["code"] in allowed_set]
-    elif question and len(cand_fields) > 8:
+    # Kể cả khi đã ghim field, chỉ lấy sample cho tối đa 8 cột liên quan nhất để không
+    # truy vấn DISTINCT hàng loạt và không làm phình prompt.
+    if question and len(cand_fields) > 8:
         cand_fields = select_relevant_fields_for_question(cand_fields, question, max_fields=8)
     else:
         cand_fields = cand_fields[:8]

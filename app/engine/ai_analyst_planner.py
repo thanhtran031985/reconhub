@@ -257,14 +257,123 @@ def _parse_ollama_json(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
+_MAX_SAMPLE_VALUES_PER_FIELD = 5
+_MAX_SAMPLE_CHARS_TOTAL = 500
+_MAX_VERIFIED_QUERIES_IN_PROMPT = 3
+_MAX_VERIFIED_CHARS_TOTAL = 1500
+_MAX_HISTORY_CHARS_TOTAL = 1800
+
+
+def _compact_intent_for_prompt(value: Any) -> Any:
+    """Bỏ khóa rỗng/null/metadata nội bộ và minify intent đưa vào prompt."""
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            if key == "model_version_id":
+                continue
+            compact = _compact_intent_for_prompt(item)
+            if compact is None or compact == [] or compact == {}:
+                continue
+            out[str(key)] = compact
+        return out
+    if isinstance(value, list):
+        return [_compact_intent_for_prompt(item) for item in value]
+    return value
+
+
+def _compact_intent_json(value: Any, *, max_chars: int = 600) -> str:
+    parsed = value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return value.strip()[:max_chars]
+    compact = _compact_intent_for_prompt(parsed)
+    text = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+    if len(text) <= max_chars or not isinstance(compact, dict):
+        return text[:max_chars]
+    # Giữ lõi ánh xạ của few-shot thay vì cắt giữa JSON làm ví dụ sai cú pháp.
+    core = {
+        key: compact[key]
+        for key in ("dimensions", "measures", "filters", "filter_group", "having", "calculations", "rank_spec")
+        if key in compact
+    }
+    return json.dumps(core, ensure_ascii=False, separators=(",", ":"))[:max_chars]
+
+
+def _verified_queries_block(
+    verified_queries: list[dict[str, Any]] | None,
+    question: str | None,
+) -> str:
+    if not verified_queries:
+        return ""
+    ranked = list(verified_queries)
+    if question:
+        q_tokens = _question_tokens(question)
+        ranked.sort(
+            key=lambda vq: len(q_tokens & _question_tokens(str(vq.get("question_pattern") or ""))),
+            reverse=True,
+        )
+    lines: list[str] = []
+    used = 0
+    for vq in ranked[:_MAX_VERIFIED_QUERIES_IN_PROMPT]:
+        question_pattern = str(vq.get("question_pattern") or "").strip()[:120]
+        intent_json = _compact_intent_json(vq.get("intent_json") or "{}", max_chars=420)
+        line = f'- "{question_pattern}" -> {intent_json}'
+        if used + len(line) > _MAX_VERIFIED_CHARS_TOTAL:
+            break
+        lines.append(line)
+        used += len(line) + 1
+    if not lines:
+        return ""
+    return "\nVÍ DỤ MẪU ĐÃ KIỂM CHỨNG (tham khảo ánh xạ):\n" + "\n".join(lines) + "\n"
+
+
+def _fields_block(fields: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    current_table: str | None = None
+    sample_budget = _MAX_SAMPLE_CHARS_TOTAL
+    for f in fields:
+        table = str(f.get("table") or "")
+        if table != current_table:
+            if table:
+                lines.append(f"[{table}]")
+            current_table = table
+        line = f"{f['field_id']}|{f['code']}|{f['label']}|{f['type']}"
+        if f.get("synonyms"):
+            line += f"|syn:{f['synonyms']}"
+        if f.get("ai_preferred"):
+            line += "|ai_preferred"
+        samples = [str(v).strip()[:32] for v in (f.get("samples") or [])[:_MAX_SAMPLE_VALUES_PER_FIELD] if str(v).strip()]
+        if samples and sample_budget > 0:
+            sample_text = ",".join(samples)
+            if len(sample_text) > sample_budget:
+                kept: list[str] = []
+                for value in samples:
+                    extra = len(value) + (1 if kept else 0)
+                    if extra > sample_budget:
+                        break
+                    kept.append(value)
+                    sample_budget -= extra
+                samples = kept
+                sample_text = ",".join(samples)
+            else:
+                sample_budget -= len(sample_text)
+            if sample_text:
+                line += f"|samples:{sample_text}"
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def _build_system_prompt(
     model_summary: dict[str, Any],
     *,
     now: datetime | None = None,
     previous_intent: dict[str, Any] | None = None,
     verified_queries: list[dict[str, Any]] | None = None,
+    question: str | None = None,
 ) -> str:
-    """Dựng system prompt compact kèm ngữ cảnh thời gian động, state, sample values và verified queries."""
+    """Dựng system prompt compact; tính năng tùy chọn chỉ mô tả một dòng, không lặp ví dụ dài."""
     ref_now = now if now is not None else datetime.now(_VN_TZ)
     if ref_now.tzinfo is None:
         ref_now = ref_now.replace(tzinfo=_VN_TZ)
@@ -274,17 +383,6 @@ def _build_system_prompt(
     cur_month = ref_now.strftime("%Y-%m")
     cur_quarter = (ref_now.month - 1) // 3 + 1
 
-    def _fmt_field(f: dict[str, Any]) -> str:
-        line = f"{f['field_id']}|{f['code']}|{f['label']}|{f['type']}|{f.get('table', '')}"
-        if f.get("synonyms"):
-            line += f"|syn:{f['synonyms']}"
-        if f.get("ai_preferred"):
-            line += "|ai_preferred"
-        if f.get("samples"):
-            line += f"|samples:{','.join(f['samples'][:10])}"
-        return line
-
-    fields_lines = "\n".join(_fmt_field(f) for f in model_summary.get("fields") or [])
     measures = list(model_summary.get("measures") or [])
     if measures:
         measures_lines = "\n".join(
@@ -292,67 +390,50 @@ def _build_system_prompt(
             + (f"|syn:{m['synonyms']}" if m.get("synonyms") else "")
             for m in measures
         )
-        measure_hint = '[{"measure_id": <id>}] hoặc [{"field_id": <id>, "aggregation": "SUM", "alias": "<opt>", "filter": <opt_filter>}]'
-        measures_block = f"MEASURES (measure_id|code|label|agg):\n{measures_lines}\n"
+        measure_hint = '{"measure_id":1} hoặc {"field_id":1,"aggregation":"SUM","alias":"?","filter":{?}}'
+        measures_block = f"MEASURES id|code|label|agg:\n{measures_lines}\n"
     else:
-        measure_hint = '[{"field_id": <id>, "aggregation": "SUM|AVG|MIN|MAX|COUNT|COUNT_DISTINCT", "alias": "<opt>", "filter": <opt_filter>}]'
-        measures_block = "MEASURES: (Chưa định nghĩa measure sẵn, hãy dùng field_id + aggregation)\n"
+        measure_hint = '{"field_id":1,"aggregation":"SUM|AVG|MIN|MAX|COUNT|COUNT_DISTINCT","alias":"?","filter":{?}}'
+        measures_block = "MEASURES: chưa có measure sẵn; dùng field_id+aggregation.\n"
 
-    rel_dates_str = "|".join(RELATIVE_DATE_VALUES)
     prev_block = ""
     if previous_intent:
-        prev_json = json.dumps(previous_intent, ensure_ascii=False)
+        prev_json = _compact_intent_json(previous_intent, max_chars=900)
         prev_block = (
-            f"\nTRẠNG THÁI TRUY VẤN LIỀN TRƯỚC (previous_intent): {prev_json}\n"
-            "Quy tắc hội thoại nối tiếp: Nếu câu hỏi hiện tại mang tính nối tiếp (vd 'còn đơn vị GML thì sao', "
-            "'thêm cột...', 'bỏ lọc...', 'đổi sang biểu đồ đường'), hãy KẾ THỪA previous_intent và cập nhật đúng phần "
-            "người dùng yêu cầu (thay thế giá trị filter cùng field_id thay vì cộng dồn nếu đổi đối tượng). Nếu là câu hỏi "
-            "hoàn toàn mới, hãy tạo intent mới từ đầu.\n"
+            f"\nprevious_intent={prev_json}\n"
+            "Nếu câu hỏi nối tiếp, KẾ THỪA previous_intent và chỉ sửa phần được yêu cầu; "
+            "đổi đối tượng lọc thì thay filter cùng field_id. Câu hỏi mới thì tạo intent mới.\n"
         )
 
-    vq_block = ""
-    if verified_queries:
-        examples_txt = "\n".join(
-            f'- Câu hỏi: "{vq.get("question_pattern", "")}" -> intent: {vq.get("intent_json", "{}")}'
-            for vq in verified_queries[:5]
-        )
-        vq_block = f"\nVÍ DỤ MẪU ĐÃ KIỂM CHỨNG (Verified Queries - ưu tiên tham khảo cách ánh xạ):\n{examples_txt}\n"
-
+    operators = "|".join(FILTER_OPERATORS)
+    relative_dates = "|".join(RELATIVE_DATE_VALUES)
     return (
-        f"Bạn là Trợ lý AI Phân tích Dữ liệu cho mô hình '{model_summary['model_name']}'.\n"
-        f"NGỮ CẢNH THỜI GIAN HIỆN TẠI (giờ Việt Nam): Hôm nay là {today_str} (Tháng {cur_month}, Quý {ref_now.year}-Q{cur_quarter}, Năm {ref_now.year}).\n"
-        "Trả về ĐÚNG 1 JSON object gồm: intent_status, clarify_message, intent, chart_spec, summary. KHÔNG sinh câu SQL.\n"
-        "Khuôn JSON:\n"
-        "{\n"
-        '  "intent_status": "READY|CLARIFY|UNSUPPORTED",\n'
-        '  "clarify_message": "<null nếu READY; nếu CLARIFY/UNSUPPORTED ghi câu hỏi làm rõ hoặc lý do từ chối>",\n'
-        '  "intent": {\n'
-        '    "dimensions": [{"field_id": <int>, "date_part": "DAY|MONTH|QUARTER|YEAR (chỉ dùng nếu cần nhóm theo ngày)", "alias": "<opt>"}],\n'
-        f'    "measures": {measure_hint},\n'
-        '    "filters": [{"field_id": <int>, "operator": "=|!=|>|<|>=|<=|BETWEEN|IN|NOT_IN|LIKE_PREFIX|LIKE_SUFFIX|CONTAINS|NOT_CONTAINS|IS_NULL|NOT_NULL|RELATIVE_DATE", "value": <val>}],\n'
-        '    "filter_group": {"logic": "AND|OR", "conditions": [<QueryFilter hoặc FilterGroup lồng nhau — dùng khi có điều kiện HOẶC / OR>]},\n'
-        '    "having": [{"measure_id": <int> hoặc "field_id": <int>+"aggregation": "...", "operator": "=|!=|>|<|>=|<=|BETWEEN", "value": <num>}],\n'
-        '    "calculations": [{"calc_type": "PCT_OF_TOTAL|PERIOD_OVER_PERIOD", "measure_alias": "<alias measure>", "alias": "<alias mới>", "partition_by": [], "output_metric": "PCT_CHANGE|DIFF|PREVIOUS_VALUE"}],\n'
-        '    "rank_spec": {"partition_by": ["<dim_alias>"], "order_by_alias": "<alias>", "direction": "DESC|ASC", "top_n": 3},\n'
-        '    "sorts": [{"target_type": "MEASURE|FIELD", "id": <int>, "alias": "<opt>", "direction": "DESC|ASC"}],\n'
-        '    "visual_type": "TABLE|BAR|LINE|PIE|KPI",\n'
-        '    "limit": 10000\n'
-        "  },\n"
-        '  "chart_spec": {"chart_type": "table|bar|line|pie|kpi", "title": "<tiêu đề>", "x_field": "<code hoặc null>", "y_fields": []},\n'
-        '  "summary": "<giải thích ngắn tiếng Việt>"\n'
-        "}\n"
-        f"Quy tắc lọc ngày: RELATIVE_DATE hỗ trợ {rel_dates_str}. BETWEEN dùng value là mảng 2 phần tử [from, to] (vd ['2026-12-01','2026-12-31']). "
-        "Nếu cột có 'samples:', ưu tiên khớp đúng giá trị mẫu thực tế trong DB. "
-        "Khi hai cột trùng nhãn, ưu tiên cột có 'ai_preferred' và khớp 'synonyms' với cách gọi trong câu hỏi. "
-        "Dùng filter_group với logic='OR' khi câu hỏi yêu cầu 'hoặc' giữa các điều kiện. Dùng having khi lọc tổng sau nhóm (vd 'tổng doanh thu > 1 tỷ'). "
-        "Dùng calculations (PCT_OF_TOTAL hoặc PERIOD_OVER_PERIOD) khi hỏi tỉ trọng % hoặc tăng trưởng so với kỳ trước. "
-        "Dùng rank_spec khi hỏi 'Top N mỗi <nhóm>'. "
-        "CHỈ gắn date_part cho cột kiểu DATE/DATETIME. KHÔNG đưa cột số liệu đã nằm trong measures vào lại dimensions. "
-        "Nếu câu hỏi thiếu thông tin mơ hồ hoặc ngoài phạm vi mô hình, đặt intent_status='CLARIFY' hoặc 'UNSUPPORTED' và giải thích ở clarify_message. "
-        "Chỉ dùng field_id/measure_id có trong danh sách sau:\n"
-        f"FIELDS (field_id|code|label|type|table):\n{fields_lines}\n"
+        f"Bạn là Trợ lý AI Phân tích Dữ liệu cho mô hình '{model_summary['model_name']}'. "
+        f"Hôm nay là {today_str} (Tháng {cur_month}, Quý {ref_now.year}-Q{cur_quarter}, giờ Việt Nam). "
+        "Chỉ trả 1 JSON object, không SQL/markdown.\n"
+        '{"intent_status":"READY|CLARIFY|UNSUPPORTED","clarify_message":null,'
+        '"intent":{"dimensions":[{"field_id":1,"date_part":"DAY|MONTH|QUARTER|YEAR?","alias":"?"}],'
+        f'"measures":[{measure_hint}],'
+        f'"filters":[{{"field_id":1,"operator":"{operators}","value":1}}],'
+        '"sorts":[{"target_type":"MEASURE|FIELD","id":1,"alias":"?","direction":"DESC|ASC"}],'
+        '"visual_type":"TABLE|BAR|LINE|PIE|KPI","limit":10000},'
+        '"chart_spec":{"chart_type":"table|bar|line|pie|kpi","title":"ngắn","x_field":"code|null","y_fields":[]},'
+        '"summary":"tối đa 1 câu"}\n'
+        "limit mặc định 10000; chỉ đặt nhỏ hơn khi user hỏi rõ Top N hoặc giới hạn số dòng. "
+        "Bỏ khóa tùy chọn/rỗng/null. Chỉ thêm khi câu hỏi cần: "
+        'filter_group={"logic":"AND|OR","conditions":[filter|filter_group]} cho điều kiện HOẶC; '
+        'having=[{"measure_id":1,"operator":">","value":1}] (hoặc field_id+aggregation thay measure_id) lọc sau tổng hợp; '
+        'calculations=[{"calc_type":"PCT_OF_TOTAL|PERIOD_OVER_PERIOD","measure_alias":"a","alias":"b","partition_by":[],"output_metric":"PCT_CHANGE|DIFF|PREVIOUS_VALUE"}] cho tỉ trọng/so kỳ; '
+        'rank_spec={"partition_by":["dim_alias"],"order_by_alias":"a","direction":"DESC|ASC","top_n":3} cho Top N mỗi nhóm; '
+        "measure.filter cho tổng/đếm có điều kiện.\n"
+        f"RELATIVE_DATE value: {relative_dates}. BETWEEN value=[from,to]. "
+        "date_part chỉ cho DATE/DATETIME; không lặp field measure vào dimensions. "
+        "Ưu tiên khớp samples đúng giá trị DB; trùng nhãn thì ưu tiên ai_preferred/synonyms. "
+        "Mơ hồ hoặc ngoài mô hình: intent_status=CLARIFY/UNSUPPORTED, giải thích ở clarify_message. "
+        "Chỉ dùng id dưới đây:\n"
+        f"FIELDS id|code|label|type (bảng trong []):\n{_fields_block(list(model_summary.get('fields') or []))}\n"
         f"{measures_block}"
-        f"{vq_block}"
+        f"{_verified_queries_block(verified_queries, question)}"
         f"{prev_block}"
     )
 
@@ -865,16 +946,25 @@ def plan_question_with_ollama(
         now=now,
         previous_intent=previous_intent,
         verified_queries=verified_queries,
+        question=clean_question,
     )
 
     messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
-    for item in (history or [])[-_MAX_HISTORY_TURNS:]:
+    history_messages: list[dict[str, Any]] = []
+    history_budget = _MAX_HISTORY_CHARS_TOTAL
+    for item in reversed((history or [])[-_MAX_HISTORY_TURNS:]):
+        if history_budget <= 0:
+            break
         role = str(item.get("role") or "user").lower()
         if role not in ("user", "assistant"):
             role = "user"
-        content = str(item.get("content") or "").strip()
-        if content:
-            messages.append({"role": role, "content": content[:1500]})
+        content = str(item.get("content") or "").strip()[:700]
+        if not content:
+            continue
+        content = content[:history_budget]
+        history_budget -= len(content)
+        history_messages.append({"role": role, "content": content})
+    messages.extend(reversed(history_messages))
     messages.append({"role": "user", "content": clean_question})
 
     llm_input_preview = json.dumps(messages, ensure_ascii=False, indent=2)
@@ -928,7 +1018,7 @@ def plan_question_with_ollama(
                 raw_content, metrics_dict = client.chat_completion(
                     messages,
                     temperature=0.1,
-                    max_tokens=4096,
+                    max_tokens=1536,
                 )
             else:
                 chat_kwargs: dict[str, Any] = {
@@ -974,8 +1064,9 @@ def plan_question_with_ollama(
         if metrics_dict:
             ptok = int(metrics_dict.get("prompt_tokens") or 0)
             etok = int(metrics_dict.get("eval_tokens") or 0)
-            if ptok or etok:
-                tok_note = f" (prompt {ptok} tok, sinh {etok} tok)"
+            ttok = int(metrics_dict.get("thoughts_tokens") or 0)
+            if ptok or etok or ttok:
+                tok_note = f" (prompt {ptok} tok, thinking {ttok} tok, sinh {etok} tok)"
 
         try:
             parsed = _parse_ollama_json(raw_content)
@@ -1080,12 +1171,12 @@ def plan_question_with_ollama(
             on_progress(list(trace_steps), dict(trace_extra))
 
         if attempt < total_attempts:
-            messages.append({"role": "assistant", "content": raw_content[:2000]})
+            messages.append({"role": "assistant", "content": raw_content[:1200]})
             messages.append(
                 {
                     "role": "user",
                     "content": (
-                        f"JSON vừa tạo bị lỗi kiểm chứng: {last_err.message}. "
+                        f"JSON vừa tạo bị lỗi kiểm chứng: {last_err.message[:500]}. "
                         "Hãy sửa lại đúng field_id / measure_id / operator có trong Metadata và trả về JSON hợp lệ."
                     ),
                 }

@@ -462,6 +462,36 @@ class GeminiNativeProvider(BaseLLMProvider):
             headers["x-goog-api-key"] = self.config.api_key
         return self._merge_headers(headers)
 
+    def _thinking_budget(self) -> int | None:
+        """Ngân sách thinking cho chat JSON có cấu trúc; model cũ không nhận thinkingConfig.
+
+        Mặc định Flash/latest = 0, Pro = 512 (Pro không tắt hẳn được). Provider có thể ghi đè
+        bằng extra_config {"thinking_budget": 256 | -1 | "off"}; -1 là dynamic của Gemini.
+        """
+        model = self._normalized_model().lower()
+        supported = model.startswith("gemini") and ("gemini-2.5" in model or model.endswith("-latest"))
+        if not supported:
+            return None
+        extra = self.config.extra_config or {}
+        raw = extra.get("thinking_budget", extra.get("thinkingBudget"))
+        if raw is None and isinstance(extra.get("thinking_config"), dict):
+            raw = extra["thinking_config"].get("thinking_budget", extra["thinking_config"].get("thinkingBudget"))
+        if raw is None:
+            return 512 if "pro" in model else 0
+        if raw is False or (isinstance(raw, str) and raw.strip().lower() in ("off", "none", "disabled")):
+            return None
+        if isinstance(raw, bool):
+            return None
+        try:
+            budget = int(raw)
+        except (TypeError, ValueError):
+            return 512 if "pro" in model else 0
+        if budget < -1:
+            return None
+        if "pro" in model and 0 <= budget < 128:
+            return 128
+        return min(budget, 32768)
+
     def extract(
         self,
         prompt: BuiltOcrPrompt,
@@ -510,13 +540,19 @@ class GeminiNativeProvider(BaseLLMProvider):
             for m in messages
             if m.get("role") != "system"
         ]
+        thinking_budget = self._thinking_budget()
+        # thinking token tính vào maxOutputTokens; cộng ngân sách thinking để không cắt JSON trả về.
+        max_output_tokens = max(1024, int(max_tokens)) + max(0, thinking_budget or 0)
+        generation_config: dict[str, Any] = {
+            "temperature": temperature,
+            "maxOutputTokens": max_output_tokens,
+            "responseMimeType": "application/json",
+        }
+        if thinking_budget is not None:
+            generation_config["thinkingConfig"] = {"thinkingBudget": thinking_budget}
         payload: dict[str, Any] = {
             "contents": contents,
-            "generationConfig": {
-                "temperature": temperature,
-                "maxOutputTokens": max(4096, max_tokens),
-                "responseMimeType": "application/json",
-            },
+            "generationConfig": generation_config,
         }
         if sys_parts:
             payload["systemInstruction"] = {"parts": [{"text": "\n".join(sys_parts)}]}
@@ -534,6 +570,7 @@ class GeminiNativeProvider(BaseLLMProvider):
         metrics = {
             "prompt_tokens": int(usage.get("promptTokenCount") or 0),
             "eval_tokens": int(usage.get("candidatesTokenCount") or 0),
+            "thoughts_tokens": int(usage.get("thoughtsTokenCount") or 0),
         }
         return "\n".join(text_chunks), metrics
 
