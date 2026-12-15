@@ -416,10 +416,11 @@ def _build_system_prompt(
         f'"measures":[{measure_hint}],'
         f'"filters":[{{"field_id":1,"operator":"{operators}","value":1}}],'
         '"sorts":[{"target_type":"MEASURE|FIELD","id":1,"alias":"?","direction":"DESC|ASC"}],'
-        '"visual_type":"TABLE|BAR|LINE|PIE|KPI","limit":10000},'
-        '"chart_spec":{"chart_type":"table|bar|line|pie|kpi","title":"ngắn","x_field":"code|null","y_fields":[]},'
+        '"visual_type":"TABLE|MATRIX|BAR|LINE|PIE|KPI","limit":10000},'
+        '"chart_spec":{"chart_type":"table|matrix|bar|line|pie|kpi","title":"ngắn","x_field":"code|null","y_fields":[]},'
         '"summary":"tối đa 1 câu"}\n'
         "limit mặc định 10000; chỉ đặt nhỏ hơn khi user hỏi rõ Top N hoặc giới hạn số dòng. "
+        "MATRIX/matrix khi hỏi ma trận/bảng chéo (≥2 dimension + measure). "
         "Bỏ khóa tùy chọn/rỗng/null. Chỉ thêm khi câu hỏi cần: "
         'filter_group={"logic":"AND|OR","conditions":[filter|filter_group]} cho điều kiện HOẶC; '
         'having=[{"measure_id":1,"operator":">","value":1}] (hoặc field_id+aggregation thay measure_id) lọc sau tổng hợp; '
@@ -792,6 +793,8 @@ def _normalize_chart_spec(
 
     if llm_chart in VALID_ANALYST_CHART_TYPES:
         ctype = llm_chart
+    elif any(kw in q_norm for kw in ("ma tran", "bang cheo", "matrix")):
+        ctype = "matrix"
     elif any(kw in q_norm for kw in ("bieu do tron", "pie")):
         ctype = "pie"
     elif any(kw in q_norm for kw in ("bieu do duong", "xu huong", "line")):

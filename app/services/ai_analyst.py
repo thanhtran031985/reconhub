@@ -626,6 +626,124 @@ def _enrich_column_labels(
     return enriched
 
 
+_MATRIX_FETCH_ROWS = 1000
+_MATRIX_FALLBACK_WARNING = (
+    "Không hiển thị được dạng Ma trận vì kết quả cần ít nhất 2 chiều (dimension) và 1 chỉ số; "
+    "đã hiển thị dạng Bảng."
+)
+
+
+def build_ai_analyst_matrix_preview(
+    columns: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+    intent: SemanticQueryIntent,
+    *,
+    unbounded: bool = False,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Pivot kết quả AI Analyst như Matrix Report Studio: chiều 1+ làm hàng, chiều 2 làm cột.
+
+    Tái sử dụng ``pivot_visual_rows`` (giới hạn an toàn 50 hàng x 20 cột khi hiển thị;
+    ``unbounded=True`` cho export). Chiều thứ 3 trở đi gộp vào nhãn hàng và nhiều
+    measure/calculation thành cột riêng để không làm mất hoặc cộng dồn sai số liệu.
+    """
+    dim_count = len(intent.dimensions)
+    value_count = len(intent.measures) + len(intent.calculations)
+    if dim_count < 2 or value_count < 1 or len(columns) < dim_count + value_count:
+        return None, _MATRIX_FALLBACK_WARNING
+
+    keys = [str(c.get("key") or c.get("name") or "") for c in columns]
+    labels = [str(c.get("label") or c.get("display_name") or k) for c, k in zip(columns, keys, strict=False)]
+    row_idx = [0, *range(2, dim_count)]
+    col_idx = 1
+    value_idx = list(range(dim_count, dim_count + value_count))
+
+    def _cell_text(val: Any) -> str:
+        return "—" if val is None or val == "" else str(val)
+
+    transformed: list[dict[str, Any]] = []
+    for row in rows:
+        row_key = " · ".join(_cell_text(row.get(keys[i])) for i in row_idx)
+        col_key = row.get(keys[col_idx])
+        for vi in value_idx:
+            out_col: Any = col_key
+            if len(value_idx) > 1:
+                out_col = f"{_cell_text(col_key)} · {labels[vi]}"
+            transformed.append({"__row_key": row_key, "__col_key": out_col, "__value": row.get(keys[vi])})
+
+    from app.services.report_studio import pivot_visual_rows
+
+    pivot = pivot_visual_rows(
+        {},
+        [
+            {"name": "__row_key", "well_role": "ROWS"},
+            {"name": "__col_key", "well_role": "COLUMNS"},
+            {"name": "__value", "well_role": "VALUES"},
+        ],
+        transformed,
+        unbounded=unbounded,
+    )
+    pivot["row_label"] = " · ".join(labels[i] for i in row_idx)
+    pivot["col_label"] = labels[col_idx]
+    pivot["value_label"] = " · ".join(labels[i] for i in value_idx)
+    return pivot, None
+
+
+def _apply_matrix_preview(
+    qdata: dict[str, Any],
+    intent: SemanticQueryIntent,
+    *,
+    total_rows: int,
+) -> str | None:
+    """Gắn pivot vào qdata hiển thị; trả warning nếu phải fallback Bảng hoặc pivot chưa đủ nguồn."""
+    rows = list(qdata.get("rows") or [])
+    pivot, warning = build_ai_analyst_matrix_preview(list(qdata.get("columns") or []), rows, intent)
+    if pivot is None:
+        qdata.pop("pivot", None)
+        return warning
+    qdata["pivot"] = pivot
+    qdata["truncated"] = bool(pivot.get("truncated"))
+    qdata["matrix_source_rows"] = len(rows)
+    qdata["rows"] = rows[:20]
+    qdata["row_count"] = len(qdata["rows"])
+    qdata["page"] = 1
+    qdata["page_size"] = 20
+    if total_rows > len(rows):
+        return (
+            f"Ma trận được dựng từ {len(rows):,} dòng tổng hợp đầu tiên trong tổng {total_rows:,} dòng; "
+            "thu hẹp bộ lọc để xem đủ dữ liệu."
+        )
+    return None
+
+
+def _matrix_export_table(
+    columns: list[dict[str, Any]],
+    rows: list[dict[str, Any]],
+    intent: SemanticQueryIntent,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Biến kết quả phẳng thành bảng Ma trận để xuất Excel/Word không bị giới hạn 50x20."""
+    pivot, warning = build_ai_analyst_matrix_preview(columns, rows, intent, unbounded=True)
+    if pivot is None:
+        return None, warning
+    col_headers = list(pivot.get("col_headers") or [])
+    matrix_cols: list[dict[str, Any]] = [
+        {"name": "__row_key", "label": str(pivot.get("row_label") or ""), "data_type": "STRING"}
+    ]
+    matrix_cols.extend(
+        {"name": f"__col_{idx}", "label": "—" if h is None else str(h), "data_type": "NUMBER"}
+        for idx, h in enumerate(col_headers)
+    )
+    matrix_rows = [
+        {
+            "__row_key": row_header,
+            **{f"__col_{idx}": (cells[idx] if idx < len(cells) else None) for idx in range(len(col_headers))},
+        }
+        for row_header, cells in zip(
+            list(pivot.get("row_headers") or []), list(pivot.get("cells") or []), strict=False
+        )
+    ]
+    return {"columns": matrix_cols, "rows": matrix_rows}, None
+
+
 def _compile_sql_preview(
     bundle: dict[str, Any], intent: SemanticQueryIntent, *, username: str
 ) -> tuple[str, dict[str, Any], str]:
@@ -1138,12 +1256,13 @@ def _execute_ask_pipeline(
         t_exec = time.perf_counter()
         version_id = int((bundle.get("version") or {}).get("id") or 0)
         page_size = 20
+        wants_matrix = plan_dto.chart_spec.chart_type == "matrix" or intent.visual_type == "MATRIX"
         exec_res = execute_semantic_query_for_run(
             ctx,
             version_id,
             intent,
             page=1,
-            page_size=page_size,
+            page_size=_MATRIX_FETCH_ROWS if wants_matrix else page_size,
         )
         if not exec_res.ok or not isinstance(exec_res.data, dict):
             raise ServiceError(exec_res.code or ErrorCode.INTERNAL_ERROR, exec_res.message or "Lỗi chạy truy vấn.")
@@ -1151,6 +1270,14 @@ def _execute_ask_pipeline(
         qdata["columns"] = _enrich_column_labels(list(qdata.get("columns") or []), bundle, intent)
         raw_total = qdata.get("total")
         total_rows = int(raw_total if raw_total is not None else (qdata.get("row_count") or 0))
+        if wants_matrix:
+            matrix_warning = _apply_matrix_preview(qdata, intent, total_rows=total_rows)
+            if qdata.get("pivot"):
+                plan_dto.chart_spec.chart_type = "matrix"
+            else:
+                plan_dto.chart_spec.chart_type = "table"
+            if matrix_warning:
+                trace_extra["warnings"] = [*list(trace_extra.get("warnings") or []), matrix_warning]
         exec_ms = int((time.perf_counter() - t_exec) * 1000)
         trace_steps[-1] = {
             "step": len(trace_steps),
@@ -1175,6 +1302,7 @@ def _execute_ask_pipeline(
             "total": total_rows,
             "page": 1,
             "page_size": page_size,
+            **({"pivot": qdata["pivot"], "truncated": bool(qdata.get("truncated"))} if qdata.get("pivot") else {}),
         }
         trace_payload = {
             "started_at_ms": started_at_ms,
@@ -1499,22 +1627,65 @@ def save_model_ai_fields_config(ctx: Ctx, payload: AiAnalystModelFieldCfgDTO | d
 @service
 @requires_menu("ai_analyst")
 def switch_message_chart_view(ctx: Ctx, msg_id: int, chart_type: str) -> dict[str, Any]:
-    """Đổi kiểu hiển thị (bar/line/pie/kpi/table) của 1 message kết quả mà không chạy lại SQL."""
+    """Đổi kiểu hiển thị của 1 message; riêng Matrix nạp tối đa 1000 dòng tổng hợp để pivot đủ."""
     clean_type = (chart_type or "table").strip().lower()
-    if clean_type not in ("bar", "line", "pie", "kpi", "table"):
+    if clean_type not in ("bar", "line", "pie", "kpi", "table", "matrix"):
         raise ServiceError(ErrorCode.VALIDATION_ERROR, "Loại hiển thị không hợp lệ.")
     eng = get_recon_engine()
-    with eng.begin() as conn:
+    with eng.connect() as conn:
         msg = get_message(conn, msg_id)
         if msg is None:
             raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy tin nhắn kết quả.")
-        _check_session_owner(ctx, get_session(conn, int(msg["SESSION_ID"])))
-        spec = json.loads(str(msg["CHART_SPEC_JSON"])) if msg.get("CHART_SPEC_JSON") else {}
-        spec["chart_type"] = clean_type
+        sess = _check_session_owner(ctx, get_session(conn, int(msg["SESSION_ID"])))
+        bundle = load_bundle_cached(conn, int(sess["MODEL_VERSION_ID"])) if clean_type == "matrix" else None
+    spec = json.loads(str(msg["CHART_SPEC_JSON"])) if msg.get("CHART_SPEC_JSON") else {}
+    trace = json.loads(str(msg["TRACE_JSON"])) if msg.get("TRACE_JSON") else {}
+    if clean_type == "matrix":
+        if not msg.get("INTENT_JSON"):
+            raise ServiceError(ErrorCode.VALIDATION_ERROR, "Tin nhắn này không có dữ liệu truy vấn.")
+        intent = SemanticQueryIntent.model_validate(json.loads(str(msg["INTENT_JSON"])))
+        exec_res = execute_semantic_query_for_run(
+            ctx, int(sess["MODEL_VERSION_ID"]), intent, page=1, page_size=_MATRIX_FETCH_ROWS
+        )
+        if not exec_res.ok or not isinstance(exec_res.data, dict):
+            raise ServiceError(exec_res.code or ErrorCode.INTERNAL_ERROR, exec_res.message or "Lỗi tải dữ liệu Ma trận.")
+        qdata = dict(exec_res.data)
+        assert bundle is not None
+        qdata["columns"] = _enrich_column_labels(list(qdata.get("columns") or []), bundle, intent)
+        total_rows = int(qdata.get("total") or qdata.get("row_count") or 0)
+        matrix_warning = _apply_matrix_preview(qdata, intent, total_rows=total_rows)
+        if not qdata.get("pivot"):
+            clean_type = "table"
+        if matrix_warning:
+            warnings = [str(w) for w in (trace.get("warnings") or [])]
+            if matrix_warning not in warnings:
+                trace["warnings"] = [*warnings, matrix_warning]
+        preview = dict(trace.get("preview_data") or {})
+        preview.update(
+            {
+                "columns": list(qdata.get("columns") or []),
+                "rows": list(qdata.get("rows") or []),
+                "row_count": len(qdata.get("rows") or []),
+                "total": total_rows,
+                "page": 1,
+                "page_size": 20,
+            }
+        )
+        if qdata.get("pivot"):
+            preview["pivot"] = qdata["pivot"]
+            preview["truncated"] = bool(qdata.get("truncated"))
+        else:
+            preview.pop("pivot", None)
+            preview.pop("truncated", None)
+        trace["preview_data"] = preview
+        _cache_live_query_result(msg_id, ctx.username, qdata)
+    spec["chart_type"] = clean_type
+    with eng.begin() as conn:
         update_message_execution(
             conn,
             msg_id,
             chart_spec_json=json.dumps(spec, ensure_ascii=False),
+            trace_json=json.dumps(trace, ensure_ascii=False, default=str),
         )
         updated = get_message(conn, msg_id)
     assert updated is not None
@@ -1706,13 +1877,19 @@ def retest_message(ctx: Ctx, payload: AiAnalystRetestDTO | dict[str, Any]) -> di
     compiled_sql, binds, sql_explanation = _compile_sql_preview(bundle, intent, username=ctx.username)
     version_id = int(sess["MODEL_VERSION_ID"])
     page_size = 20
-    exec_res = execute_semantic_query_for_run(ctx, version_id, intent, page=1, page_size=page_size)
+    wants_matrix = chart_spec.chart_type == "matrix" or intent.visual_type == "MATRIX"
+    exec_res = execute_semantic_query_for_run(
+        ctx, version_id, intent, page=1, page_size=_MATRIX_FETCH_ROWS if wants_matrix else page_size
+    )
     if not exec_res.ok or not isinstance(exec_res.data, dict):
         raise ServiceError(exec_res.code or ErrorCode.INTERNAL_ERROR, exec_res.message or "Lỗi chạy lại truy vấn.")
     qdata = dict(exec_res.data)
     qdata["columns"] = _enrich_column_labels(list(qdata.get("columns") or []), bundle, intent)
     raw_retest_total = qdata.get("total")
     total_rows = int(raw_retest_total if raw_retest_total is not None else (qdata.get("row_count") or 0))
+    matrix_warning = _apply_matrix_preview(qdata, intent, total_rows=total_rows) if wants_matrix else None
+    if wants_matrix:
+        chart_spec.chart_type = "matrix" if qdata.get("pivot") else "table"
     duration_ms = int((time.perf_counter() - started) * 1000)
     prev_trace = json.loads(str(msg["TRACE_JSON"])) if msg.get("TRACE_JSON") else {}
     prev_steps = list(prev_trace.get("steps") or [])
@@ -1723,6 +1900,7 @@ def retest_message(ctx: Ctx, payload: AiAnalystRetestDTO | dict[str, Any]) -> di
         "total": total_rows,
         "page": 1,
         "page_size": page_size,
+        **({"pivot": qdata["pivot"], "truncated": bool(qdata.get("truncated"))} if qdata.get("pivot") else {}),
     }
     retest_trace = {
         **prev_trace,
@@ -1741,6 +1919,10 @@ def retest_message(ctx: Ctx, payload: AiAnalystRetestDTO | dict[str, Any]) -> di
         "preview_data": preview_snapshot,
     }
 
+    if matrix_warning:
+        warnings = [str(w) for w in (retest_trace.get("warnings") or [])]
+        if matrix_warning not in warnings:
+            retest_trace["warnings"] = [*warnings, matrix_warning]
     with eng.begin() as conn:
         update_message_retest(
             conn,
@@ -1803,6 +1985,14 @@ def prepare_export_file(ctx: Ctx, msg_id: int, fmt: str) -> dict[str, Any]:
         if len(all_rows) >= 50_000:
             break
     qdata = {"columns": cols, "rows": all_rows}
+    export_summary = str(msg["CONTENT"])
+    chart_spec = json.loads(str(msg["CHART_SPEC_JSON"])) if msg.get("CHART_SPEC_JSON") else {}
+    if str(chart_spec.get("chart_type") or "").lower() == "matrix" or intent.visual_type == "MATRIX":
+        matrix_qdata, matrix_warning = _matrix_export_table(cols, all_rows, intent)
+        if matrix_qdata is not None:
+            qdata = matrix_qdata
+        elif matrix_warning:
+            export_summary = f"{export_summary}\n{matrix_warning}"
 
     settings = get_settings()
     export_dir = Path(settings.RECON_STORAGE_DIR).resolve() / "ai_analyst_exports"
@@ -1817,7 +2007,7 @@ def prepare_export_file(ctx: Ctx, msg_id: int, fmt: str) -> dict[str, Any]:
             out_path,
             title=str(sess["TITLE"]),
             question=question_text,
-            summary=str(msg["CONTENT"]),
+            summary=export_summary,
             model_name=model_name,
             compiled_sql=compiled_sql,
             columns=list(qdata.get("columns") or []),
@@ -1830,7 +2020,7 @@ def prepare_export_file(ctx: Ctx, msg_id: int, fmt: str) -> dict[str, Any]:
             out_path,
             title=str(sess["TITLE"]),
             question=question_text,
-            summary=str(msg["CONTENT"]),
+            summary=export_summary,
             model_name=model_name,
             compiled_sql=compiled_sql,
             columns=list(qdata.get("columns") or []),

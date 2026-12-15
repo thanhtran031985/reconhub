@@ -816,3 +816,32 @@ def test_prompt_budget_22_fields_and_optional_blocks_are_capped() -> None:
     )
     sent_history = client.calls[0]["messages"][1:-1]
     assert sum(len(m["content"]) for m in sent_history) <= 1800
+
+
+def test_matrix_visual_type_prompt_and_llm_choice_preserved() -> None:
+    """Follow-up 1012: LLM chọn MATRIX/matrix cho bảng chéo; intent cũ TABLE vẫn đọc được."""
+    from app.schemas.semantic_query import SemanticQueryIntent
+
+    old_intent = SemanticQueryIntent.model_validate(
+        {"model_version_id": 100, "dimensions": [{"field_id": 11}], "measures": [{"measure_id": 21}]}
+    )
+    assert old_intent.visual_type == "TABLE"
+
+    intent = {
+        "dimensions": [{"field_id": 11}, {"field_id": 12, "date_part": "MONTH"}],
+        "measures": [{"measure_id": 21}],
+        "visual_type": "MATRIX",
+    }
+    client = _FakeOllamaClient([_ready_payload(intent, chart_type="matrix")])
+    plan = plan_question_with_ollama(
+        client,  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Doanh thu dạng ma trận theo chi nhánh và tháng",
+        bundle=_sample_bundle(),
+    )
+    assert plan.intent["visual_type"] == "MATRIX"
+    assert plan.chart_spec.chart_type == "matrix"
+    prompt = _system_prompt_of(client)
+    assert "TABLE|MATRIX|BAR|LINE|PIE|KPI" in prompt
+    assert "table|matrix|bar|line|pie|kpi" in prompt
+    assert "MATRIX/matrix khi hỏi ma trận/bảng chéo" in prompt

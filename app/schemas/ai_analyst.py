@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
-VALID_ANALYST_CHART_TYPES: tuple[str, ...] = ("bar", "line", "pie", "kpi", "table")
+VALID_ANALYST_CHART_TYPES: tuple[str, ...] = ("bar", "line", "pie", "kpi", "table", "matrix")
 VALID_ANALYST_MSG_ROLES: tuple[str, ...] = ("USER", "ASSISTANT")
 VALID_ANALYST_MSG_STATUSES: tuple[str, ...] = ("OK", "ERROR", "RUNNING", "CANCELLED")
 VALID_ANALYST_INTENT_STATUSES: tuple[str, ...] = ("READY", "CLARIFY", "UNSUPPORTED")
@@ -49,7 +49,7 @@ class AiAnalystAskDTO(BaseModel):
 class AiAnalystChartSpecDTO(BaseModel):
     """Đặc tả biểu đồ đề xuất bởi AI hoặc người dùng chuyển đổi trên UI."""
 
-    chart_type: Literal["bar", "line", "pie", "kpi", "table"] = "bar"
+    chart_type: Literal["bar", "line", "pie", "kpi", "table", "matrix"] = "bar"
     title: str = Field(default="", max_length=200)
     x_field: str | None = Field(default=None, max_length=128)
     y_fields: list[str] = Field(default_factory=list)
@@ -77,7 +77,7 @@ class AiAnalystRetestDTO(BaseModel):
     """Tham số chạy lại Test SQL hoặc đổi loại biểu đồ cho một message kết quả."""
 
     msg_id: int = Field(gt=0)
-    chart_type: Literal["bar", "line", "pie", "kpi", "table"] | None = None
+    chart_type: Literal["bar", "line", "pie", "kpi", "table", "matrix"] | None = None
     limit: int | None = Field(default=None, ge=1, le=10000)
 
 

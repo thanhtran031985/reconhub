@@ -33,7 +33,7 @@ FILTER_OPERATORS = (
 )
 DATE_PARTS = ("DAY", "MONTH", "QUARTER", "YEAR")
 AGGREGATIONS = ("SUM", "AVG", "MIN", "MAX", "COUNT", "COUNT_DISTINCT")
-VISUAL_TYPES = ("TABLE", "BAR", "LINE", "KPI", "PIE", "DONUT", "TREEMAP", "AREA", "COMBO")
+VISUAL_TYPES = ("TABLE", "MATRIX", "BAR", "LINE", "KPI", "PIE", "DONUT", "TREEMAP", "AREA", "COMBO")
 RELATIVE_DATE_VALUES = (
     "TODAY",
     "YESTERDAY",
@@ -206,7 +206,7 @@ class SemanticQueryIntent(BaseModel):
     calculations: list[QueryCalculation] = Field(default_factory=list)
     rank_spec: QueryRankSpec | None = None
     sorts: list[QuerySort] = Field(default_factory=list)
-    visual_type: Literal["TABLE", "BAR", "LINE", "KPI", "PIE", "DONUT", "TREEMAP", "AREA", "COMBO"] = "TABLE"
+    visual_type: Literal["TABLE", "MATRIX", "BAR", "LINE", "KPI", "PIE", "DONUT", "TREEMAP", "AREA", "COMBO"] = "TABLE"
     limit: int = Field(default=500, ge=1, le=10000)
     offset: int = Field(default=0, ge=0)
     request_seq: int | None = Field(default=None, ge=0)

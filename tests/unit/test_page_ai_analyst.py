@@ -227,3 +227,51 @@ def test_tc_ui_01_message_bubble_shows_warnings_and_clarify_unsupported_badges()
     assert zero_hint in rendered3
     assert "Cần làm rõ thêm" not in rendered3
     assert "Ngoài khả năng hiện tại" not in rendered3
+
+
+def test_matrix_toolbar_and_render_pivot_or_table_fallback() -> None:
+    """Follow-up 1012: toolbar có nút Ma trận; có pivot render AG Grid, thiếu pivot fallback Bảng."""
+    import app.ui.pages.ai_analyst as page
+
+    toolbar = page._render_top_toolbar(
+        {"id": 7, "intent": {"visual_type": "MATRIX"}, "status": "OK", "chart_spec": {"chart_type": "matrix"}}
+    )
+    toolbar_str = str(toolbar)
+    assert "ai-analyst-tb-view-matrix" in toolbar_str
+    assert "Hiển thị dạng Ma trận" in toolbar_str
+    assert "lucide:grid-3x3" in toolbar_str
+    assert "ai-analyst-rail-btn-active" in toolbar_str
+
+    cols = [
+        {"name": "BRANCH", "label": "Chi nhánh", "data_type": "STRING"},
+        {"name": "MONTH", "label": "Tháng", "data_type": "STRING"},
+        {"name": "TOTAL", "label": "Doanh thu", "data_type": "NUMBER"},
+    ]
+    rows = [{"BRANCH": "Hà Nội", "MONTH": "2026-01", "TOTAL": 100}]
+    pivot = {
+        "row_headers": ["Hà Nội"],
+        "col_headers": ["2026-01"],
+        "cells": [[100]],
+        "truncated": False,
+        "row_label": "Chi nhánh",
+    }
+    vis = page.render_output_visual(
+        chart_spec={"chart_type": "matrix", "title": "Ma trận doanh thu"},
+        columns=cols,
+        rows=rows,
+        pivot=pivot,
+        total_rows=1,
+    )
+    assert "AgGrid" in str(vis)
+    assert "Hà Nội" in str(vis)
+    assert "2026-01" in str(vis)
+
+    fallback = page.render_output_visual(
+        chart_spec={"chart_type": "matrix", "title": "Ma trận doanh thu"},
+        columns=cols,
+        rows=rows,
+        pivot=None,
+        total_rows=1,
+    )
+    assert "Table(" in str(fallback)
+    assert "AgGrid" not in str(fallback)

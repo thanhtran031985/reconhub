@@ -47,7 +47,13 @@ from app.services.perm import effective_menus
 from app.ui.components.empty_state import empty_state
 from app.ui.components.error_state import error_state
 from app.ui.components.kpi_card import kpi_card
-from app.ui.components.semantic_visuals import _CHART_DARK, _CHART_LIGHT, _CHART_SERIES, _CHART_SERIES_DARK
+from app.ui.components.semantic_visuals import (
+    _CHART_DARK,
+    _CHART_LIGHT,
+    _CHART_SERIES,
+    _CHART_SERIES_DARK,
+    render_semantic_visual,
+)
 
 MENU_CODE = "ai_analyst"
 
@@ -196,8 +202,10 @@ def render_output_visual(
     msg_id: int | None = None,
     page: int = 1,
     page_size: int = _TABLE_PAGE_SIZE,
+    pivot: dict[str, Any] | None = None,
+    truncated: bool = False,
 ) -> Any:
-    """Dựng dmc.Table thuần (mặc định) / Biểu đồ Plotly / Thẻ KPI tương thích Sáng/Tối."""
+    """Dựng Bảng / Ma trận / Biểu đồ Plotly / Thẻ KPI tương thích Sáng/Tối."""
     if not columns or not rows:
         return empty_state(
             title="Chưa có dữ liệu",
@@ -209,7 +217,25 @@ def render_output_visual(
     title = str(spec.get("title") or "Kết quả phân tích")
     col_keys = [str(c.get("key") or c.get("name") or "") for c in columns]
 
-    if ctype == "table":
+    if ctype == "matrix" and pivot:
+        matrix_columns = [
+            {**c, "name": str(c.get("key") or c.get("name") or "")} for c in columns
+        ]
+        if matrix_columns and pivot.get("row_label"):
+            matrix_columns[0] = {**matrix_columns[0], "label": str(pivot["row_label"])}
+        return render_semantic_visual(
+            {"visual_type": "MATRIX", "height_size": "M", "fields": []},
+            {
+                "columns": matrix_columns,
+                "rows": rows,
+                "pivot": pivot,
+                "truncated": truncated,
+                "row_count": total_rows or len(rows),
+            },
+            dark_mode=dark_mode,
+        )
+
+    if ctype in ("table", "matrix"):
         return _render_dmc_table(
             columns,
             rows,
@@ -432,11 +458,12 @@ def _render_top_toolbar(active_msg: dict[str, Any] | None, *, preferred_view: st
     has_data = bool(active_msg and active_msg.get("intent") and str(active_msg.get("status") or "") == "OK")
     mid = int(active_msg["id"]) if active_msg else None
     chart_spec = (active_msg or {}).get("chart_spec") or {}
-    fallback_mode = preferred_view if preferred_view in ("table", "bar", "line", "pie", "kpi") else "table"
+    fallback_mode = preferred_view if preferred_view in ("table", "matrix", "bar", "line", "pie", "kpi") else "table"
     active_mode = str(chart_spec.get("chart_type") or fallback_mode).lower() if has_data else fallback_mode
 
     view_defs = (
         ("table", "Hiển thị dạng Bảng", "lucide:table-2"),
+        ("matrix", "Hiển thị dạng Ma trận", "lucide:grid-3x3"),
         ("bar", "Biểu đồ Cột", "lucide:bar-chart-2"),
         ("line", "Biểu đồ Đường", "lucide:trending-up"),
         ("pie", "Biểu đồ Tròn", "lucide:pie-chart"),
@@ -654,6 +681,8 @@ def _render_single_message_item(msg: dict[str, Any], active_msg_id: int | None, 
                     msg_id=mid,
                     page=page_val,
                     page_size=psize_val,
+                    pivot=qdata.get("pivot") if isinstance(qdata.get("pivot"), dict) else None,
+                    truncated=bool(qdata.get("truncated")),
                 ),
             )
         else:
@@ -1473,6 +1502,7 @@ def on_fields_modal_action(
     Input("ai-analyst-tb-view-line", "n_clicks"),
     Input("ai-analyst-tb-view-pie", "n_clicks"),
     Input("ai-analyst-tb-view-table", "n_clicks"),
+    Input("ai-analyst-tb-view-matrix", "n_clicks"),
     Input("ai-analyst-tb-view-kpi", "n_clicks"),
     Input({"type": "ai-analyst-select-session", "session_id": ALL}, "n_clicks"),
     Input({"type": "ai-analyst-del-session", "session_id": ALL}, "n_clicks"),
@@ -1497,6 +1527,7 @@ def on_analyst_action(
     _tb_line: int | None,
     _tb_pie: int | None,
     _tb_table: int | None,
+    _tb_matrix: int | None,
     _tb_kpi: int | None,
     sel_sess_clicks: list[int | None],
     del_sess_clicks: list[int | None],
@@ -1702,7 +1733,7 @@ def on_analyst_action(
 
     elif isinstance(trig, str) and trig.startswith("ai-analyst-tb-view-"):
         target_mode = trig.removeprefix("ai-analyst-tb-view-")
-        if target_mode in ("table", "bar", "line", "pie", "kpi"):
+        if target_mode in ("table", "matrix", "bar", "line", "pie", "kpi"):
             preferred_view = target_mode
             if active_msg_id:
                 switch_message_chart_view(ctx, int(active_msg_id), target_mode)

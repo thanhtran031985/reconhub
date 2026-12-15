@@ -897,3 +897,76 @@ def test_tc_fn_10_verified_query_upsert_list_delete_via_service(analyst_env: dic
     assert removed.ok and int(removed.data["deleted_id"]) == vq_id
     assert list_model_verified_queries(op1, 10).data == []
     delete_session(op1, sess_id)
+
+
+def test_matrix_preview_pivot_numbers_and_one_dimension_fallback() -> None:
+    """Follow-up 1012: pivot đúng ô số; 1 dimension fallback Bảng kèm warning, không crash."""
+    from app.schemas.semantic_query import SemanticQueryIntent
+    from app.services.ai_analyst import build_ai_analyst_matrix_preview
+
+    columns = [
+        {"name": "BRANCH", "label": "Chi nhánh", "data_type": "STRING"},
+        {"name": "MONTH", "label": "Tháng", "data_type": "STRING"},
+        {"name": "TOTAL", "label": "Doanh thu", "data_type": "NUMBER"},
+    ]
+    rows = [
+        {"BRANCH": "Hà Nội", "MONTH": "2026-01", "TOTAL": 100},
+        {"BRANCH": "Hà Nội", "MONTH": "2026-02", "TOTAL": 150},
+        {"BRANCH": "Đà Nẵng", "MONTH": "2026-01", "TOTAL": 80},
+    ]
+    intent = SemanticQueryIntent.model_validate(
+        {
+            "model_version_id": 100,
+            "dimensions": [{"field_id": 11}, {"field_id": 12, "date_part": "MONTH"}],
+            "measures": [{"measure_id": 21}],
+            "visual_type": "MATRIX",
+        }
+    )
+    pivot, warning = build_ai_analyst_matrix_preview(columns, rows, intent)
+    assert warning is None
+    assert pivot is not None
+    assert pivot["row_headers"] == ["Hà Nội", "Đà Nẵng"]
+    assert pivot["col_headers"] == ["2026-01", "2026-02"]
+    assert pivot["cells"] == [[100, 150], [80, None]]
+    assert pivot["row_label"] == "Chi nhánh"
+
+    one_dim = SemanticQueryIntent.model_validate(
+        {
+            "model_version_id": 100,
+            "dimensions": [{"field_id": 11}],
+            "measures": [{"measure_id": 21}],
+            "visual_type": "MATRIX",
+        }
+    )
+    pivot2, warning2 = build_ai_analyst_matrix_preview(columns[:1] + columns[2:], rows, one_dim)
+    assert pivot2 is None
+    assert warning2 is not None and "ít nhất 2 chiều" in warning2
+
+
+def test_matrix_export_table_is_pivoted_not_flat() -> None:
+    """Follow-up 1012: dữ liệu xuất Excel khi xem Matrix là bảng chéo, không phải dạng phẳng."""
+    from app.schemas.semantic_query import SemanticQueryIntent
+    from app.services.ai_analyst import _matrix_export_table
+
+    columns = [
+        {"name": "BRANCH", "label": "Chi nhánh", "data_type": "STRING"},
+        {"name": "MONTH", "label": "Tháng", "data_type": "STRING"},
+        {"name": "TOTAL", "label": "Doanh thu", "data_type": "NUMBER"},
+    ]
+    rows = [
+        {"BRANCH": "Hà Nội", "MONTH": "2026-01", "TOTAL": 100},
+        {"BRANCH": "Hà Nội", "MONTH": "2026-02", "TOTAL": 150},
+    ]
+    intent = SemanticQueryIntent.model_validate(
+        {
+            "model_version_id": 100,
+            "dimensions": [{"field_id": 11}, {"field_id": 12, "date_part": "MONTH"}],
+            "measures": [{"measure_id": 21}],
+            "visual_type": "MATRIX",
+        }
+    )
+    qdata, warning = _matrix_export_table(columns, rows, intent)
+    assert warning is None
+    assert qdata is not None
+    assert [c["label"] for c in qdata["columns"]] == ["Chi nhánh", "2026-01", "2026-02"]
+    assert qdata["rows"] == [{"__row_key": "Hà Nội", "__col_0": 100, "__col_1": 150}]
