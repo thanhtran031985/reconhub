@@ -153,7 +153,7 @@ def test_plan_question_valid_json() -> None:
     )
     assert plan.attempts == 1
     assert plan.intent["model_version_id"] == 100
-    assert plan.chart_spec.chart_type == "table"
+    assert plan.chart_spec.chart_type == "bar"
     assert len(plan.trace_steps) == 2
     assert "FACT_SALES" in plan.sql_explanation
     assert len(client.calls) == 1
@@ -209,7 +209,6 @@ def test_plan_question_self_correction_on_hidden_or_bad_field() -> None:
     # Prompt sửa lỗi ở lượt 2 phải chứa thông báo lỗi của lượt 1
     assert any("lỗi" in str(m.get("content", "")).lower() for m in client.calls[1]["messages"])
 
-
 def test_plan_question_blocks_hidden_field_after_max_retries() -> None:
     bad_payload = {
         "intent": {
@@ -227,10 +226,10 @@ def test_plan_question_blocks_hidden_field_after_max_retries() -> None:
             model_name="qwen2.5:7b",
             question="Xem giá vốn nội bộ",
             bundle=_sample_bundle(),
+            max_corrections=1,
         )
     assert exc_info.value.message
     assert len(client.calls) == 2
-
 
 def test_plan_question_rejects_raw_sql_injection_output() -> None:
     client = _FakeOllamaClient(["DROP TABLE RECON_USER; SELECT * FROM RECON_USER;"])
@@ -242,9 +241,6 @@ def test_plan_question_rejects_raw_sql_injection_output() -> None:
             bundle=_sample_bundle(),
             max_corrections=0,
         )
-
-
-def test_sanitize_preserves_and_maps_date_filter_never_drops_silently() -> None:
     payload = {
         "intent": {
             "dimensions": [{"field_id": 12, "date_part": "DAY"}],

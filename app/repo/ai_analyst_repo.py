@@ -1,4 +1,4 @@
-"""Repository SQLAlchemy Core cho AI Report Analyst (Task 1003)."""
+"""Repository SQLAlchemy Core cho AI Report Analyst (Task 1003 & Task 1012)."""
 
 from __future__ import annotations
 
@@ -9,7 +9,12 @@ from typing import Any
 from sqlalchemy import Connection, delete, func, select, update
 
 from app.db.helpers import pk_from_insert
-from app.db.metadata import recon_ai_analyst_model_cfg, recon_ai_analyst_msg, recon_ai_analyst_session
+from app.db.metadata import (
+    recon_ai_analyst_model_cfg,
+    recon_ai_analyst_msg,
+    recon_ai_analyst_session,
+    recon_ai_analyst_verified_q,
+)
 
 
 def list_sessions_by_owner(conn: Connection, owner_username: str | None = None, *, limit: int = 50) -> list[dict[str, Any]]:
@@ -278,3 +283,79 @@ def upsert_model_field_cfg(
                 UPDATED_AT=now,
             )
         )
+
+
+def list_verified_queries(
+    conn: Connection,
+    model_id: int,
+    *,
+    active_only: bool = True,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    stmt = (
+        select(recon_ai_analyst_verified_q)
+        .where(recon_ai_analyst_verified_q.c.MODEL_ID == int(model_id))
+        .order_by(recon_ai_analyst_verified_q.c.USE_COUNT.desc(), recon_ai_analyst_verified_q.c.ID.desc())
+    )
+    if active_only:
+        stmt = stmt.where(recon_ai_analyst_verified_q.c.IS_ACTIVE == "Y")
+    rows = conn.execute(stmt.limit(limit)).mappings().all()
+    return [dict(r) for r in rows]
+
+
+def upsert_verified_query(
+    conn: Connection,
+    *,
+    model_id: int,
+    question_pattern: str,
+    normalized_key: str,
+    intent_json: str,
+    chart_spec_json: str | None,
+    actor: str,
+    now: datetime,
+) -> int:
+    existing = (
+        conn.execute(
+            select(recon_ai_analyst_verified_q)
+            .where(
+                recon_ai_analyst_verified_q.c.MODEL_ID == int(model_id),
+                recon_ai_analyst_verified_q.c.NORMALIZED_KEY == normalized_key,
+            )
+        )
+        .mappings()
+        .first()
+    )
+    if existing is not None:
+        vq_id = int(existing["ID"])
+        conn.execute(
+            update(recon_ai_analyst_verified_q)
+            .where(recon_ai_analyst_verified_q.c.ID == vq_id)
+            .values(
+                QUESTION_PATTERN=question_pattern[:500],
+                INTENT_JSON=intent_json,
+                CHART_SPEC_JSON=chart_spec_json,
+                USE_COUNT=int(existing.get("USE_COUNT") or 1) + 1,
+                IS_ACTIVE="Y",
+                UPDATED_AT=now,
+            )
+        )
+        return vq_id
+    res = conn.execute(
+        recon_ai_analyst_verified_q.insert().values(
+            MODEL_ID=int(model_id),
+            QUESTION_PATTERN=question_pattern[:500],
+            NORMALIZED_KEY=normalized_key[:500],
+            INTENT_JSON=intent_json,
+            CHART_SPEC_JSON=chart_spec_json,
+            USE_COUNT=1,
+            IS_ACTIVE="Y",
+            CREATED_BY=actor,
+            CREATED_AT=now,
+            UPDATED_AT=now,
+        )
+    )
+    return pk_from_insert(res)
+
+
+def delete_verified_query(conn: Connection, vq_id: int) -> None:
+    conn.execute(delete(recon_ai_analyst_verified_q).where(recon_ai_analyst_verified_q.c.ID == int(vq_id)))

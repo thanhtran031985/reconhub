@@ -1,17 +1,12 @@
-"""SQL Compiler cho Semantic Query Planner (Task 108 Bước 3).
+"""SQL Compiler cho Semantic Query Planner (Task 108 & Task 1012).
 
-Biên dịch ``ResolvedSemanticPlan`` (đã duyệt ở Bước 2) thành SQL read-only
-cho Oracle hoặc SQLite. Nguyên tắc bảo mật:
-
-- Mọi tên bảng/cột/alias chỉ lấy từ whitelist metadata trong ``plan`` (index
-  bảng/field/measure) và đi qua ``quote_identifier`` — không có tên nào từ
-  input thô của browser lọt vào SQL text.
-- Mọi giá trị (filter, CONST, username, role, scope) chỉ đi qua bind param
-  ``:b0``, ``:b1``, ... — không bao giờ nối chuỗi giá trị vào SQL.
-- SQL cuối luôn qua ``sql_guard.check_report_sql``; lỗi guard -> fail-closed
-  bằng ``SQL_NOT_ALLOWED`` thay vì trả SQL về cho service chạy.
-- RLS V1 đọc quyền từ snapshot server-side (``username``/``roles``/``is_admin``/
-  ``org_scopes``) do service truyền vào — intent không mang thông tin quyền.
+Biên dịch ``ResolvedSemanticPlan`` thành SQL read-only cho Oracle hoặc SQLite.
+Nguyên tắc bảo mật:
+- Mọi tên bảng/cột/alias chỉ lấy từ whitelist metadata trong ``plan``
+  và đi qua ``quote_identifier``.
+- Mọi giá trị chỉ đi qua bind param ``:b0``, ``:b1``, ... — không nối chuỗi.
+- SQL cuối luôn qua ``sql_guard.check_report_sql`` (fail-closed).
+- RLS đọc quyền từ snapshot server-side do service truyền vào.
 """
 
 from __future__ import annotations
@@ -20,7 +15,14 @@ import re
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any, NoReturn
 
-from app.engine.semantic_planner import ResolvedFilter, ResolvedMeasure, ResolvedSemanticPlan
+from app.engine.semantic_planner import (
+    ResolvedCalculation,
+    ResolvedFilter,
+    ResolvedFilterGroup,
+    ResolvedHaving,
+    ResolvedMeasure,
+    ResolvedSemanticPlan,
+)
 from app.engine.sql_dialect import (
     Dialect,
     date_part_expr,
@@ -34,11 +36,8 @@ from app.schemas.errors import ErrorCode, ServiceError
 from app.schemas.semantic_model import AST_ALL_OPS
 from app.schemas.semantic_query import SemanticQueryIntent, SemanticQueryPlan
 
-# Múi giờ Việt Nam (UTC+7 cố định, tương thích cả Windows lẫn Linux không cần gói tzdata).
 _VN_TZ = timezone(timedelta(hours=7))
 _MAX_AST_DEPTH = 8
-
-
 _PURE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
@@ -147,6 +146,17 @@ class _Compiler:
             _fail(ErrorCode.MODEL_INVALID, f"Measure '{measure.code}' thiếu trường gốc.")
         col = self._field_col(int(base_id))
         agg = str(measure.aggregation or "NONE").upper()
+
+        if measure.filter_group is not None:
+            cond_sql = self._filter_group_predicate(measure.filter_group)
+            if agg == "COUNT":
+                return f"SUM(CASE WHEN ({cond_sql}) THEN 1 ELSE 0 END)"
+            if agg == "COUNT_DISTINCT":
+                return f"COUNT(DISTINCT CASE WHEN ({cond_sql}) THEN {col} END)"
+            if agg in ("SUM", "AVG", "MIN", "MAX"):
+                return f"{agg}(CASE WHEN ({cond_sql}) THEN {col} END)"
+            _fail(ErrorCode.SQL_NOT_ALLOWED, f"Hàm tổng hợp '{agg}' không hỗ trợ bộ lọc cục bộ.")
+
         if agg in ("NONE", ""):
             return col
         if agg == "COUNT_DISTINCT":
@@ -154,6 +164,36 @@ class _Compiler:
         if agg in ("SUM", "COUNT", "AVG", "MIN", "MAX"):
             return f"{agg}({col})"
         _fail(ErrorCode.SQL_NOT_ALLOWED, f"Hàm tổng hợp '{agg}' không nằm trong danh sách cho phép.")
+
+    def _having_expr(self, h: ResolvedHaving) -> str:
+        if h.measure_id is not None:
+            ref = self.plan.measure_index.get(int(h.measure_id))
+            if ref is None:
+                _fail(ErrorCode.MODEL_INVALID, f"Measure #{h.measure_id} trong HAVING không có trong mô hình.")
+            return self._measure_sql(ref, frozenset({int(h.measure_id)}))
+        if h.field_id is None:
+            _fail(ErrorCode.MODEL_INVALID, "HAVING thiếu field_id.")
+        col = self._field_col(int(h.field_id))
+        agg = str(h.aggregation or "").upper()
+        if agg == "COUNT_DISTINCT":
+            return f"COUNT(DISTINCT {col})"
+        if agg in ("SUM", "COUNT", "AVG", "MIN", "MAX"):
+            return f"{agg}({col})"
+        _fail(ErrorCode.SQL_NOT_ALLOWED, f"Hàm '{agg}' trong HAVING không hợp lệ.")
+
+    def _having_predicate(self, h: ResolvedHaving) -> str:
+        lhs = self._having_expr(h)
+        op = str(h.operator).upper()
+        val = h.value
+        if op == "BETWEEN":
+            if not isinstance(val, list) or len(val) != 2:
+                _fail(ErrorCode.VALIDATION_ERROR, "HAVING BETWEEN cần 2 giá trị.")
+            return f"{lhs} BETWEEN {self.binder.add(val[0])} AND {self.binder.add(val[1])}"
+        if op in ("=", "!=", ">", "<", ">=", "<="):
+            if val is None or isinstance(val, (list, dict)):
+                _fail(ErrorCode.VALIDATION_ERROR, f"HAVING {op} cần 1 giá trị đơn.")
+            return f"{lhs} {op} {self.binder.add(val)}"
+        _fail(ErrorCode.SQL_NOT_ALLOWED, f"Toán tử HAVING '{op}' không hợp lệ.")
 
     def _compile_ast(self, expr: Any, visiting: frozenset[int], depth: int) -> str:
         if depth > _MAX_AST_DEPTH:
@@ -184,7 +224,6 @@ class _Compiler:
                 return "NULL"
             if not isinstance(value, (int, float, str, bool)):
                 _fail(ErrorCode.VALIDATION_ERROR, "Hằng số CONST trong biểu thức không hợp lệ.")
-            # bool -> 1/0 để bind được cả Oracle (oracledb) lẫn SQLite.
             if isinstance(value, bool):
                 return self.binder.add(1 if value else 0)
             return self.binder.add(value)
@@ -234,8 +273,6 @@ class _Compiler:
             for branch in branches:
                 if not isinstance(branch, dict) or "when" not in branch or "then" not in branch:
                     _fail(ErrorCode.VALIDATION_ERROR, "Mỗi nhánh CASE cần đủ 'when' và 'then'.")
-                # `when` là biểu thức giá trị (không có toán tử so sánh trong
-                # whitelist): biên dịch dạng truthy số để chạy cả Oracle/SQLite.
                 when = self._compile_ast(branch["when"], visiting, depth + 1)
                 then = self._compile_ast(branch["then"], visiting, depth + 1)
                 parts.append(f"WHEN ({when} <> 0) THEN {then}")
@@ -261,24 +298,47 @@ class _Compiler:
             return at_midnight(today), at_midnight(today + timedelta(days=1))
         if value == "YESTERDAY":
             return at_midnight(today - timedelta(days=1)), at_midnight(today)
+        if value == "THIS_WEEK":
+            start = today - timedelta(days=today.weekday())
+            return at_midnight(start), at_midnight(start + timedelta(days=7))
+        if value == "LAST_WEEK":
+            this_mon = today - timedelta(days=today.weekday())
+            return at_midnight(this_mon - timedelta(days=7)), at_midnight(this_mon)
         if value == "LAST_7_DAYS":
             return at_midnight(today - timedelta(days=6)), at_midnight(today + timedelta(days=1))
+        if value == "LAST_30_DAYS":
+            return at_midnight(today - timedelta(days=29)), at_midnight(today + timedelta(days=1))
+        if value == "LAST_90_DAYS":
+            return at_midnight(today - timedelta(days=89)), at_midnight(today + timedelta(days=1))
         if value == "THIS_MONTH":
             start = date(today.year, today.month, 1)
-            if today.month == 12:
-                end = date(today.year + 1, 1, 1)
-            else:
-                end = date(today.year, today.month + 1, 1)
+            end = date(today.year + 1, 1, 1) if today.month == 12 else date(today.year, today.month + 1, 1)
             return at_midnight(start), at_midnight(end)
         if value == "LAST_MONTH":
             start = date(today.year, today.month, 1)
-            if today.month == 1:
-                prev = date(today.year - 1, 12, 1)
-            else:
-                prev = date(today.year, today.month - 1, 1)
+            prev = date(today.year - 1, 12, 1) if today.month == 1 else date(today.year, today.month - 1, 1)
             return at_midnight(prev), at_midnight(start)
+        if value == "MTD":
+            return at_midnight(date(today.year, today.month, 1)), at_midnight(today + timedelta(days=1))
+        if value == "THIS_QUARTER":
+            q_start_m = ((today.month - 1) // 3) * 3 + 1
+            start = date(today.year, q_start_m, 1)
+            end = date(today.year + 1, 1, 1) if q_start_m == 10 else date(today.year, q_start_m + 3, 1)
+            return at_midnight(start), at_midnight(end)
+        if value == "LAST_QUARTER":
+            q_start_m = ((today.month - 1) // 3) * 3 + 1
+            cur_q = date(today.year, q_start_m, 1)
+            prev_q = date(today.year - 1, 10, 1) if q_start_m == 1 else date(today.year, q_start_m - 3, 1)
+            return at_midnight(prev_q), at_midnight(cur_q)
+        if value == "QTD":
+            q_start_m = ((today.month - 1) // 3) * 3 + 1
+            return at_midnight(date(today.year, q_start_m, 1)), at_midnight(today + timedelta(days=1))
         if value == "THIS_YEAR":
             return at_midnight(date(today.year, 1, 1)), at_midnight(date(today.year + 1, 1, 1))
+        if value == "LAST_YEAR":
+            return at_midnight(date(today.year - 1, 1, 1)), at_midnight(date(today.year, 1, 1))
+        if value == "YTD":
+            return at_midnight(date(today.year, 1, 1)), at_midnight(today + timedelta(days=1))
         _fail(ErrorCode.VALIDATION_ERROR, f"Giá trị RELATIVE_DATE '{value}' không hỗ trợ.")
 
     # -- WHERE: RLS + filter ----------------------------------------------
@@ -329,15 +389,17 @@ class _Compiler:
             else:
                 _fail(ErrorCode.MODEL_INVALID, f"Loại chính sách RLS '{policy.policy_type}' không hỗ trợ.")
         return predicates
-
-    def _filter_predicate(self, flt: ResolvedFilter) -> str:
-        col = self._col(flt.table_id, flt.source_column)
+    @staticmethod
+    def _escape_like(text: str) -> str:
+        return text.replace("\\", "\\\\").replace("%", r"\%").replace("_", r"\_")
         op = str(flt.operator).upper()
         dtype = str(flt.data_type).upper()
         bind_dtype = dtype if dtype in ("DATE", "DATETIME") else None
         value = flt.value
         if op == "IS_NULL":
             return f"{col} IS NULL"
+        if op == "NOT_NULL":
+            return f"{col} IS NOT NULL"
         if op == "RELATIVE_DATE":
             start, end = self._relative_range(str(value))
             return f"{col} >= {self.binder.add(start, dtype)} AND {col} < {self.binder.add(end, dtype)}"
@@ -354,20 +416,36 @@ class _Compiler:
                     end_next_dt = datetime.combine(d_end + timedelta(days=1), time(0, 0))
                     return f"{col} >= {self.binder.add(start_dt, bind_dtype)} AND {col} < {self.binder.add(end_next_dt, bind_dtype)}"
             return f"{col} BETWEEN {self.binder.add(value[0], bind_dtype)} AND {self.binder.add(value[1], bind_dtype)}"
-        if op == "IN":
+        if op in ("IN", "NOT_IN"):
             if not isinstance(value, list) or not value:
-                _fail(ErrorCode.VALIDATION_ERROR, "IN cần value là danh sách không rỗng.")
+                _fail(ErrorCode.VALIDATION_ERROR, f"{op} cần value là danh sách không rỗng.")
             for item in value:
                 if item is None or isinstance(item, (list, dict)):
-                    _fail(ErrorCode.VALIDATION_ERROR, "IN chỉ chấp nhận danh sách giá trị đơn.")
+                    _fail(ErrorCode.VALIDATION_ERROR, f"{op} chỉ chấp nhận danh sách giá trị đơn.")
             binds = ", ".join(self.binder.add(v, bind_dtype) for v in value)
-            return f"{col} IN ({binds})"
+            sql_op = "IN" if op == "IN" else "NOT IN"
+            return f"{col} {sql_op} ({binds})"
         if op == "LIKE_PREFIX":
             if not isinstance(value, str):
                 _fail(ErrorCode.VALIDATION_ERROR, "LIKE_PREFIX cần value là chuỗi.")
-            escaped = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            escaped = self._escape_like(value) + "%"
             return f"{col} LIKE {self.binder.add(escaped)} ESCAPE '\\'"
-        if op in ("=", ">=", "<="):
+        if op == "LIKE_SUFFIX":
+            if not isinstance(value, str):
+                _fail(ErrorCode.VALIDATION_ERROR, "LIKE_SUFFIX cần value là chuỗi.")
+            escaped = "%" + self._escape_like(value)
+            return f"{col} LIKE {self.binder.add(escaped)} ESCAPE '\\'"
+        if op == "CONTAINS":
+            if not isinstance(value, str):
+                _fail(ErrorCode.VALIDATION_ERROR, "CONTAINS cần value là chuỗi.")
+            escaped = "%" + self._escape_like(value) + "%"
+            return f"{col} LIKE {self.binder.add(escaped)} ESCAPE '\\'"
+        if op == "NOT_CONTAINS":
+            if not isinstance(value, str):
+                _fail(ErrorCode.VALIDATION_ERROR, "NOT_CONTAINS cần value là chuỗi.")
+            escaped = "%" + self._escape_like(value) + "%"
+            return f"{col} NOT LIKE {self.binder.add(escaped)} ESCAPE '\\'"
+        if op in ("=", "!=", ">", "<", ">=", "<="):
             if value is None or isinstance(value, (list, dict)):
                 _fail(ErrorCode.VALIDATION_ERROR, f"Toán tử {op} cần value là giá trị đơn.")
             if dtype in ("DATE", "DATETIME"):
@@ -377,11 +455,52 @@ class _Compiler:
                         start_dt = datetime.combine(d_val, time(0, 0))
                         end_next_dt = datetime.combine(d_val + timedelta(days=1), time(0, 0))
                         return f"{col} >= {self.binder.add(start_dt, bind_dtype)} AND {col} < {self.binder.add(end_next_dt, bind_dtype)}"
+                    if op == "!=":
+                        start_dt = datetime.combine(d_val, time(0, 0))
+                        end_next_dt = datetime.combine(d_val + timedelta(days=1), time(0, 0))
+                        return f"({col} < {self.binder.add(start_dt, bind_dtype)} OR {col} >= {self.binder.add(end_next_dt, bind_dtype)})"
                     if op == "<=":
                         end_next_dt = datetime.combine(d_val + timedelta(days=1), time(0, 0))
                         return f"{col} < {self.binder.add(end_next_dt, bind_dtype)}"
+                    if op == ">":
+                        end_next_dt = datetime.combine(d_val + timedelta(days=1), time(0, 0))
+                        return f"{col} >= {self.binder.add(end_next_dt, bind_dtype)}"
             return f"{col} {op} {self.binder.add(value, bind_dtype)}"
         _fail(ErrorCode.SQL_NOT_ALLOWED, f"Toán tử lọc '{op}' không nằm trong danh sách cho phép.")
+
+    def _filter_group_predicate(self, group: ResolvedFilterGroup) -> str:
+        parts: list[str] = []
+        for item in group.conditions:
+            if isinstance(item, ResolvedFilter):
+                parts.append(f"({self._filter_predicate(item)})")
+            else:
+                sub = self._filter_group_predicate(item)
+                if sub:
+                    parts.append(f"({sub})")
+        if not parts:
+            return "1 = 1"
+        joiner = " OR " if str(group.logic).upper() == "OR" else " AND "
+        return joiner.join(parts)
+
+    # -- CTE Calculations & RankSpec (A1, A2) -----------------------------
+    def _calc_select_expr(self, calc: ResolvedCalculation, src_alias: str) -> str:
+        q = lambda name: f"{src_alias}.{quote_identifier(name, self.dialect)}"
+        m_col = q(calc.measure_alias)
+    # -- CTE Calculations & RankSpec (A1, A2) -----------------------------
+    def _calc_select_expr(self, calc: ResolvedCalculation, src_alias: str) -> str:
+        def q(name: str) -> str:
+            return f"{src_alias}.{quote_identifier(name, self.dialect)}"
+            denom = f"SUM({m_col}) {over_sql}"
+            return f"ROUND({safe_divide(f'({m_col} * 100.0)', denom)}, 2)"
+
+        time_col = q(str(calc.time_dim_alias))
+        order_part = f"{part_clause} ORDER BY {time_col} ASC" if part_clause else f"ORDER BY {time_col} ASC"
+        prev_expr = f"LAG({m_col}, 1) OVER ({order_part})"
+        if calc.output_metric == "PREVIOUS_VALUE":
+            return prev_expr
+        if calc.output_metric == "DIFF":
+            return f"({m_col} - {prev_expr})"
+        return f"ROUND({safe_divide(f'(({m_col} - {prev_expr}) * 100.0)', f'ABS({prev_expr})')}, 2)"
 
     # -- biên dịch chính ----------------------------------------------------
     def compile(self) -> SemanticQueryPlan:
@@ -435,34 +554,64 @@ class _Compiler:
             )
 
         rls = self._rls_predicates()
-        filters = [self._filter_predicate(f) for f in plan.resolved_filters]
-        where = rls + filters
+        where: list[str] = list(rls)
+        if plan.resolved_filter_group is not None:
+            where.append(f"({self._filter_group_predicate(plan.resolved_filter_group)})")
+        else:
+            where.extend(self._filter_predicate(f) for f in plan.resolved_filters)
         if where:
             sql_parts.append("WHERE " + " AND ".join(where))
         if group_by:
             sql_parts.append("GROUP BY " + ", ".join(group_by))
+        if plan.resolved_having:
+            having_preds = [self._having_predicate(h) for h in plan.resolved_having]
+            sql_parts.append("HAVING " + " AND ".join(having_preds))
         base_sql = " ".join(sql_parts)
+
+        query_core = base_sql
+        if plan.resolved_calculations:
+            calc_cols = [f"b.{quote_identifier(str(c['name']), self.dialect)}" for c in output_columns]
+            for calc in plan.resolved_calculations:
+                c_expr = self._calc_select_expr(calc, "b")
+                calc_cols.append(f"{c_expr} AS {quote_identifier(calc.output_alias, self.dialect)}")
+                output_columns.append(
+                    {
+                        "name": calc.output_alias,
+                        "label": calc.output_alias,
+                        "data_type": "NUMBER",
+                    }
+                )
+            query_core = f"WITH base_agg AS ({base_sql}) SELECT {', '.join(calc_cols)} FROM base_agg b"
+
+        if plan.resolved_rank_spec is not None:
+            rk = plan.resolved_rank_spec
+            rk_cols = ", ".join(f"r.{quote_identifier(str(c['name']), self.dialect)}" for c in output_columns)
+            part_sql = ""
+            if rk.partition_by:
+                p_list = ", ".join(f"r.{quote_identifier(p, self.dialect)}" for p in rk.partition_by)
+                part_sql = f"PARTITION BY {p_list} "
+            ord_col = f"r.{quote_identifier(rk.order_by_alias, self.dialect)}"
+            rn_expr = f"ROW_NUMBER() OVER ({part_sql}ORDER BY {ord_col} {rk.direction})"
+            top_bind = self.binder.add(int(rk.top_n))
+            query_core = (
+                f"SELECT {rk_cols} FROM (SELECT {rk_cols}, {rn_expr} AS \"_RN\" FROM ({query_core}) r) ranked "
+                f"WHERE ranked.\"_RN\" <= {top_bind}"
+            )
 
         order_aliases_upper = {s.output_alias.upper() for s in plan.resolved_sorts}
         order_items = [
             f"{quote_identifier(s.output_alias, self.dialect)} {str(s.direction).upper()}" for s in plan.resolved_sorts
         ]
-        # Tie-breaker ổn định cho phân trang: cột đầu ra đầu tiên chưa có trong
-        # ORDER BY (kể cả khi sort đã ở cột đầu thì lấy cột tiếp theo).
         for col in output_columns:
             if str(col["name"]).upper() not in order_aliases_upper:
                 order_items.append(f"{quote_identifier(str(col['name']), self.dialect)} ASC")
                 break
-        if order_items:
-            sql_parts.append("ORDER BY " + ", ".join(order_items))
+        final_select = query_core + (f" ORDER BY {', '.join(order_items)}" if order_items else "")
 
-        # Giới hạn dòng: export dùng export_max_rows 1 cursor liên tục;
-        # TABLE/KPI theo preview_max_rows; chart lấy thêm 1 dòng
-        # để phát hiện truncated (BAR/LINE chỉ hiển thị chart_max_points điểm).
         fetch_extra_row = False
         if self.export_max_rows is not None:
             row_limit = max(1, int(self.export_max_rows))
-            sql = top_limit_sql(" ".join(sql_parts), row_limit, self.dialect)
+            sql = top_limit_sql(final_select, row_limit, self.dialect)
         else:
             if str(self.intent.visual_type).upper() in (
                 "BAR",
@@ -477,13 +626,11 @@ class _Compiler:
                 fetch_extra_row = row_limit == int(self.chart_max_points) + 1
             else:
                 row_limit = min(int(self.intent.limit), int(self.preview_max_rows))
-            sql = " ".join(sql_parts)
             if int(self.intent.offset) > 0:
-                sql = paged_sql(sql, row_limit, int(self.intent.offset), self.dialect)
+                sql = paged_sql(final_select, row_limit, int(self.intent.offset), self.dialect)
             else:
-                sql = top_limit_sql(sql, row_limit, self.dialect)
+                sql = top_limit_sql(final_select, row_limit, self.dialect)
 
-        # Kiểm chứng cuối: SQL guard + khớp tập bind (fail-closed).
         ok, reason, discovered = check_report_sql(sql)
         if not ok:
             _fail(ErrorCode.SQL_NOT_ALLOWED, reason or "SQL sinh ra không được phép.")
@@ -535,11 +682,7 @@ def compile_semantic_query(
     now: datetime | None = None,
     export_max_rows: int | None = None,
 ) -> SemanticQueryPlan:
-    """Biên dịch kế hoạch đã duyệt thành SQL read-only + binds.
-
-    ``username``/``roles``/``is_admin``/``org_scopes`` là snapshot quyền do
-    service lấy từ ``ctx`` phía server — không lấy từ intent.
-    """
+    """Biên dịch kế hoạch đã duyệt thành SQL read-only + binds."""
     compiler = _Compiler(
         resolved,
         intent,

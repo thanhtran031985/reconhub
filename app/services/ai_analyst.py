@@ -1,8 +1,9 @@
-"""Service nghiệp vụ cho AI Report Analyst (Task 1003)."""
+"""Service nghiệp vụ cho AI Report Analyst (Task 1003 & Task 1012)."""
 
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -17,15 +18,23 @@ from app.core.context import Ctx
 from app.core.crypto import decrypt_secret
 from app.core.time import utc_now_naive
 from app.db.engine import get_recon_engine
-from app.db.metadata import recon_ocr_provider, recon_rpt_model, recon_rpt_model_ver
+from app.db.metadata import recon_data_source, recon_ocr_provider, recon_rpt_model, recon_rpt_model_ver
 from app.engine.ai_analyst_export import export_ai_analyst_docx, export_ai_analyst_xlsx
-from app.engine.ai_analyst_planner import explain_compiled_sql, plan_question_with_ollama
+from app.engine.ai_analyst_planner import (
+    _strip_accents,
+    explain_compiled_sql,
+    plan_question_with_ollama,
+    select_relevant_fields_for_question,
+)
 from app.engine.ocr_llm import BaseLLMProvider, build_llm_provider
 from app.engine.ollama_client import DEFAULT_OLLAMA_BASE_URL, OllamaClientError, OllamaRuntimeClient
 from app.engine.semantic_planner import resolve_semantic_plan
 from app.engine.semantic_sql import compile_semantic_query
+from app.engine.sql_dialect import quote_identifier
+from app.engine.sql_guard import check_report_sql
 from app.repo.ai_analyst_repo import (
     delete_session_row,
+    delete_verified_query,
     get_message,
     get_model_field_cfg,
     get_session,
@@ -33,10 +42,12 @@ from app.repo.ai_analyst_repo import (
     insert_session,
     list_messages_for_session,
     list_sessions_by_owner,
+    list_verified_queries,
     touch_session,
     update_message_execution,
     update_message_retest,
     upsert_model_field_cfg,
+    upsert_verified_query,
 )
 from app.schemas.ai_analyst import (
     AiAnalystAskDTO,
@@ -50,6 +61,7 @@ from app.schemas.semantic_query import SemanticQueryIntent
 from app.services import service
 from app.services.perm import is_admin, requires_menu
 from app.services.semantic_query import (
+    _open_semantic_source,
     execute_semantic_query_for_run,
     load_bundle_cached,
     open_semantic_export_stream,
@@ -59,7 +71,183 @@ _AI_ANALYST_OLLAMA_LOCK = threading.Lock()
 _ACTIVE_JOB_LOCK = threading.Lock()
 _ACTIVE_ASK_JOB_IDS: set[int] = set()
 _LIVE_RESULT_LOCK = threading.Lock()
-_LIVE_QUERY_RESULTS: OrderedDict[int, dict[str, Any]] = OrderedDict()
+_LIVE_QUERY_RESULTS: OrderedDict[tuple[int, str], dict[str, Any]] = OrderedDict()
+_SAMPLE_CACHE_LOCK = threading.Lock()
+_SAMPLE_VALUES_CACHE: OrderedDict[tuple[int, int, str], tuple[float, list[str]]] = OrderedDict()
+_SAMPLE_TTL_SEC = 600.0
+
+
+def _normalize_question_key(question: str) -> str:
+    clean = _strip_accents(question or "")
+    tokens = [t for t in re.split(r"[^a-z0-9]+", clean) if t]
+    return " ".join(tokens)[:500]
+
+
+def sample_dimension_values(
+    bundle: dict[str, Any],
+    *,
+    question: str = "",
+    allowed_field_codes: list[str] | None = None,
+    max_values: int = 15,
+    timeout_sec: int = 3,
+) -> dict[int, list[str]]:
+    """Lấy mẫu tối đa `max_values` giá trị distinct của các cột STRING chọn lọc (cache LRU 10 phút)."""
+    model = bundle.get("model") or {}
+    ds_id = int(model.get("data_source_id") or 0)
+    if ds_id <= 0:
+        return {}
+
+    cand_fields: list[dict[str, Any]] = []
+    tbl_by_id: dict[int, dict[str, Any]] = {}
+    for tbl in bundle.get("tables") or []:
+        if tbl.get("is_visible") is False or tbl.get("is_hidden"):
+            continue
+        tbl_by_id[int(tbl["id"])] = tbl
+        for f in tbl.get("fields") or []:
+            if str(f.get("field_role") or "").upper() == "HIDDEN" or f.get("is_visible") is False:
+                continue
+            if str(f.get("data_type") or "").upper() != "STRING":
+                continue
+            if f.get("is_filterable") is False:
+                continue
+            cand_fields.append(
+                {
+                    "field_id": int(f["id"]),
+                    "table_id": int(tbl["id"]),
+                    "code": str(f.get("field_code") or ""),
+                    "source_column": str(f.get("source_column") or ""),
+                    "label": str(f.get("display_name") or ""),
+                    "table": str(tbl.get("display_name") or tbl.get("alias") or ""),
+                    "synonyms": str(f.get("ai_synonyms") or ""),
+                }
+            )
+    if not cand_fields:
+        return {}
+
+    allowed_set = {str(c).strip() for c in (allowed_field_codes or []) if str(c).strip()}
+    if allowed_set:
+        cand_fields = [f for f in cand_fields if f["code"] in allowed_set]
+    elif question and len(cand_fields) > 8:
+        cand_fields = select_relevant_fields_for_question(cand_fields, question, max_fields=8)
+    else:
+        cand_fields = cand_fields[:8]
+
+    now_ts = time.monotonic()
+    result: dict[int, list[str]] = {}
+    to_query: list[dict[str, Any]] = []
+    with _SAMPLE_CACHE_LOCK:
+        for f in cand_fields:
+            ckey = (ds_id, int(f["table_id"]), f["source_column"].upper())
+            hit = _SAMPLE_VALUES_CACHE.get(ckey)
+            if hit is not None and (now_ts - hit[0]) < _SAMPLE_TTL_SEC:
+                _SAMPLE_VALUES_CACHE.move_to_end(ckey)
+                if hit[1]:
+                    result[int(f["field_id"])] = list(hit[1])
+            else:
+                to_query.append(f)
+
+    if not to_query:
+        return result
+
+    try:
+        eng = get_recon_engine()
+        with eng.connect() as conn:
+            ds_row = (
+                conn.execute(
+                    select(
+                        recon_data_source.c.DB_TYPE,
+                        recon_data_source.c.IS_ACTIVE,
+                        recon_data_source.c.FILE_PATH,
+                    ).where(recon_data_source.c.ID == ds_id)
+                )
+                .mappings()
+                .first()
+            )
+        if ds_row is None or str(ds_row["IS_ACTIVE"] or "Y").upper() != "Y":
+            return result
+        db_type = str(ds_row["DB_TYPE"] or "SQLITE").upper()
+        if db_type not in ("ORACLE", "SQLITE"):
+            return result
+        dialect: Any = "ORACLE" if db_type == "ORACLE" else "SQLITE"
+        file_path = str(ds_row["FILE_PATH"]) if ds_row.get("FILE_PATH") else None
+
+        with _open_semantic_source(ds_id, db_type, file_path, max(1, int(timeout_sec))) as raw_conn:
+            for f in to_query:
+                tbl = tbl_by_id.get(int(f["table_id"]))
+                if tbl is None:
+                    continue
+                obj = quote_identifier(str(tbl["source_object"]), dialect)
+                owner = str(tbl.get("source_owner") or "").strip()
+                tbl_sql = f"{quote_identifier(owner, dialect)}.{obj}" if (dialect == "ORACLE" and owner) else obj
+                col_sql = quote_identifier(str(f["source_column"]), dialect)
+                if dialect == "ORACLE":
+                    sql = f"SELECT DISTINCT {col_sql} FROM {tbl_sql} WHERE {col_sql} IS NOT NULL AND ROWNUM <= {int(max_values)}"
+                else:
+                    sql = f"SELECT DISTINCT {col_sql} FROM {tbl_sql} WHERE {col_sql} IS NOT NULL LIMIT {int(max_values)}"
+                ok, _r, _d = check_report_sql(sql)
+                if not ok:
+                    continue
+                vals: list[str] = []
+                cur = raw_conn.cursor()
+                try:
+                    cur.execute(sql)
+                    for row in cur.fetchmany(int(max_values)):
+                        if row and row[0] is not None:
+                            sval = str(row[0]).strip()
+                            if sval and len(sval) <= 80:
+                                vals.append(sval)
+                except Exception:
+                    vals = []
+                finally:
+                    try:
+                        cur.close()
+                    except Exception:
+                        pass
+                ckey = (ds_id, int(f["table_id"]), f["source_column"].upper())
+                with _SAMPLE_CACHE_LOCK:
+                    _SAMPLE_VALUES_CACHE[ckey] = (time.monotonic(), vals)
+                    _SAMPLE_VALUES_CACHE.move_to_end(ckey)
+                    while len(_SAMPLE_VALUES_CACHE) > 256:
+                        _SAMPLE_VALUES_CACHE.popitem(last=False)
+                if vals:
+                    result[int(f["field_id"])] = vals
+    except Exception:
+        return result
+    return result
+
+
+def _build_zero_row_suggestion(
+    intent: SemanticQueryIntent,
+    sample_values_map: dict[int, list[str]],
+    bundle: dict[str, Any],
+) -> str | None:
+    """Khi truy vấn 0 dòng và có filter giá trị gần giống sample_values, gợi ý giá trị hợp lệ (B2)."""
+    if not sample_values_map:
+        return None
+    field_labels: dict[int, str] = {}
+    for tbl in bundle.get("tables") or []:
+        for f in tbl.get("fields") or []:
+            field_labels[int(f["id"])] = str(f.get("display_name") or f.get("field_code") or f["id"])
+
+    hints: list[str] = []
+    for flt in intent.filters:
+        if flt.operator not in ("=", "IN", "LIKE_PREFIX", "CONTAINS"):
+            continue
+        samples = sample_values_map.get(int(flt.field_id)) or []
+        if not samples:
+            continue
+        raw_vals = flt.value if isinstance(flt.value, list) else [flt.value]
+        for rv in raw_vals:
+            if not isinstance(rv, str) or not rv.strip():
+                continue
+            rv_norm = _strip_accents(rv)
+            if any(rv.strip().lower() == s.lower() for s in samples):
+                continue
+            close = [s for s in samples if rv_norm in _strip_accents(s) or _strip_accents(s) in rv_norm]
+            if close:
+                lbl = field_labels.get(int(flt.field_id), str(flt.field_id))
+                hints.append(f"Trường '{lbl}' không có '{rv}'; giá trị gần giống trong dữ liệu: {', '.join(close[:5])}.")
+    return " ".join(hints) if hints else None
 
 
 def _register_active_job(msg_id: int) -> None:
@@ -124,17 +312,18 @@ def _mark_orphaned_running_messages(eng: Any, msgs: list[dict[str, Any]]) -> lis
     return msgs
 
 
-def _cache_live_query_result(msg_id: int, qdata: dict[str, Any]) -> None:
+def _cache_live_query_result(msg_id: int, username: str, qdata: dict[str, Any]) -> None:
+    key = (int(msg_id), str(username or ""))
     with _LIVE_RESULT_LOCK:
-        _LIVE_QUERY_RESULTS[int(msg_id)] = qdata
-        _LIVE_QUERY_RESULTS.move_to_end(int(msg_id))
+        _LIVE_QUERY_RESULTS[key] = qdata
+        _LIVE_QUERY_RESULTS.move_to_end(key)
         while len(_LIVE_QUERY_RESULTS) > 100:
             _LIVE_QUERY_RESULTS.popitem(last=False)
 
 
-def get_cached_query_result(msg_id: int) -> dict[str, Any] | None:
+def get_cached_query_result(msg_id: int, username: str = "") -> dict[str, Any] | None:
     with _LIVE_RESULT_LOCK:
-        return _LIVE_QUERY_RESULTS.get(int(msg_id))
+        return _LIVE_QUERY_RESULTS.get((int(msg_id), str(username or "")))
 
 
 def _check_session_owner(ctx: Ctx, sess: dict[str, Any] | None) -> dict[str, Any]:
@@ -178,7 +367,6 @@ def resolve_ollama_runtime_config(timeout_override: int | None = None) -> dict[s
                 if not os.environ.get("OLLAMA_BASE_URL") and prov.get("BASE_URL"):
                     base_url = str(prov["BASE_URL"])
                 if not env_timeout and prov.get("TIMEOUT_SEC"):
-                    # AI Analyst trên CPU có thể cần timeout >= TIMEOUT_SEC của OCR hoặc tối thiểu 300s
                     timeout_sec = max(DEFAULT_AI_ANALYST_TIMEOUT_SEC, int(prov["TIMEOUT_SEC"]))
                 raw_extra = prov.get("EXTRA_CONFIG_JSON")
                 if raw_extra:
@@ -211,39 +399,11 @@ def _default_ollama_client(timeout_override: int | None = None) -> OllamaRuntime
     )
 
 
-def _build_llm_client_for_selection(
-    selection: str,
+def _instantiate_provider_row(
+    prov: dict[str, Any],
     *,
     timeout_override: int | None = None,
-) -> tuple[OllamaRuntimeClient | BaseLLMProvider, str, bool]:
-    """Khởi tạo client LLM từ lựa chọn `provider:<id>` (RECON_OCR_PROVIDER) hoặc tên model Ollama."""
-    sel = (selection or "").strip()
-    if not sel.startswith("provider:"):
-        return _default_ollama_client(timeout_override=timeout_override), (sel or "qwen2.5:7b"), True
-
-    try:
-        prov_id = int(sel.split(":", 1)[1])
-    except (TypeError, ValueError) as exc:
-        raise ServiceError(ErrorCode.VALIDATION_ERROR, f"Mã nhà cung cấp LLM không hợp lệ: {sel}") from exc
-
-    eng = get_recon_engine()
-    with eng.connect() as conn:
-        prov = (
-            conn.execute(
-                select(recon_ocr_provider).where(
-                    recon_ocr_provider.c.ID == prov_id,
-                    recon_ocr_provider.c.IS_ACTIVE == "Y",
-                )
-            )
-            .mappings()
-            .first()
-        )
-    if prov is None:
-        raise ServiceError(
-            ErrorCode.NOT_FOUND,
-            "Nhà cung cấp LLM đã chọn không tồn tại hoặc đang bị vô hiệu hóa.",
-        )
-
+) -> tuple[BaseLLMProvider, str, bool]:
     api_key = decrypt_secret(str(prov["API_KEY_ENC"])) if prov.get("API_KEY_ENC") else None
     headers: dict[str, str] | None = None
     if prov.get("HEADERS_ENC"):
@@ -279,6 +439,70 @@ def _build_llm_client_for_selection(
     )
     display_name = f"{prov['NAME']} · {prov.get('MODEL_NAME') or ptype}"
     return provider, display_name, (ptype == "OLLAMA_LOCAL")
+
+
+def _build_llm_client_with_fallback(
+    selection: str,
+    *,
+    timeout_override: int | None = None,
+) -> tuple[OllamaRuntimeClient | BaseLLMProvider, str, bool, tuple[BaseLLMProvider, str, bool] | None]:
+    """Khởi tạo client LLM chính và tùy chọn fallback provider nếu có cấu hình FALLBACK_PROVIDER_ID."""
+    sel = (selection or "").strip()
+    if not sel.startswith("provider:"):
+        return _default_ollama_client(timeout_override=timeout_override), (sel or "qwen2.5:7b"), True, None
+
+    try:
+        prov_id = int(sel.split(":", 1)[1])
+    except (TypeError, ValueError) as exc:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, f"Mã nhà cung cấp LLM không hợp lệ: {sel}") from exc
+
+    eng = get_recon_engine()
+    with eng.connect() as conn:
+        prov = (
+            conn.execute(
+                select(recon_ocr_provider).where(
+                    recon_ocr_provider.c.ID == prov_id,
+                    recon_ocr_provider.c.IS_ACTIVE == "Y",
+                )
+            )
+            .mappings()
+            .first()
+        )
+        if prov is None:
+            raise ServiceError(
+                ErrorCode.NOT_FOUND,
+                "Nhà cung cấp LLM đã chọn không tồn tại hoặc đang bị vô hiệu hóa.",
+            )
+        fallback_tuple: tuple[BaseLLMProvider, str, bool] | None = None
+        fb_id = prov.get("FALLBACK_PROVIDER_ID")
+        if fb_id is not None and int(fb_id) != prov_id:
+            fb_row = (
+                conn.execute(
+                    select(recon_ocr_provider).where(
+                        recon_ocr_provider.c.ID == int(fb_id),
+                        recon_ocr_provider.c.IS_ACTIVE == "Y",
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if fb_row is not None:
+                fallback_tuple = _instantiate_provider_row(dict(fb_row), timeout_override=timeout_override)
+
+    primary_client, display_name, needs_lock = _instantiate_provider_row(dict(prov), timeout_override=timeout_override)
+    return primary_client, display_name, needs_lock, fallback_tuple
+
+
+def _build_llm_client_for_selection(
+    selection: str,
+    *,
+    timeout_override: int | None = None,
+) -> tuple[OllamaRuntimeClient | BaseLLMProvider, str, bool]:
+    """Khởi tạo client LLM từ lựa chọn `provider:<id>` (RECON_OCR_PROVIDER) hoặc tên model Ollama."""
+    primary_client, display_name, needs_lock, _fb = _build_llm_client_with_fallback(
+        selection, timeout_override=timeout_override
+    )
+    return primary_client, display_name, needs_lock
 
 
 def _serialize_session(row: dict[str, Any]) -> dict[str, Any]:
@@ -370,6 +594,16 @@ def _enrich_column_labels(
                 for k in (f.get("field_code"), f.get("source_column")):
                     if k:
                         alias_label_map[str(k).upper()] = base_disp
+    for c in intent.calculations:
+        if c.calc_type == "PCT_OF_TOTAL":
+            alias_label_map[c.alias.upper()] = "Tỉ trọng (%)"
+        elif c.calc_type == "PERIOD_OVER_PERIOD":
+            lbl_map = {
+                "PCT_CHANGE": "Tăng trưởng kỳ trước (%)",
+                "DIFF": "Chênh lệch kỳ trước",
+                "PREVIOUS_VALUE": "Giá trị kỳ trước",
+            }
+            alias_label_map[c.alias.upper()] = lbl_map.get(c.output_metric, c.alias)
 
     enriched: list[dict[str, Any]] = []
     for col in columns:
@@ -391,7 +625,6 @@ def _compile_sql_preview(bundle: dict[str, Any], intent: SemanticQueryIntent, *,
     db_type = str(ds_info.get("db_type") or "SQLITE").upper()
     resolved = resolve_semantic_plan(intent, bundle)
     dialect: Any = "ORACLE" if db_type == "ORACLE" else "SQLITE"
-    # Biên dịch câu SQL không bị cắt ở ngưỡng preview chart (50 dòng); nếu người dùng hỏi Top N có limit nhỏ thì giữ limit đó
     eff_limit = int(intent.limit or 10000)
     run_intent = intent.model_copy(update={"visual_type": "TABLE", "limit": eff_limit, "offset": 0})
     plan = compile_semantic_query(
@@ -624,6 +857,133 @@ def delete_session(ctx: Ctx, session_id: int) -> dict[str, Any]:
     return {"deleted_id": int(session_id)}
 
 
+@service
+@requires_menu("ai_analyst")
+def verify_analyst_message_query(ctx: Ctx, msg_id: int) -> dict[str, Any]:
+    """Lưu truy vấn của message assistant thành Verified Query cho Semantic Model (B4)."""
+    eng = get_recon_engine()
+    now = utc_now_naive()
+    with eng.begin() as conn:
+        msg = get_message(conn, msg_id)
+        if msg is None:
+            raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy tin nhắn cần lưu mẫu.")
+        sess = _check_session_owner(ctx, get_session(conn, int(msg["SESSION_ID"])))
+        question_text = str(sess["TITLE"])
+        for idx, m in enumerate(msgs):
+            if int(m["ID"]) == int(msg_id) and idx > 0 and str(msgs[idx - 1]["ROLE"]) == "USER":
+                question_text = str(msgs[idx - 1]["CONTENT"])
+                break
+        vq_id = upsert_verified_query(
+            conn,
+            model_id=int(sess["MODEL_ID"]),
+            question_pattern=question_text,
+            normalized_key=_normalize_question_key(question_text),
+            intent_json=str(msg["INTENT_JSON"]),
+            chart_spec_json=str(msg["CHART_SPEC_JSON"]) if msg.get("CHART_SPEC_JSON") else None,
+            actor=ctx.username,
+            now=now,
+        )
+    return {"verified_query_id": vq_id, "question_pattern": question_text}
+
+
+@service
+@requires_menu("ai_analyst")
+def list_model_verified_queries(ctx: Ctx, model_id: int) -> list[dict[str, Any]]:
+    _ = ctx
+    eng = get_recon_engine()
+    with eng.connect() as conn:
+        rows = list_verified_queries(conn, int(model_id), active_only=True, limit=50)
+    return [
+        {
+            "id": int(r["ID"]),
+            "model_id": int(r["MODEL_ID"]),
+            "question_pattern": str(r["QUESTION_PATTERN"]),
+            "intent_json": str(r["INTENT_JSON"]),
+            "chart_spec_json": r.get("CHART_SPEC_JSON"),
+            "use_count": int(r.get("USE_COUNT") or 1),
+            "created_by": str(r["CREATED_BY"]),
+        }
+        for r in rows
+    ]
+
+
+@service
+@requires_menu("ai_analyst")
+def remove_verified_query(ctx: Ctx, vq_id: int) -> dict[str, Any]:
+    _ = ctx
+    eng = get_recon_engine()
+    with eng.begin() as conn:
+        delete_verified_query(conn, int(vq_id))
+    return {"deleted_id": int(vq_id)}
+
+
+def _run_planner_with_optional_fallback(
+    client: OllamaRuntimeClient | BaseLLMProvider,
+    fallback: tuple[BaseLLMProvider, str, bool] | None,
+    *,
+    model_name: str,
+    question: str,
+    bundle: dict[str, Any],
+    history_ctx: list[dict[str, str]],
+    previous_intent: dict[str, Any] | None,
+    allowed_field_codes: list[str] | None,
+    sample_values_map: dict[int, list[str]] | None,
+    verified_queries: list[dict[str, Any]] | None,
+    needs_cpu_lock: bool,
+    on_progress: Any,
+) -> tuple[Any, str]:
+    def _invoke(c: Any, m: str, lock: bool) -> Any:
+        if lock:
+            with _AI_ANALYST_OLLAMA_LOCK:
+                return plan_question_with_ollama(
+                    c,
+                    model_name=m,
+                    question=question,
+                    bundle=bundle,
+                    history=history_ctx,
+                    previous_intent=previous_intent,
+                    allowed_field_codes=allowed_field_codes,
+                    sample_values_map=sample_values_map,
+                    verified_queries=verified_queries,
+                    on_progress=on_progress,
+                )
+        return plan_question_with_ollama(
+            c,
+            model_name=m,
+            question=question,
+            bundle=bundle,
+            history=history_ctx,
+            previous_intent=previous_intent,
+            allowed_field_codes=allowed_field_codes,
+            sample_values_map=sample_values_map,
+            verified_queries=verified_queries,
+            on_progress=on_progress,
+        )
+
+    try:
+        return _invoke(client, model_name, needs_cpu_lock), model_name
+    except ServiceError as exc:
+        if fallback is None or exc.code not in (ErrorCode.OCR_PROVIDER_CALL_FAILED, ErrorCode.OLLAMA_UNAVAILABLE):
+            raise
+        fb_client, fb_name, fb_lock = fallback
+        plan_fb = _invoke(fb_client, fb_name, fb_lock)
+        fb_steps = [
+            {
+                "step": 0,
+                "key": "fallback_provider",
+                "title": f"Chuyển sang nhà cung cấp dự phòng ({fb_name})",
+                "status": "OK",
+                "duration_ms": 0,
+                "detail": f"Nhà cung cấp chính gặp lỗi ({exc.message}); tự động chuyển sang {fb_name}.",
+            },
+            *plan_fb.trace_steps,
+        ]
+        for idx, st in enumerate(fb_steps, start=1):
+            st["step"] = idx
+        plan_fb.trace_steps = fb_steps
+        return plan_fb, fb_name
+
+
 def _execute_ask_pipeline(
     ctx: Ctx,
     *,
@@ -633,13 +993,18 @@ def _execute_ask_pipeline(
     timeout_sec: int | None,
     bundle: dict[str, Any],
     history_ctx: list[dict[str, str]],
+    previous_intent: dict[str, Any] | None = None,
     allowed_field_codes: list[str] | None,
+    sample_values_map: dict[int, list[str]] | None = None,
+    verified_queries: list[dict[str, Any]] | None = None,
     asst_msg_id: int,
     started_at_ms: int,
     client: OllamaRuntimeClient | BaseLLMProvider,
     needs_cpu_lock: bool = True,
+    fallback_client: tuple[BaseLLMProvider, str, bool] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], int]:
     """Thực thi trọn pipeline AI Analyst và cập nhật từng bước realtime vào RECON_AI_ANALYST_MSG."""
+    _ = timeout_sec
     eng = get_recon_engine()
     started = time.perf_counter()
     trace_steps: list[dict[str, Any]] = []
@@ -673,38 +1038,57 @@ def _execute_ask_pipeline(
             )
 
     _register_active_job(asst_msg_id)
+    active_model_label = ollama_model
     try:
-        if needs_cpu_lock:
-            with _AI_ANALYST_OLLAMA_LOCK:
-                plan_dto = plan_question_with_ollama(
-                    client,
-                    model_name=ollama_model,
-                    question=question,
-                    bundle=bundle,
-                    history=history_ctx,
-                    max_corrections=1,
-                    allowed_field_codes=allowed_field_codes,
-                    on_progress=lambda st, ex: _save_progress(st, ex),
-                )
-        else:
-            plan_dto = plan_question_with_ollama(
-                client,
-                model_name=ollama_model,
-                question=question,
-                bundle=bundle,
-                history=history_ctx,
-                max_corrections=1,
-                allowed_field_codes=allowed_field_codes,
-                on_progress=lambda st, ex: _save_progress(st, ex),
-            )
+        plan_dto, active_model_label = _run_planner_with_optional_fallback(
+            client,
+            fallback_client,
+            model_name=ollama_model,
+            question=question,
+            bundle=bundle,
+            history_ctx=history_ctx,
+            previous_intent=previous_intent,
+            allowed_field_codes=allowed_field_codes,
+            sample_values_map=sample_values_map,
+            verified_queries=verified_queries,
+            needs_cpu_lock=needs_cpu_lock,
+            on_progress=lambda st, ex: _save_progress(st, ex),
+        )
         trace_steps = list(plan_dto.trace_steps)
         trace_extra = {
-            "llm_model": ollama_model,
+            "llm_model": active_model_label,
             "llm_input_chars": len(plan_dto.llm_input_preview),
             "llm_input_preview": plan_dto.llm_input_preview,
             "llm_raw_output": plan_dto.llm_raw_output,
             "llm_metrics": plan_dto.llm_metrics,
+            "warnings": list(plan_dto.warnings),
+            "intent_status": plan_dto.intent_status,
         }
+
+        if plan_dto.intent_status in ("CLARIFY", "UNSUPPORTED"):
+            duration_ms = int((time.perf_counter() - started) * 1000)
+            msg_txt = plan_dto.clarify_message or plan_dto.summary
+            trace_payload = {
+                "started_at_ms": started_at_ms,
+                "steps": trace_steps,
+                "sql_explanation": "",
+                "attempts": plan_dto.attempts,
+                **trace_extra,
+            }
+            with eng.begin() as conn:
+                update_message_execution(
+                    conn,
+                    asst_msg_id,
+                    content=msg_txt,
+                    trace_json=json.dumps(trace_payload, ensure_ascii=False, default=str),
+                    row_count=0,
+                    duration_ms=duration_ms,
+                    status="OK",
+                )
+                asst_row = get_message(conn, asst_msg_id)
+            assert asst_row is not None
+            return _serialize_message(asst_row), {"columns": [], "rows": [], "row_count": 0, "total": 0}, plan_dto.attempts
+
         intent = SemanticQueryIntent.model_validate(plan_dto.intent)
         t_comp = time.perf_counter()
         compiled_sql, binds, sql_explanation = _compile_sql_preview(bundle, intent, username=ctx.username)
@@ -756,6 +1140,13 @@ def _execute_ask_pipeline(
             "duration_ms": exec_ms,
             "detail": f"Chạy SQL thành công trong {exec_ms / 1000:.2f}s, tổng {total_rows:,} dòng (trang 1: {len(qdata.get('rows') or [])} dòng).",
         }
+        summary_text = plan_dto.summary or "Đã thực thi truy vấn dữ liệu thành công."
+        if total_rows == 0:
+            zero_hint = _build_zero_row_suggestion(intent, sample_values_map or {}, bundle)
+            if zero_hint:
+                summary_text = f"{summary_text}\n💡 Gợi ý: {zero_hint}"
+                trace_extra["warnings"] = [*list(trace_extra.get("warnings") or []), zero_hint]
+
         duration_ms = int((time.perf_counter() - started) * 1000)
         preview_snapshot = {
             "columns": list(qdata.get("columns") or []),
@@ -777,7 +1168,7 @@ def _execute_ask_pipeline(
             update_message_execution(
                 conn,
                 asst_msg_id,
-                content=plan_dto.summary or "Đã thực thi truy vấn dữ liệu thành công.",
+                content=summary_text,
                 intent_json=json.dumps(plan_dto.intent, ensure_ascii=False),
                 chart_spec_json=json.dumps(plan_dto.chart_spec.model_dump(mode="json"), ensure_ascii=False),
                 compiled_sql=compiled_sql,
@@ -789,14 +1180,13 @@ def _execute_ask_pipeline(
             )
             asst_row = get_message(conn, asst_msg_id)
         assert asst_row is not None
-        _cache_live_query_result(asst_msg_id, qdata)
+        _cache_live_query_result(asst_msg_id, ctx.username, qdata)
         from app.services.ops_incident import sync_ai_run_event
 
-        answer_text = plan_dto.summary or "Đã thực thi truy vấn dữ liệu thành công."
         sync_ai_run_event(
             user_name=ctx.username,
             question=question,
-            answer=answer_text,
+            answer=summary_text,
             duration_ms=duration_ms,
             ai_msg_id=asst_msg_id,
             trace_payload=trace_payload,
@@ -810,7 +1200,7 @@ def _execute_ask_pipeline(
         if err_steps and str(err_steps[-1].get("status") or "") == "RUNNING":
             err_steps[-1] = {**err_steps[-1], "status": "ERROR", "detail": exc.message}
         err_extra = {
-            "llm_model": ollama_model,
+            "llm_model": active_model_label,
             "llm_input_chars": exc.details.get("llm_input_chars", trace_extra.get("llm_input_chars", 0)),
             "llm_input_preview": exc.details.get("llm_input_preview", trace_extra.get("llm_input_preview", "")),
             "llm_raw_output": exc.details.get("llm_raw_output", trace_extra.get("llm_raw_output", "")),
@@ -903,13 +1293,57 @@ def _execute_ask_pipeline(
 def _prepare_ask_records(
     ctx: Ctx,
     dto: AiAnalystAskDTO,
-) -> tuple[dict[str, Any], str, dict[str, Any], list[dict[str, str]], list[str] | None, dict[str, Any], int, int]:
+) -> tuple[
+    dict[str, Any],
+    str,
+    dict[str, Any],
+    list[dict[str, str]],
+    dict[str, Any] | None,
+    list[str] | None,
+    dict[int, list[str]],
+    list[dict[str, Any]],
+    dict[str, Any],
+    int,
+    int,
+]:
     eng = get_recon_engine()
     with eng.connect() as conn:
         sess = _check_session_owner(ctx, get_session(conn, dto.session_id))
         prev_msgs = list_messages_for_session(conn, dto.session_id)
         bundle = load_bundle_cached(conn, int(sess["MODEL_VERSION_ID"]))
         allowed_field_codes = get_model_field_cfg(conn, int(sess["MODEL_ID"]))
+        try:
+            raw_vqs = list_verified_queries(conn, int(sess["MODEL_ID"]), active_only=True, limit=10)
+        except Exception:
+            raw_vqs = []
+
+    verified_queries = [
+        {
+            "question_pattern": str(vq["QUESTION_PATTERN"]),
+            "intent_json": str(vq["INTENT_JSON"]),
+        }
+        for vq in raw_vqs
+    ]
+    sample_values = sample_dimension_values(
+        bundle,
+        question=dto.question,
+        allowed_field_codes=allowed_field_codes,
+    )
+
+    last_ok_intent: dict[str, Any] | None = None
+    for m in reversed(prev_msgs):
+        if (
+            str(m.get("ROLE") or "") == "ASSISTANT"
+            and str(m.get("STATUS") or "").upper() == "OK"
+            and m.get("INTENT_JSON")
+        ):
+            try:
+                parsed_prev = json.loads(str(m["INTENT_JSON"]))
+                if isinstance(parsed_prev, dict):
+                    last_ok_intent = parsed_prev
+                    break
+            except Exception:
+                pass
 
     ollama_model = (dto.ollama_model or str(sess["OLLAMA_MODEL"])).strip()
     now_ask = utc_now_naive()
@@ -970,7 +1404,10 @@ def _prepare_ask_records(
         ollama_model,
         bundle,
         history_ctx,
+        last_ok_intent,
         allowed_field_codes,
+        sample_values,
+        verified_queries,
         _serialize_message(user_row),
         asst_msg_id,
         started_at_ms,
@@ -1096,13 +1533,26 @@ def start_ask_job(
 ) -> dict[str, Any]:
     """Khởi chạy tác vụ hỏi đáp AI ở luồng nền, trả về ngay message RUNNING để UI theo dõi realtime."""
     dto = payload if isinstance(payload, AiAnalystAskDTO) else AiAnalystAskDTO.model_validate(payload)
-    _sess, ollama_model, bundle, history_ctx, allowed_codes, user_msg, asst_msg_id, started_at_ms = _prepare_ask_records(ctx, dto)
+    (
+        _sess,
+        ollama_model,
+        bundle,
+        history_ctx,
+        prev_intent,
+        allowed_codes,
+        sample_vals,
+        verified_qs,
+        user_msg,
+        asst_msg_id,
+        started_at_ms,
+    ) = _prepare_ask_records(ctx, dto)
+    fallback_client: tuple[BaseLLMProvider, str, bool] | None = None
     if ollama_client is not None:
         client: OllamaRuntimeClient | BaseLLMProvider = ollama_client
         display_model = ollama_model
         needs_lock = True
     else:
-        client, display_model, needs_lock = _build_llm_client_for_selection(
+        client, display_model, needs_lock, fallback_client = _build_llm_client_with_fallback(
             ollama_model, timeout_override=dto.timeout_sec
         )
 
@@ -1116,14 +1566,17 @@ def start_ask_job(
                 timeout_sec=dto.timeout_sec,
                 bundle=bundle,
                 history_ctx=history_ctx,
+                previous_intent=prev_intent,
                 allowed_field_codes=allowed_codes,
+                sample_values_map=sample_vals,
+                verified_queries=verified_qs,
                 asst_msg_id=asst_msg_id,
                 started_at_ms=started_at_ms,
                 client=client,
                 needs_cpu_lock=needs_lock,
+                fallback_client=fallback_client,
             )
         except ServiceError:
-            # Lỗi đã được ghi vào RECON_AI_ANALYST_MSG (STATUS='ERROR', TRACE_JSON)
             return
 
     _register_active_job(asst_msg_id)
@@ -1152,15 +1605,28 @@ def ask_question(
     *,
     ollama_client: OllamaRuntimeClient | None = None,
 ) -> dict[str, Any]:
-    """Đặt câu hỏi tiếng Việt (đồng bộ): gọi Ollama (khóa tuần tự CPU) -> Semantic Engine -> lưu lịch sử."""
+    """Đặt câu hỏi tiếng Việt (đồng bộ): gọi LLM -> Semantic Engine -> lưu lịch sử."""
     dto = payload if isinstance(payload, AiAnalystAskDTO) else AiAnalystAskDTO.model_validate(payload)
-    _sess, ollama_model, bundle, history_ctx, allowed_codes, user_msg, asst_msg_id, started_at_ms = _prepare_ask_records(ctx, dto)
+    (
+        _sess,
+        ollama_model,
+        bundle,
+        history_ctx,
+        prev_intent,
+        allowed_codes,
+        sample_vals,
+        verified_qs,
+        user_msg,
+        asst_msg_id,
+        started_at_ms,
+    ) = _prepare_ask_records(ctx, dto)
+    fallback_client: tuple[BaseLLMProvider, str, bool] | None = None
     if ollama_client is not None:
         client: OllamaRuntimeClient | BaseLLMProvider = ollama_client
         display_model = ollama_model
         needs_lock = True
     else:
-        client, display_model, needs_lock = _build_llm_client_for_selection(
+        client, display_model, needs_lock, fallback_client = _build_llm_client_with_fallback(
             ollama_model, timeout_override=dto.timeout_sec
         )
     asst_msg, qdata, attempts = _execute_ask_pipeline(
@@ -1171,11 +1637,15 @@ def ask_question(
         timeout_sec=dto.timeout_sec,
         bundle=bundle,
         history_ctx=history_ctx,
+        previous_intent=prev_intent,
         allowed_field_codes=allowed_codes,
+        sample_values_map=sample_vals,
+        verified_queries=verified_qs,
         asst_msg_id=asst_msg_id,
         started_at_ms=started_at_ms,
         client=client,
         needs_cpu_lock=needs_lock,
+        fallback_client=fallback_client,
     )
     return {
         "user_message": user_msg,
@@ -1263,7 +1733,7 @@ def retest_message(ctx: Ctx, payload: AiAnalystRetestDTO | dict[str, Any]) -> di
         )
         updated = get_message(conn, dto.msg_id)
     assert updated is not None
-    _cache_live_query_result(dto.msg_id, qdata)
+    _cache_live_query_result(dto.msg_id, ctx.username, qdata)
     res = _serialize_message(updated)
     res["query_result"] = qdata
     return res
@@ -1288,7 +1758,6 @@ def prepare_export_file(ctx: Ctx, msg_id: int, fmt: str) -> dict[str, Any]:
         bundle = load_bundle_cached(conn, int(sess["MODEL_VERSION_ID"]))
         msgs = list_messages_for_session(conn, int(sess["ID"]))
 
-    # Tìm câu hỏi USER ngay trước message ASSISTANT này
     question_text = str(sess["TITLE"])
     for idx, m in enumerate(msgs):
         if int(m["ID"]) == int(msg_id) and idx > 0 and str(msgs[idx - 1]["ROLE"]) == "USER":

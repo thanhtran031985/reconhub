@@ -1,4 +1,4 @@
-"""Pydantic DTOs cho AI Report Analyst (Task 1003)."""
+"""Pydantic DTOs cho AI Report Analyst (Task 1003 & Task 1012)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,8 @@ from pydantic import BaseModel, Field, field_validator
 
 VALID_ANALYST_CHART_TYPES: tuple[str, ...] = ("bar", "line", "pie", "kpi", "table")
 VALID_ANALYST_MSG_ROLES: tuple[str, ...] = ("USER", "ASSISTANT")
-VALID_ANALYST_MSG_STATUSES: tuple[str, ...] = ("OK", "ERROR", "RUNNING")
+VALID_ANALYST_MSG_STATUSES: tuple[str, ...] = ("OK", "ERROR", "RUNNING", "CANCELLED")
+VALID_ANALYST_INTENT_STATUSES: tuple[str, ...] = ("READY", "CLARIFY", "UNSUPPORTED")
 
 
 class AiAnalystSessionCreateDTO(BaseModel):
@@ -58,10 +59,13 @@ class AiAnalystChartSpecDTO(BaseModel):
 class AiAnalystQueryPlanDTO(BaseModel):
     """Kế hoạch truy vấn đã kiểm chứng do AI Analyst Planner trả về."""
 
-    intent: dict[str, Any]
-    chart_spec: AiAnalystChartSpecDTO
+    intent: dict[str, Any] = Field(default_factory=dict)
+    intent_status: Literal["READY", "CLARIFY", "UNSUPPORTED"] = "READY"
+    clarify_message: str | None = Field(default=None, max_length=2000)
+    warnings: list[str] = Field(default_factory=list)
+    chart_spec: AiAnalystChartSpecDTO = Field(default_factory=AiAnalystChartSpecDTO)
     summary: str = Field(default="", max_length=4000)
-    attempts: int = Field(default=1, ge=1, le=2)
+    attempts: int = Field(default=1, ge=1, le=3)
     trace_steps: list[dict[str, Any]] = Field(default_factory=list)
     sql_explanation: str = Field(default="", max_length=2000)
     llm_input_preview: str = Field(default="", max_length=12000)

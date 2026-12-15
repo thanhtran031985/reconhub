@@ -1,4 +1,4 @@
-"""Graph Resolver cho Semantic Query Planner (Task 108 Bước 2).
+"""Graph Resolver cho Semantic Query Planner (Task 108 & Task 1012).
 
 Hàm thuần: nhận ``SemanticQueryIntent`` + bundle metadata (dạng trả về của
 ``load_version_bundle``) và trả ``ResolvedSemanticPlan``. Không đụng DB trực
@@ -18,15 +18,16 @@ Quy tắc đồ thị áp dụng ở đây (ghi rõ trong decisions.md D7):
 from __future__ import annotations
 
 from collections import deque
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 
 from pydantic import BaseModel, Field
 
 from app.schemas.errors import ErrorCode, ServiceError
 from app.schemas.semantic_model import AST_ALL_OPS, allowed_aggregations_for
-from app.schemas.semantic_query import SemanticQueryIntent
+from app.schemas.semantic_query import FilterGroup, QueryFilter, SemanticQueryIntent
 
 _MAX_AST_DEPTH = 8
+_MAX_FILTER_GROUP_DEPTH = 4
 
 
 class ResolvedJoinStep(BaseModel):
@@ -51,6 +52,25 @@ class ResolvedDim(BaseModel):
     output_alias: str
 
 
+class ResolvedFilter(BaseModel):
+    field_id: int
+    table_id: int
+    source_column: str
+    data_type: str
+    operator: str
+    value: Any = None
+
+
+class ResolvedFilterGroup(BaseModel):
+    """Cây điều kiện AND/OR đã kiểm chứng whitelist."""
+
+    logic: Literal["AND", "OR"] = "AND"
+    conditions: list[ResolvedFilter | ResolvedFilterGroup] = Field(default_factory=list)
+
+
+ResolvedFilterGroup.model_rebuild()
+
+
 class ResolvedMeasure(BaseModel):
     measure_id: int | None = None
     code: str
@@ -59,15 +79,34 @@ class ResolvedMeasure(BaseModel):
     aggregation: str | None = None
     expr: dict[str, Any] | None = None
     output_alias: str
+    filter_group: ResolvedFilterGroup | None = None
 
 
-class ResolvedFilter(BaseModel):
-    field_id: int
+class ResolvedHaving(BaseModel):
+    measure_id: int | None = None
+    field_id: int | None = None
     table_id: int
-    source_column: str
-    data_type: str
+    aggregation: str | None = None
+    expr: dict[str, Any] | None = None
     operator: str
-    value: Any = None
+    value: Any
+
+
+class ResolvedCalculation(BaseModel):
+    calc_type: Literal["PCT_OF_TOTAL", "PERIOD_OVER_PERIOD"]
+    measure_alias: str
+    output_alias: str
+    partition_by: list[str] = Field(default_factory=list)
+    time_dim_alias: str | None = None
+    compare_mode: Literal["PREVIOUS_PERIOD", "SAME_PERIOD_LAST_YEAR"] = "PREVIOUS_PERIOD"
+    output_metric: Literal["PREVIOUS_VALUE", "DIFF", "PCT_CHANGE"] = "PCT_CHANGE"
+
+
+class ResolvedRankSpec(BaseModel):
+    partition_by: list[str] = Field(default_factory=list)
+    order_by_alias: str
+    direction: Literal["ASC", "DESC"] = "DESC"
+    top_n: int
 
 
 class ResolvedRls(BaseModel):
@@ -114,6 +153,10 @@ class ResolvedSemanticPlan(BaseModel):
     selected_dims: list[ResolvedDim] = Field(default_factory=list)
     selected_measures: list[ResolvedMeasure] = Field(default_factory=list)
     resolved_filters: list[ResolvedFilter] = Field(default_factory=list)
+    resolved_filter_group: ResolvedFilterGroup | None = None
+    resolved_having: list[ResolvedHaving] = Field(default_factory=list)
+    resolved_calculations: list[ResolvedCalculation] = Field(default_factory=list)
+    resolved_rank_spec: ResolvedRankSpec | None = None
     resolved_rls: list[ResolvedRls] = Field(default_factory=list)
     resolved_sorts: list[ResolvedSort] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
@@ -134,10 +177,7 @@ def _walk_ast_refs(
     measures_by_id: dict[int, dict[str, Any]],
     depth: int = 0,
 ) -> tuple[set[int], set[int]]:
-    """Duyệt AST Calculated Measure: trả (field_ids, measure_ids) và kiểm tra whitelist.
-
-    Kiểm tra cả quy tắc aggregation: SUM/AVG chỉ áp dụng cho FIELD kiểu NUMBER.
-    """
+    """Duyệt AST Calculated Measure: trả (field_ids, measure_ids) và kiểm tra whitelist."""
     if depth > _MAX_AST_DEPTH:
         _fail(ErrorCode.VALIDATION_ERROR, "Biểu thức Measure vượt quá độ sâu cho phép (tối đa 8 cấp).")
     if not isinstance(expr, dict):
@@ -253,9 +293,9 @@ def _resolve_measure_entry(
     fields_by_id: dict[int, dict[str, Any]],
     measures_by_id: dict[int, dict[str, Any]],
     output_alias: str,
+    filter_group: ResolvedFilterGroup | None = None,
 ) -> ResolvedMeasure:
-    """Dựng ResolvedMeasure cho một measure đã lưu (dùng chung cho measure chọn
-    và measure chỉ được tham chiếu qua AST)."""
+    """Dựng ResolvedMeasure cho một measure đã lưu."""
     m_tables = _measure_tables(measure, fields_by_id, measures_by_id)
     anchor_table_id: int
     if measure.get("table_id") is not None:
@@ -275,6 +315,7 @@ def _resolve_measure_entry(
         aggregation=measure.get("aggregation"),
         expr=measure.get("expr_json"),
         output_alias=output_alias,
+        filter_group=filter_group,
     )
 
 
@@ -290,7 +331,7 @@ def _collect_referenced_measure_ids(
     if str(expr.get("op") or "").upper() == "MEASURE" and isinstance(expr.get("measure_id"), int):
         mid = int(expr["measure_id"])
         if mid in seen:
-            return set()  # vòng tham chiếu đã bị _measure_tables chặn trước đó
+            return set()
         found.add(mid)
         ref = measures_by_id.get(mid)
         if ref is not None and str(ref["measure_type"]).upper() == "CALCULATED":
@@ -342,6 +383,56 @@ def _validate_filter_value(value: Any) -> None:
     _fail(ErrorCode.VALIDATION_ERROR, "Giá trị lọc phải là số, chuỗi, hoặc danh sách các giá trị đơn giản.")
 
 
+def _resolve_single_filter(
+    flt: QueryFilter,
+    fields_by_id: dict[int, dict[str, Any]],
+    tables_by_id: dict[int, dict[str, Any]],
+    flat_collector: list[ResolvedFilter],
+) -> ResolvedFilter:
+    field = fields_by_id.get(int(flt.field_id))
+    if field is None:
+        _fail(ErrorCode.MODEL_INVALID, f"Trường #{flt.field_id} không tồn tại trong mô hình.")
+    tbl = tables_by_id.get(int(field["table_id"]))
+    _check_visible(field, tbl)
+    _validate_filter_value(flt.value)
+    if flt.operator == "RELATIVE_DATE" and str(field["data_type"]).upper() not in ("DATE", "DATETIME"):
+        _fail(
+            ErrorCode.VALIDATION_ERROR,
+            f"RELATIVE_DATE chỉ áp dụng cho trường kiểu DATE/DATETIME (trường '{field['source_column']}' kiểu {field['data_type']}).",
+        )
+    rflt = ResolvedFilter(
+        field_id=int(flt.field_id),
+        table_id=int(field["table_id"]),
+        source_column=str(field["source_column"]),
+        data_type=str(field["data_type"]),
+        operator=str(flt.operator),
+        value=flt.value,
+    )
+    flat_collector.append(rflt)
+    return rflt
+
+
+def _resolve_filter_node(
+    node: QueryFilter | FilterGroup,
+    fields_by_id: dict[int, dict[str, Any]],
+    tables_by_id: dict[int, dict[str, Any]],
+    flat_collector: list[ResolvedFilter],
+    depth: int = 0,
+) -> ResolvedFilterGroup:
+    if depth > _MAX_FILTER_GROUP_DEPTH:
+        _fail(ErrorCode.VALIDATION_ERROR, "Cây điều kiện lọc (AND/OR) vượt quá 4 cấp lồng nhau.")
+    if isinstance(node, QueryFilter):
+        rflt = _resolve_single_filter(node, fields_by_id, tables_by_id, flat_collector)
+        return ResolvedFilterGroup(logic="AND", conditions=[rflt])
+    resolved_children: list[ResolvedFilter | ResolvedFilterGroup] = []
+    for child in node.conditions:
+        if isinstance(child, QueryFilter):
+            resolved_children.append(_resolve_single_filter(child, fields_by_id, tables_by_id, flat_collector))
+        else:
+            resolved_children.append(_resolve_filter_node(child, fields_by_id, tables_by_id, flat_collector, depth + 1))
+    return ResolvedFilterGroup(logic=node.logic, conditions=resolved_children)
+
+
 def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -> ResolvedSemanticPlan:
     """Phân giải SemanticQueryIntent trên bundle metadata thành kế hoạch logic.
 
@@ -387,10 +478,16 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
             )
         )
 
-    # --- Phân giải measures ---
+    # --- Phân giải measures (hỗ trợ filtered measure CASE WHEN) ---
     selected_measures: list[ResolvedMeasure] = []
     measure_tables: dict[int, set[int]] = {}
+    measure_filter_tables: set[int] = set()
     for sel in intent.measures:
+        m_flt_group: ResolvedFilterGroup | None = None
+        if sel.filter is not None:
+            m_flat: list[ResolvedFilter] = []
+            m_flt_group = _resolve_filter_node(sel.filter, fields_by_id, tables_by_id, m_flat)
+            measure_filter_tables |= {f.table_id for f in m_flat}
         if sel.measure_id is not None:
             measure = measures_by_id.get(int(sel.measure_id))
             if measure is None:
@@ -398,7 +495,13 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
             m_tables = _measure_tables(measure, fields_by_id, measures_by_id)
             measure_tables[int(sel.measure_id)] = m_tables
             selected_measures.append(
-                _resolve_measure_entry(measure, fields_by_id, measures_by_id, sel.alias or str(measure["code"]))
+                _resolve_measure_entry(
+                    measure,
+                    fields_by_id,
+                    measures_by_id,
+                    sel.alias or str(measure["code"]),
+                    filter_group=m_flt_group,
+                )
             )
         else:
             field = fields_by_id.get(int(sel.field_id or 0))
@@ -416,9 +519,10 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
                     aggregation=str(sel.aggregation),
                     expr=None,
                     output_alias=sel.alias or str(field["field_code"]),
+                    filter_group=m_flt_group,
                 )
             )
-    # Kiểm tra aggregation của SIMPLE measure đã lưu (phòng dữ liệu cũ/lệch)
+
     for res in selected_measures:
         if res.measure_id is not None:
             measure = measures_by_id[int(res.measure_id)]
@@ -427,41 +531,157 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
                 if base is not None and measure.get("aggregation"):
                     _check_agg_allowed(str(measure["aggregation"]), base)
 
-    # --- Phân giải filters ---
+    # --- Phân giải filters & filter_group (AND/OR) ---
     resolved_filters: list[ResolvedFilter] = []
+    flat_items: list[ResolvedFilter] = []
     for flt in intent.filters:
-        field = fields_by_id.get(int(flt.field_id))
-        if field is None:
-            _fail(ErrorCode.MODEL_INVALID, f"Trường #{flt.field_id} không tồn tại trong mô hình.")
-        tbl = tables_by_id.get(int(field["table_id"]))
-        _check_visible(field, tbl)
-        _validate_filter_value(flt.value)
-        if flt.operator == "RELATIVE_DATE" and str(field["data_type"]).upper() not in ("DATE", "DATETIME"):
-            _fail(
-                ErrorCode.VALIDATION_ERROR,
-                f"RELATIVE_DATE chỉ áp dụng cho trường kiểu DATE/DATETIME (trường '{field['source_column']}' kiểu {field['data_type']}).",
+        _resolve_single_filter(flt, fields_by_id, tables_by_id, flat_items)
+
+    resolved_filter_group: ResolvedFilterGroup | None = None
+    if intent.filter_group is not None and intent.filter_group.conditions:
+        grp = _resolve_filter_node(intent.filter_group, fields_by_id, tables_by_id, resolved_filters)
+        if flat_items:
+            resolved_filter_group = ResolvedFilterGroup(logic="AND", conditions=[*flat_items, grp])
+            resolved_filters = [*flat_items, *resolved_filters]
+        else:
+            resolved_filter_group = grp
+    else:
+        resolved_filters = flat_items
+
+    # --- Phân giải HAVING ---
+    resolved_having: list[ResolvedHaving] = []
+    having_tables: set[int] = set()
+    referenced_having_measures: set[int] = set()
+    for h in intent.having:
+        if h.operator == "BETWEEN":
+            if h.value[0] is None or h.value[1] is None or isinstance(h.value[0], (list, dict)) or isinstance(h.value[1], (list, dict)):
+                _fail(ErrorCode.VALIDATION_ERROR, "HAVING BETWEEN cần 2 giá trị số hợp lệ.")
+        if h.measure_id is not None:
+            measure = measures_by_id.get(int(h.measure_id))
+            if measure is None:
+                _fail(ErrorCode.MODEL_INVALID, f"Measure #{h.measure_id} trong HAVING không tồn tại trong mô hình.")
+            m_tables = _measure_tables(measure, fields_by_id, measures_by_id)
+            having_tables |= m_tables
+            referenced_having_measures.add(int(h.measure_id))
+            if str(measure["measure_type"]).upper() == "CALCULATED":
+                referenced_having_measures |= _collect_referenced_measure_ids(measure.get("expr_json"), measures_by_id)
+            resolved_having.append(
+                ResolvedHaving(
+                    measure_id=int(h.measure_id),
+                    table_id=int(measure["table_id"]) if measure.get("table_id") is not None else sorted(m_tables)[0],
+                    aggregation=measure.get("aggregation"),
+                    expr=measure.get("expr_json"),
+                    operator=str(h.operator),
+                    value=h.value,
+                )
             )
-        resolved_filters.append(
-            ResolvedFilter(
-                field_id=int(flt.field_id),
-                table_id=int(field["table_id"]),
-                source_column=str(field["source_column"]),
-                data_type=str(field["data_type"]),
-                operator=str(flt.operator),
-                value=flt.value,
+        else:
+            field = fields_by_id.get(int(h.field_id or 0))
+            if field is None:
+                _fail(ErrorCode.MODEL_INVALID, f"Trường #{h.field_id} trong HAVING không tồn tại trong mô hình.")
+            tbl = tables_by_id.get(int(field["table_id"]))
+            _check_visible(field, tbl)
+            _check_agg_allowed(str(h.aggregation), field)
+            having_tables.add(int(field["table_id"]))
+            resolved_having.append(
+                ResolvedHaving(
+                    field_id=int(field["id"]),
+                    table_id=int(field["table_id"]),
+                    aggregation=str(h.aggregation),
+                    operator=str(h.operator),
+                    value=h.value,
+                )
             )
-        )
 
     # --- Alias đầu ra không được trùng (không phân biệt hoa/thường) ---
-    aliases = [d.output_alias for d in selected_dims] + [m.output_alias for m in selected_measures]
+    base_aliases = [d.output_alias for d in selected_dims] + [m.output_alias for m in selected_measures]
     seen_upper: set[str] = set()
-    for alias in aliases:
+    for alias in base_aliases:
         upper = alias.upper()
         if upper in seen_upper:
             _fail(ErrorCode.VALIDATION_ERROR, f"Tên cột đầu ra '{alias}' bị trùng, hãy đặt alias khác nhau.")
         seen_upper.add(upper)
 
-    # --- Phân giải sorts (chỉ được sắp xếp theo trường/measure đã chọn) ---
+    dim_alias_map = {d.output_alias.upper(): d for d in selected_dims}
+    measure_alias_map = {m.output_alias.upper(): m for m in selected_measures}
+
+    # --- Phân giải calculations (PCT_OF_TOTAL & PERIOD_OVER_PERIOD) ---
+    resolved_calculations: list[ResolvedCalculation] = []
+    for calc in intent.calculations:
+        c_upper = calc.alias.upper()
+        if c_upper in seen_upper:
+            _fail(ErrorCode.VALIDATION_ERROR, f"Alias phép tính '{calc.alias}' bị trùng với cột khác.")
+        seen_upper.add(c_upper)
+        m_ref = measure_alias_map.get(calc.measure_alias.upper())
+        if m_ref is None:
+            _fail(
+                ErrorCode.VALIDATION_ERROR,
+                f"Phép tính '{calc.alias}' tham chiếu measure_alias '{calc.measure_alias}' chưa có trong measures.",
+            )
+        part_cols: list[str] = []
+        for p in calc.partition_by:
+            d_ref = dim_alias_map.get(p.upper())
+            if d_ref is None:
+                _fail(
+                    ErrorCode.VALIDATION_ERROR,
+                    f"partition_by '{p}' trong '{calc.alias}' phải là alias của dimension đã chọn.",
+                )
+            part_cols.append(d_ref.output_alias)
+
+        time_dim_alias: str | None = None
+        if calc.calc_type == "PERIOD_OVER_PERIOD":
+            date_dims = [
+                d
+                for d in selected_dims
+                if d.date_part is not None or str(d.data_type).upper() in ("DATE", "DATETIME")
+            ]
+            if not date_dims:
+                _fail(
+                    ErrorCode.VALIDATION_ERROR,
+                    "So sánh kỳ (PERIOD_OVER_PERIOD) yêu cầu có ít nhất một dimension ngày/tháng/quý/năm.",
+                )
+            time_dim_alias = date_dims[-1].output_alias
+            if not part_cols:
+                part_cols = [d.output_alias for d in selected_dims if d.output_alias != time_dim_alias]
+
+        resolved_calculations.append(
+            ResolvedCalculation(
+                calc_type=calc.calc_type,
+                measure_alias=m_ref.output_alias,
+                output_alias=calc.alias,
+                partition_by=part_cols,
+                time_dim_alias=time_dim_alias,
+                compare_mode=calc.compare_mode or "PREVIOUS_PERIOD",
+                output_metric=calc.output_metric,
+            )
+        )
+
+    # --- Phân giải rank_spec (Top-N mỗi nhóm) ---
+    resolved_rank_spec: ResolvedRankSpec | None = None
+    if intent.rank_spec is not None:
+        rk = intent.rank_spec
+        if rk.order_by_alias.upper() not in seen_upper:
+            _fail(
+                ErrorCode.VALIDATION_ERROR,
+                f"rank_spec.order_by_alias '{rk.order_by_alias}' phải thuộc các cột/chỉ số đầu ra đã chọn.",
+            )
+        rk_parts: list[str] = []
+        for p in rk.partition_by:
+            d_ref = dim_alias_map.get(p.upper())
+            if d_ref is None:
+                _fail(
+                    ErrorCode.VALIDATION_ERROR,
+                    f"rank_spec.partition_by '{p}' phải thuộc dimensions đã chọn.",
+                )
+            rk_parts.append(d_ref.output_alias)
+        resolved_rank_spec = ResolvedRankSpec(
+            partition_by=rk_parts,
+            order_by_alias=rk.order_by_alias,
+            direction=rk.direction,
+            top_n=int(rk.top_n),
+        )
+
+    # --- Phân giải sorts (chỉ được sắp xếp theo trường/measure/calculation đã chọn) ---
     dim_alias_by_field = {d.field_id: d.output_alias for d in selected_dims}
     dim_alias_by_name = {d.output_alias.upper(): d.output_alias for d in selected_dims}
     measure_alias_by_id = {m.measure_id: m.output_alias for m in selected_measures if m.measure_id is not None}
@@ -470,6 +690,7 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
         if m.measure_id is None and m.base_field_id is not None:
             adhoc_by_field.setdefault(int(m.base_field_id), []).append(m.output_alias)
     measure_alias_by_name = {m.output_alias.upper(): m.output_alias for m in selected_measures}
+    calc_alias_by_name = {c.output_alias.upper(): c.output_alias for c in resolved_calculations}
     resolved_sorts: list[ResolvedSort] = []
     for sort in intent.sorts:
         sort_alias: str | None = None
@@ -486,7 +707,7 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
                 )
         else:
             if sort.alias:
-                sort_alias = measure_alias_by_name.get(sort.alias.upper())
+                sort_alias = measure_alias_by_name.get(sort.alias.upper()) or calc_alias_by_name.get(sort.alias.upper())
             elif sort.id is not None:
                 sort_alias = measure_alias_by_id.get(int(sort.id))
                 if sort_alias is None:
@@ -522,6 +743,8 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
         else:
             involved.add(res.table_id)
     involved |= {f.table_id for f in resolved_filters}
+    involved |= measure_filter_tables
+    involved |= having_tables
 
     fact_tables = sorted(tid for tid in involved if str(tables_by_id[tid]["table_role"]).upper() == "FACT")
     primary_fact_table_id: int | None = None
@@ -577,7 +800,6 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
         to_id = int(rel["to_table_id"])
         if from_id == to_id or to_id not in tables_by_id or from_id not in tables_by_id:
             continue
-        # Chỉ đi tiếp ra Dim/Bridge (không nhảy bắc cầu sang một Fact khác chưa được chọn).
         if to_id != root_table_id and str(tables_by_id[to_id]["table_role"]).upper() == "FACT" and to_id not in involved:
             continue
         fwd_non_fact.setdefault(from_id, []).append(to_id)
@@ -652,11 +874,10 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
                 f"'{tables_by_id[t2]['alias']}' ({names}); hãy chỉ giữ 1 quan hệ active.",
             )
 
-    # Chu trình có hướng (đi theo chiều many -> one rồi quay lại bảng xuất phát)
     directed_adj: dict[int, list[tuple[int, dict[str, Any]]]] = {tid: [] for tid in subgraph_tables}
     for rel in edges:
         directed_adj[int(rel["from_table_id"])].append((int(rel["to_table_id"]), rel))
-    color: dict[int, int] = {tid: 0 for tid in subgraph_tables}  # 0=trắng, 1=xám, 2=đen
+    color: dict[int, int] = {tid: 0 for tid in subgraph_tables}
     cycle_rel: dict[str, Any] = {}
 
     def _dfs_directed(node: int) -> bool:
@@ -713,9 +934,8 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
                     )
                 )
             elif parent_edge.get(node) is rel or parent_edge.get(neighbor) is rel:
-                continue  # cạnh cây nối node với cha/con của nó, không phải đường thứ 2
+                continue
             else:
-                # Cạnh tới bảng đã thăm mà không phải cạnh cây -> đường đi thứ 2
                 other = parent_edge.get(neighbor)
                 names = f"'{rel['name']}'"
                 if other is not None:
@@ -751,7 +971,7 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
             )
         )
 
-    # --- Cảnh báo ---
+    # --- Cảnh báo (bao gồm phát hiện fan-out 1:N) ---
     warnings: list[str] = []
     for tid in sorted(used_set):
         if str(tables_by_id[tid]["table_role"]).upper() == "UNCLASSIFIED":
@@ -761,8 +981,23 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
         if not field.get("is_filterable", True):
             warnings.append(f"Trường '{field['source_column']}' không đánh dấu Filterable nhưng vẫn dùng làm bộ lọc.")
 
+    for step in join_steps:
+        card = str(step.cardinality or "").upper()
+        if card == "ONE_TO_MANY":
+            parent_sum_avg = [
+                m.output_alias
+                for m in selected_measures
+                if m.table_id == step.parent_table_id and str(m.aggregation or "").upper() in ("SUM", "AVG")
+            ]
+            if parent_sum_avg:
+                p_alias = tables_by_id[step.parent_table_id]["alias"]
+                c_alias = tables_by_id[step.child_table_id]["alias"]
+                warnings.append(
+                    f"Cảnh báo fan-out 1:N giữa '{p_alias}' và '{c_alias}': chỉ số {', '.join(parent_sum_avg)} có thể bị nhân bản dòng khi JOIN."
+                )
+
     # --- Index whitelist cho compiler (Bước 3) ---
-    referenced_measure_ids: set[int] = set()
+    referenced_measure_ids: set[int] = set(referenced_having_measures)
     for res in selected_measures:
         if res.measure_id is not None:
             referenced_measure_ids.add(int(res.measure_id))
@@ -801,6 +1036,10 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
         selected_dims=selected_dims,
         selected_measures=selected_measures,
         resolved_filters=resolved_filters,
+        resolved_filter_group=resolved_filter_group,
+        resolved_having=resolved_having,
+        resolved_calculations=resolved_calculations,
+        resolved_rank_spec=resolved_rank_spec,
         resolved_rls=resolved_rls,
         resolved_sorts=resolved_sorts,
         warnings=warnings,
