@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
-from sqlalchemy import Connection, Engine, text
+from sqlalchemy import ColumnElement, Connection, Engine, case, or_, select, text, update
+
+from app.core.time import normalize_utc_naive
+from app.db.helpers import chunked_ints
+from app.db.metadata import recon_relay_message
 
 DatasetSqlDialect = Literal["SQLITE", "ORACLE"]
 
@@ -342,6 +347,167 @@ class DatabaseDialect:
         if self.is_oracle:
             return "ORACLE"
         raise NotImplementedError(f"Dialect {self.engine.dialect.name} chưa được hỗ trợ.")
+
+    def _claim_next_relay_message(
+        self,
+        *,
+        status_col_name: Literal["B_STATUS", "A_PUSH_STATUS"],
+        expected_status: str,
+        target_status: str,
+        target_overall: str,
+        locked_by: str,
+        now: datetime | None = None,
+        exclude_route_ids: Sequence[int] | None = None,
+    ) -> int | None:
+        ts = normalize_utc_naive(now)
+        msg = recon_relay_message
+        status_col = msg.c[status_col_name]
+        conditions: list[ColumnElement[bool]] = [
+            status_col == expected_status,
+            or_(msg.c.NEXT_RETRY_AT.is_(None), msg.c.NEXT_RETRY_AT <= ts),
+        ]
+        if exclude_route_ids:
+            for chunk in chunked_ints(exclude_route_ids):
+                conditions.append(msg.c.ROUTE_ID.notin_(chunk))
+
+        update_values: dict[str, Any] = {
+            status_col_name: target_status,
+            "OVERALL_STATUS": target_overall,
+            "LOCKED_BY": locked_by,
+            "LOCKED_AT": ts,
+            "UPDATED_AT": ts,
+            "ROW_VERSION": msg.c.ROW_VERSION + 1,
+        }
+
+        if self.is_sqlite:
+            subq = (
+                select(msg.c.ID)
+                .where(*conditions)
+                .order_by(msg.c.CREATED_AT.asc(), msg.c.ID.asc())
+                .limit(1)
+                .scalar_subquery()
+            )
+            stmt = update(msg).where(msg.c.ID == subq).values(**update_values).returning(msg.c.ID)
+            with self.engine.begin() as conn:
+                res = conn.execute(stmt).scalar()
+                return int(res) if res is not None else None
+        elif self.is_oracle:
+            # Oracle cấm kết hợp FETCH FIRST với FOR UPDATE SKIP LOCKED (ORA-02014).
+            # Chọn tối đa 10 ứng viên rồi khóa từng dòng theo mẫu 2 bước chuẩn.
+            cand_stmt = (
+                select(msg.c.ID)
+                .where(*conditions)
+                .order_by(msg.c.CREATED_AT.asc(), msg.c.ID.asc())
+                .fetch(10)
+            )
+            with self.engine.begin() as conn:
+                candidate_ids = [int(r[0]) for r in conn.execute(cand_stmt).fetchall()]
+                for cid in candidate_ids:
+                    lock_stmt = (
+                        select(msg.c.ID)
+                        .where(
+                            msg.c.ID == cid,
+                            status_col == expected_status,
+                            or_(msg.c.NEXT_RETRY_AT.is_(None), msg.c.NEXT_RETRY_AT <= ts),
+                        )
+                        .with_for_update(skip_locked=True)
+                    )
+                    locked = conn.execute(lock_stmt).fetchone()
+                    if locked is not None:
+                        conn.execute(update(msg).where(msg.c.ID == cid).values(**update_values))
+                        return cid
+                return None
+        else:
+            raise NotImplementedError(f"Dialect {self.engine.dialect.name} chưa được hỗ trợ.")
+
+    def claim_next_relay_send_b(
+        self,
+        locked_by: str,
+        now: datetime | None = None,
+        *,
+        exclude_route_ids: Sequence[int] | None = None,
+    ) -> int | None:
+        """Nhận nguyên tử 1 thông điệp Relay đang PENDING_SEND để gửi sang Hệ thống B."""
+        return self._claim_next_relay_message(
+            status_col_name="B_STATUS",
+            expected_status="PENDING_SEND",
+            target_status="SENDING",
+            target_overall="SENDING_TO_B",
+            locked_by=locked_by,
+            now=now,
+            exclude_route_ids=exclude_route_ids,
+        )
+
+    def claim_next_relay_push_a(
+        self,
+        locked_by: str,
+        now: datetime | None = None,
+        *,
+        exclude_route_ids: Sequence[int] | None = None,
+    ) -> int | None:
+        """Nhận nguyên tử 1 thông điệp Relay đang PENDING_PUSH để đẩy kết quả về Hệ thống A."""
+        return self._claim_next_relay_message(
+            status_col_name="A_PUSH_STATUS",
+            expected_status="PENDING_PUSH",
+            target_status="SENDING",
+            target_overall="DELIVERING_TO_A",
+            locked_by=locked_by,
+            now=now,
+            exclude_route_ids=exclude_route_ids,
+        )
+
+    def recover_stale_relay_locks(
+        self,
+        stale_before: datetime,
+        now: datetime | None = None,
+    ) -> dict[str, int]:
+        """Khôi phục các thông điệp Relay bị treo khóa (SENDING quá hạn stale_before)."""
+        cutoff = normalize_utc_naive(stale_before)
+        ts = normalize_utc_naive(now)
+        msg = recon_relay_message
+
+        stmt_b = (
+            update(msg)
+            .where(
+                msg.c.B_STATUS == "SENDING",
+                msg.c.LOCKED_AT.is_not(None),
+                msg.c.LOCKED_AT < cutoff,
+            )
+            .values(
+                B_STATUS="PENDING_SEND",
+                OVERALL_STATUS="ACCEPTED",
+                LOCKED_BY=None,
+                LOCKED_AT=None,
+                UPDATED_AT=ts,
+                ROW_VERSION=msg.c.ROW_VERSION + 1,
+            )
+        )
+        stmt_a = (
+            update(msg)
+            .where(
+                msg.c.A_PUSH_STATUS == "SENDING",
+                msg.c.LOCKED_AT.is_not(None),
+                msg.c.LOCKED_AT < cutoff,
+            )
+            .values(
+                A_PUSH_STATUS="PENDING_PUSH",
+                OVERALL_STATUS=case(
+                    (msg.c.B_STATUS == "CALLBACK_ERROR", "B_ERROR"),
+                    else_="B_COMPLETED",
+                ),
+                LOCKED_BY=None,
+                LOCKED_AT=None,
+                UPDATED_AT=ts,
+                ROW_VERSION=msg.c.ROW_VERSION + 1,
+            )
+        )
+        with self.engine.begin() as conn:
+            res_b = conn.execute(stmt_b)
+            res_a = conn.execute(stmt_a)
+            return {
+                "send_b_recovered": int(res_b.rowcount or 0),
+                "push_a_recovered": int(res_a.rowcount or 0),
+            }
 
 
 def get_dialect(engine: Engine) -> DatabaseDialect:

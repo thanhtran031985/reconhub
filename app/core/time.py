@@ -11,6 +11,15 @@ def utc_now_naive() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def normalize_utc_naive(dt: datetime | None) -> datetime:
+    """Normalize a datetime to naive UTC (defaults to current UTC time when None)."""
+    if dt is None:
+        return utc_now_naive()
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
 def to_iso(value: Any) -> str | None:
     """Convert a datetime/date to ISO-8601 string, preserving strings and None."""
     if value is None:

@@ -65,6 +65,18 @@ class Settings(BaseSettings):
     RUN_MAX_ROWS: int = 1000000
     RUN_DB_CALL_TIMEOUT_SECONDS: int = 600
 
+    # Trung chuyển Message API bất đồng bộ (task 1014)
+    RECON_RELAY_API_HOST: str = "127.0.0.1"
+    RECON_RELAY_API_PORT: int = 8060
+    RECON_RELAY_PUBLIC_BASE_URL: str = ""
+    RECON_PUBLIC_BASE_URL: str = ""
+    RECON_RELAY_ENABLE_MOCK_B: bool = False
+    RECON_RELAY_RETENTION_WARN_DAYS: int = 30
+    RECON_RELAY_POLL_SECONDS: float = 1.0
+    RECON_RELAY_MAX_WORKERS: int = 8
+    RECON_RELAY_STALE_LOCK_MINUTES: int = 10
+    RECON_DEV_START_RELAY: bool = False
+
     # Oracle test (VPN)
     ORACLE_TEST_DSN: str = ""
     ORACLE_TEST_SRC_USER: str = ""
@@ -188,3 +200,25 @@ def build_public_url(path: str) -> str:
     if cleaned.lower().startswith(("http://", "https://")):
         return cleaned
     return f"{get_public_base_url()}/{cleaned.lstrip('/')}"
+
+
+def get_relay_public_base_url() -> str:
+    """Trả về URL gốc công khai của dịch vụ FastAPI Relay (không kèm dấu '/' ở cuối).
+
+    Thứ tự ưu tiên:
+    1. ``RECON_RELAY_PUBLIC_BASE_URL`` nếu được khai báo.
+    2. ``RECON_PUBLIC_BASE_URL`` nếu được khai báo.
+    3. ``PUBLIC_BASE_URL`` nếu được khai báo.
+    4. Fallback ``http://<RECON_RELAY_API_HOST>:<RECON_RELAY_API_PORT>``.
+    """
+    settings = get_settings()
+    for raw in (
+        settings.RECON_RELAY_PUBLIC_BASE_URL,
+        settings.RECON_PUBLIC_BASE_URL,
+        settings.PUBLIC_BASE_URL,
+    ):
+        cleaned = (raw or "").strip().rstrip("/")
+        if cleaned:
+            return cleaned
+    host = (settings.RECON_RELAY_API_HOST or "").strip() or "127.0.0.1"
+    return f"http://{host}:{int(settings.RECON_RELAY_API_PORT)}"

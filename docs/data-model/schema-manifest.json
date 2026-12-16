@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-15T06:42:24.818384+00:00",
+  "generated_at": "2026-12-16T08:34:13.883884+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -9975,6 +9975,1252 @@
         },
         {
           "default": null,
+          "foreign_key": "RECON_RELAY_ROUTE.ID",
+          "name": "ROUTE_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "TARGET_SIDE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(8)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "HEALTH_STATUS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(16)",
+          "unique": false
+        },
+        {
+          "default": "CLOSED",
+          "foreign_key": null,
+          "name": "CB_STATE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(16)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "HTTP_STATUS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "LATENCY_MS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "0",
+          "foreign_key": null,
+          "name": "CONSECUTIVE_FAILS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CB_OPEN_UNTIL",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ERROR_MESSAGE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CHECKED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Nhật ký kiểm tra sức khỏe (heartbeat) và trạng thái Circuit Breaker cho hai đầu A/B của tuyến Relay",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [
+        {
+          "column": "ROUTE_ID",
+          "constraint_name": "fk_relay_hlth_rt",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_RELAY_ROUTE"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "ROUTE_ID",
+            "TARGET_SIDE",
+            "CHECKED_AT"
+          ],
+          "name": "ix_relay_hlth_rt_side_ts",
+          "unique": false
+        }
+      ],
+      "name": "RECON_RELAY_HEALTH_LOG",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0048_async_message_relay",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": []
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_RELAY_MESSAGE.ID",
+          "name": "MESSAGE_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "HOP_TYPE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(24)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "HOP_STATUS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(24)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "HTTP_STATUS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "LATENCY_MS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "TARGET_URL",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REQ_HEADERS_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REQ_SNIPPET",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "RES_HEADERS_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "RES_SNIPPET",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ERROR_CODE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(64)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ERROR_MESSAGE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(1000)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ACTOR",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(80)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Nhật ký chi tiết từng chặng gọi HTTP (hop) của thông điệp Async Message Relay",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [
+        {
+          "column": "MESSAGE_ID",
+          "constraint_name": "fk_relay_hop_msg",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_RELAY_MESSAGE"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "MESSAGE_ID",
+            "CREATED_AT"
+          ],
+          "name": "ix_relay_hop_msg_time",
+          "unique": false
+        }
+      ],
+      "name": "RECON_RELAY_HOP_LOG",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0048_async_message_relay",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": []
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_RELAY_ROUTE.ID",
+          "name": "ROUTE_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CORRELATION_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(64)",
+          "unique": true
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "IDEMPOTENCY_KEY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(128)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "EXTERNAL_REF",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(128)",
+          "unique": false
+        },
+        {
+          "default": "ACCEPTED",
+          "foreign_key": null,
+          "name": "OVERALL_STATUS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(32)",
+          "unique": false
+        },
+        {
+          "default": "PENDING_SEND",
+          "foreign_key": null,
+          "name": "B_STATUS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(32)",
+          "unique": false
+        },
+        {
+          "default": "NOT_READY",
+          "foreign_key": null,
+          "name": "A_PUSH_STATUS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(32)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CALLBACK_TOKEN_HASH",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(64)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CALLBACK_TOKEN_USED_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CALLBACK_TOKEN_EXP_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "B_ACK_REF",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(128)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "B_ACK_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "B_DEADLINE_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "B_CALLBACK_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REPLY_TO_URL",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REQ_PAYLOAD_TEXT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REQ_STORAGE_PATH",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REQ_PAYLOAD_SHA256",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(64)",
+          "unique": false
+        },
+        {
+          "default": "0",
+          "foreign_key": null,
+          "name": "REQ_PAYLOAD_BYTES",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "REQ_HEADERS_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "RES_PAYLOAD_TEXT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "RES_STORAGE_PATH",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "RES_PAYLOAD_SHA256",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(64)",
+          "unique": false
+        },
+        {
+          "default": "0",
+          "foreign_key": null,
+          "name": "RES_PAYLOAD_BYTES",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "PAYLOAD_PURGED_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "PAYLOAD_PURGED_BY",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(80)",
+          "unique": false
+        },
+        {
+          "default": "0",
+          "foreign_key": null,
+          "name": "B_ATTEMPT_COUNT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "0",
+          "foreign_key": null,
+          "name": "A_PUSH_ATTEMPT_COUNT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "0",
+          "foreign_key": null,
+          "name": "A_PULL_COUNT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "A_LAST_PULL_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "NEXT_RETRY_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "LOCKED_BY",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(80)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "LOCKED_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "LAST_ERROR_CODE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(64)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "LAST_ERROR_MSG",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(1000)",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "ROW_VERSION",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "COMPLETED_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Hồ sơ giao dịch và hàng đợi chuyển tiếp thông điệp Async Message Relay (trạng thái A/B, retry, khóa worker)",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [
+        {
+          "column": "ROUTE_ID",
+          "constraint_name": "fk_relay_msg_route",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_RELAY_ROUTE"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "A_PUSH_STATUS",
+            "NEXT_RETRY_AT"
+          ],
+          "name": "ix_relay_msg_a_queue",
+          "unique": false
+        },
+        {
+          "columns": [
+            "B_STATUS",
+            "NEXT_RETRY_AT"
+          ],
+          "name": "ix_relay_msg_b_queue",
+          "unique": false
+        },
+        {
+          "columns": [
+            "B_STATUS",
+            "B_DEADLINE_AT"
+          ],
+          "name": "ix_relay_msg_deadline",
+          "unique": false
+        },
+        {
+          "columns": [
+            "OVERALL_STATUS",
+            "CREATED_AT"
+          ],
+          "name": "ix_relay_msg_overall",
+          "unique": false
+        },
+        {
+          "columns": [
+            "ROUTE_ID",
+            "CREATED_AT"
+          ],
+          "name": "ix_relay_msg_rt_created",
+          "unique": false
+        }
+      ],
+      "name": "RECON_RELAY_MESSAGE",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0048_async_message_relay",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": [
+        {
+          "columns": [
+            "CORRELATION_ID"
+          ],
+          "name": "uq_relay_msg_corr"
+        },
+        {
+          "columns": [
+            "ROUTE_ID",
+            "IDEMPOTENCY_KEY"
+          ],
+          "name": "uq_relay_msg_idem"
+        }
+      ]
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(64)",
+          "unique": true
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "NAME",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(200)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "DESCRIPTION",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "N",
+          "foreign_key": null,
+          "name": "IS_ACTIVE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": "N",
+          "foreign_key": null,
+          "name": "IS_MOCK_ROUTE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": "HMAC_SHA256",
+          "foreign_key": null,
+          "name": "A_AUTH_MODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(24)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "A_SECRET_ENC",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "X-ReconHub-Signature",
+          "foreign_key": null,
+          "name": "A_SIGNATURE_HEADER",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(80)",
+          "unique": false
+        },
+        {
+          "default": "X-ReconHub-Timestamp",
+          "foreign_key": null,
+          "name": "A_TIMESTAMP_HEADER",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(80)",
+          "unique": false
+        },
+        {
+          "default": "5242880",
+          "foreign_key": null,
+          "name": "MAX_PAYLOAD_BYTES",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_API_CONNECTOR.ID",
+          "name": "B_CONNECTOR_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "B_TARGET_URL",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": "POST",
+          "foreign_key": null,
+          "name": "B_HTTP_METHOD",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(10)",
+          "unique": false
+        },
+        {
+          "default": "NONE",
+          "foreign_key": null,
+          "name": "B_AUTH_TYPE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(24)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "B_AUTH_CONFIG_ENC",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "B_CUSTOM_HEADERS_ENC",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "15",
+          "foreign_key": null,
+          "name": "B_TIMEOUT_SEC",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "B_ACK_REF_PATH",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(120)",
+          "unique": false
+        },
+        {
+          "default": "JSON_BODY",
+          "foreign_key": null,
+          "name": "B_CALLBACK_EMBED_MODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(16)",
+          "unique": false
+        },
+        {
+          "default": "callback.url",
+          "foreign_key": null,
+          "name": "B_CALLBACK_URL_KEY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(120)",
+          "unique": false
+        },
+        {
+          "default": "callback.token",
+          "foreign_key": null,
+          "name": "B_CALLBACK_TOKEN_KEY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(120)",
+          "unique": false
+        },
+        {
+          "default": "callback.correlation_id",
+          "foreign_key": null,
+          "name": "B_CORRELATION_KEY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(120)",
+          "unique": false
+        },
+        {
+          "default": "TOKEN_ONLY",
+          "foreign_key": null,
+          "name": "B_CALLBACK_AUTH_MODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(24)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "B_CALLBACK_SECRET_ENC",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "300",
+          "foreign_key": null,
+          "name": "B_WAIT_TIMEOUT_SEC",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "ACCEPT_AND_DELIVER",
+          "foreign_key": null,
+          "name": "B_LATE_CALLBACK_POLICY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(24)",
+          "unique": false
+        },
+        {
+          "default": "PASSTHROUGH",
+          "foreign_key": null,
+          "name": "A_TO_B_PAYLOAD_MODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(24)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "A_TO_B_PAYLOAD_TPL",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "PASSTHROUGH",
+          "foreign_key": null,
+          "name": "B_TO_A_PAYLOAD_MODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(24)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "B_TO_A_PAYLOAD_TPL",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "Y",
+          "foreign_key": null,
+          "name": "A_PUSH_ENABLED",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "A_CALLBACK_URL",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "A_REPLY_URL_ALLOWLIST",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "NONE",
+          "foreign_key": null,
+          "name": "A_PUSH_AUTH_TYPE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(24)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "A_PUSH_AUTH_CONFIG_ENC",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "A_PUSH_SECRET_ENC",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "15",
+          "foreign_key": null,
+          "name": "A_PUSH_TIMEOUT_SEC",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "N",
+          "foreign_key": null,
+          "name": "ALLOW_PRIVATE_NET",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": "5",
+          "foreign_key": null,
+          "name": "MAX_RETRIES",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "A_HEALTH_URL",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "B_HEALTH_URL",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": "60",
+          "foreign_key": null,
+          "name": "HB_INTERVAL_SEC",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "3",
+          "foreign_key": null,
+          "name": "CB_FAIL_THRESHOLD",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "60",
+          "foreign_key": null,
+          "name": "CB_OPEN_SECONDS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "30",
+          "foreign_key": null,
+          "name": "RETENTION_WARN_DAYS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "ROW_VERSION",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_BY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(80)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_BY",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(80)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Cấu hình tuyến truyền thông điệp bất đồng bộ Async Message Relay giữa Hệ thống A và Hệ thống B",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [
+        {
+          "column": "B_CONNECTOR_ID",
+          "constraint_name": "fk_relay_rt_b_conn",
+          "on_delete": "SET NULL",
+          "references_column": "ID",
+          "references_table": "RECON_API_CONNECTOR"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "IS_ACTIVE"
+          ],
+          "name": "ix_relay_rt_active",
+          "unique": false
+        }
+      ],
+      "name": "RECON_RELAY_ROUTE",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0048_async_message_relay",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": [
+        {
+          "columns": [
+            "CODE"
+          ],
+          "name": "uq_relay_route_code"
+        }
+      ]
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
           "foreign_key": null,
           "name": "CODE",
           "nullable": false,
@@ -17281,6 +18527,6 @@
       ]
     }
   ],
-  "version": "0047_ai_analyst_verified_queries",
+  "version": "0048_async_message_relay",
   "warnings": []
 }

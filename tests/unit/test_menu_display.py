@@ -193,8 +193,9 @@ class TestSidebarDisplayValues:
         assert res.ok
         hrefs = _hrefs(_group(_sidebar(_operator(), engine, False), "ĐỐI SOÁT"))
         # Task 27 (Q8): 3 menu report đã hiện ở thanh bên (order 70/80).
-        # Task 66: thêm menu Hàng đợi & worker (order 90) cuối nhóm.
+        # Task 66: thêm menu Hàng đợi & worker (order 90).
         # Task 79: menu Thông báo chuyển sang nhóm QUẢN TRỊ.
+        # Sau đó bổ sung ai_analyst (75) và my_incidents (95).
         assert hrefs == [
             "/runs/new",
             "/",
@@ -204,8 +205,10 @@ class TestSidebarDisplayValues:
             "/chat",
             "/issues",
             "/reports",
+            "/ai-analyst",
             "/report-runs",
             "/queue-health",
+            "/my-incidents",
         ]
 
     def test_sidebar_quan_tri_visible_for_viewer_via_notifications(self, display_env):
@@ -215,7 +218,7 @@ class TestSidebarDisplayValues:
         # Trước task 79 nhóm này trống với VIEWER nên bị ẩn.
         groups = _sidebar(_viewer(), engine, False)
         assert "QUẢN TRỊ" in _titles(groups)
-        assert _labels(_group(groups, "QUẢN TRỊ")) == ["Thông báo"]
+        assert _labels(_group(groups, "QUẢN TRỊ")) == ["Thông báo", "Nhật ký & Xử lý lỗi"]
 
     def test_sidebar_reset_restores_source_label(self, display_env):
         engine, _ = display_env
@@ -260,8 +263,12 @@ class TestSidebarDisplayValues:
         ).ok
         labels = _labels(_group(_sidebar(_admin(), engine, True), "CẤU HÌNH"))
         assert "Danh mục hệ thống (Đang ẩn)" in labels
-        # Operator có menu datasets (Kho dữ liệu) ở nhóm Cấu hình; khi ẩn datasets thì nhóm này ẩn hẳn.
-        assert _labels(_group(_sidebar(_operator(), engine, False), "CẤU HÌNH")) == ["Kho dữ liệu"]
+        # Operator có menu datasets (Kho dữ liệu) và message_relay (Trung chuyển API) ở nhóm Cấu hình;
+        # khi ẩn cả hai thì nhóm này ẩn hẳn.
+        assert _labels(_group(_sidebar(_operator(), engine, False), "CẤU HÌNH")) == [
+            "Kho dữ liệu",
+            "Trung chuyển API",
+        ]
         assert save_menu_changes(
             _admin(),
             [
@@ -271,7 +278,14 @@ class TestSidebarDisplayValues:
                     "hidden": True,
                     "hidden_reason": "Bảo trì",
                     "row_version": 1,
-                }
+                },
+                {
+                    "kind": "menu",
+                    "code": "message_relay",
+                    "hidden": True,
+                    "hidden_reason": "Bảo trì",
+                    "row_version": 1,
+                },
             ],
         ).ok
         assert "CẤU HÌNH" not in _titles(_sidebar(_operator(), engine, False))

@@ -59,19 +59,23 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["app", "worker"]
+packages = ["app", "worker", "relay_api"]
 
 [tool.poe.tasks]
 install = "uv sync"
 dev = "python scripts/dev_server.py"
+dev-relay = "python scripts/dev_server.py --with-relay"
+dev-relay-mock = "python scripts/dev_server.py --with-relay --mock-b"
 sso = "uvicorn sso_server.main:app --port 9000 --reload"
+relay-api = "uvicorn relay_api.main:app --host 127.0.0.1 --port 8060 --reload"
+relay-worker = "python -m worker.relay_main"
 worker = "python -m worker"
 test = "pytest -v"
 test-engine = "pytest tests/ -m \"not oracle\" -v"
 test-oracle = "pytest tests/integration/test_oracle_smoke.py -m oracle -v"
-typecheck = "mypy app worker sso_server .agents/skills/bai-hoc/scripts"
-lint = "ruff check app worker scripts tests sso_server .agents/skills/bai-hoc/scripts"
-format = "ruff format app worker scripts tests sso_server .agents/skills/bai-hoc/scripts"
+typecheck = "mypy app worker relay_api sso_server .agents/skills/bai-hoc/scripts"
+lint = "ruff check app worker relay_api scripts tests sso_server .agents/skills/bai-hoc/scripts"
+format = "ruff format app worker relay_api scripts tests sso_server .agents/skills/bai-hoc/scripts"
 db-migrate = "alembic upgrade head"
 db-seed = "python -m app.cli seed"
 theme = "python scripts/gen_dmc_theme.py"

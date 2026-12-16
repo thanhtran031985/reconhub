@@ -1879,5 +1879,41 @@
     "migration_id": "0047_ai_analyst_verified_queries",
     "task_id": null,
     "timestamp": "2026-12-15T05:47:29.052264+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_RELAY_HEALTH_LOG",
+    "migration_id": "0048_async_message_relay",
+    "task_id": null,
+    "timestamp": "2026-12-16T08:34:14.150609+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_RELAY_HOP_LOG",
+    "migration_id": "0048_async_message_relay",
+    "task_id": null,
+    "timestamp": "2026-12-16T08:34:14.150609+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_RELAY_MESSAGE",
+    "migration_id": "0048_async_message_relay",
+    "task_id": null,
+    "timestamp": "2026-12-16T08:34:14.150609+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_RELAY_ROUTE",
+    "migration_id": "0048_async_message_relay",
+    "task_id": null,
+    "timestamp": "2026-12-16T08:34:14.150609+00:00"
   }
 ]

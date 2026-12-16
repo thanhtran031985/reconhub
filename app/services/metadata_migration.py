@@ -61,6 +61,10 @@ RECON_TABLES_ORDER = [
     "RECON_WEBHOOK_INBOX",
     "RECON_WEBHOOK_SUBSCRIPTION",
     "RECON_WEBHOOK_OUTBOX",
+    "RECON_RELAY_ROUTE",
+    "RECON_RELAY_MESSAGE",
+    "RECON_RELAY_HOP_LOG",
+    "RECON_RELAY_HEALTH_LOG",
     "RECON_TEMPLATE",
     "RECON_TEMPLATE_VERSION",
     # Bảng Semantic Model (task 106): cha trước con sau. Task 109 đưa cụm
@@ -135,6 +139,7 @@ CONFIG_ONLY_TABLES = [
     "RECON_INTEGRATION_FLOW",
     "RECON_WEBHOOK_ENDPOINT",
     "RECON_WEBHOOK_SUBSCRIPTION",
+    "RECON_RELAY_ROUTE",
     "RECON_TEMPLATE",
     "RECON_TEMPLATE_VERSION",
     # Bảng cấu hình bộ đối soát (task 18, spec 10 §12): chỉ bộ và mục của bộ

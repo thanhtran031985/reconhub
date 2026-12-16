@@ -40,8 +40,16 @@ STUCK_LIST_LIMIT = 20
 # Follow-up task 66: bảng Đang chạy / Đang chờ liệt kê tối đa 50 mục.
 ACTIVE_LIST_LIMIT = 50
 
-HEARTBEAT_KEYS = {"recon": "WORKER_HEARTBEAT_RECON", "export": "WORKER_HEARTBEAT_EXPORT"}
-WORKER_KIND_LABELS = {"recon": "Đối soát", "export": "Export"}
+HEARTBEAT_KEYS = {
+    "recon": "WORKER_HEARTBEAT_RECON",
+    "export": "WORKER_HEARTBEAT_EXPORT",
+    "relay": "WORKER_HEARTBEAT_RELAY",
+}
+WORKER_KIND_LABELS = {
+    "recon": "Đối soát",
+    "export": "Export",
+    "relay": "Trung chuyển API",
+}
 
 
 def _now() -> datetime:
@@ -56,7 +64,7 @@ def _upsert_setting(conn: Any, key: str, value: str, updated_by: str) -> None:
 def write_worker_heartbeat(engine: Any, worker_id: str, kind: str, now: datetime | None = None) -> dict[str, Any]:
     """Ghi nhịp tim của 1 luồng worker (worker dùng, không cần ctx).
 
-    kind: "recon" (worker đối soát) hoặc "export" (worker export).
+    kind: "recon" (worker đối soát), "export" (worker export) hoặc "relay" (worker trung chuyển API).
     VALUE = thời gian ISO (UTC, naive); UPDATED_BY = worker_id.
     """
     if kind not in HEARTBEAT_KEYS:
@@ -134,6 +142,28 @@ def get_worker_health(engine: Any, now: datetime | None = None) -> dict[str, Any
     else:
         status = "down"
     return {"status": status, "workers": workers}
+
+
+def get_relay_worker_heartbeat(engine: Any, now: datetime | None = None) -> dict[str, Any]:
+    """Đọc trạng thái nhịp tim riêng của worker Trung chuyển API (không ảnh hưởng status recon/export)."""
+    eff_now = now or _now()
+    last_seen, worker_id = _read_heartbeat(engine, "relay")
+    if last_seen is not None:
+        raw_age = (eff_now - last_seen).total_seconds()
+        alive = raw_age <= HEARTBEAT_STALE_SECONDS
+        age_seconds: float | None = round(max(0.0, raw_age), 2)
+    else:
+        alive = False
+        age_seconds = None
+    return {
+        "kind": "relay",
+        "label": WORKER_KIND_LABELS["relay"],
+        "alive": alive,
+        "worker_id": worker_id,
+        "last_seen": last_seen.isoformat() if last_seen is not None else None,
+        "age_seconds": age_seconds,
+        "stale_threshold_seconds": HEARTBEAT_STALE_SECONDS,
+    }
 
 
 def _counts_by_status(conn: Any, table: Any, owner: str | None) -> dict[str, int]:

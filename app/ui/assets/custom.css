@@ -8935,3 +8935,534 @@ tr.menus-drop-into > td {
     transition: none;
   }
 }
+
+/* === Task 1014: Message Relay Hub (/message-relay) === */
+.mr-page-root {
+  height: calc(100vh - var(--size-header) - var(--space-24));
+  max-height: calc(100vh - var(--size-header) - var(--space-24));
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  padding: var(--space-8) var(--space-16);
+  gap: var(--space-8);
+  box-sizing: border-box;
+}
+
+.mr-tabs-root {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.mr-tabs-list {
+  flex: 0 0 auto;
+}
+
+.mr-tab-panel {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-top: var(--space-8);
+  gap: var(--space-8);
+}
+
+.mr-tab-panel[hidden] {
+  display: none !important;
+}
+
+.mr-command-bar {
+  flex: 0 0 auto;
+  padding: var(--space-6) var(--space-10);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+}
+
+.mr-kpi-row {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: var(--space-8);
+  flex: 0 0 auto;
+}
+
+.mr-kpi-card {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  padding: var(--space-8) var(--space-10);
+  box-shadow: var(--shadow-card);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.mr-split {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(390px, 0.85fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: var(--space-10);
+  overflow: hidden;
+}
+
+.mr-split-routes {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 0.95fr) minmax(440px, 1.05fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: var(--space-10);
+  overflow: hidden;
+}
+
+.mr-pane {
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+}
+
+.mr-pane-header {
+  flex: 0 0 auto;
+  padding: var(--space-8) var(--space-12);
+  border-bottom: 1px solid var(--line);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-6) var(--space-8);
+  background: var(--surface-2);
+}
+
+.mr-pane-scroll {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: var(--space-10) var(--space-12);
+  overscroll-behavior: contain;
+}
+
+.mr-grid-wrap,
+.mr-grid-wrap > div,
+.mr-grid-host {
+  flex: 1 1 0%;
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.mr-grid-host .tabulator {
+  height: 100% !important;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border: none;
+}
+
+.mr-grid-host .tabulator-tableholder {
+  flex: 1 1 0% !important;
+  min-height: 0 !important;
+}
+
+/* Sơ đồ luồng Workflow 4 chặng (.mr-wf-*) */
+.mr-wf-canvas {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.mr-wf-canvas-static {
+  gap: 0;
+}
+
+.mr-wf-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-8);
+  padding: var(--space-16) var(--space-12);
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-card);
+  background: var(--surface-2);
+  color: var(--ink-soft);
+  font-size: var(--type-body-sm-size);
+}
+
+.mr-wf-node {
+  width: 100%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  text-align: left;
+  cursor: pointer;
+  font-family: var(--font-ui);
+  font-size: var(--type-body-sm-size);
+  line-height: var(--type-body-sm-line);
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-left-width: 3px;
+  border-radius: var(--radius-card);
+  padding: var(--space-8) var(--space-10);
+  box-shadow: var(--shadow-card);
+  box-sizing: border-box;
+  transition: border-color var(--motion-fast), box-shadow var(--motion-fast), background-color var(--motion-fast);
+}
+
+.mr-wf-node.is-static {
+  cursor: default;
+}
+
+.mr-wf-node:not(.is-static):hover {
+  border-color: var(--primary);
+  background: var(--surface-2);
+}
+
+.mr-wf-node:not(.is-static):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.mr-wf-node.is-selected {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-soft), var(--shadow-card);
+}
+
+.mr-wf-node.tone-ok {
+  border-left-color: var(--ok);
+}
+
+.mr-wf-node.tone-info {
+  border-left-color: var(--info);
+}
+
+.mr-wf-node.tone-warn {
+  border-left-color: var(--warn);
+}
+
+.mr-wf-node.tone-crit {
+  border-left-color: var(--crit);
+}
+
+.mr-wf-node.tone-purple {
+  border-left-color: var(--purple);
+}
+
+.mr-wf-node.tone-off {
+  border-left-color: var(--line-strong);
+}
+
+.mr-wf-node-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-6);
+  min-width: 0;
+}
+
+.mr-wf-node-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.mr-wf-step-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 18px;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-pill);
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-family: var(--font-mono);
+  font-size: var(--type-chip-size);
+  font-weight: var(--type-chip-weight);
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.mr-wf-step-label {
+  font-size: var(--type-body-size);
+  font-weight: var(--type-label-weight);
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mr-status-badge {
+  flex-shrink: 0;
+}
+
+.mr-wf-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-6);
+  min-width: 0;
+  font-size: var(--type-caption-size);
+  color: var(--ink-soft);
+}
+
+.mr-wf-meta-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--space-6);
+  border-radius: var(--radius-chip);
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--ink);
+  font-size: var(--type-caption-size);
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mr-wf-meta-time {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  color: var(--ink-soft);
+  font-size: var(--type-caption-size);
+  white-space: nowrap;
+}
+
+.mr-wf-summary {
+  color: var(--ink-soft);
+  font-size: var(--type-body-sm-size);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mr-wf-url {
+  color: var(--ink);
+  font-size: var(--type-code-size);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mr-wf-error {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  color: var(--crit);
+  font-size: var(--type-body-sm-size);
+  min-width: 0;
+}
+
+.mr-wf-line-text {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.mr-mono {
+  font-family: var(--font-mono);
+}
+
+/* Đường nối dọc giữa các chặng */
+.mr-wf-conn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: var(--space-2) 0;
+  color: var(--line-strong);
+}
+
+.mr-wf-conn-stem {
+  width: 2px;
+  height: 10px;
+  background: var(--line-strong);
+}
+
+.mr-wf-conn-arrow {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  margin-top: -2px;
+}
+
+.mr-wf-conn.tone-ok .mr-wf-conn-stem {
+  background: var(--ok);
+}
+
+.mr-wf-conn.tone-ok .mr-wf-conn-arrow {
+  color: var(--ok);
+}
+
+.mr-wf-conn.tone-info .mr-wf-conn-stem {
+  background: var(--info);
+}
+
+.mr-wf-conn.tone-info .mr-wf-conn-arrow {
+  color: var(--info);
+}
+
+.mr-wf-conn.tone-warn .mr-wf-conn-stem {
+  background: var(--warn);
+}
+
+.mr-wf-conn.tone-warn .mr-wf-conn-arrow {
+  color: var(--warn);
+}
+
+.mr-wf-conn.tone-crit .mr-wf-conn-stem {
+  background: var(--crit);
+}
+
+.mr-wf-conn.tone-crit .mr-wf-conn-arrow {
+  color: var(--crit);
+}
+
+.mr-wf-conn.tone-purple .mr-wf-conn-stem {
+  background: var(--purple);
+}
+
+.mr-wf-conn.tone-purple .mr-wf-conn-arrow {
+  color: var(--purple);
+}
+
+/* Nhánh rẽ song song 4a (Push) & 4b (Pull) */
+.mr-wf-fork-conn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  padding: var(--space-2) 0;
+  color: var(--line-strong);
+}
+
+.mr-wf-fork-stem {
+  width: 2px;
+  height: 8px;
+  background: var(--line-strong);
+}
+
+.mr-wf-fork-bar {
+  width: 50%;
+  height: 2px;
+  background: var(--line-strong);
+}
+
+.mr-wf-fork-legs {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-8);
+  width: 100%;
+}
+
+.mr-wf-fork-branch {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.mr-wf-fork-branch-stem {
+  width: 2px;
+  height: 8px;
+  background: var(--line-strong);
+}
+
+.mr-wf-fork {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-8);
+  width: 100%;
+}
+
+/* Khối code JSON / Headers / cURL */
+.mr-code-box {
+  margin: 0;
+  padding: var(--space-8) var(--space-10);
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--code-bg);
+  color: var(--code-ink);
+  font-family: var(--font-mono);
+  font-size: var(--type-code-size);
+  line-height: var(--type-code-line);
+  white-space: pre-wrap;
+  word-break: break-word;
+  box-sizing: border-box;
+}
+
+@media (max-width: 900px) {
+  .mr-page-root {
+    height: auto;
+    max-height: none;
+    overflow: visible;
+    padding: var(--space-8);
+  }
+
+  .mr-tabs-root,
+  .mr-tab-panel,
+  .mr-pane {
+    overflow: visible;
+    height: auto;
+  }
+
+  .mr-kpi-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .mr-split,
+  .mr-split-routes,
+  .mr-wf-fork {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    overflow: visible;
+  }
+
+  .mr-grid-wrap,
+  .mr-grid-host {
+    min-height: 280px;
+    height: 340px;
+  }
+
+  .mr-wf-fork-bar,
+  .mr-wf-fork-legs {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mr-wf-node {
+    transition: none;
+  }
+}
