@@ -798,31 +798,42 @@ def test_cau_hinh_dff_end_to_end_playwright(live_cau_hinh_dff_server: dict[str, 
         )
         page.screenshot(path=str(shot_dir / "dff_mail_template_studio_tab.png"))
 
-        # Kiểm chứng mở thẳng /report-runs (đã chuyển hẳn sang Tabulator đồng bộ với các trang còn lại):
-        # bấm nút 'Ẩn/hiện cột (11/11)' hiện popup trong khung nhìn, tắt cột 'Nhóm' và khôi phục gốc
+        # Kiểm chứng mở thẳng /report-runs:
+        # không còn subtitle "Admin thấy tất cả...", thanh Template/View ẩn mặc định sau nút FAB góc phải dưới;
+        # bấm FAB để hiện thanh icon toolbar, bấm nút icon 'Ẩn/hiện cột', tắt cột 'Nhóm' và khôi phục gốc
         page.goto(f"{base_url}/report-runs", wait_until="networkidle")
         page.locator("#report-runs-grid .tabulator-col-title").filter(has_text="Nhóm").first.wait_for(
             state="visible", timeout=15000
         )
+        expect(page.get_by_text("Admin thấy tất cả; người dùng thường chỉ thấy run của mình.")).to_have_count(0)
+        rruns_fab = page.locator("#rruns-sv-fab")
+        rruns_fab.wait_for(state="visible", timeout=15000)
+        expect(page.locator("#rruns-sv-toolbar")).to_be_hidden()
+        rruns_fab.click()
+        page.locator("#rruns-sv-toolbar").wait_for(state="visible", timeout=5000)
+
         rruns_picker_btn = page.locator("#rruns-ext-cols-btn")
-        rruns_picker_btn.wait_for(state="visible", timeout=15000)
-        expect(rruns_picker_btn).to_contain_text("Ẩn/hiện cột (11/11)")
+        rruns_picker_btn.wait_for(state="visible", timeout=10000)
+        expect(rruns_picker_btn).to_have_attribute("aria-label", "Ẩn/hiện cột (11/11)")
+        expect(rruns_picker_btn).to_have_text("")
         rruns_picker_btn.click()
         rruns_menu = page.locator("#rh-dff-ext-col-picker-menu")
         rruns_menu.wait_for(state="visible", timeout=5000)
         menu_box = rruns_menu.bounding_box()
         assert menu_box is not None and 0 <= menu_box["y"] < 850, f"Menu nằm ngoài màn hình: {menu_box}"
         page.locator("#rh-dff-ext-col-picker-menu input[data-col-field='category']").uncheck()
-        expect(rruns_picker_btn).to_contain_text("Ẩn/hiện cột (10/11)")
+        expect(rruns_picker_btn).to_have_attribute("aria-label", "Ẩn/hiện cột (10/11)")
         expect(page.locator("#report-runs-grid .tabulator-col-title").filter(has_text="Nhóm")).to_have_count(
             0, timeout=10000
         )
         page.keyboard.press("Escape")
         page.locator("#rruns-btn-reset-default").click()
-        expect(rruns_picker_btn).to_contain_text("Ẩn/hiện cột (11/11)", timeout=10000)
+        expect(rruns_picker_btn).to_have_attribute("aria-label", "Ẩn/hiện cột (11/11)", timeout=10000)
         page.locator("#report-runs-grid .tabulator-col-title").filter(has_text="Nhóm").first.wait_for(
             state="visible", timeout=10000
         )
+        rruns_fab.click()
+        expect(page.locator("#rruns-sv-toolbar")).to_be_hidden()
 
         # Kiểm tra Dark mode & 1366x768 không tràn ngang
         assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")

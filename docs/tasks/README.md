@@ -93,6 +93,7 @@ Bảng tổng các task, chia theo giai đoạn GĐ0–GĐ3 (docs/PRD.md Phần 
 | 1011 | [1011-ops-bug-chat-tree-and-workflow-polish](1011-ops-bug-chat-tree-and-workflow-polish/task.md) — Nâng cấp Chat trao đổi kèm File, Cây Cha–Con & Rollup %, Slider Tiến độ, Triage đầy đủ & Tự hoàn tất | ✅ | 1005, 1006, 1007, 1008 | feat/1011-ops-bug-chat-tree-and-workflow-polish |
 | 1012 | [1012-ai-analyst-accuracy-and-semantic-sql](1012-ai-analyst-accuracy-and-semantic-sql/task.md) — Nâng cấp Độ chính xác Nghiệp vụ AI Analyst & Mở rộng Semantic SQL Compiler (Đợt 1–3) | ✅ | 108, 109, 129, 1003, 1004 | feat/1012-ai-analyst-accuracy-and-semantic-sql |
 | 1013 | [1013-semantic-model-runtime-active-datasource](1013-semantic-model-runtime-active-datasource/task.md) — Phân giải Data Source đang Active lúc Runtime cho Semantic Model | ✅ | 02, 106, 107, 108, 109, 1003 | feat/1013-semantic-model-runtime-active-datasource |
+| 1014 | [1014-fastapi-async-message-relay](1014-fastapi-async-message-relay/task.md) — Trung chuyển Message RESTful API Bất đồng bộ (FastAPI Hub · Callback 2 pha · Heartbeat · Workflow UI & Mock System B) | ⬜ | 01, 13, 19, 31, 102, 121, 122, 123, 126, 132 | feat/1014-fastapi-async-message-relay |
 
 Thiết kế: 11 màn (designs/components/Screen01–Screen11), 13 thành phần, Gallery. Giao diện dựng bằng Dash Mantine Components.
 - **00 → 01 → 02** nền: repo Python trên Windows, SQLite + Alembic, người dùng và đăng nhập, Data Source Oracle qua VPN.

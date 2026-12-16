@@ -296,8 +296,8 @@ def _runner_options(ctx: Any) -> list[dict[str, str]]:
 
 
 def render_report_runs_view_toolbar() -> Any:
-    """Thanh công cụ Quản lý Template / Saved Views cho Tabulator Lịch sử báo cáo."""
-    return saved_view_toolbar("rruns")
+    """Nút nổi (FAB) + thanh công cụ Template/View dạng icon cho Tabulator Lịch sử báo cáo."""
+    return saved_view_toolbar("rruns", variant="floating")
 
 
 def _build_report_runs_layout(can_delete: bool) -> Any:
@@ -321,7 +321,6 @@ def _build_report_runs_layout(can_delete: bool) -> Any:
             html.Div(id="report-runs-alert", **{"aria-live": "polite"}),  # type: ignore[arg-type]
             page_header(
                 title="Lịch sử báo cáo",
-                subtitle="Admin thấy tất cả; người dùng thường chỉ thấy run của mình.",
             ),
             command_bar(
                 search_id="report-runs-filter-name",

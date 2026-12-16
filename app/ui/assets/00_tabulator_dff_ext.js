@@ -537,46 +537,76 @@ window.ReconTabulatorDFF = {
             return;
         }
 
+        var isIconOnly = !!(options.iconOnly || slot.getAttribute("data-icon-only") === "1");
+
         function currentCountLabel() {
             var resolved = self.resolveAllVisibleColumns(storePrefix, normBase, normExt);
             var visCount = resolved.base.length + resolved.ext.length;
             return "Ẩn/hiện cột (" + visCount + "/" + totalCount + ")";
         }
 
-        function refreshButtonLabel() {
-            var lblEl = document.getElementById(String(prefix) + "-ext-cols-label");
-            if (lblEl) {
-                lblEl.textContent = currentCountLabel();
+        function syncTooltipLabel(labelText) {
+            if (!isIconOnly) return;
+            if (window.dash_clientside && typeof window.dash_clientside.set_props === "function") {
+                try {
+                    window.dash_clientside.set_props(String(prefix) + "-ext-cols-tooltip", { label: labelText });
+                } catch (_err) {}
             }
         }
 
+        function refreshButtonLabel() {
+            var labelText = currentCountLabel();
+            var lblEl = document.getElementById(String(prefix) + "-ext-cols-label");
+            if (lblEl) {
+                lblEl.textContent = labelText;
+            }
+            var btnEl = document.getElementById(String(prefix) + "-ext-cols-btn");
+            if (btnEl) {
+                btnEl.setAttribute("aria-label", labelText);
+                btnEl.setAttribute("data-col-label", labelText);
+            }
+            syncTooltipLabel(labelText);
+        }
+
+        var initialLabel = currentCountLabel();
         var btn = document.createElement("button");
         btn.type = "button";
         btn.id = String(prefix) + "-ext-cols-btn";
         btn.setAttribute("data-dff-ext-picker-btn", String(prefix));
-        btn.className = "rh-hover-border-btn";
-        btn.style.cssText = [
-            "height:28px",
-            "padding:0 10px",
-            "font-size:12px",
-            "font-weight:500",
-            "font-family:inherit",
-            "display:inline-flex",
-            "align-items:center",
-            "gap:6px",
-            "border-radius:4px",
-            "border:1px solid color-mix(in srgb, var(--mantine-color-default-border) 65%, transparent)",
-            "background:var(--mantine-color-body, #FFFFFF)",
-            "color:var(--mantine-color-text, inherit)",
-            "cursor:pointer"
-        ].join(";");
-        btn.innerHTML = this._columnsSvg(14) +
-            '<span id="' + this.escapeHtml(String(prefix) + "-ext-cols-label") + '">' +
-            this.escapeHtml(currentCountLabel()) +
-            '</span>';
+        btn.setAttribute("aria-label", initialLabel);
+        btn.setAttribute("data-col-label", initialLabel);
+        if (isIconOnly) {
+            btn.className = "rh-sv-icon-col-btn";
+            btn.innerHTML = this._columnsSvg(18);
+            syncTooltipLabel(initialLabel);
+        } else {
+            btn.className = "rh-hover-border-btn";
+            btn.style.cssText = [
+                "height:28px",
+                "padding:0 10px",
+                "font-size:12px",
+                "font-weight:500",
+                "font-family:inherit",
+                "display:inline-flex",
+                "align-items:center",
+                "gap:6px",
+                "border-radius:4px",
+                "border:1px solid color-mix(in srgb, var(--mantine-color-default-border) 65%, transparent)",
+                "background:var(--mantine-color-body, #FFFFFF)",
+                "color:var(--mantine-color-text, inherit)",
+                "cursor:pointer"
+            ].join(";");
+            btn.innerHTML = this._columnsSvg(14) +
+                '<span id="' + this.escapeHtml(String(prefix) + "-ext-cols-label") + '">' +
+                this.escapeHtml(initialLabel) +
+                '</span>';
+        }
 
         btn.addEventListener("click", function(e) {
             e.stopPropagation();
+            if (window.ReconTabulatorShared && typeof window.ReconTabulatorShared.closeViewPickerMenu === "function") {
+                window.ReconTabulatorShared.closeViewPickerMenu();
+            }
             var existing = document.getElementById("rh-dff-ext-col-picker-menu");
             if (existing && existing.getAttribute("data-prefix") === String(prefix)) {
                 self.closeExtColumnPicker();

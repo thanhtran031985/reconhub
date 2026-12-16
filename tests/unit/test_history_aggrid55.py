@@ -262,25 +262,35 @@ class TestRendererAction:
 
 
 class TestSavedViewsToolbar:
-    """Thanh Template/View cho AG Grid /report-runs (giữ nguyên AG Grid & command_bar)."""
+    """Thanh Template/View dạng floating FAB + icon toolbar cho /report-runs."""
 
-    def test_layout_has_view_toolbar_modals_and_keeps_aggrid_and_command_bar(
+    def test_layout_has_floating_view_toolbar_modals_and_no_subtitle(
         self, export_env, operator_ctx, monkeypatch
     ):
         import app.ui.pages.report_runs as page
+        from app.ui.components.saved_view_toolbar import saved_view_toolbar
         from tests.unit.test_report_viewer_fixes40 import _find_by_id
 
         monkeypatch.setattr(page, "get_current_ctx", lambda: operator_ctx)
         tree = page.layout()
         assert _find_by_id(tree, "report-runs-grid") is not None
         assert _find_by_id(tree, "report-runs-filter-name") is not None
+        assert "Admin thấy tất cả; người dùng thường chỉ thấy run của mình." not in str(tree)
         for cid in (
+            "rruns-sv-dock",
+            "rruns-sv-toolbar",
+            "rruns-sv-fab",
+            "rruns-sv-fab-tooltip",
             "rruns-view-select",
+            "rruns-view-select-picker",
+            "rruns-view-picker-tooltip",
             "rruns-btn-save-view",
             "rruns-btn-save-as-view",
             "rruns-btn-set-default",
             "rruns-btn-reset-default",
             "rruns-btn-delete-view",
+            "rruns-ext-cols-slot",
+            "rruns-ext-cols-tooltip",
             "rruns-grid-notification",
             "rruns-save-view-modal",
             "rruns-new-view-name",
@@ -289,6 +299,14 @@ class TestSavedViewsToolbar:
             "rruns-view-init-trigger",
         ):
             assert _find_by_id(tree, cid) is not None, cid
+
+        ext_slot = _find_by_id(tree, "rruns-ext-cols-slot")
+        assert getattr(ext_slot, "data-icon-only", None) == "1"
+
+        # Các màn hình khác dùng mặc định variant="inline" giữ nguyên không đổi
+        inline_tb = saved_view_toolbar("rm")
+        assert _find_by_id(inline_tb, "rm-sv-fab") is None
+        assert _find_by_id(inline_tb, "rm-view-select") is not None
 
     def test_js_controller_uses_tabulator_and_column_picker(self):
         js = Path("app/ui/assets/report_runs_views.js").read_text(encoding="utf-8")

@@ -60,13 +60,28 @@ window.ReconTabulatorShared = {
         if (!menuEl || !anchorEl) return;
         var rect = anchorEl.getBoundingClientRect();
         var menuRect = menuEl.getBoundingClientRect();
-        var top = rect.bottom + 4;
-        var left = rect.left;
-        if (top + menuRect.height > window.innerHeight - 8) {
-            top = Math.max(8, rect.top - menuRect.height - 4);
-        }
-        if (left + menuRect.width > window.innerWidth - 8) {
-            left = Math.max(8, window.innerWidth - menuRect.width - 8);
+        var floatingBar = anchorEl.closest ? anchorEl.closest(".rh-sv-floating-bar") : null;
+        var top;
+        var left;
+        if (floatingBar) {
+            var barRect = floatingBar.getBoundingClientRect();
+            left = Math.max(8, barRect.left - menuRect.width - 8);
+            top = rect.top + (rect.height / 2) - (menuRect.height / 2);
+            if (top + menuRect.height > window.innerHeight - 8) {
+                top = window.innerHeight - menuRect.height - 8;
+            }
+            if (top < 8) {
+                top = 8;
+            }
+        } else {
+            top = rect.bottom + 4;
+            left = rect.left;
+            if (top + menuRect.height > window.innerHeight - 8) {
+                top = Math.max(8, rect.top - menuRect.height - 4);
+            }
+            if (left + menuRect.width > window.innerWidth - 8) {
+                left = Math.max(8, window.innerWidth - menuRect.width - 8);
+            }
         }
         menuEl.style.top = top + "px";
         menuEl.style.left = left + "px";
@@ -296,15 +311,221 @@ window.ReconTabulatorShared = {
         if (!notifyEl) return;
         notifyEl.textContent = msg;
         notifyEl.style.opacity = "1";
-        setTimeout(function() {
+        if (notifyEl._rhNotifTimer) {
+            clearTimeout(notifyEl._rhNotifTimer);
+        }
+        notifyEl._rhNotifTimer = setTimeout(function() {
             if (notifyEl) {
                 notifyEl.style.opacity = "0";
             }
         }, 3000);
     },
 
+    _savedViewControllers: {},
+    _floatingSvBound: false,
+    _VIEW_PICKER_MENU_ID: "rh-sv-view-picker-menu",
+
+    closeViewPickerMenu: function() {
+        this.closeFloatingMenu(this._VIEW_PICKER_MENU_ID);
+    },
+
+    openViewPickerMenu: function(btnEl, selectId, prefix) {
+        var self = this;
+        var existing = document.getElementById(this._VIEW_PICKER_MENU_ID);
+        if (existing && existing.getAttribute("data-select-id") === String(selectId)) {
+            this.closeViewPickerMenu();
+            return;
+        }
+        this.closeViewPickerMenu();
+        if (window.ReconTabulatorDFF && typeof window.ReconTabulatorDFF.closeExtColumnPicker === "function") {
+            window.ReconTabulatorDFF.closeExtColumnPicker();
+        }
+
+        var ctrl = this._savedViewControllers[String(selectId)] || null;
+        var views = (ctrl && typeof ctrl.getViews === "function")
+            ? ctrl.getViews()
+            : [{ id: "default", name: "Mặc định hệ thống", isDefault: true }];
+        var activeId = (ctrl && ctrl.activeViewId) ? ctrl.activeViewId : "default";
+
+        var menu = document.createElement("div");
+        menu.id = this._VIEW_PICKER_MENU_ID;
+        menu.className = "tab-floating-menu rh-sv-view-menu";
+        menu.setAttribute("data-select-id", String(selectId));
+        menu.setAttribute("data-prefix", String(prefix || ""));
+        menu.setAttribute("role", "menu");
+        menu.addEventListener("mousedown", function(ev) { ev.stopPropagation(); });
+        menu.addEventListener("click", function(ev) { ev.stopPropagation(); });
+
+        var hdr = document.createElement("div");
+        hdr.className = "rh-sv-view-menu-header";
+        hdr.textContent = "Chọn Template/View";
+        menu.appendChild(hdr);
+
+        var divEl = document.createElement("div");
+        divEl.className = "tab-floating-menu-divider";
+        menu.appendChild(divEl);
+
+        var listBox = document.createElement("div");
+        listBox.className = "rh-sv-view-menu-list";
+
+        views.forEach(function(v) {
+            var isActive = String(v.id) === String(activeId);
+            var itemBtn = document.createElement("button");
+            itemBtn.type = "button";
+            itemBtn.setAttribute("role", "menuitemradio");
+            itemBtn.setAttribute("aria-checked", isActive ? "true" : "false");
+            itemBtn.setAttribute("data-sv-view-id", String(v.id));
+            itemBtn.className = "tab-floating-menu-item rh-sv-view-menu-item" + (isActive ? " is-active" : "");
+
+            var checkIcon = isActive
+                ? '<span class="rh-sv-view-check"><svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span>'
+                : '<span class="rh-sv-view-check"></span>';
+            var defaultBadge = v.isDefault
+                ? '<span class="rh-sv-view-default-tag">Mặc định</span>'
+                : "";
+            itemBtn.innerHTML = checkIcon +
+                '<span class="rh-sv-view-name">' + self.escapeHtml(v.name || v.id) + "</span>" +
+                defaultBadge;
+
+            itemBtn.addEventListener("click", function() {
+                self.closeViewPickerMenu();
+                if (ctrl && typeof ctrl.applyView === "function") {
+                    ctrl.applyView(v.id);
+                    if (typeof ctrl.refreshToolbarUI === "function") {
+                        ctrl.refreshToolbarUI(v.id);
+                    }
+                }
+            });
+            listBox.appendChild(itemBtn);
+        });
+
+        menu.appendChild(listBox);
+        document.body.appendChild(menu);
+        this.positionFloatingMenu(menu, btnEl);
+    },
+
+    closeFloatingToolbar: function(dock) {
+        if (!dock || !dock.classList.contains("is-open")) return;
+        dock.classList.remove("is-open");
+        var prefix = dock.getAttribute("data-sv-dock") || "";
+        var fabBtn = prefix ? document.getElementById(prefix + "-sv-fab") : null;
+        if (fabBtn) {
+            fabBtn.setAttribute("aria-expanded", "false");
+            var activeLabel = fabBtn.getAttribute("data-active-view") || "";
+            var closedTip = activeLabel ? ("Template/View: " + activeLabel) : "Template/View";
+            fabBtn.setAttribute("aria-label", closedTip);
+            if (window.dash_clientside && typeof window.dash_clientside.set_props === "function") {
+                try {
+                    window.dash_clientside.set_props(prefix + "-sv-fab-tooltip", { label: closedTip });
+                } catch (_err) {}
+            }
+        }
+        this.closeViewPickerMenu();
+        if (window.ReconTabulatorDFF && typeof window.ReconTabulatorDFF.closeExtColumnPicker === "function") {
+            window.ReconTabulatorDFF.closeExtColumnPicker();
+        }
+    },
+
+    ensureFloatingToolbarListeners: function() {
+        if (this._floatingSvBound) return;
+        this._floatingSvBound = true;
+        var self = this;
+
+        document.addEventListener("click", function(e) {
+            var fabBtn = e.target && e.target.closest ? e.target.closest("[data-sv-fab-toggle]") : null;
+            if (fabBtn) {
+                e.stopPropagation();
+                var prefix = fabBtn.getAttribute("data-sv-fab-toggle") || "";
+                var dock = document.getElementById(prefix + "-sv-dock");
+                if (!dock) return;
+                if (dock.classList.contains("is-open")) {
+                    self.closeFloatingToolbar(dock);
+                } else {
+                    dock.classList.add("is-open");
+                    fabBtn.setAttribute("aria-expanded", "true");
+                    fabBtn.setAttribute("aria-label", "Ẩn thanh Template/View");
+                    if (window.dash_clientside && typeof window.dash_clientside.set_props === "function") {
+                        try {
+                            window.dash_clientside.set_props(prefix + "-sv-fab-tooltip", { label: "Ẩn thanh Template/View" });
+                        } catch (_err) {}
+                    }
+                }
+                return;
+            }
+
+            var pickerBtn = e.target && e.target.closest ? e.target.closest("[data-sv-view-picker]") : null;
+            if (pickerBtn) {
+                e.stopPropagation();
+                var selectId = pickerBtn.getAttribute("data-sv-view-picker") || "";
+                var pfx = pickerBtn.getAttribute("data-sv-prefix") || "";
+                self.openViewPickerMenu(pickerBtn, selectId, pfx);
+                return;
+            }
+
+            var viewMenu = document.getElementById(self._VIEW_PICKER_MENU_ID);
+            if (viewMenu && !viewMenu.contains(e.target)) {
+                self.closeViewPickerMenu();
+            }
+
+            var colMenu = document.getElementById("rh-dff-ext-col-picker-menu");
+            var inPopupMenu = (viewMenu && viewMenu.contains(e.target)) || (colMenu && colMenu.contains(e.target));
+            var inModal = !!(e.target && e.target.closest && e.target.closest(".mantine-Modal-content, .mantine-Modal-overlay"));
+            if (!inPopupMenu && !inModal) {
+                var openDocks = document.querySelectorAll(".rh-sv-floating-dock.is-open");
+                for (var i = 0; i < openDocks.length; i++) {
+                    if (!openDocks[i].contains(e.target)) {
+                        self.closeFloatingToolbar(openDocks[i]);
+                    }
+                }
+            }
+        });
+
+        document.addEventListener("keydown", function(e) {
+            if (e.key === "Escape") {
+                self.closeViewPickerMenu();
+            }
+        });
+    },
+
     refreshToolbarSelect: function(selectId, views, selectValue) {
-        var selectData = (views || []).map(function(v) {
+        var list = views || [];
+        var pickerBtn = document.getElementById(String(selectId) + "-picker");
+        if (pickerBtn) {
+            var activeId = selectValue || "default";
+            var activeView = list.find(function(v) { return String(v.id) === String(activeId); }) || list[0] || null;
+            var activeName = activeView ? (activeView.name + (activeView.isDefault ? " (Mặc định)" : "")) : "Mặc định hệ thống";
+            var pickerLabel = "Chọn Template/View: " + activeName;
+            var prefix = pickerBtn.getAttribute("data-sv-prefix") || "";
+            pickerBtn.setAttribute("aria-label", pickerLabel);
+            pickerBtn.setAttribute("data-active-view", activeName);
+
+            var fabBtn = prefix ? document.getElementById(prefix + "-sv-fab") : null;
+            var dock = prefix ? document.getElementById(prefix + "-sv-dock") : null;
+            var isOpen = !!(dock && dock.classList.contains("is-open"));
+            if (fabBtn) {
+                fabBtn.setAttribute("data-active-view", activeName);
+                if (!isOpen) {
+                    fabBtn.setAttribute("aria-label", "Template/View: " + activeName);
+                }
+            }
+
+            if (window.dash_clientside && typeof window.dash_clientside.set_props === "function") {
+                try {
+                    if (selectValue) {
+                        window.dash_clientside.set_props(selectId, { value: selectValue });
+                    }
+                    if (prefix) {
+                        window.dash_clientside.set_props(prefix + "-view-picker-tooltip", { label: pickerLabel });
+                        if (!isOpen) {
+                            window.dash_clientside.set_props(prefix + "-sv-fab-tooltip", { label: "Template/View: " + activeName });
+                        }
+                    }
+                } catch (e) {}
+            }
+            return;
+        }
+
+        var selectData = list.map(function(v) {
             return {
                 label: v.name + (v.isDefault ? " (Mặc định)" : ""),
                 value: v.id
@@ -507,6 +728,10 @@ window.ReconTabulatorShared = {
 
             refreshToolbarUI: function(selectValue) {
                 var sid = typeof cfg.selectId === "function" ? cfg.selectId(this) : (cfg.selectId || this.selectId);
+                if (sid) {
+                    shared._savedViewControllers[String(sid)] = this;
+                }
+                shared.ensureFloatingToolbarListeners();
                 shared.refreshToolbarSelect(sid, this.getViews(), selectValue);
             },
 
@@ -517,3 +742,5 @@ window.ReconTabulatorShared = {
         };
     }
 };
+
+window.ReconTabulatorShared.ensureFloatingToolbarListeners();

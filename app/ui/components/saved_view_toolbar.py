@@ -5,13 +5,52 @@ from __future__ import annotations
 from typing import Any
 
 import dash_mantine_components as dmc
-from dash import Input, Output, State, clientside_callback, html
+from dash import Input, Output, State, clientside_callback, dcc, html
 from dash_iconify import DashIconify
 
 _SOFT_BORDER = "1px solid color-mix(in srgb, var(--mantine-color-default-border) 55%, transparent)"
 _SOFT_RED_BORDER = "1px solid color-mix(in srgb, var(--mantine-color-red-6) 35%, transparent)"
 
 _REGISTERED_SAVED_VIEW_KEYS: set[str] = set()
+
+
+def _floating_icon_btn(
+    *,
+    btn_id: str,
+    label: str,
+    icon: str,
+    color: str = "gray",
+    variant: str = "subtle",
+    tooltip_id: str | None = None,
+    extra_props: dict[str, Any] | None = None,
+) -> Any:
+    """Nút icon gọn kèm Tooltip khi hover cho thanh floating Saved Views."""
+    btn_kwargs: dict[str, Any] = {
+        "id": btn_id,
+        "variant": variant,
+        "color": color,
+        "size": 34,
+        "radius": "xl",
+        "className": "rh-sv-icon-btn",
+        "aria-label": label,
+    }
+    if extra_props:
+        btn_kwargs.update(extra_props)
+    tooltip_kwargs: dict[str, Any] = {
+        "label": label,
+        "position": "left",
+        "withArrow": True,
+        "openDelay": 150,
+    }
+    if tooltip_id is not None:
+        tooltip_kwargs["id"] = tooltip_id
+    return dmc.Tooltip(
+        dmc.ActionIcon(
+            DashIconify(icon=icon, width=18),
+            **btn_kwargs,
+        ),
+        **tooltip_kwargs,
+    )
 
 
 def saved_view_toolbar(
@@ -22,13 +61,141 @@ def saved_view_toolbar(
     btn_prefix: str | None = None,
     notification_id: str | None = None,
     select_w: int = 220,
+    variant: str = "inline",
 ) -> Any:
     """Dựng thanh công cụ Saved Views chuẩn Fluent Compact kèm slot #<prefix>-ext-cols-slot
     cho nút 'Ẩn/hiện cột (k/N)' (bắt buộc gắn ReconTabulatorDFF.mountColumnPicker trên mọi màn hình).
+
+    variant:
+        - "inline" (mặc định): thẻ Paper nằm ngang phía trên lưới.
+        - "floating": nút nổi (FAB) cố định góc phải bên dưới, bấm để ẩn/hiện thanh toolbar dạng icon + tooltip.
     """
     sel_id = select_id or f"{prefix}-view-select"
     bp = btn_prefix or f"{prefix}-btn"
     notif_id = notification_id or f"{prefix}-grid-notification"
+
+    if variant == "floating":
+        toolbar_panel = dmc.Paper(
+            dmc.Stack(
+                [
+                    _floating_icon_btn(
+                        btn_id=f"{sel_id}-picker",
+                        tooltip_id=f"{prefix}-view-picker-tooltip",
+                        label="Chọn Template/View",
+                        icon="lucide:layers",
+                        extra_props={
+                            "data-sv-view-picker": sel_id,
+                            "data-sv-prefix": prefix,
+                        },
+                    ),
+                    dmc.Divider(orientation="horizontal", w=20),
+                    _floating_icon_btn(
+                        btn_id=f"{bp}-save-view",
+                        label="Lưu vị trí cột",
+                        icon="lucide:save",
+                        color="blue",
+                        variant="light",
+                    ),
+                    _floating_icon_btn(
+                        btn_id=f"{bp}-save-as-view",
+                        label="Lưu thành View mới...",
+                        icon="lucide:file-plus-2",
+                    ),
+                    _floating_icon_btn(
+                        btn_id=f"{bp}-set-default",
+                        label="Đặt mặc định",
+                        icon="lucide:star",
+                    ),
+                    _floating_icon_btn(
+                        btn_id=f"{bp}-reset-default",
+                        label="Khôi phục gốc",
+                        icon="lucide:rotate-ccw",
+                    ),
+                    _floating_icon_btn(
+                        btn_id=f"{bp}-delete-view",
+                        label="Xóa View",
+                        icon="lucide:trash-2",
+                        color="red",
+                    ),
+                    dmc.Divider(orientation="horizontal", w=20),
+                    dmc.Tooltip(
+                        html.Span(
+                            id=f"{prefix}-ext-cols-slot",
+                            className="rh-sv-ext-cols-slot",
+                            **{"data-icon-only": "1"},  # type: ignore[arg-type]
+                        ),
+                        id=f"{prefix}-ext-cols-tooltip",
+                        label="Ẩn/hiện cột",
+                        position="left",
+                        withArrow=True,
+                        openDelay=150,
+                    ),
+                ],
+                gap=4,
+                align="center",
+            ),
+            id=f"{prefix}-sv-toolbar",
+            withBorder=True,
+            radius="xl",
+            shadow="md",
+            className="rh-sv-floating-bar",
+            **{"aria-label": "Thanh công cụ Template/View"},
+        )
+
+        fab_btn = dmc.Tooltip(
+            dmc.ActionIcon(
+                [
+                    html.Span(
+                        DashIconify(icon="lucide:layout-grid", width=18),
+                        className="rh-sv-fab-icon-closed",
+                    ),
+                    html.Span(
+                        DashIconify(icon="lucide:x", width=18),
+                        className="rh-sv-fab-icon-open",
+                    ),
+                ],
+                id=f"{prefix}-sv-fab",
+                variant="filled",
+                color="blue",
+                radius="xl",
+                size=38,
+                className="rh-sv-fab",
+                **{
+                    "aria-label": "Template/View",
+                    "aria-expanded": "false",
+                    "aria-controls": f"{prefix}-sv-toolbar",
+                    "data-sv-fab-toggle": prefix,
+                },
+            ),
+            id=f"{prefix}-sv-fab-tooltip",
+            label="Template/View",
+            position="left",
+            withArrow=True,
+            openDelay=150,
+        )
+
+        return html.Div(
+            [
+                dcc.Input(
+                    id=sel_id,
+                    type="hidden",
+                    value="default",
+                    style={"display": "none"},
+                ),
+                html.Span(
+                    id=notif_id,
+                    className="rh-sv-floating-notif",
+                    **{"aria-live": "polite"},  # type: ignore[arg-type]
+                ),
+                html.Div(
+                    [toolbar_panel, fab_btn],
+                    className="rh-sv-floating-row",
+                ),
+            ],
+            id=f"{prefix}-sv-dock",
+            className="rh-sv-floating-dock",
+            **{"data-sv-dock": prefix, "data-sv-select-id": sel_id},  # type: ignore[arg-type]
+        )
 
     paper_kwargs: dict[str, Any] = {
         "withBorder": True,
@@ -253,7 +420,7 @@ def register_saved_view_callbacks(
             if (n_clicks && {controller_expr}) {{
                 {controller_expr}.saveCurrentView();
             }}
-            return "";
+            return window.dash_clientside.no_update;
         }}
         """,
         Output(notif_id, "children", allow_duplicate=True),
@@ -318,7 +485,7 @@ def register_saved_view_callbacks(
             if (n_clicks && {controller_expr}) {{
                 {controller_expr}.setDefaultView(viewId || "default");
             }}
-            return "";
+            return window.dash_clientside.no_update;
         }}
         """,
         Output(notif_id, "children", allow_duplicate=True),
@@ -333,7 +500,7 @@ def register_saved_view_callbacks(
             if (n_clicks && {controller_expr}) {{
                 {controller_expr}.resetToDefault();
             }}
-            return "";
+            return window.dash_clientside.no_update;
         }}
         """,
         Output(notif_id, "children", allow_duplicate=True),
@@ -400,7 +567,7 @@ def register_saved_view_callbacks(
             if (viewId && {controller_expr}) {{
                 {controller_expr}.applyView(viewId);
             }}
-            return "";
+            return window.dash_clientside.no_update;
         }}
         """,
         Output(notif_id, "children", allow_duplicate=True),
