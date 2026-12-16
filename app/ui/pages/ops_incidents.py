@@ -65,6 +65,8 @@ from app.ui.components.ops_ticket_view import (
 )
 from app.ui.formatters import format_short_dt
 
+MENU_CODE = "ops_incidents"
+
 try:
     dash.register_page(  # type: ignore[no-untyped-call]
         __name__,

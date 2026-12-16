@@ -29,6 +29,7 @@ from app.schemas.ai_analyst import (
     AiAnalystQueryPlanDTO,
 )
 from app.schemas.errors import ErrorCode, ServiceError
+from app.schemas.ocr import ThinkingLevel
 from app.schemas.semantic_query import (
     AGGREGATIONS,
     DATE_PARTS,
@@ -383,6 +384,60 @@ def _fields_block(fields: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+_ADV_CAPABILITY_HINTS: dict[str, tuple[str, ...]] = {
+    "filter_group": ("hoac", " or ", "mot trong", "khong thuoc", "ngoai tru"),
+    "having": ("lon hon", "nho hon", "tren ", "duoi ", "it nhat", "toi thieu", "vuot ", "nhieu hon"),
+    "calculations": (
+        "ti trong",
+        "ty trong",
+        "phan tram",
+        "%",
+        "so voi",
+        "tang truong",
+        "ky truoc",
+        "cung ky",
+        "bien dong",
+        "chenh lech",
+    ),
+    "rank_spec": ("top ", "cao nhat", "thap nhat", "lon nhat", "nho nhat", "hang dau", "dau tien"),
+    "filtered_measure": (
+        "da ",
+        "chua ",
+        "huy",
+        "thanh cong",
+        "that bai",
+        "qua han",
+        "hop le",
+        "khong hop le",
+        "so sanh",
+        "va tong",
+        "trong do",
+        "rieng ",
+        "co dieu kien",
+        "theo trang thai",
+    ),
+}
+_RANK_GROUP_CUES: tuple[str, ...] = ("moi ", "tung ", "theo tung", "theo moi")
+
+
+def _detect_needed_capabilities(question: str | None, previous_intent: dict[str, Any] | None) -> set[str]:
+    if question is None:
+        return set(_ADV_CAPABILITY_HINTS.keys())
+    q_norm = f" {_strip_accents(question)} "
+    needed: set[str] = set()
+    for cap, cues in _ADV_CAPABILITY_HINTS.items():
+        if cap == "rank_spec":
+            if any(c in q_norm for c in cues) and any(g in q_norm for g in _RANK_GROUP_CUES):
+                needed.add("rank_spec")
+        elif any(c in q_norm for c in cues):
+            needed.add(cap)
+    if previous_intent:
+        for cap in ("filter_group", "having", "calculations", "rank_spec"):
+            if previous_intent.get(cap):
+                needed.add(cap)
+        if any(isinstance(m, dict) and m.get("filter") for m in (previous_intent.get("measures") or [])):
+            needed.add("filtered_measure")
+    return needed
 def _build_system_prompt(
     model_summary: dict[str, Any],
     *,
@@ -391,7 +446,7 @@ def _build_system_prompt(
     verified_queries: list[dict[str, Any]] | None = None,
     question: str | None = None,
 ) -> str:
-    """Dựng system prompt compact; tính năng tùy chọn chỉ mô tả một dòng, không lặp ví dụ dài."""
+    """Dựng system prompt compact với Conditional Capability Injection để giảm token và tăng tỷ lệ trúng lần 1."""
     ref_now = now if now is not None else datetime.now(_VN_TZ)
     if ref_now.tzinfo is None:
         ref_now = ref_now.replace(tzinfo=_VN_TZ)
@@ -404,14 +459,28 @@ def _build_system_prompt(
     measures = list(model_summary.get("measures") or [])
     if measures:
         measures_lines = "\n".join(
-            f"{m['measure_id']}|{m['code']}|{m['label']}|{m.get('agg', '')}"
-            + (f"|syn:{m['synonyms']}" if m.get("synonyms") else "")
+            "|".join(
+                p
+                for p in (
+                    str(m["measure_id"]),
+                    m["code"],
+                    m["label"],
+                    str(m.get("agg") or ""),
+                    f"syn:{m['synonyms']}" if m.get("synonyms") else "",
+                )
+                if p
+            )
             for m in measures
         )
-        measure_hint = '{"measure_id":1} hoặc {"field_id":1,"aggregation":"SUM","alias":"?","filter":{?}}'
+        measure_hint = '{"measure_id":1}'
+        measure_rule = (
+            'Ưu tiên {"measure_id":id} có sẵn; chỉ dùng '
+            '{"field_id":id,"aggregation":"SUM|AVG|MIN|MAX|COUNT|COUNT_DISTINCT"} khi chưa có measure (không gộp cả hai).'
+        )
         measures_block = f"MEASURES id|code|label|agg:\n{measures_lines}\n"
     else:
-        measure_hint = '{"field_id":1,"aggregation":"SUM|AVG|MIN|MAX|COUNT|COUNT_DISTINCT","alias":"?","filter":{?}}'
+        measure_hint = '{"field_id":1,"aggregation":"SUM"}'
+        measure_rule = 'Dùng {"field_id":id,"aggregation":"SUM|AVG|MIN|MAX|COUNT|COUNT_DISTINCT"}.'
         measures_block = "MEASURES: chưa có measure sẵn; dùng field_id+aggregation.\n"
 
     prev_block = ""
@@ -423,41 +492,55 @@ def _build_system_prompt(
             "đổi đối tượng lọc thì thay filter cùng field_id. Câu hỏi mới thì tạo intent mới.\n"
         )
 
+    caps = _detect_needed_capabilities(question, previous_intent)
+    adv_parts: list[str] = []
+    if "filter_group" in caps:
+        adv_parts.append('filter_group={"logic":"AND|OR","conditions":[filter|filter_group]}')
+    if "having" in caps:
+        adv_parts.append('having=[{"measure_id":1,"operator":">","value":1}] lọc sau tổng hợp')
+    if "calculations" in caps:
+        adv_parts.append(
+            'calculations=[{"calc_type":"PCT_OF_TOTAL|PERIOD_OVER_PERIOD","measure_alias":"a","alias":"b",'
+            '"partition_by":[],"compare_mode":"PREVIOUS_PERIOD|SAME_PERIOD_LAST_YEAR","output_metric":"PCT_CHANGE|DIFF|PREVIOUS_VALUE"}]'
+        )
+    if "rank_spec" in caps:
+        adv_parts.append(
+            'rank_spec={"partition_by":["dim_alias"],"order_by_alias":"a","direction":"DESC|ASC","top_n":3} Top N/nhóm'
+        )
+    if "filtered_measure" in caps or "filter_group" in caps or "calculations" in caps:
+        adv_parts.append('measure.filter={"field_id":1,"operator":"=","value":"..."} cho tổng/đếm có điều kiện')
+    adv_block = f"Khóa nâng cao: {'; '.join(adv_parts)}.\n" if adv_parts else ""
+
     operators = "|".join(FILTER_OPERATORS)
     relative_dates = "|".join(RELATIVE_DATE_VALUES)
     return (
-        f"Bạn là Trợ lý AI Phân tích Dữ liệu cho mô hình '{model_summary['model_name']}'. "
+        f"Trợ lý AI Phân tích Dữ liệu cho '{model_summary['model_name']}'. "
         f"Hôm nay là {today_str} (Tháng {cur_month}, Quý {ref_now.year}-Q{cur_quarter}, giờ Việt Nam). "
-        "Chỉ trả 1 JSON object, không SQL/markdown.\n"
-        '{"intent_status":"READY|CLARIFY|UNSUPPORTED","clarify_message":null,'
-        '"intent":{"dimensions":[{"field_id":1,"date_part":"DAY|MONTH|QUARTER|YEAR?","alias":"?"}],'
+        "Trả 1 JSON object hợp lệ, không SQL/markdown.\n"
+        '{"intent_status":"READY","clarify_message":null,'
+        '"intent":{"dimensions":[{"field_id":1}],'
         f'"measures":[{measure_hint}],'
-        f'"filters":[{{"field_id":1,"operator":"{operators}","value":1}}],'
-        '"sorts":[{"target_type":"MEASURE|FIELD","id":1,"alias":"?","direction":"DESC|ASC"}],'
-        '"visual_type":"TABLE|MATRIX|BAR|LINE|PIE|KPI","limit":10000},'
-        '"chart_spec":{"chart_type":"table|matrix|bar|line|pie|kpi","title":"ngắn","x_field":"code|null","y_fields":[]},'
-        '"summary":"tối đa 1 câu"}\n'
+        '"filters":[{"field_id":1,"operator":"=","value":"..."}],'
+        '"sorts":[{"target_type":"MEASURE","id":1,"direction":"DESC"}],'
+        '"visual_type":"TABLE","limit":10000},'
+        '"chart_spec":{"chart_type":"table","title":"...","x_field":"CODE","y_fields":["CODE"]},'
+        '"summary":"<=1 câu"}\n'
+        f"{measure_rule} "
         "limit mặc định 10000; chỉ đặt nhỏ hơn khi user hỏi rõ Top N hoặc giới hạn số dòng. "
-        "alias ASCII không dấu (vd tong_doanh_thu). "
-        "MATRIX/matrix khi hỏi ma trận/bảng chéo (≥2 dimension + measure). "
-        "Bỏ khóa rỗng/null. Chỉ thêm khi cần: "
-        'filter_group={"logic":"AND|OR","conditions":[filter|filter_group]} cho điều kiện HOẶC; '
-        'having=[{"measure_id":1,"operator":">","value":1}] (hoặc field_id+aggregation thay measure_id) lọc sau tổng hợp; '
-        'calculations=[{"calc_type":"PCT_OF_TOTAL|PERIOD_OVER_PERIOD","measure_alias":"a","alias":"b","partition_by":[],"output_metric":"PCT_CHANGE|DIFF|PREVIOUS_VALUE"}] cho tỉ trọng/so kỳ; '
-        'rank_spec={"partition_by":["dim_alias"],"order_by_alias":"a","direction":"DESC|ASC","top_n":3} cho Top N mỗi nhóm; '
-        "measure.filter cho tổng/đếm có điều kiện.\n"
-        f"RELATIVE_DATE value: {relative_dates}. BETWEEN value=[from,to]. "
-        "date_part chỉ cho DATE/DATETIME; không lặp field measure vào dimensions. "
-        "Khớp samples đúng giá trị DB; trùng nhãn ưu tiên ai_preferred/synonyms. "
-        "Mơ hồ hoặc ngoài mô hình: intent_status=CLARIFY/UNSUPPORTED, giải thích ở clarify_message. "
+        "alias ASCII không dấu A-Z,0-9,_ (vd tong_doanh_thu). "
+        "visual_type: TABLE|MATRIX|BAR|LINE|PIE|KPI; chart_type: table|matrix|bar|line|pie|kpi (MATRIX/matrix khi hỏi ma trận/bảng chéo >=2 chiều+measure). "
+        "x_field/y_fields: code/alias cột. Bỏ khóa rỗng/null.\n"
+        f"{adv_block}"
+        f"Ops: {operators}. RELATIVE_DATE: {relative_dates}. BETWEEN: [from,to]. "
+        "date_part (DAY|MONTH|QUARTER|YEAR) chỉ cho DATE/DATETIME; không đưa measure vào dimensions. "
+        "Khớp samples; trùng nhãn ưu tiên ai_preferred/synonyms. "
+        "Mơ hồ/ngoài mô hình: CLARIFY|UNSUPPORTED + clarify_message. "
         "Chỉ dùng id dưới đây:\n"
-        f"FIELDS id|code|label|type (bảng trong []):\n{_fields_block(list(model_summary.get('fields') or []))}\n"
+        f"FIELDS id|code|label|type:\n{_fields_block(list(model_summary.get('fields') or []))}\n"
         f"{measures_block}"
         f"{_verified_queries_block(verified_queries, question)}"
         f"{prev_block}"
     )
-
-
 def _normalize_single_filter_dict(
     f: dict[str, Any],
     field_types: dict[int, str],
@@ -471,6 +554,10 @@ def _normalize_single_filter_dict(
     orig_op = op
     warnings_before = len(warnings)
     val = f.get("value")
+    if val is None and "values" in f and f.get("values") is not None:
+        val = f.get("values")
+    elif val is None and "from" in f and "to" in f:
+        val = [f.get("from"), f.get("to")]
 
     if field_types.get(fid) == "STRING":
         vals_to_chk = val if isinstance(val, list) else [val]
@@ -793,12 +880,14 @@ def _sanitize_intent_dict(
 
     if isinstance(out.get("rank_spec"), dict):
         rank = dict(out["rank_spec"])
-        if isinstance(rank.get("partition_by"), list):
-            rank["partition_by"] = [_remap_alias(str(p)) for p in rank["partition_by"] if str(p).strip()]
-        if rank.get("order_by_alias"):
+        if not rank.get("order_by_alias") or not rank.get("top_n"):
+            out["rank_spec"] = None
+            warnings.append("Đã bỏ qua rank_spec rỗng hoặc thiếu order_by_alias/top_n.")
+        else:
+            if isinstance(rank.get("partition_by"), list):
+                rank["partition_by"] = [_remap_alias(str(p)) for p in rank["partition_by"] if str(p).strip()]
             rank["order_by_alias"] = _remap_alias(str(rank["order_by_alias"]))
-        out["rank_spec"] = rank
-
+            out["rank_spec"] = rank
     sel_measure_ids = {int(m["measure_id"]) for m in clean_measures if m.get("measure_id")}
     sel_measure_field_ids = {int(m["field_id"]) for m in clean_measures if m.get("field_id")}
     sel_dim_field_ids = {int(d["field_id"]) for d in clean_dims}
@@ -1008,6 +1097,7 @@ def plan_question_with_ollama(
     allowed_field_codes: list[str] | set[str] | None = None,
     sample_values_map: dict[int, list[str]] | None = None,
     verified_queries: list[dict[str, Any]] | None = None,
+    thinking_level: ThinkingLevel | None = None,
     on_progress: Callable[[list[dict[str, Any]], dict[str, Any]], None] | None = None,
 ) -> AiAnalystQueryPlanDTO:
     """Sinh SemanticQueryIntent từ câu hỏi tiếng Việt qua LLM, kèm self-correction và trace realtime."""
@@ -1106,10 +1196,14 @@ def plan_question_with_ollama(
         t_call = time.perf_counter()
         try:
             if isinstance(client, BaseLLMProvider):
+                think_kw: dict[str, Any] = {}
+                if thinking_level is not None:
+                    think_kw["think_level"] = thinking_level
                 raw_content, metrics_dict = client.chat_completion(
                     messages,
                     temperature=0.1,
                     max_tokens=1536,
+                    **think_kw,
                 )
             else:
                 chat_kwargs: dict[str, Any] = {
@@ -1119,14 +1213,26 @@ def plan_question_with_ollama(
                     "options": {"temperature": 0.1, "num_predict": 800, "num_ctx": 6144},
                     "keep_alive": "10m",
                 }
-                if disable_think is not None:
-                    chat_kwargs["think"] = disable_think
+                if thinking_level == "off":
+                    eff_ollama_think: bool | str | None = False
+                elif thinking_level in ("low", "medium", "high"):
+                    eff_ollama_think = thinking_level
+                else:
+                    eff_ollama_think = disable_think
+                if eff_ollama_think is not None:
+                    chat_kwargs["think"] = eff_ollama_think
                 resp = client.chat(**chat_kwargs)
                 raw_content = resp.content
                 metrics_obj = getattr(resp, "metrics", None)
                 metrics_dict = (
                     metrics_obj.to_dict() if metrics_obj is not None and hasattr(metrics_obj, "to_dict") else {}
                 )
+                metrics_dict.setdefault("thinking_level", thinking_level or "auto")
+                raw_resp_dict = getattr(resp, "raw", None)
+                if isinstance(raw_resp_dict, dict):
+                    raw_msg_obj = raw_resp_dict.get("message")
+                    if isinstance(raw_msg_obj, dict) and raw_msg_obj.get("thinking"):
+                        metrics_dict["thoughts_preview"] = str(raw_msg_obj["thinking"]).strip()[:2000]
         except (OllamaClientError, OcrLlmError) as exc:
             call_ms = int((time.perf_counter() - t_call) * 1000)
             err_msg = getattr(exc, "message", str(exc))
@@ -1156,8 +1262,10 @@ def plan_question_with_ollama(
             ptok = int(metrics_dict.get("prompt_tokens") or 0)
             etok = int(metrics_dict.get("eval_tokens") or 0)
             ttok = int(metrics_dict.get("thoughts_tokens") or 0)
-            if ptok or etok or ttok:
-                tok_note = f" (prompt {ptok} tok, thinking {ttok} tok, sinh {etok} tok)"
+            tlvl = str(metrics_dict.get("thinking_level") or thinking_level or "").strip()
+            think_tag = f"think={tlvl}, " if tlvl else ""
+            if ptok or etok or ttok or tlvl:
+                tok_note = f" ({think_tag}prompt {ptok} tok, thinking {ttok} tok, sinh {etok} tok)"
 
         try:
             parsed = _parse_ollama_json(raw_content)

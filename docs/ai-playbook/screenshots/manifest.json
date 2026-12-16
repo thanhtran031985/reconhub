@@ -1,15 +1,33 @@
 {
-  "generated_at": "2026-12-11T08:49:21.575542+00:00",
+  "generated_at": "2026-12-16T05:30:51.467661+00:00",
   "viewport": "1440x900",
   "items": [
     {
-      "screen_code": "SCR_DASHBOARD",
+      "screen_code": "SCR_AI_ANALYST",
       "id": "screen_main",
-      "title": "Dashboard tổng quan hệ thống",
+      "title": "Không gian hỏi đáp dữ liệu tự nhiên trên Semantic Model",
       "kind": "SCREEN",
-      "rel_path": "SCR_DASHBOARD/screen_main.png",
+      "rel_path": "SCR_AI_ANALYST/screen_main.png",
       "viewport": "1440x900",
-      "captured_at": "2026-12-11T08:46:50.644337+00:00"
+      "captured_at": "2026-12-16T05:30:49.052295+00:00"
+    },
+    {
+      "screen_code": "SCR_AI_ANALYST",
+      "id": "modal_llm_fields",
+      "title": "Modal cấu hình cây trường dữ liệu cho phép gửi LLM",
+      "kind": "MODAL",
+      "rel_path": "SCR_AI_ANALYST/modal_llm_fields.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:30:49.910706+00:00"
+    },
+    {
+      "screen_code": "SCR_AI_ANALYST",
+      "id": "feature_sql_slider",
+      "title": "Thanh Kiểm chứng & SQL biên dịch an toàn",
+      "kind": "MODAL",
+      "rel_path": "SCR_AI_ANALYST/feature_sql_slider.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:30:50.973656+00:00"
     },
     {
       "screen_code": "SCR_AI_PLAYBOOK",
@@ -18,7 +36,7 @@
       "kind": "SCREEN",
       "rel_path": "SCR_AI_PLAYBOOK/screen_main.png",
       "viewport": "1440x900",
-      "captured_at": "2026-12-11T08:47:16.922767+00:00"
+      "captured_at": "2026-12-16T05:29:04.262527+00:00"
     },
     {
       "screen_code": "SCR_AI_PLAYBOOK",
@@ -27,7 +45,7 @@
       "kind": "FEATURE",
       "rel_path": "SCR_AI_PLAYBOOK/feature_prompt_gen.png",
       "viewport": "1440x900",
-      "captured_at": "2026-12-11T08:47:17.688341+00:00"
+      "captured_at": "2026-12-16T05:29:04.981587+00:00"
     },
     {
       "screen_code": "SCR_AI_PLAYBOOK",
@@ -36,7 +54,7 @@
       "kind": "FEATURE",
       "rel_path": "SCR_AI_PLAYBOOK/feature_cross_ai.png",
       "viewport": "1440x900",
-      "captured_at": "2026-12-11T08:47:18.453523+00:00"
+      "captured_at": "2026-12-16T05:29:05.694397+00:00"
     },
     {
       "screen_code": "SCR_AI_PLAYBOOK",
@@ -45,7 +63,7 @@
       "kind": "MODAL",
       "rel_path": "SCR_AI_PLAYBOOK/modal_export.png",
       "viewport": "1440x900",
-      "captured_at": "2026-12-11T08:47:19.514443+00:00"
+      "captured_at": "2026-12-16T05:29:06.684282+00:00"
     },
     {
       "screen_code": "SCR_AI_PLAYBOOK",
@@ -54,7 +72,7 @@
       "kind": "MODAL",
       "rel_path": "SCR_AI_PLAYBOOK/modal_new_item.png",
       "viewport": "1440x900",
-      "captured_at": "2026-12-11T08:47:20.758899+00:00"
+      "captured_at": "2026-12-16T05:29:08.034795+00:00"
     },
     {
       "screen_code": "SCR_APPROVAL_WORKFLOWS",
@@ -63,7 +81,7 @@
       "kind": "SCREEN",
       "rel_path": "SCR_APPROVAL_WORKFLOWS/screen_main.png",
       "viewport": "1440x900",
-      "captured_at": "2026-12-11T08:47:22.131744+00:00"
+      "captured_at": "2026-12-16T05:27:46.670491+00:00"
     },
     {
       "screen_code": "SCR_APPROVAL_WORKFLOWS",
@@ -72,7 +90,7 @@
       "kind": "FEATURE",
       "rel_path": "SCR_APPROVAL_WORKFLOWS/feature_new_workflow.png",
       "viewport": "1440x900",
-      "captured_at": "2026-12-11T08:47:26.092541+00:00"
+      "captured_at": "2026-12-16T05:27:48.746011+00:00"
     },
     {
       "screen_code": "SCR_APPROVAL_WORKFLOWS",
@@ -81,70 +99,7 @@
       "kind": "MODAL",
       "rel_path": "SCR_APPROVAL_WORKFLOWS/modal_dryrun.png",
       "viewport": "1440x900",
-      "captured_at": "2026-12-11T08:47:27.052161+00:00"
-    },
-    {
-      "screen_code": "SCR_DATA_MODEL_EXPLORER",
-      "id": "screen_main",
-      "title": "Khám phá mô hình dữ liệu & kiểm tra drift",
-      "kind": "SCREEN",
-      "rel_path": "SCR_DATA_MODEL_EXPLORER/screen_main.png",
-      "viewport": "1440x900",
-      "captured_at": "2026-12-11T08:49:11.691607+00:00"
-    },
-    {
-      "screen_code": "SCR_TEMPLATES_CATALOG",
-      "id": "screen_main",
-      "title": "Danh sách Template đối soát",
-      "kind": "SCREEN",
-      "rel_path": "SCR_TEMPLATES_CATALOG/screen_main.png",
-      "viewport": "1440x900",
-      "captured_at": "2026-12-11T08:49:12.887204+00:00"
-    },
-    {
-      "screen_code": "SCR_NEW_RUN",
-      "id": "screen_main",
-      "title": "Màn hình khởi tạo lượt đối soát",
-      "kind": "SCREEN",
-      "rel_path": "SCR_NEW_RUN/screen_main.png",
-      "viewport": "1440x900",
-      "captured_at": "2026-12-11T08:49:14.253361+00:00"
-    },
-    {
-      "screen_code": "SCR_RUN_HISTORY",
-      "id": "screen_main",
-      "title": "Lịch sử chạy đối soát & dữ liệu tạm",
-      "kind": "SCREEN",
-      "rel_path": "SCR_RUN_HISTORY/screen_main.png",
-      "viewport": "1440x900",
-      "captured_at": "2026-12-11T08:49:15.813809+00:00"
-    },
-    {
-      "screen_code": "SCR_ISSUE_HANDLING",
-      "id": "screen_main",
-      "title": "Danh sách & xử lý sai lệch",
-      "kind": "SCREEN",
-      "rel_path": "SCR_ISSUE_HANDLING/screen_main.png",
-      "viewport": "1440x900",
-      "captured_at": "2026-12-11T08:49:17.178408+00:00"
-    },
-    {
-      "screen_code": "SCR_DATA_SOURCES_MIGRATION",
-      "id": "screen_main",
-      "title": "Kết nối nguồn dữ liệu Oracle",
-      "kind": "SCREEN",
-      "rel_path": "SCR_DATA_SOURCES_MIGRATION/screen_main.png",
-      "viewport": "1440x900",
-      "captured_at": "2026-12-11T08:49:18.377046+00:00"
-    },
-    {
-      "screen_code": "SCR_USERS_ROLES_MENUS_SSO",
-      "id": "screen_main",
-      "title": "Danh sách tài khoản & phân quyền",
-      "kind": "SCREEN",
-      "rel_path": "SCR_USERS_ROLES_MENUS_SSO/screen_main.png",
-      "viewport": "1440x900",
-      "captured_at": "2026-12-11T08:49:19.721330+00:00"
+      "captured_at": "2026-12-16T05:27:49.578895+00:00"
     },
     {
       "screen_code": "SCR_AUTH_SESSION_FLOW",
@@ -153,7 +108,448 @@
       "kind": "SCREEN",
       "rel_path": "SCR_AUTH_SESSION_FLOW/screen_main.png",
       "viewport": "1440x900",
-      "captured_at": "2026-12-11T08:49:21.430424+00:00"
+      "captured_at": "2026-12-16T05:28:37.111910+00:00"
+    },
+    {
+      "screen_code": "SCR_AUTH_SESSION_FLOW",
+      "id": "feature_forgot_password",
+      "title": "Màn hình yêu cầu đặt lại mật khẩu an toàn",
+      "kind": "FEATURE",
+      "rel_path": "SCR_AUTH_SESSION_FLOW/feature_forgot_password.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:38.204593+00:00"
+    },
+    {
+      "screen_code": "SCR_BATCH_DEFINITIONS",
+      "id": "screen_main",
+      "title": "Danh sách Bộ đối soát nhiều Template",
+      "kind": "SCREEN",
+      "rel_path": "SCR_BATCH_DEFINITIONS/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:34.001709+00:00"
+    },
+    {
+      "screen_code": "SCR_BATCH_DEFINITIONS",
+      "id": "feature_batch_detail",
+      "title": "Biên tập danh sách Template trong Bộ đối soát",
+      "kind": "FEATURE",
+      "rel_path": "SCR_BATCH_DEFINITIONS/feature_batch_detail.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:35.251886+00:00"
+    },
+    {
+      "screen_code": "SCR_BATCH_RUN_STUDIO",
+      "id": "screen_main",
+      "title": "Khởi tạo & theo dõi phiên chạy Bộ đối soát",
+      "kind": "SCREEN",
+      "rel_path": "SCR_BATCH_RUN_STUDIO/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:36.475724+00:00"
+    },
+    {
+      "screen_code": "SCR_BATCH_RUN_STUDIO",
+      "id": "feature_batch_result",
+      "title": "Tổng hợp kết quả phiên chạy Bộ đối soát",
+      "kind": "FEATURE",
+      "rel_path": "SCR_BATCH_RUN_STUDIO/feature_batch_result.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:37.493264+00:00"
+    },
+    {
+      "screen_code": "SCR_DASHBOARD",
+      "id": "screen_main",
+      "title": "Dashboard tổng quan hệ thống",
+      "kind": "SCREEN",
+      "rel_path": "SCR_DASHBOARD/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:20.366474+00:00"
+    },
+    {
+      "screen_code": "SCR_DATASET_CORE",
+      "id": "screen_main",
+      "title": "Quản lý cấu trúc bảng Dataset & lịch sử nạp",
+      "kind": "SCREEN",
+      "rel_path": "SCR_DATASET_CORE/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:30:42.709263+00:00"
+    },
+    {
+      "screen_code": "SCR_DATA_MODEL_EXPLORER",
+      "id": "screen_main",
+      "title": "Khám phá mô hình dữ liệu & sơ đồ quan hệ ER",
+      "kind": "SCREEN",
+      "rel_path": "SCR_DATA_MODEL_EXPLORER/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:30:44.619230+00:00"
+    },
+    {
+      "screen_code": "SCR_DATA_MODEL_EXPLORER",
+      "id": "modal_schema_history",
+      "title": "Drawer Lịch sử thay đổi phiên bản Schema",
+      "kind": "MODAL",
+      "rel_path": "SCR_DATA_MODEL_EXPLORER/modal_schema_history.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:30:45.907910+00:00"
+    },
+    {
+      "screen_code": "SCR_DATA_SOURCES_MIGRATION",
+      "id": "screen_main",
+      "title": "Kết nối nguồn dữ liệu & quản trị Metadata",
+      "kind": "SCREEN",
+      "rel_path": "SCR_DATA_SOURCES_MIGRATION/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:40.147573+00:00"
+    },
+    {
+      "screen_code": "SCR_DYNAMIC_FORM_DESIGNER",
+      "id": "screen_main",
+      "title": "Thiết kế trường mở rộng CORE + EXT & bố cục biểu mẫu",
+      "kind": "SCREEN",
+      "rel_path": "SCR_DYNAMIC_FORM_DESIGNER/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:15.250759+00:00"
+    },
+    {
+      "screen_code": "SCR_INTEGRATIONS_WEBHOOKS",
+      "id": "screen_main",
+      "title": "Quản lý REST API Connector, Luồng tích hợp & Webhook",
+      "kind": "SCREEN",
+      "rel_path": "SCR_INTEGRATIONS_WEBHOOKS/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:43.971865+00:00"
+    },
+    {
+      "screen_code": "SCR_INTERNAL_CHAT",
+      "id": "screen_main",
+      "title": "Không gian trao đổi nội bộ & đính kèm chứng từ",
+      "kind": "SCREEN",
+      "rel_path": "SCR_INTERNAL_CHAT/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:01.291277+00:00"
+    },
+    {
+      "screen_code": "SCR_ISSUE_HANDLING",
+      "id": "screen_main",
+      "title": "Danh sách & giải trình sai lệch đối soát",
+      "kind": "SCREEN",
+      "rel_path": "SCR_ISSUE_HANDLING/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:39.025726+00:00"
+    },
+    {
+      "screen_code": "SCR_LOOKUPS_CATALOG",
+      "id": "screen_main",
+      "title": "Quản trị danh mục dùng chung hai cấp Type & Code",
+      "kind": "SCREEN",
+      "rel_path": "SCR_LOOKUPS_CATALOG/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:14.068167+00:00"
+    },
+    {
+      "screen_code": "SCR_MAIL_TEMPLATE_STUDIO",
+      "id": "screen_main",
+      "title": "Thiết kế mẫu email đa phiên bản & biến động",
+      "kind": "SCREEN",
+      "rel_path": "SCR_MAIL_TEMPLATE_STUDIO/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:59.980656+00:00"
+    },
+    {
+      "screen_code": "SCR_NEW_RUN",
+      "id": "screen_main",
+      "title": "Màn hình khởi tạo lượt đối soát",
+      "kind": "SCREEN",
+      "rel_path": "SCR_NEW_RUN/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:29.709968+00:00"
+    },
+    {
+      "screen_code": "SCR_OCR_DOCUMENT_STUDIO",
+      "id": "screen_main",
+      "title": "Quét & Duyệt chứng từ OCR",
+      "kind": "SCREEN",
+      "rel_path": "SCR_OCR_DOCUMENT_STUDIO/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:52.786496+00:00"
+    },
+    {
+      "screen_code": "SCR_OCR_DOCUMENT_STUDIO",
+      "id": "feature_doctypes",
+      "title": "Loại chứng từ & Quy tắc đối tác",
+      "kind": "FEATURE",
+      "rel_path": "SCR_OCR_DOCUMENT_STUDIO/feature_doctypes.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:54.222391+00:00"
+    },
+    {
+      "screen_code": "SCR_OCR_DOCUMENT_STUDIO",
+      "id": "feature_providers",
+      "title": "Cấu hình Multi-LLM Provider",
+      "kind": "FEATURE",
+      "rel_path": "SCR_OCR_DOCUMENT_STUDIO/feature_providers.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:55.570356+00:00"
+    },
+    {
+      "screen_code": "SCR_OCR_DOCUMENT_STUDIO",
+      "id": "feature_channels",
+      "title": "Kênh nạp tự động",
+      "kind": "FEATURE",
+      "rel_path": "SCR_OCR_DOCUMENT_STUDIO/feature_channels.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:56.732564+00:00"
+    },
+    {
+      "screen_code": "SCR_OPS_INCIDENTS_WORKFLOW",
+      "id": "screen_main",
+      "title": "Phiếu báo lỗi, điều phối chia team & trao đổi xử lý",
+      "kind": "SCREEN",
+      "rel_path": "SCR_OPS_INCIDENTS_WORKFLOW/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:29:14.407753+00:00"
+    },
+    {
+      "screen_code": "SCR_OPS_INCIDENTS_WORKFLOW",
+      "id": "feature_sys_events",
+      "title": "Nhật ký chạy AI Analyst & giám sát lỗi hệ thống",
+      "kind": "FEATURE",
+      "rel_path": "SCR_OPS_INCIDENTS_WORKFLOW/feature_sys_events.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:29:15.641797+00:00"
+    },
+    {
+      "screen_code": "SCR_OPS_INCIDENTS_WORKFLOW",
+      "id": "feature_bug_analytics",
+      "title": "Báo cáo tiến độ xử lý Bug & SLA theo nhóm",
+      "kind": "FEATURE",
+      "rel_path": "SCR_OPS_INCIDENTS_WORKFLOW/feature_bug_analytics.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:29:16.330549+00:00"
+    },
+    {
+      "screen_code": "SCR_OPS_INCIDENTS_WORKFLOW",
+      "id": "feature_my_incidents",
+      "title": "Màn hình theo dõi lỗi đã gửi dành cho người dùng",
+      "kind": "FEATURE",
+      "rel_path": "SCR_OPS_INCIDENTS_WORKFLOW/feature_my_incidents.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:29:17.524778+00:00"
+    },
+    {
+      "screen_code": "SCR_REPORT_ADMIN_LOV",
+      "id": "screen_main",
+      "title": "Quản trị mẫu báo cáo SQL & phân quyền hiển thị",
+      "kind": "SCREEN",
+      "rel_path": "SCR_REPORT_ADMIN_LOV/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:11.555769+00:00"
+    },
+    {
+      "screen_code": "SCR_REPORT_ADMIN_LOV",
+      "id": "feature_shared_lovs",
+      "title": "Thư viện danh mục tham số dùng chung (Shared LOV)",
+      "kind": "FEATURE",
+      "rel_path": "SCR_REPORT_ADMIN_LOV/feature_shared_lovs.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:12.812806+00:00"
+    },
+    {
+      "screen_code": "SCR_REPORT_CENTER_VIEWER",
+      "id": "screen_main",
+      "title": "Danh mục báo cáo nghiệp vụ cho người dùng",
+      "kind": "SCREEN",
+      "rel_path": "SCR_REPORT_CENTER_VIEWER/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:08.101874+00:00"
+    },
+    {
+      "screen_code": "SCR_REPORT_CENTER_VIEWER",
+      "id": "feature_report_viewer",
+      "title": "Trình xem báo cáo & bộ lọc tham số động",
+      "kind": "FEATURE",
+      "rel_path": "SCR_REPORT_CENTER_VIEWER/feature_report_viewer.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:09.098044+00:00"
+    },
+    {
+      "screen_code": "SCR_REPORT_CENTER_VIEWER",
+      "id": "feature_report_runs",
+      "title": "Lịch sử chạy báo cáo & tải file xuất",
+      "kind": "FEATURE",
+      "rel_path": "SCR_REPORT_CENTER_VIEWER/feature_report_runs.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:10.355434+00:00"
+    },
+    {
+      "screen_code": "SCR_REPORT_STUDIO",
+      "id": "screen_main",
+      "title": "Trung tâm quản lý báo cáo Semantic Model",
+      "kind": "SCREEN",
+      "rel_path": "SCR_REPORT_STUDIO/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:05.331584+00:00"
+    },
+    {
+      "screen_code": "SCR_REPORT_STUDIO",
+      "id": "feature_report_designer",
+      "title": "Không gian thiết kế biểu đồ, bảng & tham số báo cáo",
+      "kind": "FEATURE",
+      "rel_path": "SCR_REPORT_STUDIO/feature_report_designer.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:06.644148+00:00"
+    },
+    {
+      "screen_code": "SCR_RUN_HISTORY",
+      "id": "screen_main",
+      "title": "Lịch sử chạy đối soát & quản lý dữ liệu tạm",
+      "kind": "SCREEN",
+      "rel_path": "SCR_RUN_HISTORY/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:32.649233+00:00"
+    },
+    {
+      "screen_code": "SCR_RUN_RESULT",
+      "id": "screen_main",
+      "title": "Tổng quan KPI & bảng chi tiết kết quả đối soát",
+      "kind": "SCREEN",
+      "rel_path": "SCR_RUN_RESULT/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:30.984055+00:00"
+    },
+    {
+      "screen_code": "SCR_SEMANTIC_MODEL_STUDIO",
+      "id": "screen_main",
+      "title": "Danh mục Semantic Model báo cáo",
+      "kind": "SCREEN",
+      "rel_path": "SCR_SEMANTIC_MODEL_STUDIO/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:02.615885+00:00"
+    },
+    {
+      "screen_code": "SCR_SEMANTIC_MODEL_STUDIO",
+      "id": "feature_model_designer",
+      "title": "Canvas thiết kế bảng, quan hệ, Measure & RLS",
+      "kind": "FEATURE",
+      "rel_path": "SCR_SEMANTIC_MODEL_STUDIO/feature_model_designer.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:03.982265+00:00"
+    },
+    {
+      "screen_code": "SCR_SYSTEM_SETTINGS_NOTIF_QUEUE",
+      "id": "screen_main",
+      "title": "Cấu hình tham số vận hành hệ thống & SMTP/Telegram",
+      "kind": "SCREEN",
+      "rel_path": "SCR_SYSTEM_SETTINGS_NOTIF_QUEUE/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:32.971563+00:00"
+    },
+    {
+      "screen_code": "SCR_SYSTEM_SETTINGS_NOTIF_QUEUE",
+      "id": "feature_notifications",
+      "title": "Trung tâm thông báo trong ứng dụng",
+      "kind": "FEATURE",
+      "rel_path": "SCR_SYSTEM_SETTINGS_NOTIF_QUEUE/feature_notifications.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:34.018427+00:00"
+    },
+    {
+      "screen_code": "SCR_SYSTEM_SETTINGS_NOTIF_QUEUE",
+      "id": "feature_queue_health",
+      "title": "Giám sát hàng đợi bất đồng bộ & sức khỏe Worker",
+      "kind": "FEATURE",
+      "rel_path": "SCR_SYSTEM_SETTINGS_NOTIF_QUEUE/feature_queue_health.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:35.013869+00:00"
+    },
+    {
+      "screen_code": "SCR_TEMPLATES_CATALOG",
+      "id": "screen_main",
+      "title": "Danh sách Template đối soát",
+      "kind": "SCREEN",
+      "rel_path": "SCR_TEMPLATES_CATALOG/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:21.830643+00:00"
+    },
+    {
+      "screen_code": "SCR_TEMPLATES_CATALOG",
+      "id": "modal_import",
+      "title": "Modal Nhập cấu hình Template từ JSON",
+      "kind": "MODAL",
+      "rel_path": "SCR_TEMPLATES_CATALOG/modal_import.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:22.623060+00:00"
+    },
+    {
+      "screen_code": "SCR_TEMPLATES_CATALOG",
+      "id": "feature_diagram",
+      "title": "Sơ đồ diễn giải luồng dữ liệu Template",
+      "kind": "FEATURE",
+      "rel_path": "SCR_TEMPLATES_CATALOG/feature_diagram.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:25.774204+00:00"
+    },
+    {
+      "screen_code": "SCR_TEMPLATE_WIZARD",
+      "id": "screen_main",
+      "title": "Đăng ký mới Template đối soát (Wizard)",
+      "kind": "SCREEN",
+      "rel_path": "SCR_TEMPLATE_WIZARD/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:27.126609+00:00"
+    },
+    {
+      "screen_code": "SCR_TEMPLATE_WIZARD",
+      "id": "feature_edit_template",
+      "title": "Chỉnh sửa phiên bản Template hiện có",
+      "kind": "FEATURE",
+      "rel_path": "SCR_TEMPLATE_WIZARD/feature_edit_template.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:27:28.158410+00:00"
+    },
+    {
+      "screen_code": "SCR_USERS_ROLES_MENUS_SSO",
+      "id": "screen_main",
+      "title": "Danh sách tài khoản người dùng & trạng thái",
+      "kind": "SCREEN",
+      "rel_path": "SCR_USERS_ROLES_MENUS_SSO/screen_main.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:25.738894+00:00"
+    },
+    {
+      "screen_code": "SCR_USERS_ROLES_MENUS_SSO",
+      "id": "feature_roles",
+      "title": "Ma trận vai trò & phân quyền RBAC",
+      "kind": "FEATURE",
+      "rel_path": "SCR_USERS_ROLES_MENUS_SSO/feature_roles.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:26.682499+00:00"
+    },
+    {
+      "screen_code": "SCR_USERS_ROLES_MENUS_SSO",
+      "id": "feature_menus",
+      "title": "Quản trị cấu trúc nhóm & menu điều hướng",
+      "kind": "FEATURE",
+      "rel_path": "SCR_USERS_ROLES_MENUS_SSO/feature_menus.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:29.071644+00:00"
+    },
+    {
+      "screen_code": "SCR_USERS_ROLES_MENUS_SSO",
+      "id": "feature_sso_flow",
+      "title": "Kiến trúc xác thực tập trung Multi-SSO (OIDC)",
+      "kind": "FEATURE",
+      "rel_path": "SCR_USERS_ROLES_MENUS_SSO/feature_sso_flow.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:30.352762+00:00"
+    },
+    {
+      "screen_code": "SCR_USERS_ROLES_MENUS_SSO",
+      "id": "feature_account",
+      "title": "Hồ sơ tài khoản cá nhân & bảo mật phiên",
+      "kind": "FEATURE",
+      "rel_path": "SCR_USERS_ROLES_MENUS_SSO/feature_account.png",
+      "viewport": "1440x900",
+      "captured_at": "2026-12-16T05:28:31.361337+00:00"
     }
   ]
 }

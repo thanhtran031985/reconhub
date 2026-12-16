@@ -219,8 +219,33 @@ def download_ai_playbook_kit() -> Any:
             ),
             400,
         )
+    except ValueError as exc:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "code": ErrorCode.VALIDATION_ERROR,
+                    "message": str(exc) or "Tham số đóng gói Starter Kit không hợp lệ.",
+                    "details": [],
+                }
+            ),
+            400,
+        )
 
-    res = export_starter_kit_zip(ctx, dto)
+    try:
+        res = export_starter_kit_zip(ctx, dto)
+    except ValueError as exc:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "code": ErrorCode.VALIDATION_ERROR,
+                    "message": str(exc) or "Tham số đóng gói Starter Kit không hợp lệ.",
+                    "details": [],
+                }
+            ),
+            400,
+        )
     if not res.ok or not isinstance(res.data, dict):
         if res.code == ErrorCode.UNAUTHENTICATED:
             abort(401)
@@ -247,15 +272,56 @@ def download_ai_playbook_kit() -> Any:
 
 @kb_bp.route("/download/ai-playbook-bundle", methods=["GET"])
 def download_ai_playbook_bundle() -> Any:
-    """Tải tệp trao đổi liên dự án ``kb-bundle.json``."""
+    """Tải tệp trao đổi liên dự án ``kb-bundle.json`` đã lọc phạm vi và khử bí mật."""
     ctx = _require_kb_ctx()
-    project_code = request.args.get("project_code")
-    res = export_kb_bundle_json(ctx, project_code=project_code)
+    args = request.args
+    project_code = args.get("project_code")
+    export_mode = args.get("export_mode") or args.get("mode")
+    raw_tiers = args.getlist("tiers") or args.getlist("include_tiers")
+    include_tiers = _parse_str_list(raw_tiers) if raw_tiers else None
+    raw_packs = args.getlist("stack_packs")
+    stack_packs = _parse_str_list(raw_packs) if raw_packs else None
+    target_stack = args.get("target_stack")
+
+    raw_inc_bp = args.get("include_blueprints")
+    if raw_inc_bp is None:
+        raw_inc_bp = args.get("include_screen_blueprints")
+    include_blueprints = _parse_bool(raw_inc_bp, default=True) if raw_inc_bp is not None else None
+
+    raw_inc_tasks = args.get("include_task_artifacts")
+    if raw_inc_tasks is None:
+        raw_inc_tasks = args.get("include_tasks")
+    include_tasks = _parse_bool(raw_inc_tasks, default=True) if raw_inc_tasks is not None else None
+
+    try:
+        res = export_kb_bundle_json(
+            ctx,
+            project_code=project_code,
+            export_mode=export_mode,
+            include_tiers=include_tiers,
+            stack_packs=stack_packs,
+            target_stack=target_stack,
+            include_screen_blueprints=include_blueprints,
+            include_task_artifacts=include_tasks,
+        )
+    except ValueError as exc:
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "code": ErrorCode.VALIDATION_ERROR,
+                    "message": str(exc) or "Tham số xuất gói kb-bundle.json không hợp lệ.",
+                }
+            ),
+            400,
+        )
     if not res.ok or not isinstance(res.data, dict):
         if res.code == ErrorCode.UNAUTHENTICATED:
             abort(401)
         if res.code in (ErrorCode.FORBIDDEN, ErrorCode.MENU_HIDDEN, ErrorCode.MENU_REMOVED):
             abort(403)
+        if res.code == ErrorCode.VALIDATION_ERROR:
+            return jsonify({"ok": False, "code": res.code, "message": res.message}), 400
         abort(500)
 
     json_bytes = (
@@ -287,4 +353,6 @@ def download_kb_screenshot(screen_code: str, filename: str) -> Any:
         if exc.code == ErrorCode.NOT_FOUND:
             return jsonify({"ok": False, "code": exc.code, "message": exc.message}), 404
         abort(500)
-    return send_file(path, mimetype="image/png", conditional=True)
+    resp = send_file(path, mimetype="image/png", conditional=True)
+    resp.headers["Cache-Control"] = "private, no-cache"
+    return resp

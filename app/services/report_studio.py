@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any
 
 from pydantic import ValidationError
@@ -868,10 +869,12 @@ def pivot_visual_rows(
     rows: list[dict[str, Any]],
     *,
     unbounded: bool = False,
-    max_rows: int = _MATRIX_MAX_ROWS,
-    max_cols: int = _MATRIX_MAX_COLS,
+    max_rows: int | None = None,
+    max_cols: int | None = None,
 ) -> dict[str, Any]:
     """Dựng bảng pivot server-side cho visual MATRIX theo well ROWS/COLUMNS/VALUES."""
+    eff_max_rows = int(max_rows) if max_rows is not None else _MATRIX_MAX_ROWS
+    eff_max_cols = int(max_cols) if max_cols is not None else _MATRIX_MAX_COLS
     by_role: dict[str, str] = {}
     for col in columns:
         role = str(col.get("well_role") or "").upper()
@@ -886,8 +889,8 @@ def pivot_visual_rows(
             "truncated": False,
             "total_row_headers": 0,
             "total_col_headers": 0,
-            "display_max_rows": max_rows,
-            "display_max_cols": max_cols,
+            "display_max_rows": eff_max_rows,
+            "display_max_cols": eff_max_cols,
         }
     row_field = by_role.get("ROWS") or col_names[0]
     col_field = by_role.get("COLUMNS") or (col_names[1] if len(col_names) > 1 else col_names[0])
@@ -898,8 +901,8 @@ def pivot_visual_rows(
         col_field,
         value_field,
         unbounded=unbounded,
-        max_rows=max_rows,
-        max_cols=max_cols,
+        max_rows=eff_max_rows,
+        max_cols=eff_max_cols,
     )
 
 
@@ -1108,10 +1111,12 @@ def _pivot_matrix(
     value_field: str,
     *,
     unbounded: bool = False,
-    max_rows: int = _MATRIX_MAX_ROWS,
-    max_cols: int = _MATRIX_MAX_COLS,
+    max_rows: int | None = None,
+    max_cols: int | None = None,
 ) -> dict[str, Any]:
     """Pivot kết quả ma trận; caller có thể nới giới hạn hiển thị, Viewer truyền unbounded=True để lấy đủ."""
+    eff_max_rows = int(max_rows) if max_rows is not None else _MATRIX_MAX_ROWS
+    eff_max_cols = int(max_cols) if max_cols is not None else _MATRIX_MAX_COLS
     row_headers: list[Any] = []
     col_headers: list[Any] = []
     seen_rows: set[Any] = set()
@@ -1125,15 +1130,26 @@ def _pivot_matrix(
         if ck not in seen_cols:
             seen_cols.add(ck)
             col_headers.append(ck)
-        cells_map[(rk, ck)] = r.get(value_field)
+        val = r.get(value_field)
+        key = (rk, ck)
+        if (
+            key in cells_map
+            and isinstance(cells_map[key], (int, float, Decimal))
+            and not isinstance(cells_map[key], bool)
+            and isinstance(val, (int, float, Decimal))
+            and not isinstance(val, bool)
+        ):
+            cells_map[key] = cells_map[key] + val
+        else:
+            cells_map[key] = val
     total_row_headers = len(row_headers)
     total_col_headers = len(col_headers)
     if unbounded:
         truncated = False
     else:
-        truncated = total_row_headers > max_rows or total_col_headers > max_cols
-        row_headers = row_headers[:max_rows]
-        col_headers = col_headers[:max_cols]
+        truncated = total_row_headers > eff_max_rows or total_col_headers > eff_max_cols
+        row_headers = row_headers[:eff_max_rows]
+        col_headers = col_headers[:eff_max_cols]
     cells = [
         [cells_map.get((rk, ck)) for ck in col_headers] for rk in row_headers
     ]
@@ -1144,8 +1160,8 @@ def _pivot_matrix(
         "truncated": truncated,
         "total_row_headers": total_row_headers,
         "total_col_headers": total_col_headers,
-        "display_max_rows": max_rows,
-        "display_max_cols": max_cols,
+        "display_max_rows": eff_max_rows,
+        "display_max_cols": eff_max_cols,
     }
 
 

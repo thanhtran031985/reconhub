@@ -402,9 +402,42 @@ def _format_meta_list(value: Any) -> str:
     return ""
 
 
+def _is_safe_task_dir_token(value: str) -> bool:
+    """Chỉ chấp nhận tên thư mục task đơn cấp an toàn (không chứa `/`, `\\`, `..`, `:`)."""
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or "\x00" in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ":" in cleaned
+        or ".." in cleaned
+        or cleaned.startswith(".")
+    ):
+        return False
+    return True
+
+
+def _is_safe_screenshot_rel_path(value: str) -> bool:
+    """Chỉ chấp nhận đường dẫn tương đối an toàn trong `screenshots/` (không traversal, không URL ngoài)."""
+    cleaned = value.strip()
+    if (
+        not cleaned
+        or "\x00" in cleaned
+        or "\\" in cleaned
+        or ":" in cleaned
+        or cleaned.startswith("/")
+    ):
+        return False
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts or any(p in {".", ".."} for p in parts):
+        return False
+    return True
+
+
 def _format_task_artifact_refs(raw_tasks: Any) -> str:
     """Định dạng danh sách `related_tasks` thành tham chiếu `task-artifacts/<task_dir>/{task,plan,decisions,checklist}.md`."""
-    if not isinstance(raw_tasks, Sequence) or isinstance(raw_tasks, (str, bytes)):
+    if not isinstance(raw_tasks, Sequence) or isinstance(raw_tasks, (str, bytes)) or not raw_tasks:
         return ""
     refs: list[str] = []
     seen: set[str] = set()
@@ -414,7 +447,7 @@ def _format_task_artifact_refs(raw_tasks: Any) -> str:
             if isinstance(entry, Mapping)
             else str(entry or "").strip()
         )
-        if not task_dir or task_dir in seen:
+        if not _is_safe_task_dir_token(task_dir) or task_dir in seen:
             continue
         seen.add(task_dir)
         refs.append(f"`task-artifacts/{task_dir}/{{task,plan,decisions,checklist}}.md`")
@@ -423,20 +456,22 @@ def _format_task_artifact_refs(raw_tasks: Any) -> str:
 
 def _format_screenshot_refs(raw_shots: Any) -> str:
     """Định dạng danh sách `screenshots` thành tham chiếu `screenshots/<rel_path>`."""
-    if not isinstance(raw_shots, Sequence) or isinstance(raw_shots, (str, bytes)):
+    if not isinstance(raw_shots, Sequence) or isinstance(raw_shots, (str, bytes)) or not raw_shots:
         return ""
     refs: list[str] = []
     seen: set[str] = set()
     for entry in raw_shots:
-        rel_path = (
-            str(entry.get("rel_path") or "").strip().lstrip("/")
+        raw_val = (
+            str(entry.get("rel_path") or "").strip()
             if isinstance(entry, Mapping)
-            else str(entry or "").strip().lstrip("/")
+            else str(entry or "").strip()
         )
-        if not rel_path or rel_path in seen:
+        if not raw_val or raw_val.startswith("/"):
             continue
-        seen.add(rel_path)
-        refs.append(f"`screenshots/{rel_path}`")
+        if not _is_safe_screenshot_rel_path(raw_val) or raw_val in seen:
+            continue
+        seen.add(raw_val)
+        refs.append(f"`screenshots/{raw_val}`")
     return ", ".join(refs)
 
 

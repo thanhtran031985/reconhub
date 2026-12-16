@@ -9,8 +9,11 @@ from __future__ import annotations
 import ast
 import copy
 import fnmatch
+import functools
 import json
+import os
 import re
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -99,76 +102,249 @@ _SYMBOL_REPLACEMENTS: tuple[tuple[str, str], ...] = (
     ("❓", "[?]"),
 )
 
-_KB_SECRET_TOKEN_SPECS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "<REDACTED_AWS_KEY>"),
+KB_SECRET_TOKEN_SPECS: tuple[tuple[str, re.Pattern[str], re.Pattern[str], str], ...] = (
     (
+        "AWS Access Key",
+        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+        "<REDACTED_AWS_KEY>",
+    ),
+    (
+        "Private Key PEM",
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
         re.compile(
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
         ),
         "<REDACTED_PRIVATE_KEY>",
     ),
-    (re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"), "<REDACTED_GH_TOKEN>"),
-    (re.compile(r"\bsk-[A-Za-z0-9\-_]{20,}\b"), "<REDACTED_API_KEY>"),
-    (re.compile(r"\bAIza[0-9A-Za-z\-_]{30,}\b"), "<REDACTED_GOOGLE_KEY>"),
+    (
+        "GitHub Token",
+        re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+        re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
+        "<REDACTED_GH_TOKEN>",
+    ),
+    (
+        "API Secret Key",
+        re.compile(r"\bsk-[A-Za-z0-9\-_]{20,}\b"),
+        re.compile(r"\bsk-[A-Za-z0-9\-_]{20,}\b"),
+        "<REDACTED_API_KEY>",
+    ),
+    (
+        "Google API Key",
+        re.compile(r"\bAIza[0-9A-Za-z\-_]{30,}\b"),
+        re.compile(r"\bAIza[0-9A-Za-z\-_]{30,}\b"),
+        "<REDACTED_GOOGLE_KEY>",
+    ),
 )
 
-_KB_SECRET_ASSIGN_RE = re.compile(
-    r"""(?i)(\b(?:password|passwd|secret_key|api_secret|client_secret)\s*[:=]\s*['"])([^'"]{4,})(['"])"""
+_KB_SECRET_TOKEN_SPECS: tuple[tuple[re.Pattern[str], str], ...] = tuple(
+    (redact_re, replacement) for _label, _detect_re, redact_re, replacement in KB_SECRET_TOKEN_SPECS
 )
-_KB_DB_URI_CRED_RE = re.compile(
-    r"(?i)((?:oracle|postgresql|postgres|mysql|mssql)://[^/\s:@<]+:)([^@\s<>{]{3,})(@)"
+
+_SECRET_KEY_NAME_PATTERN = (
+    r"(?<![A-Za-z0-9_])"
+    r"(?!(?:has|is|allow|enable|require|show|hide|mask|check|validate|min|max)_)"
+    r"(?:[A-Za-z0-9]+_)*"
+    r"(?:password|passwd|pwd|secret_key|api_key|api_secret|client_secret|"
+    r"access_token|auth_token|refresh_token|bot_token|bearer_token|"
+    r"webhook_secret|fernet_key|signing_key|private_key|secret)\b"
 )
+
+KB_SECRET_ASSIGN_RE: re.Pattern[str] = re.compile(
+    rf"""(?i)(?P<q_pre>{_SECRET_KEY_NAME_PATTERN}[ \t]*[:=][ \t]*(?P<q>['"]))(?P<q_val>[^'"\r\n]{{4,}})(?P<q_post>(?P=q))"""
+    rf"""|(?P<u_pre>{_SECRET_KEY_NAME_PATTERN}[ \t]*=[ \t]*)(?P<u_val>[^\s'"#;,)`\]}}>]{{4,}})"""
+)
+_KB_SECRET_ASSIGN_RE = KB_SECRET_ASSIGN_RE
+
+KB_DB_URI_CRED_RE: re.Pattern[str] = re.compile(
+    r"""(?i)(\b(?:oracle|postgresql|postgres|mysql|mariadb|mssql)(?:\+[a-z0-9_]+)?://[^/\s:@<]+:)([^@\s<>{'"`]{3,})(@)"""
+)
+_KB_DB_URI_CRED_RE = KB_DB_URI_CRED_RE
+
 _KB_PLACEHOLDER_MARKERS: tuple[str, ...] = (
     "***",
     "xxx",
     "placeholder",
     "changeme",
+    "change-me",
+    "change_me",
     "your_",
     "your-",
     "example",
     "sample",
     "dummy",
     "replace_me",
+    "replace-me",
     "secret_here",
+    "[redacted",
+    "redacted",
     "<",
     "{{",
+    "${",
+    "os.environ",
+    "os.getenv",
+    "environ.",
+    "getenv(",
+    "settings.",
+    "get_settings",
+    "config.",
+    "app.config",
+    "self.",
+    "cls.",
+    "ctx.",
+    "dto.",
+    "field(",
+    "column(",
+    "fernet.",
+    "secrets.",
+)
+
+_KB_EXACT_SAFE_VALUES: frozenset[str] = frozenset(
+    {
+        "none",
+        "null",
+        "true",
+        "false",
+        "undefined",
+        "empty",
+        "todo",
+        "tbd",
+        "argon2",
+        "argon2id",
+        "fernet",
+    }
 )
 
 
-def _is_kb_placeholder_secret(value: str) -> bool:
+def extract_secret_assign_parts(match: re.Match[str]) -> tuple[str, str, str]:
+    """Tách `(prefix, value, suffix)` cho cả dạng có dấu nháy và dạng `.env` không dấu nháy."""
+    q_val = match.group("q_val")
+    if q_val is not None:
+        return (match.group("q_pre") or "", q_val, match.group("q_post") or "")
+    return (match.group("u_pre") or "", match.group("u_val") or "", "")
+
+
+def is_kb_placeholder_secret(value: str) -> bool:
     low = value.strip().lower()
-    if not low or set(low) <= {"*", "x", "."}:
+    if not low or set(low) <= {"*", "x", ".", "-", "_"}:
+        return True
+    if low in _KB_EXACT_SAFE_VALUES or low.startswith(("$", ":")):
         return True
     return any(marker in low for marker in _KB_PLACEHOLDER_MARKERS)
 
 
-def _redact_kb_secrets(text: str) -> str:
+_is_kb_placeholder_secret = is_kb_placeholder_secret
+
+
+_KB_SECRET_FAST_PRECHECK_RE: re.Pattern[str] = re.compile(
+    r"(?i)AKIA|-----BEGIN|gh[pousr]_|sk-|AIza|://|password|passwd|\bpwd\b|secret|token|api[_-]?key|access[_-]?key|private[_-]?key"
+)
+
+
+def redact_kb_secrets(text: str) -> str:
+    """Khử toàn bộ token bí mật, biến `.env` nhạy cảm và mật khẩu trong DB URI."""
+    if not text or not _KB_SECRET_FAST_PRECHECK_RE.search(text):
+        return text
     cleaned = text
-    for redact_re, replacement in _KB_SECRET_TOKEN_SPECS:
+    for _label, _detect_re, redact_re, replacement in KB_SECRET_TOKEN_SPECS:
         cleaned = redact_re.sub(replacement, cleaned)
 
     def _mask_assign(match: re.Match[str]) -> str:
-        val = match.group(2)
-        if _is_kb_placeholder_secret(val):
+        pre, val, post = extract_secret_assign_parts(match)
+        if is_kb_placeholder_secret(val):
             return match.group(0)
-        return f"{match.group(1)}<REDACTED_SECRET>{match.group(3)}"
+        return f"{pre}<REDACTED_SECRET>{post}"
 
     def _mask_uri(match: re.Match[str]) -> str:
         val = match.group(2)
-        if _is_kb_placeholder_secret(val):
+        if is_kb_placeholder_secret(val):
             return match.group(0)
         return f"{match.group(1)}<REDACTED_PASSWORD>{match.group(3)}"
 
-    cleaned = _KB_SECRET_ASSIGN_RE.sub(_mask_assign, cleaned)
-    cleaned = _KB_DB_URI_CRED_RE.sub(_mask_uri, cleaned)
+    cleaned = KB_SECRET_ASSIGN_RE.sub(_mask_assign, cleaned)
+    cleaned = KB_DB_URI_CRED_RE.sub(_mask_uri, cleaned)
     return cleaned
 
 
-def sanitize_kb_text(text: str | None) -> str:
-    """Làm sạch emoji trang trí, dấu chấm than và chuỗi bí mật để tuân thủ chuẩn vệ sinh KB."""
-    if not text:
-        return ""
-    cleaned = _redact_kb_secrets(str(text))
+_redact_kb_secrets = redact_kb_secrets
+
+
+def iter_text_values(obj: Any, prefix: str = "") -> list[tuple[str, str]]:
+    """Thu thập đệ quy mọi cặp ``(field_path, text)`` từ cấu trúc lồng nhau để kiểm tra/khử bí mật."""
+    out: list[tuple[str, str]] = []
+    if isinstance(obj, str):
+        if obj:
+            out.append((prefix or "text", obj))
+    elif isinstance(obj, Mapping):
+        for k, v in obj.items():
+            sub_prefix = f"{prefix}.{k}" if prefix else str(k)
+            out.extend(iter_text_values(v, sub_prefix))
+    elif isinstance(obj, (list, tuple)):
+        for idx, v in enumerate(obj):
+            sub_prefix = f"{prefix}[{idx}]"
+            out.extend(iter_text_values(v, sub_prefix))
+    return out
+
+
+def find_secret_violations(fields_to_scan: Any) -> list[dict[str, str]]:
+    """Phát hiện chuỗi bí mật hoặc mật khẩu thực gán cứng; trả danh sách mọi vi phạm (rỗng nếu an toàn)."""
+    violations: list[dict[str, str]] = []
+    for field_path, text in iter_text_values(fields_to_scan):
+        if not _KB_SECRET_FAST_PRECHECK_RE.search(text):
+            continue
+        for label, detect_re, _redact_re, _replacement in KB_SECRET_TOKEN_SPECS:
+            for _m in detect_re.finditer(text):
+                violations.append(
+                    {
+                        "field": field_path,
+                        "rule": label,
+                        "message": (
+                            f"Phát hiện chuỗi nghi ngờ là {label} tại trường {field_path}. "
+                            "Vui lòng xóa hoặc thay bằng placeholder trước khi lưu."
+                        ),
+                    }
+                )
+        for match in KB_SECRET_ASSIGN_RE.finditer(text):
+            _prefix, candidate, _suffix = extract_secret_assign_parts(match)
+            if not is_kb_placeholder_secret(candidate):
+                violations.append(
+                    {
+                        "field": field_path,
+                        "rule": "hardcoded_password",
+                        "message": (
+                            f"Phát hiện mật khẩu hoặc khóa bí mật gán cứng tại trường {field_path}. "
+                            "Vui lòng thay bằng placeholder trước khi lưu."
+                        ),
+                    }
+                )
+        for match in KB_DB_URI_CRED_RE.finditer(text):
+            candidate = match.group(2)
+            if not is_kb_placeholder_secret(candidate):
+                violations.append(
+                    {
+                        "field": field_path,
+                        "rule": "db_uri_credential",
+                        "message": (
+                            f"Phát hiện chuỗi kết nối CSDL chứa mật khẩu thực tại trường {field_path}. "
+                            "Vui lòng thay bằng placeholder trước khi lưu."
+                        ),
+                    }
+                )
+    return violations
+
+
+def strip_kb_emoji(text: str) -> str:
+    """Loại bỏ ký tự emoji trang trí nhưng giữ nguyên dấu câu mã nguồn (dùng cho bài học có code block)."""
+    cleaned = text
+    for src, dst in _SYMBOL_REPLACEMENTS:
+        if src in cleaned:
+            cleaned = cleaned.replace(src, dst)
+    return _EMOJI_STRIP_RE.sub("", cleaned)
+
+
+@functools.lru_cache(maxsize=4096)
+def _sanitize_kb_text_cached(raw_text: str) -> str:
+    cleaned = _redact_kb_secrets(raw_text)
     for src, dst in _SYMBOL_REPLACEMENTS:
         if src in cleaned:
             cleaned = cleaned.replace(src, dst)
@@ -180,25 +356,61 @@ def sanitize_kb_text(text: str | None) -> str:
     return cleaned
 
 
+def sanitize_kb_text(text: str | None) -> str:
+    """Làm sạch emoji trang trí, dấu chấm than và chuỗi bí mật để tuân thủ chuẩn vệ sinh KB."""
+    if not text:
+        return ""
+    return _sanitize_kb_text_cached(str(text))
+
+
 # Cache trong bộ nhớ theo (đường dẫn chuẩn hóa / repo_root, chữ ký mtime)
 _FILE_AST_CACHE: dict[tuple[str, int, int], ast.Module] = {}
 _DASH_PAGES_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], list[dict[str, Any]]]] = {}
 _LESSONS_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], list[dict[str, Any]]]] = {}
 _LIVING_DOCS_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], list[dict[str, Any]]]] = {}
-_TASK_ARTIFACTS_CACHE: dict[str, tuple[tuple[Any, ...], str, str]] = {}
+_TASK_ARTIFACTS_CACHE: dict[str, tuple[tuple[Any, ...], tuple[Any, ...], float, str, str]] = {}
 _SCREENSHOTS_MANIFEST_CACHE: dict[str, tuple[tuple[int, int], str]] = {}
 _METADATA_CHECKS_CACHE: dict[str, tuple[tuple[int, int], dict[str, list[dict[str, str]]]]] = {}
 _MANIFEST_CACHE: dict[str, tuple[tuple[int, int], dict[str, dict[str, Any]]]] = {}
 _JS_GRIDS_CACHE: dict[str, tuple[tuple[tuple[str, int, int], ...], dict[str, Any]]] = {}
 _SCHEMA_MOD_CACHE: dict[tuple[str, int, int], list[dict[str, Any]]] = {}
 _SERVICE_MOD_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
-_PAGE_DEEP_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_UI_MOD_AST_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_ROUTE_MOD_CACHE: dict[tuple[str, int, int], dict[str, Any]] = {}
+_PAGE_DEEP_CACHE: dict[tuple[str, int, int, tuple[Any, ...]], dict[str, Any]] = {}
 _DEEP_ANATOMY_REPO_CACHE: dict[str, tuple[tuple[Any, ...], str]] = {}
 
 
 def _file_sig(path: Path) -> tuple[int, int]:
     st = path.stat()
     return (int(st.st_mtime_ns), int(st.st_size))
+
+
+def _scandir_files_sig(
+    folder: Path,
+    *,
+    suffix: str | None = None,
+    exclude_names: frozenset[str] = frozenset(),
+) -> tuple[list[Path], tuple[tuple[str, int, int], ...]]:
+    """Quét nhanh `(name, mtime_ns, size)` bằng `os.scandir` (0 syscall `stat` thừa trên Windows)."""
+    if not folder.is_dir():
+        return [], ()
+    entries: list[tuple[str, int, int, Path]] = []
+    with os.scandir(folder) as it:
+        for entry in it:
+            name = entry.name
+            if name in exclude_names:
+                continue
+            if suffix is not None and not name.endswith(suffix):
+                continue
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            entries.append((name, int(st.st_mtime_ns), int(st.st_size), Path(entry.path)))
+    entries.sort(key=lambda item: item[0])
+    paths = [item[3] for item in entries]
+    sig = tuple((item[0], item[1], item[2]) for item in entries)
+    return paths, sig
 
 
 def _parse_python_ast_cached(path: Path) -> ast.Module:
@@ -348,9 +560,10 @@ def scan_dash_pages(repo_root: Path) -> list[dict[str, Any]]:
     if not pages_dir.is_dir():
         raise FileNotFoundError(f"Không tìm thấy thư mục trang Dash: {pages_dir}")
 
-    page_paths = [p for p in sorted(pages_dir.glob("*.py")) if p.name != "__init__.py"]
+    page_paths, sig = _scandir_files_sig(
+        pages_dir, suffix=".py", exclude_names=frozenset({"__init__.py"})
+    )
     root_key = str(repo_root.resolve())
-    sig = tuple((p.name, *_file_sig(p)) for p in page_paths)
     cached = _DASH_PAGES_CACHE.get(root_key)
     if cached is not None and cached[0] == sig:
         return [dict(item) for item in cached[1]]
@@ -394,15 +607,23 @@ def scan_dash_pages(repo_root: Path) -> list[dict[str, Any]]:
                 elif cname in {"callback", "clientside_callback"}:
                     callback_count += 1
             elif isinstance(node, ast.ImportFrom) and node.module:
-                if node.module.startswith("app.services"):
+                if node.module == "app.services":
+                    for alias in node.names:
+                        if alias.name != "service" and not alias.name.startswith("_"):
+                            imported_services.add(f"app.services.{alias.name}")
+                elif node.module.startswith("app.services."):
                     imported_services.add(node.module)
-                elif node.module.startswith("app.ui.components"):
+                elif node.module == "app.ui.components":
+                    for alias in node.names:
+                        if not alias.name.startswith("_"):
+                            imported_components.add(f"app.ui.components.{alias.name}")
+                elif node.module.startswith("app.ui.components."):
                     imported_components.add(node.module)
             elif isinstance(node, ast.Import):
                 for alias in node.names:
-                    if alias.name.startswith("app.services"):
+                    if alias.name.startswith("app.services."):
                         imported_services.add(alias.name)
-                    elif alias.name.startswith("app.ui.components"):
+                    elif alias.name.startswith("app.ui.components."):
                         imported_components.add(alias.name)
 
         routes: list[str] = []
@@ -542,14 +763,16 @@ def scan_ai_memory_lessons(repo_root: Path) -> list[dict[str, Any]]:
     )
 
     all_files: list[tuple[str, Path]] = []
+    sig_items: list[tuple[str, int, int]] = []
     for folder_kind, folder_path in folders:
-        if not folder_path.is_dir():
-            continue
-        for md_path in sorted(folder_path.glob("*.md")):
+        paths, folder_sig = _scandir_files_sig(folder_path, suffix=".md")
+        for md_path in paths:
             all_files.append((folder_kind, md_path))
+        for fname, mtime_ns, fsize in folder_sig:
+            sig_items.append((f"{folder_kind}:{fname}", mtime_ns, fsize))
 
     root_key = str(repo_root.resolve())
-    sig = tuple((f"{fk}:{p.name}", *_file_sig(p)) for fk, p in all_files)
+    sig = tuple(sig_items)
     cached = _LESSONS_CACHE.get(root_key)
     if cached is not None and cached[0] == sig:
         return [dict(item) for item in cached[1]]
@@ -895,60 +1118,209 @@ def _extract_task_summary(task_md: str, title: str, folder_name: str) -> str:
     return fallback[:450]
 
 
+_NOISY_TASK_SECTION_HEADING_RE = re.compile(
+    r"(?i)^##\s+(?:"
+    r"Tham\s+chiếu\s+chuẩn\s+ngành"
+    r"|Benchmark\s+nội\s+bộ"
+    r"|Đối\s+chiếu\s+chuẩn\s+ngành"
+    r"|Ngoài\s+phạm\s+vi"
+    r"|Out\s+of\s+scope"
+    r"|Non-goals"
+    r"|Phụ\s+thuộc\s+tham\s+khảo"
+    r")\b"
+)
+_TOP_H2_HEADING_RE = re.compile(r"^##\s+")
+_GOAL_OR_TITLE_SECTION_STOP_RE = re.compile(
+    r"(?i)^##\s+(?!Mục\s+tiêu\b|Tóm\s+tắt\b|Tổng\s+quan\b)"
+)
+_DASHBOARD_SCREEN_EXPLICIT_RE = re.compile(
+    r"(?:app[\\/]+ui[\\/]+pages[\\/]+dashboard\.py"
+    r"|(?<![A-Za-z0-9_])SCR_DASHBOARD(?![A-Za-z0-9_])"
+    r"|(?:màn\s+hình|trang(?:\s+chủ)?)\s+Dashboard\b"
+    r"|Dashboard\s+(?:tổng\s+quan|tối\s+thiểu|đầy\s+đủ)\b"
+    r"|trang\s+chủ\s*\(\s*`?/`?\s*\))",
+    re.IGNORECASE,
+)
+
+
+def _strip_task_noise_sections(text: str) -> str:
+    """Loại bỏ các mục Benchmark/Tham chiếu chuẩn ngành và Ngoài phạm vi để tránh khớp nhầm màn hình khác."""
+    if not text:
+        return ""
+    kept: list[str] = []
+    skipping = False
+    skipping_preamble_bench = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if _TOP_H2_HEADING_RE.match(stripped):
+            skipping_preamble_bench = False
+            skipping = bool(_NOISY_TASK_SECTION_HEADING_RE.match(stripped))
+        elif stripped.startswith("Benchmark & Reference"):
+            skipping_preamble_bench = True
+        elif skipping_preamble_bench and (
+            stripped.startswith("- Phương án chốt")
+            or stripped.startswith("```")
+            or stripped.startswith("Ponytail")
+        ):
+            skipping_preamble_bench = False
+        if not skipping and not skipping_preamble_bench:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def _extract_title_and_goal_slice(clean_corpus: str) -> str:
+    """Trích xuất tiêu đề `# ...` và mục `## Mục tiêu` đầu tài liệu."""
+    out: list[str] = []
+    for line in clean_corpus.splitlines():
+        stripped = line.strip()
+        if _GOAL_OR_TITLE_SECTION_STOP_RE.match(stripped):
+            break
+        out.append(line)
+    return "\n".join(out)
+
+
+def _match_route_in_text(route_str: str, text: str) -> bool:
+    if not route_str or not text:
+        return False
+    if route_str == "/":
+        return bool(_DASHBOARD_SCREEN_EXPLICIT_RE.search(text))
+    if "<" in route_str and ">" in route_str:
+        parts = re.split(r"<[^/>]+>", route_str)
+        dyn_pat = r"<[A-Za-z0-9_]+>".join(re.escape(p) for p in parts)
+        return bool(re.search(rf"(?<![A-Za-z0-9_\-/]){dyn_pat}(?![A-Za-z0-9_\-])", text))
+    return bool(
+        re.search(rf"(?<![A-Za-z0-9_\-/]){re.escape(route_str)}(?![A-Za-z0-9_\-])", text)
+    )
+
+
+def _build_unique_domain_tokens(
+    blueprint_specs: Sequence[Mapping[str, Any]],
+) -> dict[str, tuple[str, ...]]:
+    """Tìm bảng DB và module service/schema/engine/repo thuộc độc quyền 1 `SCREEN_BLUEPRINT` duy nhất."""
+    token_owners: dict[str, set[str]] = {}
+    for spec in blueprint_specs:
+        code = str(spec.get("code") or "").strip()
+        if not code:
+            continue
+        for tbl in spec.get("tables") or []:
+            t_str = str(tbl).strip().upper()
+            if t_str:
+                token_owners.setdefault(t_str, set()).add(code)
+        for key in ("services", "schemas", "engines", "repos"):
+            for mod in spec.get(key) or []:
+                m_str = str(mod).strip()
+                if not m_str or m_str == "app.services.perm":
+                    continue
+                rel_py = m_str.replace(".", "/") + ".py"
+                token_owners.setdefault(rel_py, set()).add(code)
+                token_owners.setdefault(m_str, set()).add(code)
+
+    by_screen: dict[str, list[str]] = {}
+    for token, owners in token_owners.items():
+        if len(owners) == 1:
+            sole_owner = next(iter(owners))
+            by_screen.setdefault(sole_owner, []).append(token)
+    return {k: tuple(v) for k, v in by_screen.items()}
+
+
 def _match_task_to_screens(
     match_corpus: str,
     blueprint_specs: Sequence[Mapping[str, Any]],
 ) -> list[str]:
     if not match_corpus.strip():
         return []
-    matched: list[str] = []
+
+    clean_corpus = _strip_task_noise_sections(match_corpus)
+    if not clean_corpus.strip():
+        clean_corpus = match_corpus
+    title_goal_slice = _extract_title_and_goal_slice(clean_corpus)
+
+    explicit_file_or_code_hits: list[str] = []
+    title_route_hits: list[str] = []
+    body_route_hits: list[str] = []
+
     for spec in blueprint_specs:
         screen_code = str(spec.get("code") or "").strip()
         if not screen_code:
             continue
-        hit = False
-        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(screen_code)}(?![A-Za-z0-9_])", match_corpus):
-            hit = True
 
-        if not hit:
-            for pf in spec.get("page_files") or []:
+        # 1. Khớp trực tiếp mã SCR_* hoặc đường dẫn page_files / ui_components
+        explicit_hit = False
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(screen_code)}(?![A-Za-z0-9_])", clean_corpus):
+            explicit_hit = True
+
+        if not explicit_hit:
+            ui_files = list(spec.get("page_files") or []) + list(spec.get("ui_components") or [])
+            for pf in ui_files:
                 pf_str = str(pf).strip()
                 if not pf_str:
                     continue
-                if pf_str in match_corpus or pf_str.replace("/", "\\") in match_corpus:
-                    hit = True
+                if pf_str in clean_corpus or pf_str.replace("/", "\\") in clean_corpus:
+                    explicit_hit = True
                     break
                 basename = Path(pf_str).name
-                if basename and re.search(
-                    rf"(?<![A-Za-z0-9_]){re.escape(basename)}(?![A-Za-z0-9_])",
-                    match_corpus,
-                ):
-                    hit = True
-                    break
-
-        if not hit:
-            for route in spec.get("routes") or []:
-                route_str = str(route).strip()
-                if not route_str:
-                    continue
-                if route_str == "/":
-                    if re.search(
-                        r"(?<![A-Za-z0-9_])(?:dashboard\.py|SCR_DASHBOARD|dashboard)(?![A-Za-z0-9_])",
-                        match_corpus,
-                        re.IGNORECASE,
-                    ):
-                        hit = True
+                if basename == "dashboard.py":
+                    if re.search(r"pages[\\/]+dashboard\.py\b", clean_corpus, re.IGNORECASE):
+                        explicit_hit = True
                         break
-                elif re.search(
-                    rf"(?<![A-Za-z0-9_\-/]){re.escape(route_str)}(?![A-Za-z0-9_\-])",
-                    match_corpus,
+                elif basename and re.search(
+                    rf"(?:app[\\/]+ui[\\/]+(?:pages|components)[\\/]+|(?<![A-Za-z0-9_/\\])){re.escape(basename)}(?![A-Za-z0-9_])",
+                    clean_corpus,
                 ):
-                    hit = True
+                    if re.search(
+                        rf"(?<![A-Za-z0-9_])(?:services|schemas|engine|repo)[\\/]+{re.escape(basename)}",
+                        clean_corpus,
+                    ) and not re.search(
+                        rf"(?:pages|components)[\\/]+{re.escape(basename)}",
+                        clean_corpus,
+                    ):
+                        continue
+                    explicit_hit = True
                     break
 
-        if hit:
-            matched.append(screen_code)
-    return matched
+        if explicit_hit:
+            explicit_file_or_code_hits.append(screen_code)
+            continue
+
+        # 2. Khớp tuyến đường (route) trong tiêu đề/mục tiêu hoặc trong thân phạm vi
+        for route in spec.get("routes") or []:
+            route_str = str(route).strip()
+            if not route_str:
+                continue
+            if _match_route_in_text(route_str, title_goal_slice):
+                title_route_hits.append(screen_code)
+                break
+            if _match_route_in_text(route_str, clean_corpus):
+                body_route_hits.append(screen_code)
+                break
+
+    if explicit_file_or_code_hits:
+        return list(dict.fromkeys(explicit_file_or_code_hits + title_route_hits))
+
+    if title_route_hits or body_route_hits:
+        return list(dict.fromkeys(title_route_hits + body_route_hits))
+
+    # 3. Fallback cho các task thuần DB Schema / Engine / Service không chạm trực tiếp file UI page
+    unique_tokens_by_screen = _build_unique_domain_tokens(blueprint_specs)
+    domain_hits: list[str] = []
+    upper_corpus = clean_corpus.upper()
+    for spec in blueprint_specs:
+        screen_code = str(spec.get("code") or "").strip()
+        tokens = unique_tokens_by_screen.get(screen_code) or ()
+        for tok in tokens:
+            if tok.isupper():
+                if tok in upper_corpus and re.search(
+                    rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])",
+                    upper_corpus,
+                ):
+                    domain_hits.append(screen_code)
+                    break
+            else:
+                if tok in clean_corpus or tok.replace("/", "\\") in clean_corpus:
+                    domain_hits.append(screen_code)
+                    break
+
+    return list(dict.fromkeys(domain_hits))
 
 
 def scan_task_artifacts(
@@ -962,31 +1334,75 @@ def scan_task_artifacts(
     if not tasks_dir.is_dir():
         return {"task_items": [], "tasks_by_screen": {}}
 
-    folders = [
-        d
-        for d in tasks_dir.iterdir()
-        if d.is_dir()
-        and d.name not in {"_template", "_archive"}
-        and not d.name.startswith("_")
-        and not d.name.startswith(".")
-        and (d / "task.md").is_file()
-    ]
-    folders.sort(key=lambda d: _task_folder_sort_key(d.name))
-
     file_names = ("task.md", "plan.md", "decisions.md", "checklist.md")
-    sig_parts: list[Any] = [tuple(str(s.get("code") or "") for s in blueprint_specs)]
-    for folder in folders:
+    file_name_set = frozenset(file_names)
+    specs_codes_sig = tuple(str(s.get("code") or "") for s in blueprint_specs)
+    root_key = str(repo_root.resolve())
+
+    top_dirs: list[tuple[str, int, Path]] = []
+    readme_sig: tuple[int, int] = (0, 0)
+    with os.scandir(tasks_dir) as it:
+        for entry in it:
+            dname = entry.name
+            if dname == "README.md" and entry.is_file(follow_symlinks=False):
+                rst = entry.stat(follow_symlinks=False)
+                readme_sig = (int(rst.st_mtime_ns), int(rst.st_size))
+                continue
+            if (
+                dname in {"_template", "_archive"}
+                or dname.startswith("_")
+                or dname.startswith(".")
+                or not entry.is_dir(follow_symlinks=False)
+            ):
+                continue
+            dst = entry.stat(follow_symlinks=False)
+            top_dirs.append((dname, int(dst.st_mtime_ns), Path(entry.path)))
+
+    top_dirs.sort(key=lambda item: _task_folder_sort_key(item[0]))
+    fast_top_sig: tuple[Any, ...] = (
+        specs_codes_sig,
+        readme_sig,
+        tuple((item[0], item[1]) for item in top_dirs),
+    )
+
+    now_mono = time.perf_counter()
+    cached = _TASK_ARTIFACTS_CACHE.get(root_key)
+    if (
+        cached is not None
+        and len(top_dirs) > 15
+        and cached[1] == fast_top_sig
+        and (now_mono - cached[2]) < 2.0
+    ):
+        fast_items: list[dict[str, Any]] = json.loads(cached[3]) if include_task_items else []
+        fast_by_screen: dict[str, list[dict[str, Any]]] = json.loads(cached[4])
+        return {
+            "task_items": fast_items,
+            "tasks_by_screen": fast_by_screen,
+        }
+
+    folders_with_files: list[tuple[Path, dict[str, tuple[int, int]]]] = []
+    for _dname, _dmtime, dpath in top_dirs:
+        fmap: dict[str, tuple[int, int]] = {}
+        with os.scandir(dpath) as sub_it:
+            for sub_entry in sub_it:
+                if sub_entry.name in file_name_set and sub_entry.is_file(follow_symlinks=False):
+                    st = sub_entry.stat(follow_symlinks=False)
+                    fmap[sub_entry.name] = (int(st.st_mtime_ns), int(st.st_size))
+        if "task.md" in fmap:
+            folders_with_files.append((dpath, fmap))
+
+    sig_parts: list[Any] = [specs_codes_sig]
+    for folder, fmap in folders_with_files:
         for fname in file_names:
-            fpath = folder / fname
-            if fpath.is_file():
-                sig_parts.append((folder.name, fname, *_file_sig(fpath)))
+            fsig = fmap.get(fname)
+            if fsig is not None:
+                sig_parts.append((folder.name, fname, fsig[0], fsig[1]))
     sig = tuple(sig_parts)
 
-    root_key = str(repo_root.resolve())
-    cached = _TASK_ARTIFACTS_CACHE.get(root_key)
     if cached is not None and cached[0] == sig:
-        loaded_items: list[dict[str, Any]] = json.loads(cached[1]) if include_task_items else []
-        loaded_by_screen: dict[str, list[dict[str, Any]]] = json.loads(cached[2])
+        _TASK_ARTIFACTS_CACHE[root_key] = (sig, fast_top_sig, now_mono, cached[3], cached[4])
+        loaded_items: list[dict[str, Any]] = json.loads(cached[3]) if include_task_items else []
+        loaded_by_screen: dict[str, list[dict[str, Any]]] = json.loads(cached[4])
         return {
             "task_items": loaded_items,
             "tasks_by_screen": loaded_by_screen,
@@ -996,12 +1412,12 @@ def scan_task_artifacts(
     tasks_by_screen: dict[str, list[dict[str, Any]]] = {}
     used_codes: set[str] = set()
 
-    for folder in folders:
+    for folder, fmap in folders_with_files:
         task_files: dict[str, str] = {}
         for fname in file_names:
             key = fname.replace(".", "_")
-            fpath = folder / fname
-            if fpath.is_file():
+            if fname in fmap:
+                fpath = folder / fname
                 raw = fpath.read_text(encoding="utf-8").replace("\r\n", "\n").lstrip("\ufeff")
                 task_files[key] = sanitize_kb_text(raw).strip()
             else:
@@ -1069,6 +1485,8 @@ def scan_task_artifacts(
 
     _TASK_ARTIFACTS_CACHE[root_key] = (
         sig,
+        fast_top_sig,
+        now_mono,
         json.dumps(task_items, ensure_ascii=False),
         json.dumps(tasks_by_screen, ensure_ascii=False),
     )
@@ -1567,21 +1985,52 @@ def _infer_side_effects(
     return list(dict.fromkeys(effects))
 
 
+_ATOMIC_UI_COMPONENTS: frozenset[str] = frozenset(
+    {
+        "__init__",
+        "alert_box",
+        "approval_delegation_drawer",
+        "button",
+        "code_block",
+        "command_bar",
+        "data_grid",
+        "drawer",
+        "empty_state",
+        "error_state",
+        "field",
+        "file_drop",
+        "filter_bar",
+        "grid_defaults",
+        "kpi_card",
+        "lov_helpers",
+        "master_detail",
+        "modal_confirm",
+        "notification",
+        "page_header",
+        "search_utils",
+        "semantic_visuals",
+        "skeleton_grid",
+        "status_chip",
+        "wizard_shell",
+    }
+)
+
+
 def _scan_js_tabulator_grids(repo_root: Path) -> dict[str, Any]:
-    """Quét toàn bộ `app/ui/assets/*.js` để trích xuất cấu trúc cột Tabulator."""
+    """Quét toàn bộ `app/ui/assets/*.js` để trích xuất cấu trúc cột Tabulator chính xác."""
     assets_dir = repo_root / "app" / "ui" / "assets"
     if not assets_dir.is_dir():
-        return {"by_grid_id": {}, "by_namespace": {}, "all_files": {}}
+        return {"by_grid_id": {}, "by_namespace": {}, "by_ns_cols": {}, "all_files": {}}
 
-    js_files = sorted(assets_dir.glob("*.js"))
+    js_files, sig = _scandir_files_sig(assets_dir, suffix=".js")
     root_key = str(repo_root.resolve())
-    sig = tuple((p.name, *_file_sig(p)) for p in js_files)
     cached = _JS_GRIDS_CACHE.get(root_key)
     if cached is not None and cached[0] == sig:
         return cached[1]
 
     by_grid_id: dict[str, list[str]] = {}
     by_namespace: dict[str, list[dict[str, Any]]] = {}
+    by_ns_cols: dict[str, list[str]] = {}
     all_files: dict[str, dict[str, Any]] = {}
 
     title_field_block_re = re.compile(
@@ -1589,8 +2038,10 @@ def _scan_js_tabulator_grids(repo_root: Path) -> dict[str, Any]:
         r"|\{[^{}]*?\bfield\s*:\s*([\"'])(?P<field2>[^\"']+)\5[^{}]*?\btitle\s*:\s*([\"'])(?P<title2>[^\"']+)\7",
         re.DOTALL,
     )
-    tab_call_re = re.compile(r"new\s+(?:window\.)?Tabulator\s*\(\s*([^,\s\)]+)")
-    get_el_re = re.compile(r"""getElementById\s*\(\s*["']([a-zA-Z0-9_-]+)["']\s*\)""")
+    tab_call_re = re.compile(r"new\s+(?:window\.)?Tabulator\s*\(\s*([^,\)]+)")
+    quoted_sel_re = re.compile(r"""^["']#?([A-Za-z0-9_-]+)["']$""")
+    ident_re = re.compile(r"""^(?:#\s*\+\s*)?([A-Za-z_$][A-Za-z0-9_$]*)$""")
+    grid_like_id_re = re.compile(r"""^[A-Za-z0-9_-]*(?:grid|tabulator|table)[A-Za-z0-9_-]*$""", re.IGNORECASE)
     hash_grid_re = re.compile(r"""#([a-zA-Z0-9_-]*(?:grid|tabulator|table)[a-zA-Z0-9_-]*)""")
     window_ns_re = re.compile(r"""window\.([a-zA-Z0-9_]+)\s*=\s*""")
     dash_ns_re = re.compile(r"""dash_clientside\.([a-zA-Z0-9_]+)\s*=\s*""")
@@ -1608,27 +2059,61 @@ def _scan_js_tabulator_grids(repo_root: Path) -> dict[str, Any]:
             if col_str and col_str not in cols_global:
                 cols_global.append(col_str)
 
-        # Find explicit Tabulator calls and localize columns per call when possible
+        header_hash_ids = list(dict.fromkeys(hash_grid_re.findall(txt[:1000])))
         tab_matches = list(tab_call_re.finditer(txt))
-        grid_entries: list[dict[str, Any]] = []
-        for idx, tm in enumerate(tab_matches):
-            arg = tm.group(1).strip().strip("\"'")
-            grid_id = ""
-            pre_slice = txt[max(0, tm.start() - 3000) : tm.start()]
-            # Match closest preceding `var <arg> = document.getElementById("...")` or any `getElementById`
-            var_assign_re = re.compile(
-                rf"""(?:var|let|const)\s+{re.escape(arg)}\s*=\s*document\.getElementById\(\s*["']([^"']+)["']\s*\)"""
-            )
-            vm = list(var_assign_re.finditer(pre_slice))
-            if vm:
-                grid_id = vm[-1].group(1)
-            elif arg and arg not in {"container", "host", "el", "target"} and not arg.startswith("{"):
-                grid_id = arg.lstrip("#")
-            if not grid_id:
-                id_hits = get_el_re.findall(pre_slice) + hash_grid_re.findall(pre_slice)
-                grid_id = id_hits[-1] if id_hits else js_path.stem
+        is_multi_table_file = len(tab_matches) > 1 or len(header_hash_ids) > 1
 
-            next_fn_m = re.search(r"\n\s*function\s+[a-zA-Z0-9_]+\s*\(", txt[tm.end() :])
+        grid_entries: list[dict[str, Any]] = []
+        seen_file_grid_ids: set[str] = set()
+        for idx, tm in enumerate(tab_matches):
+            raw_arg = tm.group(1).strip()
+            grid_id = ""
+
+            # 1. Chỉ chấp nhận trực tiếp nếu đối số đầu là chuỗi literal ("#my-grid" / 'my-grid')
+            qm = quoted_sel_re.match(raw_arg)
+            if qm:
+                grid_id = qm.group(1)
+            else:
+                # 2. Đối số là biến JS hoặc `"#" + varName` -> tìm `getElementById("...")` trong phạm vi hàm hiện tại
+                pre_window = txt[max(0, tm.start() - 3000) : tm.start()]
+                fn_bounds = list(
+                    re.finditer(
+                        r"(?:function\s+[A-Za-z0-9_]+\s*\(|[A-Za-z0-9_]+\s*:\s*function\s*\()",
+                        pre_window,
+                    )
+                )
+                fn_scope = pre_window[fn_bounds[-1].start() :] if fn_bounds else pre_window
+                idm = ident_re.match(raw_arg.replace('"', "").replace("'", ""))
+                var_name = idm.group(1) if idm else ""
+                if not var_name:
+                    plus_m = re.match(r"""^["']#["']\s*\+\s*([A-Za-z_$][A-Za-z0-9_$]*)$""", raw_arg)
+                    if plus_m:
+                        var_name = plus_m.group(1)
+
+                if var_name:
+                    var_assign_re = re.compile(
+                        rf"""(?:var|let|const)?\s*\b{re.escape(var_name)}\s*=\s*(?:document\.getElementById\(\s*["']([A-Za-z0-9_-]+)["']\s*\)|["']#?([A-Za-z0-9_-]+)["'])"""
+                    )
+                    vm = list(var_assign_re.finditer(fn_scope))
+                    if vm:
+                        grid_id = vm[-1].group(1) or vm[-1].group(2) or ""
+
+                if not grid_id:
+                    el_hits = [
+                        hid
+                        for hid in re.findall(
+                            r"""getElementById\s*\(\s*["']([A-Za-z0-9_-]+)["']\s*\)""",
+                            fn_scope,
+                        )
+                        if grid_like_id_re.match(hid)
+                    ]
+                    if el_hits:
+                        grid_id = el_hits[-1]
+
+            next_fn_m = re.search(
+                r"\n {0,8}function\s+[a-zA-Z0-9_]+\s*\(",
+                txt[tm.end() :],
+            )
             next_fn_pos = (tm.end() + next_fn_m.start()) if next_fn_m else len(txt)
             next_tab_pos = tab_matches[idx + 1].start() if idx + 1 < len(tab_matches) else len(txt)
             end_pos = min(next_fn_pos, next_tab_pos, tm.end() + 12000)
@@ -1641,7 +2126,6 @@ def _scan_js_tabulator_grids(repo_root: Path) -> dict[str, Any]:
                 if col_str and col_str not in local_cols:
                     local_cols.append(col_str)
 
-            # Handle `columns: buildLinesColumns(...)` helper functions
             if not local_cols:
                 helper_m = re.search(r"columns\s*:\s*([a-zA-Z0-9_]+)\s*\(", local_slice)
                 if helper_m:
@@ -1656,84 +2140,205 @@ def _scan_js_tabulator_grids(repo_root: Path) -> dict[str, Any]:
                             if col_str and col_str not in local_cols:
                                 local_cols.append(col_str)
 
-            cols = local_cols or cols_global
-            if grid_id not in by_grid_id or len(cols) > len(by_grid_id[grid_id]):
-                by_grid_id[grid_id] = cols
-            grid_entries.append({"id": grid_id, "engine": "tabulator", "columns": cols})
+            # Không gán bừa cols_global của cả file cho từng bảng con khi file có nhiều bảng Tabulator
+            cols = local_cols if is_multi_table_file else (local_cols or cols_global)
 
-        # Also index hash IDs in header comments (e.g. #ig-dataset-tabulator)
-        for hid in hash_grid_re.findall(txt[:1000]):
+            if grid_id:
+                if grid_id not in by_grid_id or len(cols) > len(by_grid_id[grid_id]):
+                    by_grid_id[grid_id] = cols
+                if grid_id not in seen_file_grid_ids:
+                    seen_file_grid_ids.add(grid_id)
+                    grid_entries.append({"id": grid_id, "engine": "tabulator", "columns": cols})
+
+        # Chỉ dùng header comment `#<grid-id>` khi file chỉ quản lý đúng 1 bảng duy nhất
+        if len(header_hash_ids) == 1 and not is_multi_table_file:
+            hid = header_hash_ids[0]
             if hid not in by_grid_id and cols_global:
                 by_grid_id[hid] = cols_global
 
         namespaces = [
             n
             for n in (window_ns_re.findall(txt) + dash_ns_re.findall(txt))
-            if n not in {"dash_clientside", "Tabulator", "set_props", "no_update"}
+            if n not in {"dash_clientside", "Tabulator", "set_props", "no_update", "reconLazy"}
         ]
         for ns in namespaces:
-            if not grid_entries and cols_global:
-                by_namespace[ns] = [{"id": js_path.stem, "engine": "tabulator", "columns": cols_global}]
-            else:
+            if grid_entries:
                 by_namespace[ns] = grid_entries
+            if not is_multi_table_file and cols_global:
+                by_ns_cols[ns] = cols_global
 
         all_files[js_path.name] = {
             "namespaces": namespaces,
             "grids": grid_entries,
-            "columns": cols_global,
+            "columns": [] if is_multi_table_file else cols_global,
         }
 
-    result = {"by_grid_id": by_grid_id, "by_namespace": by_namespace, "all_files": all_files}
+    result = {
+        "by_grid_id": by_grid_id,
+        "by_namespace": by_namespace,
+        "by_ns_cols": by_ns_cols,
+        "all_files": all_files,
+    }
     _JS_GRIDS_CACHE[root_key] = (sig, result)
     return result
 
 
-def _scan_page_deep_ast_cached(repo_root: Path, page_path: Path, js_index: dict[str, Any]) -> dict[str, Any]:
-    """Quét AST chuyên sâu cho 1 file trang Dash (có cache theo path + mtime + size)."""
-    resolved = str(page_path.resolve())
-    mtime_ns, size = _file_sig(page_path)
-    cache_key = (resolved, mtime_ns, size)
-    cached = _PAGE_DEEP_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+def _resolve_ast_service_call(
+    call_node: ast.Call,
+    imported_service_syms: Mapping[str, str],
+    imported_service_mod_aliases: Mapping[str, str],
+    imported_service_mods: set[str],
+) -> str | None:
+    fn = call_node.func
+    if isinstance(fn, ast.Name) and fn.id in imported_service_syms:
+        return imported_service_syms[fn.id]
+    if isinstance(fn, ast.Attribute):
+        if isinstance(fn.value, ast.Name) and fn.value.id in imported_service_mod_aliases:
+            return f"{imported_service_mod_aliases[fn.value.id]}.{fn.attr}"
+        try:
+            dotted = ast.unparse(fn.value).strip()
+        except Exception:
+            dotted = ""
+        if dotted in imported_service_mods:
+            return f"{dotted}.{fn.attr}"
+    return None
 
-    tree = _parse_python_ast_cached(page_path)
-    source_text = page_path.read_text(encoding="utf-8")
 
-    func_defs: dict[str, ast.FunctionDef] = {
-        n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)
-    }
-
-    imported_service_syms: dict[str, str] = {}  # local_alias -> "app.services.mod.fn"
+def _collect_module_imports(
+    tree: ast.Module,
+) -> tuple[
+    set[str],
+    dict[str, str],
+    dict[str, str],
+    set[str],
+    dict[str, set[str]],
+    set[str],
+    set[str],
+]:
     imported_service_mods: set[str] = set()
-    imported_schema_syms: dict[str, set[str]] = {}  # "app.schemas.mod" -> {ClassName, ...}
+    imported_service_syms: dict[str, str] = {}
+    imported_service_mod_aliases: dict[str, str] = {}
     imported_schema_mods: set[str] = set()
-    js_namespaces: set[str] = set()
+    imported_schema_syms: dict[str, set[str]] = {}
+    imported_component_mods: set[str] = set()
+    imported_component_syms: set[str] = set()
 
-    for node in tree.body:
+    for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module:
-            if node.module.startswith("app.services"):
+            if node.module == "app.services":
+                for alias in node.names:
+                    if alias.name == "service" or alias.name.startswith("_"):
+                        continue
+                    mod_full = f"app.services.{alias.name}"
+                    imported_service_mods.add(mod_full)
+                    imported_service_mod_aliases[alias.asname or alias.name] = mod_full
+            elif node.module.startswith("app.services."):
                 imported_service_mods.add(node.module)
                 for alias in node.names:
+                    if alias.name == "*":
+                        continue
                     local = alias.asname or alias.name
                     imported_service_syms[local] = f"{node.module}.{alias.name}"
-            elif node.module.startswith("app.schemas"):
+            elif node.module == "app.schemas":
+                for alias in node.names:
+                    if not alias.name.startswith("_"):
+                        imported_schema_mods.add(f"app.schemas.{alias.name}")
+            elif node.module.startswith("app.schemas."):
                 imported_schema_mods.add(node.module)
                 sym_set = imported_schema_syms.setdefault(node.module, set())
                 for alias in node.names:
-                    sym_set.add(alias.name)
+                    if alias.name != "*":
+                        sym_set.add(alias.name)
+            elif node.module == "app.ui.components":
+                for alias in node.names:
+                    if alias.name not in _ATOMIC_UI_COMPONENTS and not alias.name.startswith("_"):
+                        imported_component_mods.add(f"app.ui.components.{alias.name}")
+            elif node.module.startswith("app.ui.components."):
+                comp_stem = node.module.rsplit(".", 1)[-1]
+                if comp_stem not in _ATOMIC_UI_COMPONENTS:
+                    imported_component_mods.add(node.module)
+                    for alias in node.names:
+                        if alias.name != "*":
+                            imported_component_syms.add(alias.asname or alias.name)
         elif isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name.startswith("app.services"):
+                if alias.name.startswith("app.services."):
                     imported_service_mods.add(alias.name)
-                elif alias.name.startswith("app.schemas"):
+                    if alias.asname:
+                        imported_service_mod_aliases[alias.asname] = alias.name
+                elif alias.name.startswith("app.schemas."):
                     imported_schema_mods.add(alias.name)
+                elif alias.name.startswith("app.ui.components."):
+                    comp_stem = alias.name.rsplit(".", 1)[-1]
+                    if comp_stem not in _ATOMIC_UI_COMPONENTS:
+                        imported_component_mods.add(alias.name)
 
-    # Detect window.<ns> references in clientside callbacks
+    return (
+        imported_service_mods,
+        imported_service_syms,
+        imported_service_mod_aliases,
+        imported_schema_mods,
+        imported_schema_syms,
+        imported_component_mods,
+        imported_component_syms,
+    )
+
+
+def _scan_ui_module_ast_cached(
+    mod_path: Path,
+    js_index: dict[str, Any],
+) -> dict[str, Any]:
+    """Quét AST cho 1 module UI (`app/ui/pages/*.py` hoặc composite `app/ui/components/*.py`)."""
+    resolved = str(mod_path.resolve())
+    mtime_ns, size = _file_sig(mod_path)
+    cache_key = (resolved, mtime_ns, size)
+    cached = _UI_MOD_AST_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    tree = _parse_python_ast_cached(mod_path)
+    source_text = mod_path.read_text(encoding="utf-8")
+
+    top_func_defs: dict[str, ast.FunctionDef] = {
+        n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)
+    }
+    all_func_defs: dict[str, ast.FunctionDef] = {}
+    for walked_fn in ast.walk(tree):
+        if isinstance(walked_fn, ast.FunctionDef) and walked_fn.name not in all_func_defs:
+            all_func_defs[walked_fn.name] = walked_fn
+
+    module_menu_code: str | None = None
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if isinstance(target, ast.Name) and target.id == "MENU_CODE":
+                    module_menu_code = _const_str(stmt.value) or module_menu_code
+        elif isinstance(stmt, ast.AnnAssign):
+            if isinstance(stmt.target, ast.Name) and stmt.target.id == "MENU_CODE":
+                module_menu_code = _const_str(stmt.value) or module_menu_code
+
+    (
+        imported_service_mods,
+        imported_service_syms,
+        imported_service_mod_aliases,
+        imported_schema_mods,
+        imported_schema_syms,
+        imported_component_mods,
+        imported_component_syms,
+    ) = _collect_module_imports(tree)
+
+    js_namespaces: set[str] = set()
     for m in re.finditer(r"window\.([a-zA-Z0-9_]+)", source_text):
         ns = m.group(1)
-        if ns != "dash_clientside":
+        if ns not in {"dash_clientside", "Tabulator", "reconLazy", "location"}:
             js_namespaces.add(ns)
+
+    js_init_bindings: dict[str, str] = {}
+    for m_init in re.finditer(
+        r"""window\.([A-Za-z0-9_]+)\.init\s*\(\s*["']([A-Za-z0-9_-]+)["']""",
+        source_text,
+    ):
+        js_init_bindings[m_init.group(2)] = m_init.group(1)
 
     regions: list[str] = []
     toolbar_groups: list[list[str]] = []
@@ -1742,8 +2347,9 @@ def _scan_page_deep_ast_cached(repo_root: Path, page_path: Path, js_index: dict[
     grids: list[dict[str, Any]] = []
     modals_and_drawers: list[dict[str, Any]] = []
     form_fields: list[dict[str, str]] = []
-    interaction_matrix: list[dict[str, Any]] = []
     page_gate_menus: list[str] = []
+    effective_menu_codes: list[str] = []
+    has_effective_menus_call = False
     has_is_admin_check = False
 
     seen_regions: set[str] = set()
@@ -1753,147 +2359,186 @@ def _scan_page_deep_ast_cached(repo_root: Path, page_path: Path, js_index: dict[
     seen_fields: set[tuple[str, str]] = set()
     seen_grids: set[str] = set()
 
-    # Collect IDs of Modals/Drawers + helper funcs exclusively building modals/drawers
     modal_func_names = {
-        fname for fname in func_defs if "modal" in fname.lower() or "drawer" in fname.lower()
+        fname for fname in top_func_defs if "modal" in fname.lower() or "drawer" in fname.lower()
     }
+    skip_grid_tokens = (
+        "wrap",
+        "sink",
+        "dummy",
+        "toolbar",
+        "pager",
+        "footer",
+        "header",
+        "filter",
+        "meta-grid",
+        "pitfall-grid",
+        "anatomy-kv-grid",
+        "shot-grid",
+        "kpi-grid",
+        "stat-grid",
+    )
+    by_ns_cols: Mapping[str, list[str]] = js_index.get("by_ns_cols") or {}
 
-    # First pass: inspect every top-level function & module statements for structural components
     for walked in ast.walk(tree):
-        if isinstance(walked, ast.Call):
-            cname = _call_name(walked)
-            kw = _kw_map(walked)
-
-            if cname == "page_gate" and len(walked.args) >= 2:
-                m_arg = _const_str(walked.args[1])
-                if m_arg and m_arg not in page_gate_menus:
-                    page_gate_menus.append(m_arg)
-            elif cname in {"is_admin", "has_role"}:
-                has_is_admin_check = True
-            elif cname == "ClientsideFunction":
-                ns = _extract_kw_str(kw, "namespace")
-                if ns:
-                    js_namespaces.add(ns)
-
-            # Regions via className
-            cls_val = _extract_kw_str(kw, "className")
-            if cls_val:
-                for tok in cls_val.split():
-                    if any(k in tok for k in _REGION_CLASS_KEYWORDS):
-                        if tok not in seen_regions:
-                            seen_regions.add(tok)
-                            regions.append(tok)
-
-            if cname in {"Stepper", "AppShell"} and cname not in seen_regions:
-                seen_regions.add(cname)
-                regions.append(cname)
-
-            # Tabs
-            if cname in {"TabsTab", "Tab"}:
-                lbl = _extract_label_from_call(walked, kw)
-                val = _extract_kw_str(kw, "value")
-                if (val or lbl) and (val, lbl) not in seen_tabs:
-                    seen_tabs.add((val, lbl))
-                    tabs.append({"value": val or lbl, "label": lbl or val})
-
-            # Modals & Drawers
-            if cname in {"Modal", "Drawer"}:
-                md = _extract_modal_or_drawer_details(walked, cname, func_defs)
-                if md["id"] not in seen_modals:
-                    seen_modals.add(md["id"])
-                    modals_and_drawers.append(md)
-            elif cname == "render_delegation_drawer":
-                prefix = _extract_kw_str(kw, "prefix") or "delegation"
-                did = f"{prefix}-delegation-drawer"
-                if did not in seen_modals:
-                    seen_modals.add(did)
-                    modals_and_drawers.append(
-                        {
-                            "id": did,
-                            "kind": "Drawer",
-                            "title": "Ủy quyền phê duyệt khi vắng mặt",
-                            "fields": [
-                                {"id": f"{prefix}-dlg-delegate", "widget": "Select", "label": "Người nhận ủy quyền"},
-                                {"id": f"{prefix}-dlg-from", "widget": "TextInput", "label": "Từ thời điểm"},
-                                {"id": f"{prefix}-dlg-to", "widget": "TextInput", "label": "Đến thời điểm"},
-                                {"id": f"{prefix}-dlg-reason", "widget": "Textarea", "label": "Lý do ủy quyền"},
-                            ],
-                            "actions": ["Lưu ủy quyền", "Hủy ủy quyền"],
-                        }
-                    )
-
-            # AgGrid
-            if cname == "AgGrid":
-                gid = _format_dash_id(kw.get("id")) or "ag-grid"
-                cols: list[str] = []
-                col_defs_node = kw.get("columnDefs")
-                if isinstance(col_defs_node, ast.List):
-                    for col_el in col_defs_node.elts:
-                        if isinstance(col_el, ast.Dict):
-                            h_name = ""
-                            f_name = ""
-                            for ck, cv in zip(col_el.keys, col_el.values, strict=False):
-                                k_str = _const_str(ck)
-                                v_str = _const_str(cv)
-                                if k_str == "headerName" and v_str:
-                                    h_name = sanitize_kb_text(v_str)
-                                elif k_str == "field" and v_str:
-                                    f_name = v_str
-                            col_label = f"{h_name} ({f_name})" if (h_name and f_name) else (f_name or h_name)
-                            if col_label:
-                                cols.append(col_label)
-                if gid not in seen_grids:
-                    seen_grids.add(gid)
-                    grids.append({"id": gid, "engine": "ag-grid", "columns": cols})
-
-            # Tabulator host divs declared in page
-            if cname == "Div":
-                did = _format_dash_id(kw.get("id"))
-                if did and (
-                    did in js_index["by_grid_id"]
-                    or ("tabulator-host" in cls_val)
-                    or (did.endswith(("-grid", "-tabulator")) and "wrap" not in did and "sink" not in did)
+        if isinstance(walked, ast.Compare):
+            if any(isinstance(op, (ast.In, ast.NotIn)) for op in walked.ops):
+                if any(
+                    isinstance(comp, ast.Call) and _call_name(comp) == "effective_menus"
+                    for comp in walked.comparators
                 ):
+                    has_effective_menus_call = True
+                    m_lit = _const_str(walked.left)
+                    if m_lit is None and isinstance(walked.left, ast.Name) and walked.left.id == "MENU_CODE":
+                        m_lit = module_menu_code
+                    if m_lit and m_lit not in effective_menu_codes:
+                        effective_menu_codes.append(m_lit)
+
+        if not isinstance(walked, ast.Call):
+            continue
+
+        cname = _call_name(walked)
+        kw = _kw_map(walked)
+
+        if cname == "page_gate" and len(walked.args) >= 2:
+            arg1 = walked.args[1]
+            m_arg = _const_str(arg1)
+            if m_arg is None and isinstance(arg1, ast.Name) and arg1.id == "MENU_CODE":
+                m_arg = module_menu_code
+            if m_arg and m_arg not in page_gate_menus:
+                page_gate_menus.append(m_arg)
+        elif cname == "effective_menus":
+            has_effective_menus_call = True
+        elif cname in {"is_admin", "has_role", "_is_admin"}:
+            has_is_admin_check = True
+        elif cname == "ClientsideFunction":
+            ns = _extract_kw_str(kw, "namespace")
+            if ns:
+                js_namespaces.add(ns)
+
+        cls_val = _extract_kw_str(kw, "className")
+        if cls_val:
+            for tok in cls_val.split():
+                if any(k in tok for k in _REGION_CLASS_KEYWORDS):
+                    if tok not in seen_regions:
+                        seen_regions.add(tok)
+                        regions.append(tok)
+
+        if cname in {"Stepper", "AppShell"} and cname not in seen_regions:
+            seen_regions.add(cname)
+            regions.append(cname)
+
+        if cname in {"TabsTab", "Tab"}:
+            lbl = _extract_label_from_call(walked, kw)
+            val = _extract_kw_str(kw, "value")
+            if (val or lbl) and (val, lbl) not in seen_tabs:
+                seen_tabs.add((val, lbl))
+                tabs.append({"value": val or lbl, "label": lbl or val})
+
+        if cname in {"Modal", "Drawer"}:
+            md = _extract_modal_or_drawer_details(walked, cname, all_func_defs)
+            if md["id"] not in seen_modals:
+                seen_modals.add(md["id"])
+                modals_and_drawers.append(md)
+        elif cname == "render_delegation_drawer":
+            prefix = _extract_kw_str(kw, "prefix") or "delegation"
+            did = f"{prefix}-delegation-drawer"
+            if did not in seen_modals:
+                seen_modals.add(did)
+                modals_and_drawers.append(
+                    {
+                        "id": did,
+                        "kind": "Drawer",
+                        "title": "Ủy quyền phê duyệt khi vắng mặt",
+                        "fields": [
+                            {"id": f"{prefix}-dlg-delegate", "widget": "Select", "label": "Người nhận ủy quyền"},
+                            {"id": f"{prefix}-dlg-from", "widget": "TextInput", "label": "Từ thời điểm"},
+                            {"id": f"{prefix}-dlg-to", "widget": "TextInput", "label": "Đến thời điểm"},
+                            {"id": f"{prefix}-dlg-reason", "widget": "Textarea", "label": "Lý do ủy quyền"},
+                        ],
+                        "actions": ["Lưu ủy quyền", "Hủy ủy quyền"],
+                    }
+                )
+
+        if cname == "AgGrid":
+            gid = _format_dash_id(kw.get("id")) or "ag-grid"
+            cols: list[str] = []
+            col_defs_node = kw.get("columnDefs")
+            if isinstance(col_defs_node, ast.List):
+                for col_el in col_defs_node.elts:
+                    if isinstance(col_el, ast.Dict):
+                        h_name = ""
+                        f_name = ""
+                        for ck, cv in zip(col_el.keys, col_el.values, strict=False):
+                            k_str = _const_str(ck)
+                            v_str = _const_str(cv)
+                            if k_str == "headerName" and v_str:
+                                h_name = sanitize_kb_text(v_str)
+                            elif k_str == "field" and v_str:
+                                f_name = v_str
+                        col_label = f"{h_name} ({f_name})" if (h_name and f_name) else (f_name or h_name)
+                        if col_label:
+                            cols.append(col_label)
+            if gid not in seen_grids:
+                seen_grids.add(gid)
+                grids.append({"id": gid, "engine": "ag-grid", "columns": cols})
+
+        if cname == "Div":
+            did = _format_dash_id(kw.get("id"))
+            if did and not any(tok in did for tok in skip_grid_tokens):
+                is_tab_div = (
+                    did in js_index["by_grid_id"]
+                    or did in js_init_bindings
+                    or ("tabulator-host" in cls_val)
+                    or ("tabulator" in did)
+                    or did.endswith("-grid")
+                )
+                if is_tab_div:
                     js_cols = list(js_index["by_grid_id"].get(did) or [])
-                    if did not in seen_grids and (js_cols or "tabulator" in cls_val or "tabulator" in did):
+                    if not js_cols and did in js_init_bindings:
+                        bound_ns = js_init_bindings[did]
+                        js_cols = list(by_ns_cols.get(bound_ns) or [])
+                    if did not in seen_grids and (
+                        js_cols or "tabulator" in cls_val or "tabulator" in did or did in js_init_bindings
+                    ):
                         seen_grids.add(did)
                         grids.append({"id": did, "engine": "tabulator", "columns": js_cols})
 
-            # Form fields (all across page)
-            if cname in _FORM_WIDGET_NAMES:
-                fid = _format_dash_id(kw.get("id")) or cname
-                flabel = _extract_label_from_call(walked, kw) or fid
-                validation = _infer_widget_validation(cname, kw)
-                if (fid, cname) not in seen_fields:
-                    seen_fields.add((fid, cname))
-                    form_fields.append(
-                        {
-                            "id": fid,
-                            "widget": cname,
-                            "label": flabel,
-                            "validation": validation,
-                        }
-                    )
+        if cname in _FORM_WIDGET_NAMES:
+            fid = _format_dash_id(kw.get("id")) or cname
+            flabel = _extract_label_from_call(walked, kw) or fid
+            validation = _infer_widget_validation(cname, kw)
+            if (fid, cname) not in seen_fields:
+                seen_fields.add((fid, cname))
+                form_fields.append(
+                    {
+                        "id": fid,
+                        "widget": cname,
+                        "label": flabel,
+                        "validation": validation,
+                    }
+                )
 
-            # page_header(actions=[...]) inline list
-            if cname == "page_header" and "actions" in kw and isinstance(kw["actions"], (ast.List, ast.Tuple)):
-                ph_groups = _extract_toolbar_groups_from_nodes(list(kw["actions"].elts), func_defs)
-                for pg in ph_groups:
-                    if pg and pg not in toolbar_groups:
-                        toolbar_groups.append(pg)
+        if cname == "page_header" and "actions" in kw and isinstance(kw["actions"], (ast.List, ast.Tuple)):
+            ph_groups = _extract_toolbar_groups_from_nodes(list(kw["actions"].elts), top_func_defs)
+            for pg in ph_groups:
+                if pg and pg not in toolbar_groups:
+                    toolbar_groups.append(pg)
 
-    # Second pass: Toolbar groups & Filters from layout & non-modal/drawer builders
-    for fname, fnode in func_defs.items():
+    if has_effective_menus_call and module_menu_code and module_menu_code not in effective_menu_codes:
+        effective_menu_codes.append(module_menu_code)
+
+    for fname, fnode in top_func_defs.items():
         if fname in modal_func_names:
             continue
         local_lists: dict[str, list[ast.AST]] = {}
-        for stmt in ast.walk(fnode):
-            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-                if isinstance(stmt.value, (ast.List, ast.Tuple)):
-                    local_lists[stmt.targets[0].id] = list(stmt.value.elts)
-            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
-                if isinstance(stmt.value, (ast.List, ast.Tuple)):
-                    local_lists[stmt.target.id] = list(stmt.value.elts)
+        for inner_node in ast.walk(fnode):
+            if isinstance(inner_node, ast.Assign) and len(inner_node.targets) == 1 and isinstance(inner_node.targets[0], ast.Name):
+                if isinstance(inner_node.value, (ast.List, ast.Tuple)):
+                    local_lists[inner_node.targets[0].id] = list(inner_node.value.elts)
+            elif isinstance(inner_node, ast.AnnAssign) and isinstance(inner_node.target, ast.Name):
+                if isinstance(inner_node.value, (ast.List, ast.Tuple)):
+                    local_lists[inner_node.target.id] = list(inner_node.value.elts)
 
         for sub in ast.walk(fnode):
             if not isinstance(sub, ast.Call):
@@ -1905,12 +2550,11 @@ def _scan_page_deep_ast_cached(repo_root: Path, page_path: Path, js_index: dict[
             if cname == "page_header" and "actions" in kw and isinstance(kw["actions"], ast.Name):
                 elts = local_lists.get(kw["actions"].id)
                 if elts:
-                    ph_groups = _extract_toolbar_groups_from_nodes(elts, func_defs)
+                    ph_groups = _extract_toolbar_groups_from_nodes(elts, top_func_defs)
                     for pg in ph_groups:
                         if pg and pg not in toolbar_groups:
                             toolbar_groups.append(pg)
 
-            # Toolbar containers
             ch_node = kw.get("children")
             ch_elts: list[ast.AST] = list(ch_node.elts) if isinstance(ch_node, (ast.List, ast.Tuple)) else []
             if cname in {"Div", "Group"} and (
@@ -1921,12 +2565,11 @@ def _scan_page_deep_ast_cached(repo_root: Path, page_path: Path, js_index: dict[
                 if elts_list is None and isinstance(ch_node, ast.Name) and ch_node.id in local_lists:
                     elts_list = local_lists[ch_node.id]
                 if elts_list:
-                    tgroups = _extract_toolbar_groups_from_nodes(elts_list, func_defs)
+                    tgroups = _extract_toolbar_groups_from_nodes(elts_list, top_func_defs)
                     for tg in tgroups:
                         if tg and tg not in toolbar_groups:
                             toolbar_groups.append(tg)
 
-            # Filters in layout/filter regions (not modal/editor inputs)
             if cname in _FILTER_WIDGET_NAMES or (
                 cname == "TextInput"
                 and (
@@ -1955,7 +2598,7 @@ def _scan_page_deep_ast_cached(repo_root: Path, page_path: Path, js_index: dict[
                                 }
                             )
 
-    # Enrich grids from referenced JS namespaces if not already captured by DOM div ID
+    # Enrich grids from referenced JS namespaces (chỉ lấy các bảng DOM thật, không đẻ bảng ảo trùng tên file JS)
     for ns in sorted(js_namespaces):
         for g in js_index["by_namespace"].get(ns, []):
             gid = str(g.get("id") or "")
@@ -1969,38 +2612,76 @@ def _scan_page_deep_ast_cached(repo_root: Path, page_path: Path, js_index: dict[
                     }
                 )
 
-    # Third pass: Interaction Matrix (@callback + clientside_callback)
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef):
+    # Trích xuất đồ thị gọi hàm nội bộ & service_calls cho từng FunctionDef
+    fn_direct_svcs: dict[str, list[str]] = {}
+    fn_called_names: dict[str, list[str]] = {}
+    all_called_service_syms: dict[str, str] = dict(imported_service_syms)
+    all_called_identifiers: set[str] = set()
+
+    for walked_call in ast.walk(tree):
+        if isinstance(walked_call, ast.Call):
+            cn = _call_name(walked_call)
+            if cn:
+                all_called_identifiers.add(cn)
+            resolved_svc = _resolve_ast_service_call(
+                walked_call,
+                imported_service_syms,
+                imported_service_mod_aliases,
+                imported_service_mods,
+            )
+            if resolved_svc:
+                all_called_service_syms[resolved_svc.rsplit(".", 1)[-1]] = resolved_svc
+
+    for fname, fnode in all_func_defs.items():
+        d_svcs: list[str] = []
+        c_names: list[str] = []
+        for sub in ast.walk(fnode):
+            if not isinstance(sub, ast.Call):
+                continue
+            resolved_svc = _resolve_ast_service_call(
+                sub,
+                imported_service_syms,
+                imported_service_mod_aliases,
+                imported_service_mods,
+            )
+            if resolved_svc:
+                if resolved_svc not in d_svcs:
+                    d_svcs.append(resolved_svc)
+                continue
+            cn = _call_name(sub)
+            if cn and cn != fname and cn not in c_names:
+                c_names.append(cn)
+        fn_direct_svcs[fname] = d_svcs
+        fn_called_names[fname] = c_names
+
+    # Interaction Matrix (@callback & clientside_callback, kể cả nested bên trong register_*_callbacks)
+    raw_callbacks: list[dict[str, Any]] = []
+    for walked in ast.walk(tree):
+        if isinstance(walked, ast.FunctionDef):
             cb_dec: ast.Call | None = None
-            for dec in node.decorator_list:
+            for dec in walked.decorator_list:
                 if isinstance(dec, ast.Call) and _call_name(dec) == "callback":
                     cb_dec = dec
                     break
             if cb_dec is None:
                 continue
             triggers, states, outputs, has_running = _parse_callback_decorator_deps(cb_dec)
-            svc_calls: list[str] = []
-            for sub in ast.walk(node):
-                if isinstance(sub, ast.Call):
-                    cn = _call_name(sub)
-                    if cn in imported_service_syms and cn not in svc_calls:
-                        svc_calls.append(imported_service_syms[cn])
-            side_effects = _infer_side_effects(node, outputs, has_running=has_running, kind="server")
-            interaction_matrix.append(
+            side_effects = _infer_side_effects(walked, outputs, has_running=has_running, kind="server")
+            raw_callbacks.append(
                 {
-                    "callback_fn": node.name,
+                    "callback_fn": walked.name,
                     "kind": "server",
                     "triggers": triggers,
                     "states": states,
-                    "service_calls": svc_calls,
+                    "direct_service_calls": list(fn_direct_svcs.get(walked.name) or []),
+                    "called_helpers": list(fn_called_names.get(walked.name) or []),
                     "outputs": outputs,
                     "side_effects": side_effects,
                 }
             )
-        elif isinstance(node, ast.Expr) and isinstance(node.value, ast.Call):
-            if _call_name(node.value) == "clientside_callback":
-                call = node.value
+        elif isinstance(walked, ast.Expr) and isinstance(walked.value, ast.Call):
+            if _call_name(walked.value) == "clientside_callback":
+                call = walked.value
                 js_fn = call.args[0] if call.args else _kw_map(call).get("clientside_function")
                 cb_name = "clientside_inline"
                 js_hint = ""
@@ -2019,18 +2700,389 @@ def _scan_page_deep_ast_cached(repo_root: Path, page_path: Path, js_index: dict[
 
                 dep_call = ast.Call(func=call.func, args=call.args[1:], keywords=call.keywords)
                 triggers, states, outputs, has_running = _parse_callback_decorator_deps(dep_call)
-                side_effects = _infer_side_effects(None, outputs, has_running=has_running, kind="clientside", js_hint=js_hint)
-                interaction_matrix.append(
+                side_effects = _infer_side_effects(
+                    None, outputs, has_running=has_running, kind="clientside", js_hint=js_hint
+                )
+                raw_callbacks.append(
                     {
                         "callback_fn": cb_name,
                         "kind": "clientside",
                         "triggers": triggers,
                         "states": states,
-                        "service_calls": [],
+                        "direct_service_calls": [],
+                        "called_helpers": [],
                         "outputs": outputs,
                         "side_effects": side_effects,
                     }
                 )
+
+    mod_result = {
+        "regions": regions,
+        "toolbar_groups": toolbar_groups,
+        "filters": filters,
+        "tabs": tabs,
+        "grids": grids,
+        "modals_and_drawers": modals_and_drawers,
+        "form_fields": form_fields,
+        "raw_callbacks": raw_callbacks,
+        "fn_direct_svcs": fn_direct_svcs,
+        "fn_called_names": fn_called_names,
+        "all_called_identifiers": sorted(all_called_identifiers),
+        "imported_service_mods": sorted(imported_service_mods),
+        "imported_service_syms": all_called_service_syms,
+        "imported_schema_mods": sorted(imported_schema_mods),
+        "imported_schema_syms": {k: sorted(v) for k, v in imported_schema_syms.items()},
+        "imported_component_mods": sorted(imported_component_mods),
+        "imported_component_syms": sorted(imported_component_syms),
+        "page_gate_menus": page_gate_menus,
+        "effective_menu_codes": effective_menu_codes,
+        "has_is_admin_check": has_is_admin_check,
+        "has_top_level_callbacks": any(
+            isinstance(n, ast.FunctionDef)
+            and any(isinstance(d, ast.Call) and _call_name(d) == "callback" for d in n.decorator_list)
+            for n in tree.body
+        ),
+    }
+    _UI_MOD_AST_CACHE[cache_key] = mod_result
+    return mod_result
+
+
+def _resolve_transitive_service_calls(
+    start_svcs: Sequence[str],
+    start_helpers: Sequence[str],
+    fn_direct_svcs: Mapping[str, Sequence[str]],
+    fn_called_names: Mapping[str, Sequence[str]],
+    *,
+    max_depth: int = 3,
+) -> list[str]:
+    """Truyền bắc cầu `service_calls` từ chuỗi hàm helper nội bộ/component lên `@callback` (tối đa `max_depth` cấp)."""
+    collected: list[str] = list(dict.fromkeys(start_svcs))
+    frontier: list[str] = [h for h in start_helpers if h in fn_direct_svcs or h in fn_called_names]
+    visited: set[str] = set()
+    depth = 0
+    while frontier and depth < max_depth:
+        next_frontier: list[str] = []
+        for hname in frontier:
+            if hname in visited:
+                continue
+            visited.add(hname)
+            for svc in fn_direct_svcs.get(hname) or ():
+                if svc not in collected:
+                    collected.append(svc)
+            for sub_h in fn_called_names.get(hname) or ():
+                if sub_h not in visited and (sub_h in fn_direct_svcs or sub_h in fn_called_names):
+                    next_frontier.append(sub_h)
+        frontier = next_frontier
+        depth += 1
+    return collected
+
+
+def _scan_route_module_cached(route_path: Path) -> dict[str, Any]:
+    """Quét AST Flask Blueprint (`app/routes/*_routes.py`) trích xuất REST/SSE endpoints cho màn dùng JS client."""
+    resolved = str(route_path.resolve())
+    mtime_ns, size = _file_sig(route_path)
+    cache_key = (resolved, mtime_ns, size)
+    cached = _ROUTE_MOD_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    tree = _parse_python_ast_cached(route_path)
+    (
+        imported_service_mods,
+        imported_service_syms,
+        imported_service_mod_aliases,
+        imported_schema_mods,
+        imported_schema_syms,
+        _comp_mods,
+        _comp_syms,
+    ) = _collect_module_imports(tree)
+
+    endpoints: list[dict[str, Any]] = []
+    called_service_syms: dict[str, str] = dict(imported_service_syms)
+    effective_menu_codes: list[str] = []
+
+    for walked in ast.walk(tree):
+        if isinstance(walked, ast.Compare) and any(isinstance(op, (ast.In, ast.NotIn)) for op in walked.ops):
+            if any(
+                isinstance(comp, ast.Call) and _call_name(comp) == "effective_menus"
+                for comp in walked.comparators
+            ):
+                m_lit = _const_str(walked.left)
+                if m_lit and m_lit not in effective_menu_codes:
+                    effective_menu_codes.append(m_lit)
+
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        route_specs: list[tuple[str, list[str]]] = []
+        for dec in node.decorator_list:
+            if isinstance(dec, ast.Call) and _call_name(dec) == "route" and dec.args:
+                rpath = _const_str(dec.args[0])
+                if not rpath:
+                    continue
+                dkw = _kw_map(dec)
+                methods: list[str] = ["GET"]
+                m_node = dkw.get("methods")
+                if isinstance(m_node, (ast.List, ast.Tuple)):
+                    parsed_m = [_const_str(x) for x in m_node.elts]
+                    clean_m = [m.upper() for m in parsed_m if m]
+                    if clean_m:
+                        methods = clean_m
+                route_specs.append((rpath, methods))
+        if not route_specs:
+            continue
+
+        svc_calls: list[str] = []
+        dto_states: list[str] = []
+        is_sse = False
+        is_download = False
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Constant) and sub.value == "text/event-stream":
+                is_sse = True
+            if not isinstance(sub, ast.Call):
+                continue
+            resolved_svc = _resolve_ast_service_call(
+                sub,
+                imported_service_syms,
+                imported_service_mod_aliases,
+                imported_service_mods,
+            )
+            if resolved_svc:
+                if resolved_svc not in svc_calls:
+                    svc_calls.append(resolved_svc)
+                called_service_syms[resolved_svc.rsplit(".", 1)[-1]] = resolved_svc
+            cname = _call_name(sub)
+            if cname == "send_file":
+                is_download = True
+            elif cname == "model_validate" and isinstance(sub.func, ast.Attribute) and isinstance(sub.func.value, ast.Name):
+                dto_name = sub.func.value.id
+                if dto_name not in dto_states:
+                    dto_states.append(dto_name)
+
+        triggers = [f"{m} {rpath}" for rpath, methods in route_specs for m in methods]
+        kind = "rest_sse" if is_sse else "rest_api"
+        outputs = (
+            ["SSE text/event-stream"]
+            if is_sse
+            else (["HTTP file download"] if is_download else ["JSON ServiceResult"])
+        )
+        effects = ["sse_stream"] if is_sse else (["download"] if is_download else ["json_response"])
+        endpoints.append(
+            {
+                "callback_fn": node.name,
+                "kind": kind,
+                "triggers": triggers,
+                "states": dto_states,
+                "service_calls": svc_calls,
+                "outputs": outputs,
+                "side_effects": effects,
+            }
+        )
+
+    res = {
+        "endpoints": endpoints,
+        "imported_service_mods": sorted(imported_service_mods),
+        "imported_service_syms": called_service_syms,
+        "imported_schema_mods": sorted(imported_schema_mods),
+        "imported_schema_syms": {k: sorted(v) for k, v in imported_schema_syms.items()},
+        "effective_menu_codes": effective_menu_codes,
+    }
+    _ROUTE_MOD_CACHE[cache_key] = res
+    return res
+
+
+def _find_js_client_route_files(repo_root: Path, page_path: Path) -> list[Path]:
+    """Tìm file Flask route (`app/routes/*_routes.py`) phục vụ trực tiếp cho trang dùng JS client (vd `/chat`)."""
+    routes_dir = repo_root / "app" / "routes"
+    if not routes_dir.is_dir():
+        return []
+    stem = page_path.stem
+    matched: list[Path] = []
+    direct = routes_dir / f"{stem}_routes.py"
+    if direct.is_file():
+        matched.append(direct)
+
+    js_asset = repo_root / "app" / "ui" / "assets" / f"{stem}.js"
+    if js_asset.is_file():
+        js_txt = js_asset.read_text(encoding="utf-8")
+        api_prefixes = set(re.findall(r"""["'](/api/[A-Za-z0-9_/\-]+)""", js_txt))
+        if api_prefixes:
+            route_files, _ = _scandir_files_sig(
+                routes_dir, suffix=".py", exclude_names=frozenset({"__init__.py"})
+            )
+            for rf in route_files:
+                if rf in matched:
+                    continue
+                r_txt = rf.read_text(encoding="utf-8")
+                if any(pref in r_txt for pref in api_prefixes):
+                    matched.append(rf)
+    return matched
+
+
+def _scan_page_deep_ast_cached(repo_root: Path, page_path: Path, js_index: dict[str, Any]) -> dict[str, Any]:
+    """Quét AST chuyên sâu cho 1 file trang Dash kèm composite UI components và REST endpoints liên kết."""
+    base_mod = _scan_ui_module_ast_cached(page_path, js_index)
+
+    comp_paths: list[Path] = []
+    for comp_mod in base_mod["imported_component_mods"]:
+        cpath = repo_root / (comp_mod.replace(".", "/") + ".py")
+        if cpath.is_file():
+            comp_paths.append(cpath)
+
+    route_paths = _find_js_client_route_files(repo_root, page_path)
+
+    dep_sigs = tuple(
+        (str(p.resolve()), *_file_sig(p)) for p in [*comp_paths, *route_paths]
+    )
+    resolved = str(page_path.resolve())
+    mtime_ns, size = _file_sig(page_path)
+    cache_key = (resolved, mtime_ns, size, dep_sigs)
+    cached = _PAGE_DEEP_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    regions = list(base_mod["regions"])
+    toolbar_groups = list(base_mod["toolbar_groups"])
+    filters = list(base_mod["filters"])
+    tabs = list(base_mod["tabs"])
+    grids = list(base_mod["grids"])
+    modals_and_drawers = list(base_mod["modals_and_drawers"])
+    form_fields = list(base_mod["form_fields"])
+    page_gate_menus = list(base_mod["page_gate_menus"])
+    effective_menu_codes = list(base_mod["effective_menu_codes"])
+    has_is_admin_check = bool(base_mod["has_is_admin_check"])
+
+    seen_regions = set(regions)
+    seen_filters = {f["id"] for f in filters}
+    seen_tabs = {(t["value"], t["label"]) for t in tabs}
+    seen_grids = {g["id"] for g in grids}
+    seen_modals = {m["id"] for m in modals_and_drawers}
+    seen_fields = {(f["id"], f["widget"]) for f in form_fields}
+
+    imported_service_mods: set[str] = set(base_mod["imported_service_mods"])
+    imported_service_syms: dict[str, str] = dict(base_mod["imported_service_syms"])
+    imported_schema_mods: set[str] = set(base_mod["imported_schema_mods"])
+    imported_schema_syms: dict[str, set[str]] = {
+        k: set(v) for k, v in base_mod["imported_schema_syms"].items()
+    }
+
+    combined_fn_svcs: dict[str, list[str]] = {
+        k: list(v) for k, v in base_mod["fn_direct_svcs"].items()
+    }
+    combined_fn_calls: dict[str, list[str]] = {
+        k: list(v) for k, v in base_mod["fn_called_names"].items()
+    }
+    page_called_ids = set(base_mod["all_called_identifiers"])
+
+    extra_raw_callbacks: list[dict[str, Any]] = []
+    for cpath in comp_paths:
+        comp_data = _scan_ui_module_ast_cached(cpath, js_index)
+        imported_service_mods.update(comp_data["imported_service_mods"])
+        imported_service_syms.update(comp_data["imported_service_syms"])
+        imported_schema_mods.update(comp_data["imported_schema_mods"])
+        for smod, syms in comp_data["imported_schema_syms"].items():
+            imported_schema_syms.setdefault(smod, set()).update(syms)
+        if comp_data["has_is_admin_check"]:
+            has_is_admin_check = True
+
+        for fn_k, svcs_v in comp_data["fn_direct_svcs"].items():
+            if fn_k not in combined_fn_svcs:
+                combined_fn_svcs[fn_k] = list(svcs_v)
+        for fn_k, calls_v in comp_data["fn_called_names"].items():
+            if fn_k not in combined_fn_calls:
+                combined_fn_calls[fn_k] = list(calls_v)
+
+        for r in comp_data["regions"]:
+            if r not in seen_regions:
+                seen_regions.add(r)
+                regions.append(r)
+        for flt in comp_data["filters"]:
+            if flt["id"] not in seen_filters:
+                seen_filters.add(flt["id"])
+                filters.append(flt)
+        for tb in comp_data["tabs"]:
+            tkey = (tb["value"], tb["label"])
+            if tkey not in seen_tabs:
+                seen_tabs.add(tkey)
+                tabs.append(tb)
+        for gr in comp_data["grids"]:
+            if gr["id"] not in seen_grids:
+                seen_grids.add(gr["id"])
+                grids.append(gr)
+        for md in comp_data["modals_and_drawers"]:
+            if md["id"] not in seen_modals:
+                seen_modals.add(md["id"])
+                modals_and_drawers.append(md)
+        for ff in comp_data["form_fields"]:
+            fkey = (ff["id"], ff["widget"])
+            if fkey not in seen_fields:
+                seen_fields.add(fkey)
+                form_fields.append(ff)
+
+        registers_called = any(
+            fn_name.startswith("register_") and fn_name in page_called_ids
+            for fn_name in comp_data["fn_direct_svcs"]
+        )
+        if registers_called or comp_data["has_top_level_callbacks"]:
+            extra_raw_callbacks.extend(comp_data["raw_callbacks"])
+
+    interaction_matrix: list[dict[str, Any]] = []
+    seen_cb_sigs: set[tuple[str, str, tuple[str, ...], tuple[str, ...]]] = set()
+    for raw_cb in [*base_mod["raw_callbacks"], *extra_raw_callbacks]:
+        resolved_svcs = (
+            _resolve_transitive_service_calls(
+                raw_cb["direct_service_calls"],
+                raw_cb["called_helpers"],
+                combined_fn_svcs,
+                combined_fn_calls,
+                max_depth=3,
+            )
+            if raw_cb["kind"] == "server"
+            else []
+        )
+        for full_svc in resolved_svcs:
+            imported_service_syms[full_svc.rsplit(".", 1)[-1]] = full_svc
+        cb_sig = (
+            str(raw_cb["callback_fn"]),
+            str(raw_cb["kind"]),
+            tuple(raw_cb["triggers"]),
+            tuple(raw_cb["outputs"]),
+        )
+        if cb_sig in seen_cb_sigs:
+            continue
+        seen_cb_sigs.add(cb_sig)
+        interaction_matrix.append(
+            {
+                "callback_fn": raw_cb["callback_fn"],
+                "kind": raw_cb["kind"],
+                "triggers": raw_cb["triggers"],
+                "states": raw_cb["states"],
+                "service_calls": resolved_svcs,
+                "outputs": raw_cb["outputs"],
+                "side_effects": raw_cb["side_effects"],
+            }
+        )
+
+    for rpath in route_paths:
+        rdata = _scan_route_module_cached(rpath)
+        imported_service_mods.update(rdata["imported_service_mods"])
+        imported_service_syms.update(rdata["imported_service_syms"])
+        imported_schema_mods.update(rdata["imported_schema_mods"])
+        for smod, syms in rdata["imported_schema_syms"].items():
+            imported_schema_syms.setdefault(smod, set()).update(syms)
+        for em in rdata["effective_menu_codes"]:
+            if em not in effective_menu_codes:
+                effective_menu_codes.append(em)
+        for ep in rdata["endpoints"]:
+            cb_sig = (
+                str(ep["callback_fn"]),
+                str(ep["kind"]),
+                tuple(ep["triggers"]),
+                tuple(ep["outputs"]),
+            )
+            if cb_sig not in seen_cb_sigs:
+                seen_cb_sigs.add(cb_sig)
+                interaction_matrix.append(ep)
 
     result = {
         "regions": regions,
@@ -2046,6 +3098,7 @@ def _scan_page_deep_ast_cached(repo_root: Path, page_path: Path, js_index: dict[
         "imported_schema_mods": sorted(imported_schema_mods),
         "imported_schema_syms": {k: sorted(v) for k, v in imported_schema_syms.items()},
         "page_gate_menus": page_gate_menus,
+        "effective_menu_codes": effective_menu_codes,
         "has_is_admin_check": has_is_admin_check,
     }
     _PAGE_DEEP_CACHE[cache_key] = result
@@ -2613,6 +3666,37 @@ _SCREEN_STATE_MACHINES: dict[str, dict[str, Any]] = {
             ("UNIVERSAL", "restore_revision", "REVISION_RESTORED", "row_version_match_and_new_rev"),
         ],
     ),
+    "SCR_AI_ANALYST": _sm(
+        "RECON_AI_ANALYST_MSG",
+        ["IDLE", "PLANNING_INTENT", "SELF_CORRECTING", "CLARIFY_NEEDED", "EXECUTING_SQL", "READY", "CANCELLED", "ERROR"],
+        [
+            ("IDLE", "submit_question", "PLANNING_INTENT", "active_semantic_model_and_menu_ok"),
+            ("PLANNING_INTENT", "intent_ready", "EXECUTING_SQL", "semantic_plan_and_sql_guard_passed"),
+            ("PLANNING_INTENT", "plan_invalid_retry", "SELF_CORRECTING", "attempts_le_max_corrections"),
+            ("SELF_CORRECTING", "corrected_ok", "EXECUTING_SQL", "semantic_plan_and_sql_guard_passed"),
+            ("PLANNING_INTENT", "ambiguous_or_unsupported", "CLARIFY_NEEDED", "intent_status_clarify_or_unsupported"),
+            ("EXECUTING_SQL", "query_complete", "READY", "rls_enforced_and_cached_by_user"),
+            ("EXECUTING_SQL", "user_cancel", "CANCELLED", "session_owner"),
+            ("EXECUTING_SQL", "timeout_or_db_error", "ERROR", "telemetry_masked_logged"),
+        ],
+    ),
+    "SCR_OPS_INCIDENTS_WORKFLOW": _sm(
+        "RECON_SUPPORT_TICKET",
+        ["NEW", "TRIAGED", "IN_PROGRESS", "BLOCKED", "PENDING_APPROVAL", "FIXED", "VERIFIED", "CLOSED", "CANCELLED"],
+        [
+            ("NEW", "triage_assign_team", "TRIAGED", "admin_or_dispatcher"),
+            ("TRIAGED", "start_work", "IN_PROGRESS", "assignee_or_admin"),
+            ("IN_PROGRESS", "mark_blocked", "BLOCKED", "blocked_reason_required"),
+            ("BLOCKED", "resume_work", "IN_PROGRESS", "assignee_or_admin"),
+            ("IN_PROGRESS", "mark_fixed", "FIXED", "assignee_or_admin"),
+            ("IN_PROGRESS", "submit_for_approval", "PENDING_APPROVAL", "approver_assigned"),
+            ("FIXED", "submit_for_approval", "PENDING_APPROVAL", "approver_assigned"),
+            ("PENDING_APPROVAL", "approve_verify", "VERIFIED", "approver_not_self_unless_explicit"),
+            ("PENDING_APPROVAL", "reject_return", "IN_PROGRESS", "reject_note_required"),
+            ("VERIFIED", "close_ticket", "CLOSED", "immutable_after_close"),
+            ("IN_PROGRESS", "cancel_ticket", "CANCELLED", "cancel_reason_and_cascade_children"),
+        ],
+    ),
 }
 
 
@@ -2692,24 +3776,21 @@ def build_static_deep_anatomy(spec: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _compute_anatomy_repo_sig(repo_root: Path) -> tuple[Any, ...]:
-    """Chữ ký mtime + size chi tiết từng file theo thư mục để phát hiện mọi thay đổi tại chỗ."""
+    """Chữ ký mtime + size chi tiết từng file theo thư mục bằng `os.scandir` để phát hiện tức thì mọi thay đổi tại chỗ."""
     dirs_to_watch = (
         repo_root / "app" / "ui" / "pages",
+        repo_root / "app" / "ui" / "components",
         repo_root / "app" / "ui" / "assets",
         repo_root / "app" / "services",
         repo_root / "app" / "schemas",
+        repo_root / "app" / "routes",
     )
     files_to_watch = (
         repo_root / "app" / "db" / "metadata.py",
         repo_root / "docs" / "data-model" / "schema-manifest.json",
     )
     dir_sigs = tuple(
-        (
-            str(d),
-            tuple(sorted((f.name, *_file_sig(f)) for f in d.iterdir() if f.is_file())),
-        )
-        if d.is_dir()
-        else (str(d), ())
+        (str(d), _scandir_files_sig(d)[1])
         for d in dirs_to_watch
     )
     file_sigs = tuple(
@@ -2717,6 +3798,33 @@ def _compute_anatomy_repo_sig(repo_root: Path) -> tuple[Any, ...]:
         for f in files_to_watch
     )
     return (dir_sigs, file_sigs)
+
+
+def compute_screen_blueprints_cache_sig(repo_root: Path) -> tuple[Any, ...]:
+    """Chữ ký mtime + size gọn cho toàn bộ nguồn dữ liệu tạo `build_reconhub_screen_blueprints`."""
+    anatomy_sig = _compute_anatomy_repo_sig(repo_root)
+    lessons_sig = _scandir_files_sig(repo_root / "docs" / "ai-memory" / "lessons", suffix=".md")[1]
+    shots_manifest = repo_root / "docs" / "ai-playbook" / "screenshots" / "manifest.json"
+    shots_sig = _file_sig(shots_manifest) if shots_manifest.is_file() else (0, 0)
+
+    tasks_dir = repo_root / "docs" / "tasks"
+    tasks_top: list[tuple[str, int]] = []
+    if tasks_dir.is_dir():
+        with os.scandir(tasks_dir) as it:
+            for entry in it:
+                dname = entry.name
+                if dname == "README.md" and entry.is_file(follow_symlinks=False):
+                    st = entry.stat(follow_symlinks=False)
+                    tasks_top.append((dname, int(st.st_mtime_ns)))
+                elif (
+                    dname not in {"_template", "_archive"}
+                    and not dname.startswith(("_", "."))
+                    and entry.is_dir(follow_symlinks=False)
+                ):
+                    st = entry.stat(follow_symlinks=False)
+                    tasks_top.append((dname, int(st.st_mtime_ns)))
+        tasks_top.sort()
+    return (anatomy_sig, lessons_sig, shots_sig, tuple(tasks_top))
 
 
 def extract_screen_deep_anatomy(
@@ -2747,34 +3855,44 @@ def extract_screen_deep_anatomy(
     seen_modals: set[str] = set()
     seen_fields: set[tuple[str, str]] = set()
 
-    all_service_mods: set[str] = set(str(s) for s in (spec.get("services") or []))
+    all_service_mods: set[str] = {
+        str(s) for s in (spec.get("services") or []) if str(s) and str(s) != "app.services"
+    }
     page_service_syms: dict[str, set[str]] = {}
     all_schema_syms: dict[str, set[str]] = {}
-    all_schema_mods: set[str] = set()
+    all_schema_mods: set[str] = {
+        str(s) for s in (spec.get("schemas") or []) if str(s) and str(s) != "app.schemas"
+    }
     page_gate_menus: list[str] = []
+    effective_menu_codes: list[str] = []
     has_is_admin = False
 
     for pf in page_files:
         snap = page_snapshots.get(pf) if page_snapshots else None
         if snap:
-            all_service_mods.update(str(s) for s in (snap.get("imported_services") or []))
+            all_service_mods.update(
+                str(s) for s in (snap.get("imported_services") or []) if str(s) != "app.services"
+            )
         ppath = repo_root / pf
         if not ppath.is_file():
             continue
         pdata = _scan_page_deep_ast_cached(repo_root, ppath, js_index)
-        all_service_mods.update(pdata["imported_service_mods"])
+        all_service_mods.update(s for s in pdata["imported_service_mods"] if s != "app.services")
         for full_sym in pdata["imported_service_syms"].values():
             mod_part, _, fn_part = full_sym.rpartition(".")
             if mod_part and fn_part:
                 page_service_syms.setdefault(mod_part, set()).add(fn_part)
 
-        all_schema_mods.update(pdata["imported_schema_mods"])
+        all_schema_mods.update(s for s in pdata["imported_schema_mods"] if s != "app.schemas")
         for smod, syms in pdata["imported_schema_syms"].items():
             all_schema_syms.setdefault(smod, set()).update(syms)
 
         for mg in pdata["page_gate_menus"]:
             if mg not in page_gate_menus:
                 page_gate_menus.append(mg)
+        for em in pdata.get("effective_menu_codes") or []:
+            if em not in effective_menu_codes:
+                effective_menu_codes.append(em)
         if pdata["has_is_admin_check"]:
             has_is_admin = True
 
@@ -2857,11 +3975,13 @@ def extract_screen_deep_anatomy(
                 seen_dtos.add(dkey)
                 dtos.append(dto)
 
-    menu_codes = [str(m) for m in (spec.get("menu_codes") or [])] or page_gate_menus
+    menu_codes = [str(m) for m in (spec.get("menu_codes") or [])] or page_gate_menus or effective_menu_codes
     allowed_roles = [str(r) for r in (spec.get("roles") or [])]
     guard_parts: list[str] = []
     if page_gate_menus:
         guard_parts.append(f"page_gate(ctx, {', '.join(page_gate_menus)})")
+    if effective_menu_codes:
+        guard_parts.append(f"effective_menus(ctx) in [{', '.join(effective_menu_codes)}]")
     if rbac_decorators_seen:
         guard_parts.extend(sorted(rbac_decorators_seen)[:3])
     if has_is_admin:
@@ -2932,7 +4052,7 @@ def extract_all_screen_deep_anatomies(
     *,
     page_snapshots: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Quét và cache `deep_anatomy` cho toàn bộ 27 Screen Blueprint theo `repo_root` + file mtime."""
+    """Quét và cache `deep_anatomy` cho toàn bộ Screen Blueprints theo `repo_root` + file mtime."""
     root_key = str(repo_root.resolve())
     specs_sig = tuple(
         (str(spec.get("code") or ""), tuple(str(pf) for pf in (spec.get("page_files") or ())))
@@ -2954,8 +4074,8 @@ def extract_all_screen_deep_anatomies(
     sig = (_compute_anatomy_repo_sig(repo_root), specs_sig, snap_sig)
     cached = _DEEP_ANATOMY_REPO_CACHE.get(root_key)
     if cached is not None and cached[0] == sig:
-        loaded: dict[str, dict[str, Any]] = json.loads(cached[1])
-        return loaded
+        loaded_out: dict[str, dict[str, Any]] = json.loads(cached[1])
+        return loaded_out
 
     out: dict[str, dict[str, Any]] = {}
     for spec in specs:

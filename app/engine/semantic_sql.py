@@ -59,6 +59,16 @@ def _fail(code: ErrorCode, message: str) -> NoReturn:
     raise ServiceError(code, message)
 
 
+def _merge_filter_groups(
+    a: ResolvedFilterGroup | None, b: ResolvedFilterGroup | None
+) -> ResolvedFilterGroup | None:
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return ResolvedFilterGroup(logic="AND", conditions=[a, b])
+
+
 class _Binder:
     """Cấp bind param ``:b0``, ``:b1``, ... theo thứ tự xuất hiện kèm kiểu nguồn tùy chọn."""
 
@@ -136,9 +146,15 @@ class _Compiler:
             return date_part_expr(col, str(dim.date_part), self.dialect)
         return col
 
-    def _measure_sql(self, measure: ResolvedMeasure, visiting: frozenset[int]) -> str:
+    def _measure_sql(
+        self,
+        measure: ResolvedMeasure,
+        visiting: frozenset[int],
+        active_filter: ResolvedFilterGroup | None = None,
+    ) -> str:
+        eff_filter = _merge_filter_groups(active_filter, measure.filter_group)
         if measure.measure_id is not None and measure.expr is not None:
-            return self._compile_ast(measure.expr, visiting, depth=0)
+            return self._compile_ast(measure.expr, visiting, depth=0, active_filter=eff_filter)
         if measure.measure_id is not None and measure.base_field_id is None:
             _fail(ErrorCode.MODEL_INVALID, f"Measure '{measure.code}' thiếu trường gốc.")
         base_id = measure.base_field_id
@@ -147,8 +163,8 @@ class _Compiler:
         col = self._field_col(int(base_id))
         agg = str(measure.aggregation or "NONE").upper()
 
-        if measure.filter_group is not None:
-            cond_sql = self._filter_group_predicate(measure.filter_group)
+        if eff_filter is not None:
+            cond_sql = self._filter_group_predicate(eff_filter)
             if agg == "COUNT":
                 return f"SUM(CASE WHEN ({cond_sql}) THEN 1 ELSE 0 END)"
             if agg == "COUNT_DISTINCT":
@@ -195,7 +211,13 @@ class _Compiler:
             return f"{lhs} {op} {self.binder.add(val)}"
         _fail(ErrorCode.SQL_NOT_ALLOWED, f"Toán tử HAVING '{op}' không hợp lệ.")
 
-    def _compile_ast(self, expr: Any, visiting: frozenset[int], depth: int) -> str:
+    def _compile_ast(
+        self,
+        expr: Any,
+        visiting: frozenset[int],
+        depth: int,
+        active_filter: ResolvedFilterGroup | None = None,
+    ) -> str:
         if depth > _MAX_AST_DEPTH:
             _fail(ErrorCode.VALIDATION_ERROR, "Biểu thức Measure vượt quá độ sâu cho phép (tối đa 8 cấp).")
         if not isinstance(expr, dict):
@@ -217,7 +239,7 @@ class _Compiler:
             ref = self.plan.measure_index.get(int(mid))
             if ref is None:
                 _fail(ErrorCode.MODEL_INVALID, f"MEASURE #{mid} không có trong mô hình đã duyệt.")
-            return self._measure_sql(ref, visiting | {int(mid)})
+            return self._measure_sql(ref, visiting | {int(mid)}, active_filter=active_filter)
         if op == "CONST":
             value = expr.get("value")
             if value is None:
@@ -231,7 +253,14 @@ class _Compiler:
             arg = expr.get("arg")
             if arg is None:
                 _fail(ErrorCode.VALIDATION_ERROR, f"Hàm {op} thiếu tham số 'arg'.")
-            inner = self._compile_ast(arg, visiting, depth + 1)
+            inner = self._compile_ast(arg, visiting, depth + 1, active_filter=None)
+            if active_filter is not None:
+                cond_sql = self._filter_group_predicate(active_filter)
+                if op == "COUNT":
+                    return f"SUM(CASE WHEN ({cond_sql}) AND ({inner}) IS NOT NULL THEN 1 ELSE 0 END)"
+                if op == "COUNT_DISTINCT":
+                    return f"COUNT(DISTINCT CASE WHEN ({cond_sql}) THEN {inner} END)"
+                return f"{op}(CASE WHEN ({cond_sql}) THEN {inner} END)"
             if op == "COUNT_DISTINCT":
                 return f"COUNT(DISTINCT {inner})"
             return f"{op}({inner})"
@@ -245,7 +274,7 @@ class _Compiler:
                 _fail(ErrorCode.VALIDATION_ERROR, f"Phép toán {op} cần đủ 'left'/'right' hoặc 'args'.")
             if len(parts) < 2:
                 _fail(ErrorCode.VALIDATION_ERROR, f"Phép toán {op} cần ít nhất 2 toán hạng.")
-            compiled = [self._compile_ast(p, visiting, depth + 1) for p in parts]
+            compiled = [self._compile_ast(p, visiting, depth + 1, active_filter=active_filter) for p in parts]
             if op in ("DIV", "DIVIDE"):
                 result = compiled[0]
                 for nxt in compiled[1:]:
@@ -257,13 +286,13 @@ class _Compiler:
             digits = expr.get("digits", 0)
             if not isinstance(digits, int) or isinstance(digits, bool) or not 0 <= digits <= 6:
                 _fail(ErrorCode.VALIDATION_ERROR, "ROUND.digits phải là số nguyên từ 0 đến 6.")
-            value = self._compile_ast(expr.get("value"), visiting, depth + 1)
+            value = self._compile_ast(expr.get("value"), visiting, depth + 1, active_filter=active_filter)
             return f"ROUND({value}, {digits})"
         if op == "COALESCE":
             args = expr.get("args")
             if not isinstance(args, list) or len(args) < 2:
                 _fail(ErrorCode.VALIDATION_ERROR, "COALESCE cần ít nhất 2 tham số.")
-            compiled = [self._compile_ast(a, visiting, depth + 1) for a in args]
+            compiled = [self._compile_ast(a, visiting, depth + 1, active_filter=active_filter) for a in args]
             return f"COALESCE({', '.join(compiled)})"
         if op == "CASE":
             branches = expr.get("branches")
@@ -273,11 +302,13 @@ class _Compiler:
             for branch in branches:
                 if not isinstance(branch, dict) or "when" not in branch or "then" not in branch:
                     _fail(ErrorCode.VALIDATION_ERROR, "Mỗi nhánh CASE cần đủ 'when' và 'then'.")
-                when = self._compile_ast(branch["when"], visiting, depth + 1)
-                then = self._compile_ast(branch["then"], visiting, depth + 1)
+                when = self._compile_ast(branch["when"], visiting, depth + 1, active_filter=active_filter)
+                then = self._compile_ast(branch["then"], visiting, depth + 1, active_filter=active_filter)
                 parts.append(f"WHEN ({when} <> 0) THEN {then}")
             if expr.get("else") is not None:
-                parts.append(f"ELSE {self._compile_ast(expr['else'], visiting, depth + 1)}")
+                parts.append(
+                    f"ELSE {self._compile_ast(expr['else'], visiting, depth + 1, active_filter=active_filter)}"
+                )
             parts.append("END")
             return " ".join(parts)
         _fail(ErrorCode.SQL_NOT_ALLOWED, f"Toán tử '{op}' không nằm trong danh sách cho phép.")
@@ -503,8 +534,31 @@ class _Compiler:
             return f"ROUND({safe_divide(f'({m_col} * 100.0)', denom)}, 2)"
 
         time_col = q(str(calc.time_dim_alias))
-        order_part = f"{part_clause} ORDER BY {time_col} ASC" if part_clause else f"ORDER BY {time_col} ASC"
-        prev_expr = f"LAG({m_col}, {int(calc.lag_offset)}) OVER ({order_part})"
+        dp = str(calc.time_date_part or "").upper()
+        period_idx_expr: str | None = None
+        if dp == "YEAR":
+            period_idx_expr = f"CAST({time_col} AS INTEGER)"
+        elif dp == "MONTH":
+            period_idx_expr = f"(CAST(SUBSTR({time_col}, 1, 4) AS INTEGER) * 12 + CAST(SUBSTR({time_col}, 6, 2) AS INTEGER))"
+        elif dp == "QUARTER":
+            period_idx_expr = f"(CAST(SUBSTR({time_col}, 1, 4) AS INTEGER) * 4 + CAST(SUBSTR({time_col}, 7, 1) AS INTEGER))"
+        elif dp == "DAY":
+            if self.dialect == "ORACLE":
+                period_idx_expr = f"CAST((TO_DATE({time_col}, 'YYYY-MM-DD') - DATE '1970-01-01') AS INTEGER)"
+            else:
+                period_idx_expr = f"CAST(ROUND(JULIANDAY({time_col})) AS INTEGER)"
+
+        if period_idx_expr is not None:
+            offset = int(calc.lag_offset)
+            idx_order = f"{part_clause} ORDER BY {period_idx_expr} ASC" if part_clause else f"ORDER BY {period_idx_expr} ASC"
+            prev_expr = (
+                f"(CASE WHEN LAG({period_idx_expr}, {offset}) OVER ({idx_order}) = ({period_idx_expr} - {offset}) "
+                f"THEN LAG({m_col}, {offset}) OVER ({idx_order}) "
+                f"ELSE MAX({m_col}) OVER ({idx_order} RANGE BETWEEN {offset} PRECEDING AND {offset} PRECEDING) END)"
+            )
+        else:
+            order_part = f"{part_clause} ORDER BY {time_col} ASC" if part_clause else f"ORDER BY {time_col} ASC"
+            prev_expr = f"LAG({m_col}, {int(calc.lag_offset)}) OVER ({order_part})"
         if calc.output_metric == "PREVIOUS_VALUE":
             return prev_expr
         if calc.output_metric == "DIFF":
@@ -590,7 +644,7 @@ class _Compiler:
                         "data_type": "NUMBER",
                     }
                 )
-            query_core = f"WITH base_agg AS ({base_sql}) SELECT {', '.join(calc_cols)} FROM base_agg b"
+            query_core = f"SELECT {', '.join(calc_cols)} FROM ({base_sql}) b"
 
         if plan.resolved_rank_spec is not None:
             rk = plan.resolved_rank_spec
@@ -607,6 +661,7 @@ class _Compiler:
                 f'SELECT {outer_cols} FROM (SELECT {rk_cols}, {rn_expr} AS "_RN" FROM ({query_core}) r) ranked '
                 f'WHERE ranked."_RN" <= {top_bind}'
             )
+        base_sql = query_core
 
         order_aliases_upper = {s.output_alias.upper() for s in plan.resolved_sorts}
         order_items = [

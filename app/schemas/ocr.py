@@ -17,6 +17,28 @@ _CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,59}$")
 
 OcrProviderType = Literal["OFFLINE_RULE", "OPENAI_COMPATIBLE", "GEMINI", "ANTHROPIC", "OLLAMA_LOCAL"]
 OcrExecMode = Literal["TEXT_ONLY", "VISION"]
+ThinkingLevel = Literal["auto", "off", "low", "medium", "high"]
+VALID_THINKING_LEVELS: tuple[str, ...] = ("auto", "off", "low", "medium", "high")
+
+
+def normalize_thinking_level(raw: Any, *, default: ThinkingLevel = "auto") -> ThinkingLevel:
+    """Chuẩn hóa mức suy luận (Thinking Level) về tập hợp lệ auto/off/low/medium/high."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return "medium" if raw else "off"
+    val = str(raw).strip().lower()
+    if val in {"off", "none", "disabled", "false", "0", "tat"}:
+        return "off"
+    if val in {"low", "minimal", "thap"}:
+        return "low"
+    if val in {"medium", "med", "true", "1", "trung_binh"}:
+        return "medium"
+    if val in {"high", "max", "cao"}:
+        return "high"
+    if val in {"auto", "default", "tu_dong"}:
+        return "auto"
+    return default
 OcrSourceKind = Literal["XML", "PDF_TEXT", "PDF_SCAN", "IMAGE", "EXCEL", "DOCX"]
 OcrReviewStatus = Literal["PENDING", "AUTO_OK", "NEEDS_REVIEW", "APPROVED", "REJECTED", "FAILED"]
 OcrBatchStatus = Literal["QUEUED", "PROCESSING", "DONE", "PARTIAL", "FAILED"]
@@ -187,13 +209,19 @@ class OcrProviderCreateDTO(BaseModel):
     exec_mode: OcrExecMode = "TEXT_ONLY"
     api_key: str | None = Field(default=None, max_length=2000)
     headers: dict[str, str] | None = None
-    timeout_sec: int = Field(default=60, ge=5, le=600)
+    timeout_sec: int = Field(default=60, ge=5, le=1800)
     priority: int = Field(default=10, ge=1, le=1000)
     fallback_provider_id: int | None = None
     allow_private_net: bool = False
+    thinking_level: ThinkingLevel = "auto"
     extra_config: dict[str, Any] = Field(default_factory=dict)
     is_default: bool = False
     is_active: bool = True
+
+    @field_validator("thinking_level", mode="before")
+    @classmethod
+    def _validate_thinking_level_create(cls, v: Any) -> ThinkingLevel:
+        return normalize_thinking_level(v, default="auto")
 
     @field_validator("code")
     @classmethod
@@ -212,11 +240,19 @@ class OcrProviderUpdateDTO(BaseModel):
     exec_mode: OcrExecMode | None = None
     api_key: str | None = Field(default=None, max_length=2000)
     headers: dict[str, str] | None = None
-    timeout_sec: int | None = Field(default=None, ge=5, le=600)
+    timeout_sec: int | None = Field(default=None, ge=5, le=1800)
     priority: int | None = Field(default=None, ge=1, le=1000)
     fallback_provider_id: int | None = None
     allow_private_net: bool | None = None
+    thinking_level: ThinkingLevel | None = None
     extra_config: dict[str, Any] | None = None
+
+    @field_validator("thinking_level", mode="before")
+    @classmethod
+    def _validate_thinking_level_update(cls, v: Any) -> ThinkingLevel | None:
+        if v is None:
+            return None
+        return normalize_thinking_level(v, default="auto")
     is_default: bool | None = None
     is_active: bool | None = None
     row_version: int | None = None

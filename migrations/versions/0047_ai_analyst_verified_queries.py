@@ -25,7 +25,7 @@ depends_on: Union[str, Sequence[str], None] = None
 def upgrade() -> None:
     bind = op.get_bind()
     insp = sa.inspect(bind)
-    tables = set(insp.get_table_names())
+    tables = {str(t).upper() for t in insp.get_table_names()}
 
     if "RECON_AI_ANALYST_VERIFIED_Q" not in tables:
         op.create_table(
@@ -71,7 +71,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     bind = op.get_bind()
     insp = sa.inspect(bind)
-    tables = set(insp.get_table_names())
+    tables = {str(t).upper() for t in insp.get_table_names()}
 
     if "RECON_RPT_MODEL_MEASURE" in tables:
         meas_cols = {c["name"].upper() for c in insp.get_columns("RECON_RPT_MODEL_MEASURE")}
@@ -86,5 +86,7 @@ def downgrade() -> None:
                 batch_op.drop_column("AI_SYNONYMS")
 
     if "RECON_AI_ANALYST_VERIFIED_Q" in tables:
-        op.drop_index("ix_ai_analyst_vq_model_act", table_name="RECON_AI_ANALYST_VERIFIED_Q")
+        ix_names = {str(ix.get("name") or "").upper() for ix in insp.get_indexes("RECON_AI_ANALYST_VERIFIED_Q")}
+        if "IX_AI_ANALYST_VQ_MODEL_ACT" in ix_names:
+            op.drop_index("ix_ai_analyst_vq_model_act", table_name="RECON_AI_ANALYST_VERIFIED_Q")
         op.drop_table("RECON_AI_ANALYST_VERIFIED_Q")

@@ -357,5 +357,32 @@ def upsert_verified_query(
     return pk_from_insert(res)
 
 
+def get_verified_query(conn: Connection, vq_id: int) -> dict[str, Any] | None:
+    row = (
+        conn.execute(select(recon_ai_analyst_verified_q).where(recon_ai_analyst_verified_q.c.ID == int(vq_id)))
+        .mappings()
+        .first()
+    )
+    return dict(row) if row is not None else None
+
+
+def find_verified_query_by_key(
+    conn: Connection,
+    model_id: int,
+    normalized_key: str,
+) -> dict[str, Any] | None:
+    row = (
+        conn.execute(
+            select(recon_ai_analyst_verified_q).where(
+                recon_ai_analyst_verified_q.c.MODEL_ID == int(model_id),
+                recon_ai_analyst_verified_q.c.NORMALIZED_KEY == normalized_key[:500],
+            )
+        )
+        .mappings()
+        .first()
+    )
+    return dict(row) if row is not None else None
+
+
 def delete_verified_query(conn: Connection, vq_id: int) -> None:
     conn.execute(delete(recon_ai_analyst_verified_q).where(recon_ai_analyst_verified_q.c.ID == int(vq_id)))

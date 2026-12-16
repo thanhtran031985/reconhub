@@ -24,7 +24,7 @@ from app.db.metadata import (
     recon_ocr_partner_hint,
     recon_ocr_provider,
 )
-from app.schemas.ocr import DEFAULT_OCR_DOC_TYPES
+from app.schemas.ocr import DEFAULT_OCR_DOC_TYPES, normalize_thinking_level
 
 
 def _dec_str(val: Any) -> str | None:
@@ -59,6 +59,7 @@ def serialize_doc_type(row: Any) -> dict[str, Any]:
 
 def serialize_provider(row: Any) -> dict[str, Any]:
     """Serialize Provider an toàn — TUYỆT ĐỐI không lộ API_KEY_ENC hay HEADERS_ENC."""
+    extra_cfg = row["EXTRA_CONFIG_JSON"] if isinstance(row["EXTRA_CONFIG_JSON"], dict) else {}
     return {
         "id": int(row["ID"]),
         "code": str(row["CODE"]),
@@ -73,7 +74,8 @@ def serialize_provider(row: Any) -> dict[str, Any]:
         "priority": int(row["PRIORITY"]),
         "fallback_provider_id": int(row["FALLBACK_PROVIDER_ID"]) if row["FALLBACK_PROVIDER_ID"] is not None else None,
         "allow_private_net": str(row["ALLOW_PRIVATE_NET"]).upper() == "Y",
-        "extra_config": row["EXTRA_CONFIG_JSON"] or {},
+        "thinking_level": normalize_thinking_level(extra_cfg.get("thinking_level"), default="auto"),
+        "extra_config": extra_cfg,
         "is_default": str(row["IS_DEFAULT"]).upper() == "Y",
         "is_active": str(row["IS_ACTIVE"]).upper() == "Y",
         "created_by": str(row["CREATED_BY"]),

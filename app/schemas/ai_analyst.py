@@ -6,6 +6,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.schemas.ocr import ThinkingLevel, normalize_thinking_level
+
 VALID_ANALYST_CHART_TYPES: tuple[str, ...] = ("bar", "line", "pie", "kpi", "table", "matrix")
 VALID_ANALYST_MSG_ROLES: tuple[str, ...] = ("USER", "ASSISTANT")
 VALID_ANALYST_MSG_STATUSES: tuple[str, ...] = ("OK", "ERROR", "RUNNING", "CANCELLED")
@@ -36,6 +38,14 @@ class AiAnalystAskDTO(BaseModel):
     question: str = Field(min_length=1, max_length=4000)
     ollama_model: str | None = Field(default=None, max_length=120)
     timeout_sec: int | None = Field(default=None, ge=15, le=1800)
+    thinking_level: ThinkingLevel | None = Field(default=None)
+
+    @field_validator("thinking_level", mode="before")
+    @classmethod
+    def _validate_thinking_level(cls, v: Any) -> ThinkingLevel | None:
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return None
+        return normalize_thinking_level(v, default="auto")
 
     @field_validator("question")
     @classmethod

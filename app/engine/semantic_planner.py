@@ -98,6 +98,7 @@ class ResolvedCalculation(BaseModel):
     output_alias: str
     partition_by: list[str] = Field(default_factory=list)
     time_dim_alias: str | None = None
+    time_date_part: str | None = None
     compare_mode: Literal["PREVIOUS_PERIOD", "SAME_PERIOD_LAST_YEAR"] = "PREVIOUS_PERIOD"
     output_metric: Literal["PREVIOUS_VALUE", "DIFF", "PCT_CHANGE"] = "PCT_CHANGE"
     lag_offset: int = 1
@@ -346,6 +347,89 @@ def _collect_referenced_measure_ids(
     return found
 
 
+def _ast_has_agg_or_measure(expr: Any) -> bool:
+    """Kiểm tra AST Calculated Measure có chứa hàm tổng hợp hoặc tham chiếu measure khác không."""
+    if not isinstance(expr, dict):
+        return False
+    op = str(expr.get("op") or "").upper()
+    if op in ("SUM", "COUNT", "COUNT_DISTINCT", "AVG", "MIN", "MAX", "MEASURE"):
+        return True
+    for value in expr.values():
+        if isinstance(value, dict) and _ast_has_agg_or_measure(value):
+            return True
+        if isinstance(value, list) and any(_ast_has_agg_or_measure(item) for item in value):
+            return True
+    return False
+
+
+def _ast_has_sum_avg_on_table(
+    expr: Any,
+    target_tid: int,
+    fields_by_id: dict[int, dict[str, Any]],
+    measures_by_id: dict[int, dict[str, Any]],
+    seen_mids: frozenset[int] = frozenset(),
+    *,
+    in_sum_avg: bool = False,
+) -> bool:
+    if not isinstance(expr, dict):
+        return False
+    op = str(expr.get("op") or "").upper()
+    if op in ("SUM", "AVG"):
+        return _ast_has_sum_avg_on_table(
+            expr.get("arg"), target_tid, fields_by_id, measures_by_id, seen_mids, in_sum_avg=True
+        )
+    if op == "FIELD":
+        if not in_sum_avg:
+            return False
+        fid = expr.get("field_id")
+        fld = fields_by_id.get(int(fid)) if isinstance(fid, int) else None
+        return fld is not None and int(fld["table_id"]) == target_tid
+    if op == "MEASURE":
+        mid = expr.get("measure_id")
+        if not isinstance(mid, int) or int(mid) in seen_mids:
+            return False
+        m = measures_by_id.get(int(mid))
+        if m is None:
+            return False
+        if str(m.get("measure_type") or "").upper() == "SIMPLE":
+            bfid = m.get("base_field_id")
+            if bfid is None or int(bfid) not in fields_by_id:
+                return False
+            m_tid = int(fields_by_id[int(bfid)]["table_id"])
+            m_agg = str(m.get("aggregation") or "").upper()
+            return m_tid == target_tid and (in_sum_avg or m_agg in ("SUM", "AVG"))
+        return _ast_has_sum_avg_on_table(
+            m.get("expr_json"),
+            target_tid,
+            fields_by_id,
+            measures_by_id,
+            seen_mids | {int(mid)},
+            in_sum_avg=in_sum_avg,
+        )
+    for value in expr.values():
+        if isinstance(value, dict) and _ast_has_sum_avg_on_table(
+            value, target_tid, fields_by_id, measures_by_id, seen_mids, in_sum_avg=in_sum_avg
+        ):
+            return True
+        if isinstance(value, list) and any(
+            _ast_has_sum_avg_on_table(item, target_tid, fields_by_id, measures_by_id, seen_mids, in_sum_avg=in_sum_avg)
+            for item in value
+        ):
+            return True
+    return False
+
+
+def _measure_has_sum_avg_on_table(
+    res_m: ResolvedMeasure,
+    target_tid: int,
+    fields_by_id: dict[int, dict[str, Any]],
+    measures_by_id: dict[int, dict[str, Any]],
+) -> bool:
+    if res_m.expr is None:
+        return res_m.table_id == target_tid and str(res_m.aggregation or "").upper() in ("SUM", "AVG")
+    return _ast_has_sum_avg_on_table(res_m.expr, target_tid, fields_by_id, measures_by_id)
+
+
 def _check_agg_allowed(agg: str, field: dict[str, Any]) -> None:
     """Khóa aggregation không hợp lệ theo DATA_TYPE (vd SUM trên STRING)."""
     allowed = allowed_aggregations_for(str(field["data_type"]))
@@ -493,6 +577,12 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
             measure = measures_by_id.get(int(sel.measure_id))
             if measure is None:
                 _fail(ErrorCode.MODEL_INVALID, f"Measure #{sel.measure_id} không tồn tại trong mô hình.")
+            if m_flt_group is not None and str(measure.get("measure_type") or "").upper() == "CALCULATED":
+                if not _ast_has_agg_or_measure(measure.get("expr_json")):
+                    _fail(
+                        ErrorCode.VALIDATION_ERROR,
+                        f"Measure tính toán '{measure['code']}' không chứa hàm tổng hợp nên không thể gắn bộ lọc cục bộ.",
+                    )
             m_tables = _measure_tables(measure, fields_by_id, measures_by_id)
             measure_tables[int(sel.measure_id)] = m_tables
             selected_measures.append(
@@ -630,6 +720,7 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
             part_cols.append(d_ref.output_alias)
 
         time_dim_alias: str | None = None
+        time_date_part: str | None = None
         if calc.calc_type == "PERIOD_OVER_PERIOD":
             date_dims = [
                 d
@@ -641,12 +732,14 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
                     ErrorCode.VALIDATION_ERROR,
                     "So sánh kỳ (PERIOD_OVER_PERIOD) yêu cầu có ít nhất một dimension ngày/tháng/quý/năm.",
                 )
-            time_dim_alias = date_dims[-1].output_alias
+            target_time_dim = date_dims[-1]
+            time_dim_alias = target_time_dim.output_alias
+            time_date_part = target_time_dim.date_part
             if not part_cols:
                 part_cols = [d.output_alias for d in selected_dims if d.output_alias != time_dim_alias]
             if (calc.compare_mode or "PREVIOUS_PERIOD") == "SAME_PERIOD_LAST_YEAR":
                 lag_by_part = {"MONTH": 12, "QUARTER": 4, "YEAR": 1}
-                date_part = str(date_dims[-1].date_part or "").upper()
+                date_part = str(target_time_dim.date_part or "").upper()
                 if date_part not in lag_by_part:
                     _fail(
                         ErrorCode.VALIDATION_ERROR,
@@ -665,6 +758,7 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
                 output_alias=calc.alias,
                 partition_by=part_cols,
                 time_dim_alias=time_dim_alias,
+                time_date_part=time_date_part,
                 compare_mode=calc.compare_mode or "PREVIOUS_PERIOD",
                 output_metric=calc.output_metric,
                 lag_offset=lag_offset,
@@ -672,10 +766,16 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
         )
 
     # --- Phân giải rank_spec (Top-N mỗi nhóm) ---
+    canonical_alias_map: dict[str, str] = {
+        **{d.output_alias.upper(): d.output_alias for d in selected_dims},
+        **{m.output_alias.upper(): m.output_alias for m in selected_measures},
+        **{c.output_alias.upper(): c.output_alias for c in resolved_calculations},
+    }
     resolved_rank_spec: ResolvedRankSpec | None = None
     if intent.rank_spec is not None:
         rk = intent.rank_spec
-        if rk.order_by_alias.upper() not in seen_upper:
+        canonical_order_alias = canonical_alias_map.get(rk.order_by_alias.upper())
+        if canonical_order_alias is None:
             _fail(
                 ErrorCode.VALIDATION_ERROR,
                 f"rank_spec.order_by_alias '{rk.order_by_alias}' phải thuộc các cột/chỉ số đầu ra đã chọn.",
@@ -691,11 +791,10 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
             rk_parts.append(d_ref.output_alias)
         resolved_rank_spec = ResolvedRankSpec(
             partition_by=rk_parts,
-            order_by_alias=rk.order_by_alias,
+            order_by_alias=canonical_order_alias,
             direction=rk.direction,
             top_n=int(rk.top_n),
         )
-
     # --- Phân giải sorts (chỉ được sắp xếp theo trường/measure/calculation đã chọn) ---
     dim_alias_by_field = {d.field_id: d.output_alias for d in selected_dims}
     dim_alias_by_name = {d.output_alias.upper(): d.output_alias for d in selected_dims}
@@ -932,6 +1031,17 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
                 parent_edge[neighbor] = rel
                 order.append(neighbor)
                 queue.append(neighbor)
+                raw_card = str(rel["cardinality"] or "").upper()
+                if raw_card == "ONE_TO_ONE":
+                    effective_card = "ONE_TO_ONE"
+                elif int(rel["from_table_id"]) == node:
+                    effective_card = raw_card
+                elif raw_card == "MANY_TO_ONE":
+                    effective_card = "ONE_TO_MANY"
+                elif raw_card == "ONE_TO_MANY":
+                    effective_card = "MANY_TO_ONE"
+                else:
+                    effective_card = raw_card
                 if int(rel["from_table_id"]) == node:
                     parent_col, child_col = str(rel["from_column"]), str(rel["to_column"])
                 else:
@@ -944,7 +1054,7 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
                         child_table_id=neighbor,
                         parent_column=parent_col,
                         child_column=child_col,
-                        cardinality=str(rel["cardinality"]),
+                        cardinality=effective_card,
                         join_type=str(rel["join_type"]),
                     )
                 )
@@ -996,19 +1106,36 @@ def resolve_semantic_plan(intent: SemanticQueryIntent, bundle: dict[str, Any]) -
         if not field.get("is_filterable", True):
             warnings.append(f"Trường '{field['source_column']}' không đánh dấu Filterable nhưng vẫn dùng làm bộ lọc.")
 
+    for calc_r in resolved_calculations:
+        if calc_r.calc_type == "PERIOD_OVER_PERIOD" and calc_r.time_date_part is None:
+            warnings.append(
+                "So sánh kỳ (PERIOD_OVER_PERIOD) trên cột ngày chưa gộp theo DAY/MONTH/QUARTER/YEAR "
+                "sẽ so với dòng liền trước có dữ liệu."
+            )
+
     for step in join_steps:
         card = str(step.cardinality or "").upper()
+        p_alias = tables_by_id[step.parent_table_id]["alias"]
+        c_alias = tables_by_id[step.child_table_id]["alias"]
         if card == "ONE_TO_MANY":
             parent_sum_avg = [
                 m.output_alias
                 for m in selected_measures
-                if m.table_id == step.parent_table_id and str(m.aggregation or "").upper() in ("SUM", "AVG")
+                if _measure_has_sum_avg_on_table(m, step.parent_table_id, fields_by_id, measures_by_id)
             ]
             if parent_sum_avg:
-                p_alias = tables_by_id[step.parent_table_id]["alias"]
-                c_alias = tables_by_id[step.child_table_id]["alias"]
                 warnings.append(
                     f"Cảnh báo fan-out 1:N giữa '{p_alias}' và '{c_alias}': chỉ số {', '.join(parent_sum_avg)} có thể bị nhân bản dòng khi JOIN."
+                )
+        elif card == "MANY_TO_ONE":
+            child_sum_avg = [
+                m.output_alias
+                for m in selected_measures
+                if _measure_has_sum_avg_on_table(m, step.child_table_id, fields_by_id, measures_by_id)
+            ]
+            if child_sum_avg:
+                warnings.append(
+                    f"Cảnh báo fan-out N:1 giữa '{p_alias}' và '{c_alias}': chỉ số {', '.join(child_sum_avg)} trên bảng đầu '1' có thể bị nhân bản theo số dòng của '{p_alias}'."
                 )
 
     # --- Index whitelist cho compiler (Bước 3) ---

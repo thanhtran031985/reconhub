@@ -29,6 +29,8 @@ from app.ui.components.ops_ticket_view import (
     render_tickets_master_list,
 )
 
+MENU_CODE = "my_incidents"
+
 try:
     dash.register_page(  # type: ignore[no-untyped-call]
         __name__,

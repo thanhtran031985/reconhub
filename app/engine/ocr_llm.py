@@ -39,6 +39,8 @@ from app.schemas.ocr import (
     OcrLineDTO,
     OcrProviderType,
     OcrValidationRules,
+    ThinkingLevel,
+    normalize_thinking_level,
 )
 
 OLLAMA_NOT_ENABLED_MESSAGE = (
@@ -48,6 +50,14 @@ OLLAMA_NOT_ENABLED_MESSAGE = (
 
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 _DATA_URI_RE = re.compile(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", re.DOTALL)
+_RETRYABLE_HTTP_STATUSES: tuple[int, ...] = (429, 502, 503, 504)
+_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (1.0, 2.2)
+
+
+def _retry_sleep(delay_sec: float) -> None:
+    """Tách hàm sleep khi retry lỗi HTTP tạm thời để dễ kiểm thử đơn vị."""
+    if delay_sec > 0:
+        time.sleep(delay_sec)
 
 
 class OcrLlmError(Exception):
@@ -137,9 +147,20 @@ class BaseLLMProvider(ABC):
         *,
         temperature: float = 0.1,
         max_tokens: int = 800,
+        think_level: ThinkingLevel | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Gửi hội thoại multi-turn (system/user/assistant) và trả về (raw_text, metrics)."""
         raise OcrLlmError(f"Provider {self.config.provider_type} chưa hỗ trợ chat_completion.")
+
+    def _effective_thinking_level(self, think_level: ThinkingLevel | None = None) -> ThinkingLevel:
+        if think_level is not None:
+            norm = normalize_thinking_level(think_level, default="auto")
+            if norm != "auto":
+                return norm
+        extra = self.config.extra_config or {}
+        if "thinking_level" in extra and extra["thinking_level"] is not None:
+            return normalize_thinking_level(extra["thinking_level"], default="auto")
+        return "auto"
 
     def _validate_endpoint_url(self, url: str) -> None:
         """Kiểm tra URL đích qua SSRF guard trước khi gửi HTTP request."""
@@ -176,11 +197,28 @@ class BaseLLMProvider(ABC):
 
     def _build_client(self) -> httpx.Client:
         """Khởi tạo httpx.Client không tự follow redirect để bảo vệ SSRF."""
+        total_t = max(1.0, float(self.config.timeout_sec))
+        timeout_cfg = httpx.Timeout(total_t, connect=min(15.0, total_t))
         return httpx.Client(
-            timeout=float(self.config.timeout_sec),
+            timeout=timeout_cfg,
             transport=self._transport,
             follow_redirects=False,
         )
+
+    def _compute_retry_delay(self, attempt_idx: int, response: httpx.Response | None = None) -> float:
+        if self._transport is not None:
+            return 0.0
+        base_delay = _RETRY_BACKOFF_SECONDS[min(attempt_idx, len(_RETRY_BACKOFF_SECONDS) - 1)]
+        if response is not None:
+            ra_hdr = (response.headers.get("Retry-After") or "").strip()
+            if ra_hdr:
+                try:
+                    ra_val = float(ra_hdr)
+                    if 0 < ra_val <= 8.0:
+                        return ra_val
+                except ValueError:
+                    pass
+        return base_delay
 
     def _request_json(
         self,
@@ -190,28 +228,73 @@ class BaseLLMProvider(ABC):
         headers: dict[str, str],
         json_body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Gửi HTTP request có kiểm tra SSRF và xử lý lỗi an toàn (không lộ API key)."""
+        """Gửi HTTP request có kiểm tra SSRF, tự retry lỗi tạm thời (502/503/504/429) và xử lý lỗi an toàn."""
         self._validate_endpoint_url(url)
-        try:
-            with self._build_client() as client:
-                response = client.request(method, url, headers=headers, json=json_body)
-        except httpx.TimeoutException as exc:
-            raise OcrLlmError(
-                f"Hết thời gian chờ ({self.config.timeout_sec}s) khi gọi nhà cung cấp {self.config.name}.",
-                code=ErrorCode.OCR_PROVIDER_CALL_FAILED.value,
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise OcrLlmError(
-                self._sanitize_secret(f"Lỗi kết nối tới nhà cung cấp {self.config.name}: {exc}"),
-                code=ErrorCode.OCR_PROVIDER_CALL_FAILED.value,
-            ) from exc
+        max_attempts = 1 + len(_RETRY_BACKOFF_SECONDS)
+        response: httpx.Response | None = None
+        with self._build_client() as client:
+            for attempt_idx in range(max_attempts):
+                try:
+                    response = client.request(method, url, headers=headers, json=json_body)
+                except httpx.TimeoutException as exc:
+                    raise OcrLlmError(
+                        f"Hết thời gian chờ ({self.config.timeout_sec}s) khi gọi nhà cung cấp {self.config.name}.",
+                        code=ErrorCode.OCR_PROVIDER_CALL_FAILED.value,
+                    ) from exc
+                except (httpx.ConnectError, httpx.RemoteProtocolError) as exc:
+                    if attempt_idx + 1 < max_attempts:
+                        _retry_sleep(self._compute_retry_delay(attempt_idx))
+                        continue
+                    raise OcrLlmError(
+                        self._sanitize_secret(f"Lỗi kết nối tới nhà cung cấp {self.config.name}: {exc}"),
+                        code=ErrorCode.OCR_PROVIDER_CALL_FAILED.value,
+                    ) from exc
+                except httpx.HTTPError as exc:
+                    raise OcrLlmError(
+                        self._sanitize_secret(f"Lỗi kết nối tới nhà cung cấp {self.config.name}: {exc}"),
+                        code=ErrorCode.OCR_PROVIDER_CALL_FAILED.value,
+                    ) from exc
 
+                if response.status_code in _RETRYABLE_HTTP_STATUSES and attempt_idx + 1 < max_attempts:
+                    # Nếu HTTP 429 là lỗi hết quota ngày/tháng (RESOURCE_EXHAUSTED / per day), không retry vô ích để chuyển nhanh sang fallback provider.
+                    if response.status_code == 429:
+                        low_body = response.text[:600].lower()
+                        if "per day" in low_body or "per_day" in low_body or "exceeded your current quota" in low_body:
+                            break
+                    _retry_sleep(self._compute_retry_delay(attempt_idx, response))
+                    continue
+                break
+
+        assert response is not None
         if response.status_code >= 400:
             body_preview = self._sanitize_secret(response.text[:300])
+            low_preview = body_preview.lower()
+            if response.status_code == 503:
+                err_msg = (
+                    f"Nhà cung cấp {self.config.name} đang quá tải tạm thời "
+                    f"(mã lỗi HTTP 503 sau {max_attempts} lần thử). Vui lòng thử lại sau vài giây hoặc đổi model."
+                )
+            elif response.status_code == 429:
+                if "per day" in low_preview or "exceeded your current quota" in low_preview:
+                    err_msg = (
+                        f"Nhà cung cấp {self.config.name} đã chạm trần quota gói hiện tại (HTTP 429 — hết lượt gọi trong ngày cho model "
+                        f"'{self.config.model_name}'). Vui lòng đổi model (vd gemini-2.5-flash / gemini-2.5-flash-lite), đổi API key hoặc dùng provider dự phòng."
+                    )
+                else:
+                    err_msg = (
+                        f"Nhà cung cấp {self.config.name} giới hạn tần suất gọi "
+                        f"(mã lỗi HTTP 429 sau {max_attempts} lần thử). Vui lòng thử lại sau ít phút."
+                    )
+            else:
+                err_msg = f"Nhà cung cấp {self.config.name} trả về mã lỗi HTTP {response.status_code}."
             raise OcrLlmError(
-                f"Nhà cung cấp {self.config.name} trả về mã lỗi HTTP {response.status_code}.",
+                err_msg,
                 code=ErrorCode.OCR_PROVIDER_CALL_FAILED.value,
-                details={"status_code": response.status_code, "error_preview": body_preview},
+                details={
+                    "status_code": response.status_code,
+                    "attempts": max_attempts if response.status_code in _RETRYABLE_HTTP_STATUSES else 1,
+                    "error_preview": body_preview,
+                },
             )
 
         try:
@@ -357,7 +440,9 @@ class OpenAICompatibleProvider(BaseLLMProvider):
         *,
         temperature: float = 0.1,
         max_tokens: int = 800,
+        think_level: ThinkingLevel | None = None,
     ) -> tuple[str, dict[str, Any]]:
+        eff_think = self._effective_thinking_level(think_level)
         payload: dict[str, Any] = {
             "model": self.config.model_name,
             "messages": messages,
@@ -365,6 +450,12 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             "max_tokens": max(2048, max_tokens),
             "response_format": {"type": "json_object"},
         }
+        if eff_think in ("low", "medium", "high"):
+            payload["reasoning_effort"] = eff_think
+        elif eff_think == "off":
+            model_low = self.config.model_name.strip().lower()
+            if any(k in model_low for k in ("o1", "o3", "o4", "gpt-5", "reasoner", "r1", "qwq", "qwen3")):
+                payload["reasoning_effort"] = "none"
         data = self._request_json("POST", self._chat_url(), headers=self._auth_headers(), json_body=payload)
         choices = data.get("choices")
         if not isinstance(choices, list) or not choices:
@@ -383,10 +474,18 @@ class OpenAICompatibleProvider(BaseLLMProvider):
             content_str = str(raw_content or "")
         raw_usage = data.get("usage")
         usage = raw_usage if isinstance(raw_usage, dict) else {}
-        metrics = {
+        comp_details = usage.get("completion_tokens_details")
+        reasoning_tok = int(comp_details.get("reasoning_tokens") or 0) if isinstance(comp_details, dict) else 0
+        metrics: dict[str, Any] = {
             "prompt_tokens": int(usage.get("prompt_tokens") or 0),
             "eval_tokens": int(usage.get("completion_tokens") or 0),
+            "thinking_level": eff_think,
         }
+        if reasoning_tok > 0:
+            metrics["thoughts_tokens"] = reasoning_tok
+        reasoning_txt = str(message.get("reasoning_content") or message.get("reasoning") or "").strip()
+        if reasoning_txt:
+            metrics["thoughts_preview"] = reasoning_txt[:2000]
         return content_str, metrics
 
     def ping(self) -> LlmPingResult:
@@ -462,16 +561,24 @@ class GeminiNativeProvider(BaseLLMProvider):
             headers["x-goog-api-key"] = self.config.api_key
         return self._merge_headers(headers)
 
-    def _thinking_budget(self) -> int | None:
+    def _thinking_budget(self, think_level: ThinkingLevel | None = None) -> int | None:
         """Ngân sách thinking cho chat JSON có cấu trúc; model cũ không nhận thinkingConfig.
 
-        Mặc định Flash/latest = 0, Pro = 512 (Pro không tắt hẳn được). Provider có thể ghi đè
-        bằng extra_config {"thinking_budget": 256 | -1 | "off"}; -1 là dynamic của Gemini.
+        Hỗ trợ mức suy luận (off/low/medium/high/auto). Mặc định Flash/latest = 0, Pro = 512.
         """
         model = self._normalized_model().lower()
-        supported = model.startswith("gemini") and ("gemini-2.5" in model or model.endswith("-latest"))
+        supported = model.startswith("gemini") and (
+            "gemini-2.5" in model or "gemini-3" in model or model.endswith("-latest")
+        )
         if not supported:
             return None
+        eff_think = self._effective_thinking_level(think_level)
+        if eff_think != "auto":
+            level_map = {"off": 0, "low": 256, "medium": 1024, "high": 4096}
+            budget = level_map[eff_think]
+            if "pro" in model and 0 <= budget < 128:
+                return 128
+            return budget
         extra = self.config.extra_config or {}
         raw = extra.get("thinking_budget", extra.get("thinkingBudget"))
         if raw is None and isinstance(extra.get("thinking_config"), dict):
@@ -530,6 +637,7 @@ class GeminiNativeProvider(BaseLLMProvider):
         *,
         temperature: float = 0.1,
         max_tokens: int = 800,
+        think_level: ThinkingLevel | None = None,
     ) -> tuple[str, dict[str, Any]]:
         sys_parts = [str(m.get("content") or "") for m in messages if m.get("role") == "system"]
         contents = [
@@ -540,7 +648,8 @@ class GeminiNativeProvider(BaseLLMProvider):
             for m in messages
             if m.get("role") != "system"
         ]
-        thinking_budget = self._thinking_budget()
+        eff_think = self._effective_thinking_level(think_level)
+        thinking_budget = self._thinking_budget(think_level)
         # thinking token tính vào maxOutputTokens; cộng ngân sách thinking để không cắt JSON trả về.
         max_output_tokens = max(1024, int(max_tokens)) + max(0, thinking_budget or 0)
         generation_config: dict[str, Any] = {
@@ -564,14 +673,29 @@ class GeminiNativeProvider(BaseLLMProvider):
         resp_parts = content.get("parts") if isinstance(content, dict) else None
         if not isinstance(resp_parts, list) or not resp_parts:
             raise OcrLlmError("Phản hồi Gemini thiếu nội dung parts.")
-        text_chunks = [str(part.get("text", "")) for part in resp_parts if isinstance(part, dict) and "text" in part]
+        thought_chunks = [
+            str(part.get("text", ""))
+            for part in resp_parts
+            if isinstance(part, dict) and "text" in part and part.get("thought") is True
+        ]
+        text_chunks = [
+            str(part.get("text", ""))
+            for part in resp_parts
+            if isinstance(part, dict) and "text" in part and not part.get("thought")
+        ]
+        if not text_chunks and thought_chunks:
+            text_chunks = thought_chunks
+            thought_chunks = []
         raw_usage = data.get("usageMetadata")
         usage = raw_usage if isinstance(raw_usage, dict) else {}
-        metrics = {
+        metrics: dict[str, Any] = {
             "prompt_tokens": int(usage.get("promptTokenCount") or 0),
             "eval_tokens": int(usage.get("candidatesTokenCount") or 0),
             "thoughts_tokens": int(usage.get("thoughtsTokenCount") or 0),
+            "thinking_level": eff_think,
         }
+        if thought_chunks:
+            metrics["thoughts_preview"] = "\n".join(thought_chunks).strip()[:2000]
         return "\n".join(text_chunks), metrics
 
     def ping(self) -> LlmPingResult:
@@ -677,6 +801,7 @@ class AnthropicProvider(BaseLLMProvider):
         *,
         temperature: float = 0.1,
         max_tokens: int = 800,
+        think_level: ThinkingLevel | None = None,
     ) -> tuple[str, dict[str, Any]]:
         sys_parts = [str(m.get("content") or "") for m in messages if m.get("role") == "system"]
         chat_msgs = [
@@ -684,18 +809,30 @@ class AnthropicProvider(BaseLLMProvider):
             for m in messages
             if m.get("role") != "system"
         ]
+        eff_think = self._effective_thinking_level(think_level)
+        budget_map = {"low": 1024, "medium": 2048, "high": 4096}
+        budget_tokens = budget_map.get(eff_think)
+        base_out_tokens = max(2048, max_tokens)
         payload: dict[str, Any] = {
             "model": self.config.model_name,
-            "max_tokens": max(2048, max_tokens),
-            "temperature": temperature,
+            "max_tokens": base_out_tokens + (budget_tokens or 0),
             "messages": chat_msgs,
         }
+        if budget_tokens is not None:
+            payload["thinking"] = {"type": "enabled", "budget_tokens": budget_tokens}
+        else:
+            payload["temperature"] = temperature
         if sys_parts:
             payload["system"] = "\n".join(sys_parts)
         data = self._request_json("POST", self._messages_url(), headers=self._auth_headers(), json_body=payload)
         content_blocks = data.get("content")
         if not isinstance(content_blocks, list) or not content_blocks:
             raise OcrLlmError("Phản hồi Anthropic thiếu trường content.")
+        thought_chunks = [
+            str(block.get("thinking", ""))
+            for block in content_blocks
+            if isinstance(block, dict) and block.get("type") == "thinking"
+        ]
         text_chunks = [
             str(block.get("text", ""))
             for block in content_blocks
@@ -703,10 +840,13 @@ class AnthropicProvider(BaseLLMProvider):
         ]
         raw_usage = data.get("usage")
         usage = raw_usage if isinstance(raw_usage, dict) else {}
-        metrics = {
+        metrics: dict[str, Any] = {
             "prompt_tokens": int(usage.get("input_tokens") or 0),
             "eval_tokens": int(usage.get("output_tokens") or 0),
+            "thinking_level": eff_think,
         }
+        if thought_chunks:
+            metrics["thoughts_preview"] = "\n".join(thought_chunks).strip()[:2000]
         return "\n".join(text_chunks), metrics
 
     def ping(self) -> LlmPingResult:
@@ -867,12 +1007,20 @@ class OllamaLocalProvider(BaseLLMProvider):
         *,
         temperature: float = 0.1,
         max_tokens: int = 800,
+        think_level: ThinkingLevel | None = None,
     ) -> tuple[str, dict[str, Any]]:
         extra = self.config.extra_config or {}
         local_privacy = _coerce_bool_flag(extra.get("local_privacy_mode", True))
         client = self._make_client(local_privacy_mode=local_privacy)
         model_name = (self.config.model_name or "").strip() or "qwen2.5:7b"
-        disable_thinking = _coerce_bool_flag(extra.get("disable_thinking", True))
+        eff_think = self._effective_thinking_level(think_level)
+        if eff_think == "off":
+            ollama_think: bool | str | None = False
+        elif eff_think in ("low", "medium", "high"):
+            ollama_think = eff_think
+        else:
+            disable_thinking = _coerce_bool_flag(extra.get("disable_thinking", True))
+            ollama_think = False if disable_thinking else None
         num_ctx = 4096
         if extra.get("num_ctx"):
             try:
@@ -887,12 +1035,16 @@ class OllamaLocalProvider(BaseLLMProvider):
                 format_schema="json",
                 options={"temperature": temperature, "num_predict": max(1024, max_tokens), "num_ctx": num_ctx},
                 keep_alive=keep_alive,
-                think=False if disable_thinking else None,
+                think=ollama_think,
             )
         except OllamaClientError as exc:
             raise OcrLlmError(exc.message, code=exc.code, details=exc.details) from exc
         self.last_metrics = resp.metrics
         metrics_dict = resp.metrics.to_dict() if resp.metrics is not None and hasattr(resp.metrics, "to_dict") else {}
+        metrics_dict["thinking_level"] = eff_think
+        raw_msg = resp.raw.get("message") if isinstance(resp.raw, dict) else None
+        if isinstance(raw_msg, dict) and raw_msg.get("thinking"):
+            metrics_dict["thoughts_preview"] = str(raw_msg["thinking"]).strip()[:2000]
         return resp.content, metrics_dict
 
     def ping(self) -> LlmPingResult:

@@ -13,7 +13,6 @@ from app.core.context import Ctx
 from app.db.engine import get_recon_engine
 from app.db.metadata import (
     recon_app_setting,
-    recon_data_source,
     recon_rpt_model,
     recon_rpt_model_rel,
     recon_rpt_model_ver,
@@ -31,7 +30,6 @@ from app.services import service
 from app.services.perm import requires_menu
 from app.services.semantic_model import (
     _build_model_response,
-    _ds_summary_map,
     _extract_measure_refs,
     _has_measure_cycle,
     _now,
@@ -42,8 +40,9 @@ from app.services.semantic_model import (
     _validate_ast_expr,
     compute_version_diff,
     load_version_bundle,
+    resolve_model_runtime_ds_map,
 )
-from app.services.source_conn import open_source_connection
+from app.services.source_conn import open_source_connection, resolve_active_data_source
 
 _PUBLISH_LOCK_KEY = "MODEL_PUBLISH_LOCK"
 _PUBLISH_LOCK_TTL = timedelta(seconds=60)
@@ -353,20 +352,8 @@ def profile_relationship_data(
             raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy quan hệ.")
         version_id = int(rel_row["MODEL_VERSION_ID"])
         bundle = load_version_bundle(conn, version_id)
-        ds_row = (
-            conn.execute(
-                select(
-                    recon_data_source.c.ID,
-                    recon_data_source.c.DB_TYPE,
-                    recon_data_source.c.FILE_PATH,
-                ).where(recon_data_source.c.ID == bundle["model"]["data_source_id"])
-            )
-            .mappings()
-            .first()
-        )
-
-    if ds_row is None:
-        raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy Data Source của mô hình.")
+        cfg_ds_id = int(bundle["model"].get("configured_data_source_id") or bundle["model"]["data_source_id"])
+        ds_row, _is_fallback = resolve_active_data_source(conn, cfg_ds_id)
     ds_info = {"id": int(ds_row["ID"]), "db_type": str(ds_row["DB_TYPE"]), "file_path": ds_row["FILE_PATH"]}
 
     tables_by_id = {t["id"]: t for t in bundle["tables"]}
@@ -597,6 +584,22 @@ def _run_model_validation(
 
     # Kiểm tra vật lý đối tượng/cột tại Data Source (chỉ đọc metadata)
     if check_physical:
+        cfg_ds_id = int(bundle["model"].get("configured_data_source_id") or ds_id)
+        active_ds_row, is_fallback_ds = resolve_active_data_source(conn, cfg_ds_id)
+        ds_id = int(active_ds_row["ID"])
+        if is_fallback_ds:
+            issues.append(
+                {
+                    "severity": "WARNING",
+                    "code": "RUNTIME_FALLBACK_DATASOURCE",
+                    "message": (
+                        f"Nguồn cấu hình '{bundle['model'].get('configured_data_source_name') or cfg_ds_id}' "
+                        f"đang vô hiệu hóa; đang kiểm tra vật lý trên nguồn hoạt động '{active_ds_row['NAME']}'."
+                    ),
+                    "target_type": "model",
+                    "target_id": model_id,
+                }
+            )
         for tbl in tables:
             schema = str(tbl["source_owner"] or "")
             phys_cols = catalog_list_columns(ds_id, schema, tbl["source_object"])
@@ -799,7 +802,7 @@ def publish_model_version(ctx: Ctx, version_id: int, payload: dict[str, Any]) ->
                 now=now,
             )
             updated_model = conn.execute(select(recon_rpt_model).where(recon_rpt_model.c.ID == model_id)).mappings().one()
-            ds_map = _ds_summary_map(conn, {int(updated_model["DATA_SOURCE_ID"])})
+            ds_map = resolve_model_runtime_ds_map(conn, {int(updated_model["DATA_SOURCE_ID"])})
             res_out = _build_model_response(conn, updated_model, ds_map)
         from app.services.semantic_query import invalidate_semantic_query_cache
 

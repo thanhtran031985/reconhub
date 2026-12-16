@@ -16,7 +16,12 @@ from sqlalchemy import Connection, and_, case, delete, desc, func, or_, select
 
 from app.core.time import to_iso
 from app.db.helpers import pk_from_insert
-from app.db.metadata import recon_kb_item, recon_kb_item_revision, recon_kb_project
+from app.db.metadata import (
+    recon_audit_log,
+    recon_kb_item,
+    recon_kb_item_revision,
+    recon_kb_project,
+)
 
 # ---------------------------------------------------------------------------
 # JSON Text helpers (tương thích cột Text SQLite & CLOB Oracle)
@@ -183,6 +188,45 @@ def count_items(conn: Connection) -> int:
     return int(val or 0)
 
 
+def sum_item_version_signature(conn: Connection) -> int:
+    """Chữ ký O(1) tổng (ITEM_VERSION + ROW_VERSION) để cache kiểm tra backfill mà không đọc CLOB."""
+    val = conn.execute(
+        select(
+            func.coalesce(
+                func.sum(recon_kb_item.c.ITEM_VERSION + recon_kb_item.c.ROW_VERSION),
+                0,
+            )
+        ).select_from(recon_kb_item)
+    ).scalar_one()
+    return int(val or 0)
+
+
+def list_deleted_reconhub_blueprint_codes(conn: Connection) -> set[str]:
+    """Lấy tập mã SCREEN_BLUEPRINT của RECONHUB đã bị Admin chủ động xóa (từ RECON_AUDIT_LOG)."""
+    stmt = select(recon_audit_log.c.OLD_JSON).where(
+        and_(
+            recon_audit_log.c.ENTITY == "KB_ITEM",
+            recon_audit_log.c.ACTION == "DELETE",
+        )
+    )
+    rows = conn.execute(stmt).scalars().all()
+    deleted_codes: set[str] = set()
+    for raw in rows:
+        parsed = _parse_json_dict(raw)
+        if (
+            str(parsed.get("project_code") or "").strip().upper() == "RECONHUB"
+            and str(parsed.get("category") or "").strip().upper() == "SCREEN_BLUEPRINT"
+            and parsed.get("code")
+        ):
+            deleted_codes.add(str(parsed["code"]).strip().upper())
+    return deleted_codes
+
+
+_LIGHT_META_JSON_COL = case(
+    (recon_kb_item.c.ARCHETYPE_CODE == "TASK_ARTIFACT", None),
+    else_=recon_kb_item.c.META_JSON,
+).label("META_JSON")
+
 _OVERVIEW_COLUMNS = (
     recon_kb_item.c.ID,
     recon_kb_item.c.CODE,
@@ -196,7 +240,7 @@ _OVERVIEW_COLUMNS = (
     recon_kb_item.c.PROMPT_CORE_MD,
     recon_kb_item.c.BUSINESS_PITFALLS_JSON,
     recon_kb_item.c.TECH_PITFALLS_JSON,
-    recon_kb_item.c.META_JSON,
+    _LIGHT_META_JSON_COL,
     recon_kb_item.c.SOURCE_REF,
     recon_kb_item.c.ITEM_VERSION,
     recon_kb_item.c.IS_ACTIVE,
@@ -233,7 +277,24 @@ def list_items(
 
     if category:
         cat_norm = category.strip().upper()
-        if cat_norm:
+        if cat_norm == "TASK_ARTIFACT":
+            conditions.append(
+                or_(
+                    recon_kb_item.c.CATEGORY == "TASK_ARTIFACT",
+                    recon_kb_item.c.ARCHETYPE_CODE == "TASK_ARTIFACT",
+                )
+            )
+        elif cat_norm == "PRD_SPEC_ADR":
+            conditions.append(
+                and_(
+                    recon_kb_item.c.CATEGORY == "PRD_SPEC_ADR",
+                    or_(
+                        recon_kb_item.c.ARCHETYPE_CODE.is_(None),
+                        recon_kb_item.c.ARCHETYPE_CODE != "TASK_ARTIFACT",
+                    ),
+                )
+            )
+        elif cat_norm:
             conditions.append(recon_kb_item.c.CATEGORY == cat_norm)
 
     if scope_tier:
@@ -255,6 +316,10 @@ def list_items(
         kw = search.strip().lower()
         if kw:
             pattern = f"%{_escape_like(kw)}%"
+            non_task_meta = case(
+                (recon_kb_item.c.ARCHETYPE_CODE == "TASK_ARTIFACT", ""),
+                else_=func.coalesce(recon_kb_item.c.META_JSON, ""),
+            )
             conditions.append(
                 or_(
                     func.lower(recon_kb_item.c.CODE).like(pattern, escape="\\"),
@@ -263,8 +328,10 @@ def list_items(
                     func.lower(recon_kb_item.c.CONTENT_MD).like(pattern, escape="\\"),
                     func.lower(recon_kb_item.c.ARCHETYPE_CODE).like(pattern, escape="\\"),
                     func.lower(recon_kb_item.c.STACK_PACK_CODE).like(pattern, escape="\\"),
+                    func.lower(recon_kb_item.c.SOURCE_REF).like(pattern, escape="\\"),
                     func.lower(recon_kb_item.c.BUSINESS_PITFALLS_JSON).like(pattern, escape="\\"),
                     func.lower(recon_kb_item.c.TECH_PITFALLS_JSON).like(pattern, escape="\\"),
+                    func.lower(non_task_meta).like(pattern, escape="\\"),
                 )
             )
 
@@ -331,6 +398,45 @@ def list_overview_stats_and_blueprints(
         else:
             stats["standards"] += 1
     return stats, blueprints
+
+
+def list_project_context_candidates(
+    conn: Connection,
+    project_code: str,
+) -> list[dict[str, Any]]:
+    """Truy vấn nhẹ chỉ mục tài liệu dự án & Task Artifact (không nạp CONTENT_MD hay task_files)."""
+    norm_proj = project_code.strip().upper()
+    stmt = (
+        select(
+            recon_kb_item.c.ID,
+            recon_kb_item.c.CODE,
+            recon_kb_item.c.TITLE,
+            recon_kb_item.c.CATEGORY,
+            recon_kb_item.c.ARCHETYPE_CODE,
+            recon_kb_item.c.SOURCE_REF,
+            _LIGHT_META_JSON_COL,
+        )
+        .where(
+            and_(
+                recon_kb_item.c.PROJECT_CODE == norm_proj,
+                recon_kb_item.c.IS_ACTIVE == "Y",
+            )
+        )
+        .order_by(recon_kb_item.c.CODE.asc())
+    )
+    rows = conn.execute(stmt).mappings().all()
+    return [
+        {
+            "id": int(r["ID"]),
+            "code": str(r["CODE"]),
+            "title": str(r["TITLE"]),
+            "category": str(r["CATEGORY"]),
+            "archetype_code": str(r["ARCHETYPE_CODE"]) if r["ARCHETYPE_CODE"] else None,
+            "source_ref": str(r["SOURCE_REF"]) if r["SOURCE_REF"] else None,
+            "meta": _parse_json_dict(r["META_JSON"]),
+        }
+        for r in rows
+    ]
 
 
 def has_reconhub_blueprint_missing_deep_anatomy(conn: Connection) -> bool:

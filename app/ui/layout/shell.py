@@ -190,6 +190,13 @@ def build_breadcrumbs(pathname: str | None) -> list[dict[str, str]]:
                 {"label": "Danh mục Lookups"},
             ]
         )
+    elif pathname.startswith("/ai-playbook"):
+        items.extend(
+            [
+                {"label": "Cấu hình"},
+                {"label": "Kho tri thức AI & Màn hình"},
+            ]
+        )
     elif pathname == "/users":
         items.extend(
             [

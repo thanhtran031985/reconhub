@@ -111,6 +111,9 @@ KbPitfallSeverity = Literal["HIGH", "MEDIUM", "LOW"]
 
 _PROJECT_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_\-]{1,59}$")
 _ITEM_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_\-\.]{1,79}$")
+_MAX_MARKDOWN_LEN = 600_000
+_MAX_BUNDLE_ITEMS = 2000
+_MAX_BUNDLE_PROJECTS = 200
 
 
 def _clean_optional_str(value: str | None) -> str | None:
@@ -118,6 +121,168 @@ def _clean_optional_str(value: str | None) -> str | None:
         return None
     cleaned = value.strip()
     return cleaned if cleaned else None
+
+
+def _validate_safe_rel_path(value: str, *, allow_subdirs: bool, field_label: str) -> str:
+    cleaned = (value or "").strip()
+    if not cleaned:
+        raise ValueError(f"{field_label} không được để trống.")
+    if "\x00" in cleaned or "\\" in cleaned or ":" in cleaned:
+        raise ValueError(f"{field_label} không được chứa ký tự đường dẫn không an toàn.")
+    if cleaned.startswith("/") or ".." in cleaned:
+        raise ValueError(f"{field_label} phải là đường dẫn tương đối an toàn và không chứa '..'.")
+    parts = cleaned.split("/")
+    if not allow_subdirs and (len(parts) != 1 or cleaned.startswith(".")):
+        raise ValueError(f"{field_label} phải là tên mục tương đối đơn cấp hợp lệ.")
+    if any(not p or p in {".", ".."} for p in parts):
+        raise ValueError(f"{field_label} không hợp lệ.")
+    return "/".join(parts)
+
+
+class KbScreenshotMetaDTO(BaseModel):
+    screen_code: str | None = Field(default=None, max_length=80)
+    rel_path: str = Field(..., min_length=1, max_length=300)
+    filename: str | None = Field(default=None, max_length=200)
+    kind: KbScreenshotKind = "SCREEN"
+    title: str = Field(default="", max_length=240)
+    caption: str = Field(default="", max_length=500)
+    theme: str | None = Field(default=None, max_length=30)
+    viewport: str | None = Field(default=None, max_length=40)
+    captured_at: str | None = Field(default=None, max_length=60)
+
+    @field_validator("screen_code")
+    @classmethod
+    def _validate_screen_code(cls, v: str | None) -> str | None:
+        cleaned = _clean_optional_str(v)
+        if cleaned is None:
+            return None
+        code = cleaned.upper()
+        if not _ITEM_CODE_RE.match(code):
+            raise ValueError("Mã màn hình của ảnh chụp không hợp lệ.")
+        return code
+
+    @field_validator("rel_path")
+    @classmethod
+    def _validate_rel_path(cls, v: str) -> str:
+        return _validate_safe_rel_path(v, allow_subdirs=True, field_label="Đường dẫn ảnh chụp")
+
+    @field_validator("filename")
+    @classmethod
+    def _validate_filename(cls, v: str | None) -> str | None:
+        cleaned = _clean_optional_str(v)
+        if cleaned is None:
+            return None
+        return _validate_safe_rel_path(cleaned, allow_subdirs=False, field_label="Tên tệp ảnh chụp")
+
+    @field_validator("kind", mode="before")
+    @classmethod
+    def _normalize_kind(cls, v: Any) -> Any:
+        if v is None:
+            return "SCREEN"
+        if isinstance(v, str):
+            s = v.strip().upper()
+            return s if s else "SCREEN"
+        return v
+
+    @field_validator("title", "caption")
+    @classmethod
+    def _strip_text(cls, v: str) -> str:
+        return (v or "").strip()
+
+    @field_validator("theme", "viewport", "captured_at")
+    @classmethod
+    def _clean_opt_fields(cls, v: str | None) -> str | None:
+        return _clean_optional_str(v)
+
+
+class KbRelatedTaskMetaDTO(BaseModel):
+    code: str | None = Field(default=None, max_length=80)
+    task_dir: str = Field(..., min_length=1, max_length=160)
+    task_num: int | str | None = None
+    title: str = Field(default="", max_length=240)
+
+    @field_validator("code")
+    @classmethod
+    def _validate_task_code(cls, v: str | None) -> str | None:
+        cleaned = _clean_optional_str(v)
+        if cleaned is None:
+            return None
+        code = cleaned.upper()
+        if not _ITEM_CODE_RE.match(code):
+            raise ValueError("Mã hồ sơ task liên kết không hợp lệ.")
+        return code
+
+    @field_validator("task_dir")
+    @classmethod
+    def _validate_task_dir(cls, v: str) -> str:
+        return _validate_safe_rel_path(v, allow_subdirs=False, field_label="Thư mục hồ sơ task")
+
+    @field_validator("task_num")
+    @classmethod
+    def _validate_task_num(cls, v: int | str | None) -> int | str | None:
+        if v is None or isinstance(v, bool):
+            return None
+        if isinstance(v, int):
+            if v < 0:
+                raise ValueError("Số thứ tự task không được âm.")
+            return v
+        s = str(v).strip()
+        if len(s) > 80:
+            raise ValueError("Nhãn số thứ tự task quá dài.")
+        return s if s else None
+
+    @field_validator("title")
+    @classmethod
+    def _strip_title(cls, v: str) -> str:
+        return (v or "").strip()
+
+
+def _normalize_item_meta(meta: dict[str, Any]) -> dict[str, Any]:
+    cleaned = dict(meta or {})
+    if "screenshots" in cleaned and cleaned["screenshots"] is not None:
+        raw_shots = cleaned["screenshots"]
+        if not isinstance(raw_shots, list):
+            raise ValueError("Trường meta.screenshots phải là danh sách.")
+        norm_shots: list[dict[str, Any]] = []
+        for entry in raw_shots:
+            if isinstance(entry, KbScreenshotMetaDTO):
+                norm_shots.append(entry.model_dump(exclude_none=True))
+            elif isinstance(entry, dict):
+                validated_shot = KbScreenshotMetaDTO.model_validate(entry)
+                merged = dict(entry)
+                merged.update(validated_shot.model_dump(exclude_none=True))
+                norm_shots.append(merged)
+            elif isinstance(entry, str):
+                safe_rel = _validate_safe_rel_path(
+                    entry, allow_subdirs=True, field_label="Đường dẫn ảnh chụp"
+                )
+                norm_shots.append({"rel_path": safe_rel})
+            else:
+                raise ValueError("Phần tử trong meta.screenshots không hợp lệ.")
+        cleaned["screenshots"] = norm_shots
+
+    if "related_tasks" in cleaned and cleaned["related_tasks"] is not None:
+        raw_tasks = cleaned["related_tasks"]
+        if not isinstance(raw_tasks, list):
+            raise ValueError("Trường meta.related_tasks phải là danh sách.")
+        norm_tasks: list[dict[str, Any]] = []
+        for entry in raw_tasks:
+            if isinstance(entry, KbRelatedTaskMetaDTO):
+                norm_tasks.append(entry.model_dump(exclude_none=True))
+            elif isinstance(entry, dict):
+                validated_task = KbRelatedTaskMetaDTO.model_validate(entry)
+                merged = dict(entry)
+                merged.update(validated_task.model_dump(exclude_none=True))
+                norm_tasks.append(merged)
+            elif isinstance(entry, str):
+                safe_dir = _validate_safe_rel_path(
+                    entry, allow_subdirs=False, field_label="Thư mục hồ sơ task"
+                )
+                norm_tasks.append({"task_dir": safe_dir})
+            else:
+                raise ValueError("Phần tử trong meta.related_tasks không hợp lệ.")
+        cleaned["related_tasks"] = norm_tasks
+    return cleaned
 
 
 def _normalize_pitfalls(items: list[Any]) -> list[dict[str, Any]]:
@@ -220,8 +385,8 @@ class KbItemCreateDTO(BaseModel):
     stack_pack_code: str | None = Field(default=None, max_length=60)
     archetype_code: str | None = Field(default=None, max_length=60)
     summary: str | None = Field(default=None, max_length=500)
-    content_md: str = Field(..., min_length=1)
-    prompt_core_md: str | None = None
+    content_md: str = Field(..., min_length=1, max_length=_MAX_MARKDOWN_LEN)
+    prompt_core_md: str | None = Field(default=None, max_length=_MAX_MARKDOWN_LEN)
     business_pitfalls: list[dict[str, Any]] = Field(default_factory=list)
     tech_pitfalls: list[dict[str, Any]] = Field(default_factory=list)
     meta: dict[str, Any] = Field(default_factory=dict)
@@ -277,6 +442,11 @@ class KbItemCreateDTO(BaseModel):
     def _validate_pitfalls(cls, v: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return _normalize_pitfalls(v)
 
+    @field_validator("meta")
+    @classmethod
+    def _validate_meta(cls, v: dict[str, Any]) -> dict[str, Any]:
+        return _normalize_item_meta(v)
+
     @model_validator(mode="after")
     def _validate_tier_rules(self) -> KbItemCreateDTO:
         if self.scope_tier == "STACK_PACK" and not self.stack_pack_code:
@@ -293,8 +463,8 @@ class KbItemUpdateDTO(BaseModel):
     stack_pack_code: str | None = Field(default=None, max_length=60)
     archetype_code: str | None = Field(default=None, max_length=60)
     summary: str | None = Field(default=None, max_length=500)
-    content_md: str | None = None
-    prompt_core_md: str | None = None
+    content_md: str | None = Field(default=None, max_length=_MAX_MARKDOWN_LEN)
+    prompt_core_md: str | None = Field(default=None, max_length=_MAX_MARKDOWN_LEN)
     business_pitfalls: list[dict[str, Any]] | None = None
     tech_pitfalls: list[dict[str, Any]] | None = None
     meta: dict[str, Any] | None = None
@@ -357,6 +527,13 @@ class KbItemUpdateDTO(BaseModel):
         if v is None:
             return None
         return _normalize_pitfalls(v)
+
+    @field_validator("meta")
+    @classmethod
+    def _validate_update_meta(cls, v: dict[str, Any] | None) -> dict[str, Any] | None:
+        if v is None:
+            return None
+        return _normalize_item_meta(v)
 
     @model_validator(mode="after")
     def _validate_tier_rules(self) -> KbItemUpdateDTO:
@@ -521,8 +698,8 @@ class KbBundlePayloadDTO(BaseModel):
     schema_version: str = Field(default="1.0", min_length=1, max_length=20)
     exported_at: str | None = None
     source_project: str = Field(..., min_length=1, max_length=60)
-    projects: list[dict[str, Any]] = Field(default_factory=list)
-    items: list[dict[str, Any]] = Field(default_factory=list)
+    projects: list[dict[str, Any]] = Field(default_factory=list, max_length=_MAX_BUNDLE_PROJECTS)
+    items: list[dict[str, Any]] = Field(default_factory=list, max_length=_MAX_BUNDLE_ITEMS)
 
     @field_validator("source_project")
     @classmethod

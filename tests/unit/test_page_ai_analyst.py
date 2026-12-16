@@ -286,3 +286,128 @@ def test_matrix_toolbar_and_render_pivot_or_table_fallback() -> None:
     )
     assert "Table(" in str(fallback)
     assert "AgGrid" not in str(fallback)
+
+    # Mục 9: Không lặp cảnh báo "Ma trận vượt giới hạn hiển thị" khi Matrix pivot đã có alert_box riêng
+    dup_warn = "Ma trận vượt giới hạn hiển thị 200 hàng × 36 cột: chỉ hiển thị 200/250 hàng."
+    other_warn = "Một cảnh báo khác."
+    blk = page._render_msg_warnings_block(
+        {
+            "chart_spec": {"chart_type": "matrix"},
+            "trace": {
+                "intent_status": "READY",
+                "warnings": [dup_warn, other_warn],
+                "preview_data": {"pivot": {"row_headers": ["A"], "col_headers": ["B"]}},
+            },
+        }
+    )
+    assert blk is not None
+    assert dup_warn not in str(blk)
+    assert other_warn in str(blk)
+
+
+def test_matrix_ui_bold_totals_chips_and_thinking_trace() -> None:
+    """Matrix UI có cột & dòng Tổng cộng in đậm, thanh chip Chỉ số/Hàng/Cột và Trace hiển thị Suy luận của LLM."""
+    import app.ui.pages.ai_analyst as page
+
+    cols = [
+        {"name": "BRANCH", "label": "Chi nhánh", "data_type": "STRING"},
+        {"name": "MONTH", "label": "Tháng", "data_type": "STRING"},
+        {"name": "AMT", "label": "Thành tiền", "data_type": "NUMBER"},
+        {"name": "TEU", "label": "TEU", "data_type": "NUMBER"},
+    ]
+    rows = [{"BRANCH": "BDP", "MONTH": "2026-01", "AMT": 5000, "TEU": 10}]
+    pivot = {
+        "row_headers": ["BDP"],
+        "col_headers": ["2026-01 · Thành tiền", "2026-01 · TEU"],
+        "cells": [[5000, 10]],
+        "truncated": False,
+        "row_label": "Chi nhánh",
+        "col_label": "Tháng",
+        "value_label": "Thành tiền · TEU",
+        "orientation": "Hàng: Chi nhánh · Cột: Tháng · Giá trị: Thành tiền · TEU",
+        "available_dimensions": [{"idx": 0, "label": "Chi nhánh"}, {"idx": 1, "label": "Tháng"}],
+        "available_measures": [{"idx": 0, "label": "Thành tiền"}, {"idx": 1, "label": "TEU"}],
+        "matrix_options": {"row_dims": [0], "col_dims": [1], "measure_idx": None},
+    }
+    vis = page.render_output_visual(
+        chart_spec={"chart_type": "matrix", "title": "Ma trận đa chỉ số"},
+        columns=cols,
+        rows=rows,
+        pivot=pivot,
+        total_rows=1,
+        msg_id=88,
+    )
+    vis_str = str(vis)
+    assert "Tổng cộng · Thành tiền" in vis_str
+    assert "Tổng cộng · TEU" in vis_str
+    assert "ai-analyst-matrix-total-col" in vis_str
+    assert "ai-analyst-matrix-total-row" in vis_str
+    assert "'fontWeight': 700" in vis_str
+    assert "ai-analyst-matrix-controls" in vis_str
+    assert "ai-analyst-matrix-chip" in vis_str
+    assert "Chỉ số:" in vis_str
+    assert "Hàng:" in vis_str
+    assert "Cột:" in vis_str
+
+    trace_node = page._render_trace_steps_block(
+        {
+            "duration_ms": 1200,
+            "compiled_sql": "SELECT 1",
+            "trace": {
+                "steps": [{"step": 1, "title": "Gọi LLM", "status": "OK", "duration_ms": 900, "detail": "ok"}],
+                "llm_raw_output": '{"intent_status":"READY"}',
+                "llm_metrics": {
+                    "prompt_tokens": 300,
+                    "eval_tokens": 80,
+                    "thoughts_tokens": 64,
+                    "thinking_level": "low",
+                    "thoughts_preview": "Bước 1: chọn bảng FACT_BILL...",
+                },
+            },
+        },
+        open_by_default=True,
+    )
+    tr_str = str(trace_node)
+    assert "Suy luận của LLM (think=low · 64 tokens)" in tr_str
+    assert "Bước 1: chọn bảng FACT_BILL..." in tr_str
+    assert "thinking 64" in tr_str
+
+
+def test_all_chart_types_render_chip_controls_for_multi_measure_and_multi_dim() -> None:
+    """Bar, Line, Pie, KPI đều hiển thị cụm chip Chỉ số / Hàng / Cột khi có nhiều chiều hoặc nhiều measure."""
+    import app.ui.pages.ai_analyst as page
+
+    cols = [
+        {"name": "BRANCH", "label": "Chi nhánh", "data_type": "STRING"},
+        {"name": "MONTH", "label": "Tháng", "data_type": "STRING"},
+        {"name": "AMT", "label": "Thành tiền", "data_type": "NUMBER"},
+        {"name": "TEU", "label": "TEU", "data_type": "NUMBER"},
+    ]
+    rows = [
+        {"BRANCH": "BDP", "MONTH": "2026-01", "AMT": 1000, "TEU": 2},
+        {"BRANCH": "BDP", "MONTH": "2026-02", "AMT": 1500, "TEU": 3},
+        {"BRANCH": "GML", "MONTH": "2026-01", "AMT": 2000, "TEU": 4},
+    ]
+    intent = {
+        "dimensions": [{"field_id": 1}, {"field_id": 2, "date_part": "MONTH"}],
+        "measures": [{"field_id": 3, "aggregation": "SUM"}, {"field_id": 4, "aggregation": "SUM"}],
+    }
+
+    for ctype, expected_labels in (
+        ("bar", ("Chỉ số:", "Hàng (Trục X):", "Cột (Phân nhóm):", "Gộp chung")),
+        ("line", ("Chỉ số:", "Hàng (Trục X):", "Cột (Phân nhóm):", "Gộp chung")),
+        ("pie", ("Chỉ số:", "Nhóm:")),
+        ("kpi", ("Chỉ số:", "4,500", "9")),
+    ):
+        node = page.render_output_visual(
+            chart_spec={"chart_type": ctype, "title": f"Demo {ctype}", "x_field": "MONTH"},
+            columns=cols,
+            rows=rows,
+            msg_id=101,
+            intent=intent,
+        )
+        s = str(node)
+        assert "ai-analyst-matrix-controls" in s
+        assert "ai-analyst-matrix-chip" in s
+        for lbl in expected_labels:
+            assert lbl in s

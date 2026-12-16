@@ -12,6 +12,14 @@ from docx import Document
 from docx.shared import Pt
 
 _MAX_DOCX_ROWS = 500
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _safe_excel_cell_str(text: str) -> str:
+    """Chặn Formula Injection khi mở file Excel bằng cách thêm tiền tố nháy đơn."""
+    if text and text[0] in _FORMULA_PREFIXES:
+        return "'" + text
+    return text
 
 
 def _fmt_cell_text(val: Any) -> str:
@@ -51,6 +59,8 @@ def export_ai_analyst_xlsx(
         hdr_fmt = wb.add_format({"bold": True, "bg_color": "#0F6CBD", "font_color": "#FFFFFF", "border": 1})
         text_fmt = wb.add_format({"border": 1, "valign": "top"})
         num_fmt = wb.add_format({"border": 1, "num_format": "#,##0.##", "valign": "top"})
+        total_text_fmt = wb.add_format({"bold": True, "bg_color": "#F3F2F1", "border": 1, "valign": "top"})
+        total_num_fmt = wb.add_format({"bold": True, "bg_color": "#F3F2F1", "border": 1, "num_format": "#,##0.##", "valign": "top"})
         key_fmt = wb.add_format({"bold": True, "bg_color": "#F3F2F1", "border": 1, "valign": "top"})
         wrap_fmt = wb.add_format({"border": 1, "text_wrap": True, "valign": "top"})
 
@@ -60,35 +70,43 @@ def export_ai_analyst_xlsx(
         col_keys = [str(c.get("key") or c.get("name") or "") for c in columns]
         col_labels = [str(c.get("label") or c.get("display_name") or k) for c, k in zip(columns, col_keys, strict=False)]
         col_types = [str(c.get("data_type") or "STRING").upper() for c in columns]
+        col_is_total = [bool(c.get("is_total")) for c in columns]
 
         for c_idx, label in enumerate(col_labels):
             ws_data.write(0, c_idx, label, hdr_fmt)
             ws_data.set_column(c_idx, c_idx, max(14, min(42, len(label) + 6)))
 
         for r_idx, row in enumerate(rows, start=1):
+            row_is_total = bool(row.get("__is_total_row"))
             for c_idx, key in enumerate(col_keys):
                 val = row.get(key)
                 dtype = col_types[c_idx]
+                is_bold_cell = row_is_total or col_is_total[c_idx]
                 if isinstance(val, (int, float, Decimal)) and not isinstance(val, bool) and dtype in ("NUMBER", "DECIMAL", "INT", "FLOAT", "INTEGER"):
-                    ws_data.write_number(r_idx, c_idx, float(val), num_fmt)
+                    ws_data.write_number(r_idx, c_idx, float(val), total_num_fmt if is_bold_cell else num_fmt)
                 else:
-                    ws_data.write(r_idx, c_idx, "" if val is None else str(val), text_fmt)
+                    ws_data.write_string(
+                        r_idx,
+                        c_idx,
+                        "" if val is None else _safe_excel_cell_str(str(val)),
+                        total_text_fmt if is_bold_cell else text_fmt,
+                    )
 
         ws_ctx = wb.add_worksheet("Ngu canh & SQL")
         ws_ctx.set_column(0, 0, 24)
         ws_ctx.set_column(1, 1, 90)
         ctx_rows = [
-            ("Tiêu đề", title or "Báo cáo AI Analyst"),
-            ("Câu hỏi người dùng", question),
-            ("Tóm tắt AI", summary or "—"),
-            ("Semantic Model", model_name),
+            ("Tiêu đề", _safe_excel_cell_str(title or "Báo cáo AI Analyst")),
+            ("Câu hỏi người dùng", _safe_excel_cell_str(question)),
+            ("Tóm tắt AI", _safe_excel_cell_str(summary or "—")),
+            ("Semantic Model", _safe_excel_cell_str(model_name)),
             ("Số dòng kết quả", str(len(rows))),
             ("Thời điểm trích xuất", ts),
             ("SQL biên dịch (An toàn)", compiled_sql),
         ]
         for idx, (k, v) in enumerate(ctx_rows):
-            ws_ctx.write(idx, 0, k, key_fmt)
-            ws_ctx.write(idx, 1, v, wrap_fmt)
+            ws_ctx.write_string(idx, 0, k, key_fmt)
+            ws_ctx.write_string(idx, 1, v, wrap_fmt)
     finally:
         wb.close()
     return out_path
@@ -134,9 +152,15 @@ def export_ai_analyst_docx(
             for run in cell.paragraphs[0].runs:
                 run.bold = True
 
+        col_is_total = [bool(col.get("is_total")) for col in columns]
         for r_idx, row in enumerate(display_rows, start=1):
+            row_is_total = bool(row.get("__is_total_row"))
             for c_idx, key in enumerate(col_keys):
-                tbl.cell(r_idx, c_idx).text = _fmt_cell_text(row.get(key))
+                cell = tbl.cell(r_idx, c_idx)
+                cell.text = _fmt_cell_text(row.get(key))
+                if row_is_total or col_is_total[c_idx]:
+                    for run in cell.paragraphs[0].runs:
+                        run.bold = True
 
         if len(rows) > _MAX_DOCX_ROWS:
             doc.add_paragraph(f"Lưu ý: Bảng Word hiển thị {_MAX_DOCX_ROWS}/{len(rows)} dòng đầu; dùng file Excel để xem toàn bộ.")

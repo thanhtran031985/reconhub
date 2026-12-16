@@ -6,7 +6,9 @@ import json
 import re
 import threading
 import time
+import uuid
 from collections import OrderedDict
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +23,7 @@ from app.db.engine import get_recon_engine
 from app.db.metadata import recon_data_source, recon_ocr_provider, recon_rpt_model, recon_rpt_model_ver
 from app.engine.ai_analyst_export import export_ai_analyst_docx, export_ai_analyst_xlsx
 from app.engine.ai_analyst_planner import (
+    _question_tokens,
     _strip_accents,
     explain_compiled_sql,
     plan_question_with_ollama,
@@ -35,9 +38,11 @@ from app.engine.sql_guard import check_report_sql
 from app.repo.ai_analyst_repo import (
     delete_session_row,
     delete_verified_query,
+    find_verified_query_by_key,
     get_message,
     get_model_field_cfg,
     get_session,
+    get_verified_query,
     insert_message,
     insert_session,
     list_messages_for_session,
@@ -57,6 +62,7 @@ from app.schemas.ai_analyst import (
     AiAnalystSessionCreateDTO,
 )
 from app.schemas.errors import ErrorCode, ServiceError
+from app.schemas.ocr import ThinkingLevel, normalize_thinking_level
 from app.schemas.semantic_query import SemanticQueryIntent
 from app.services import service
 from app.services.perm import is_admin, requires_menu
@@ -73,8 +79,94 @@ _ACTIVE_ASK_JOB_IDS: set[int] = set()
 _LIVE_RESULT_LOCK = threading.Lock()
 _LIVE_QUERY_RESULTS: OrderedDict[tuple[int, str], dict[str, Any]] = OrderedDict()
 _SAMPLE_CACHE_LOCK = threading.Lock()
-_SAMPLE_VALUES_CACHE: OrderedDict[tuple[int, int, str], tuple[float, list[str]]] = OrderedDict()
+_SAMPLE_VALUES_CACHE: OrderedDict[tuple[int, int, str, str], tuple[float, list[str]]] = OrderedDict()
 _SAMPLE_TTL_SEC = 600.0
+
+
+def invalidate_ai_analyst_sample_cache() -> None:
+    """Xóa cache sample values của AI Analyst (khi đổi trạng thái Data Source)."""
+    with _SAMPLE_CACHE_LOCK:
+        _SAMPLE_VALUES_CACHE.clear()
+
+
+def _build_sample_rls_filters(
+    bundle: dict[str, Any],
+    ctx: Ctx | None,
+    org_scopes: dict[str, str | None] | None,
+) -> tuple[dict[int, tuple[list[str], dict[str, Any], str]], set[int]]:
+    """Tạo vị từ RLS + bind params cho từng bảng trước khi sample DISTINCT; fail-closed nếu thiếu ngữ cảnh."""
+    by_table: dict[int, list[dict[str, Any]]] = {}
+    for pol in bundle.get("rls_policies") or []:
+        if not pol.get("is_active"):
+            continue
+        by_table.setdefault(int(pol["table_id"]), []).append(pol)
+
+    admin = is_admin(ctx) if ctx is not None else False
+    roles = [str(r) for r in ctx.roles] if ctx is not None else []
+    username = str(ctx.username or "") if ctx is not None else ""
+    scopes = dict(org_scopes or {})
+
+    filters_by_table: dict[int, tuple[list[str], dict[str, Any], str]] = {}
+    blocked_tables: set[int] = set()
+    for tid, policies in by_table.items():
+        if ctx is None:
+            blocked_tables.add(tid)
+            continue
+        preds: list[str] = []
+        binds: dict[str, Any] = {}
+        sig_parts: list[str] = []
+        b_idx = 0
+        blocked = False
+        for pol in policies:
+            if admin and bool(pol.get("admin_bypass", True)):
+                continue
+            col_sql = quote_identifier(str(pol["column_name"]))
+            ptype = str(pol.get("policy_type") or "").upper()
+            if ptype == "OWNER_USERNAME":
+                if not username:
+                    blocked = True
+                    break
+                bname = f"rls_{b_idx}"
+                b_idx += 1
+                preds.append(f"{col_sql} = :{bname}")
+                binds[bname] = username
+                sig_parts.append(f"OWNER={username}")
+            elif ptype == "ROLE_LIST":
+                if not roles:
+                    preds.append("1 = 0")
+                    sig_parts.append("ROLES=")
+                else:
+                    ph: list[str] = []
+                    for r in sorted(roles):
+                        bname = f"rls_{b_idx}"
+                        b_idx += 1
+                        ph.append(f":{bname}")
+                        binds[bname] = r
+                    preds.append(f"{col_sql} IN ({', '.join(ph)})")
+                    sig_parts.append("ROLES=" + ",".join(sorted(roles)))
+            elif ptype == "ORG_SCOPE_HOOK":
+                attr = str(pol.get("scope_attr") or "").strip()
+                if not attr or attr not in scopes or scopes[attr] is None:
+                    blocked = True
+                    break
+                scope_val = scopes[attr]
+                if scope_val == "":
+                    preds.append("1 = 0")
+                    sig_parts.append(f"ORG:{attr}=")
+                else:
+                    bname = f"rls_{b_idx}"
+                    b_idx += 1
+                    preds.append(f"{col_sql} = :{bname}")
+                    binds[bname] = scope_val
+                    sig_parts.append(f"ORG:{attr}={scope_val}")
+            else:
+                blocked = True
+                break
+        if blocked:
+            blocked_tables.add(tid)
+        else:
+            filters_by_table[tid] = (preds, binds, "|".join(sig_parts))
+    return filters_by_table, blocked_tables
 
 
 def _normalize_question_key(question: str) -> str:
@@ -90,21 +182,36 @@ def sample_dimension_values(
     allowed_field_codes: list[str] | None = None,
     max_values: int = 15,
     timeout_sec: int = 3,
+    ctx: Ctx | None = None,
+    org_scopes: dict[str, str | None] | None = None,
 ) -> dict[int, list[str]]:
-    """Lấy mẫu tối đa `max_values` giá trị distinct của các cột STRING chọn lọc (cache LRU 10 phút)."""
+    """Lấy mẫu tối đa `max_values` giá trị distinct của các cột STRING chọn lọc (cache LRU 10 phút, tôn trọng RLS/Sensitivity)."""
     model = bundle.get("model") or {}
-    ds_id = int(model.get("data_source_id") or 0)
-    if ds_id <= 0:
+    raw_ds_id = int(model.get("configured_data_source_id") or model.get("data_source_id") or 0)
+    if raw_ds_id <= 0:
         return {}
+    try:
+        from app.services.source_conn import resolve_active_data_source_id
+
+        ds_id, _ = resolve_active_data_source_id(raw_ds_id)
+    except ServiceError:
+        ds_id = int(model.get("data_source_id") or raw_ds_id)
+
+    rls_by_table, blocked_tables = _build_sample_rls_filters(bundle, ctx, org_scopes)
 
     cand_fields: list[dict[str, Any]] = []
     tbl_by_id: dict[int, dict[str, Any]] = {}
     for tbl in bundle.get("tables") or []:
         if tbl.get("is_visible") is False or tbl.get("is_hidden"):
             continue
-        tbl_by_id[int(tbl["id"])] = tbl
+        tid = int(tbl["id"])
+        if tid in blocked_tables:
+            continue
+        tbl_by_id[tid] = tbl
         for f in tbl.get("fields") or []:
             if str(f.get("field_role") or "").upper() == "HIDDEN" or f.get("is_visible") is False:
+                continue
+            if str(f.get("sensitivity") or "NORMAL").upper() == "RESTRICTED":
                 continue
             if str(f.get("data_type") or "").upper() != "STRING":
                 continue
@@ -113,7 +220,7 @@ def sample_dimension_values(
             cand_fields.append(
                 {
                     "field_id": int(f["id"]),
-                    "table_id": int(tbl["id"]),
+                    "table_id": tid,
                     "code": str(f.get("field_code") or ""),
                     "source_column": str(f.get("source_column") or ""),
                     "label": str(f.get("display_name") or ""),
@@ -127,19 +234,34 @@ def sample_dimension_values(
     allowed_set = {str(c).strip() for c in (allowed_field_codes or []) if str(c).strip()}
     if allowed_set:
         cand_fields = [f for f in cand_fields if f["code"] in allowed_set]
-    # Kể cả khi đã ghim field, chỉ lấy sample cho tối đa 8 cột liên quan nhất để không
-    # truy vấn DISTINCT hàng loạt và không làm phình prompt.
-    if question and len(cand_fields) > 8:
-        cand_fields = select_relevant_fields_for_question(cand_fields, question, max_fields=8)
+    q_tokens = _question_tokens(question) if question else set()
+    # Bỏ qua các cột định danh nhiều giá trị (số hóa đơn, số container, MST, địa chỉ...)
+    # trừ khi từ khóa trong câu hỏi nhắc trực tiếp tới cột đó — tránh quét DISTINCT vô ích và làm nhiễu prompt.
+    filtered_cands: list[dict[str, Any]] = []
+    for f in cand_fields:
+        f_hay = _strip_accents(f"{f['code']} {f['label']}")
+        is_ident = any(h in f_hay for h in _MATRIX_IDENTIFIER_HINTS)
+        if is_ident:
+            f_toks = {t for t in re.split(r"[^a-z0-9]+", f_hay) if len(t) >= 2}
+            if not (q_tokens and (q_tokens & f_toks)):
+                continue
+        filtered_cands.append(f)
+    cand_fields = filtered_cands
+    if not cand_fields:
+        return {}
+    if question and len(cand_fields) > 5:
+        cand_fields = select_relevant_fields_for_question(cand_fields, question, max_fields=5)
     else:
-        cand_fields = cand_fields[:8]
+        cand_fields = cand_fields[:5]
 
     now_ts = time.monotonic()
     result: dict[int, list[str]] = {}
     to_query: list[dict[str, Any]] = []
     with _SAMPLE_CACHE_LOCK:
         for f in cand_fields:
-            ckey = (ds_id, int(f["table_id"]), f["source_column"].upper())
+            tid = int(f["table_id"])
+            rls_sig = rls_by_table[tid][2] if tid in rls_by_table else ""
+            ckey = (ds_id, tid, f["source_column"].upper(), rls_sig)
             hit = _SAMPLE_VALUES_CACHE.get(ckey)
             if hit is not None and (now_ts - hit[0]) < _SAMPLE_TTL_SEC:
                 _SAMPLE_VALUES_CACHE.move_to_end(ckey)
@@ -175,18 +297,28 @@ def sample_dimension_values(
 
         with _open_semantic_source(ds_id, db_type, file_path, max(1, int(timeout_sec))) as raw_conn:
             for f in to_query:
-                tbl = tbl_by_id.get(int(f["table_id"]))
+                tid = int(f["table_id"])
+                tbl = tbl_by_id.get(tid)
                 if tbl is None:
                     continue
                 obj = quote_identifier(str(tbl["source_object"]), dialect)
                 owner = str(tbl.get("source_owner") or "").strip()
                 tbl_sql = f"{quote_identifier(owner, dialect)}.{obj}" if (dialect == "ORACLE" and owner) else obj
                 col_sql = quote_identifier(str(f["source_column"]), dialect)
+                rls_preds, rls_binds, rls_sig = rls_by_table.get(tid, ([], {}, ""))
+                where_parts = [f"{col_sql} IS NOT NULL", *rls_preds]
+                where_sql = " AND ".join(where_parts)
                 if dialect == "ORACLE":
-                    sql = f"SELECT DISTINCT {col_sql} FROM {tbl_sql} WHERE {col_sql} IS NOT NULL AND ROWNUM <= {int(max_values)}"
+                    # Giới hạn phạm vi quét mẫu 5.000 dòng đầu trước khi DISTINCT để tránh full-table scan bảng FACT lớn qua VPN.
+                    sql = (
+                        f"SELECT {col_sql} FROM "
+                        f"(SELECT DISTINCT {col_sql} FROM "
+                        f"(SELECT {col_sql} FROM {tbl_sql} WHERE {where_sql} AND ROWNUM <= 5000)) "
+                        f"WHERE ROWNUM <= {int(max_values)}"
+                    )
                 else:
                     sql = (
-                        f"SELECT DISTINCT {col_sql} FROM {tbl_sql} WHERE {col_sql} IS NOT NULL LIMIT {int(max_values)}"
+                        f"SELECT DISTINCT {col_sql} FROM {tbl_sql} WHERE {where_sql} LIMIT {int(max_values)}"
                     )
                 ok, _r, _d = check_report_sql(sql)
                 if not ok:
@@ -194,7 +326,10 @@ def sample_dimension_values(
                 vals: list[str] = []
                 cur = raw_conn.cursor()
                 try:
-                    cur.execute(sql)
+                    if rls_binds:
+                        cur.execute(sql, rls_binds)
+                    else:
+                        cur.execute(sql)
                     for row in cur.fetchmany(int(max_values)):
                         if row and row[0] is not None:
                             sval = str(row[0]).strip()
@@ -207,7 +342,7 @@ def sample_dimension_values(
                         cur.close()
                     except Exception:
                         pass
-                ckey = (ds_id, int(f["table_id"]), f["source_column"].upper())
+                ckey = (ds_id, tid, f["source_column"].upper(), rls_sig)
                 with _SAMPLE_CACHE_LOCK:
                     _SAMPLE_VALUES_CACHE[ckey] = (time.monotonic(), vals)
                     _SAMPLE_VALUES_CACHE.move_to_end(ckey)
@@ -233,8 +368,20 @@ def _build_zero_row_suggestion(
         for f in tbl.get("fields") or []:
             field_labels[int(f["id"])] = str(f.get("display_name") or f.get("field_code") or f["id"])
 
+    all_filters: list[Any] = list(intent.filters)
+
+    def _collect_filters(node: Any) -> None:
+        if node is None:
+            return
+        if hasattr(node, "conditions"):
+            for child in node.conditions:
+                _collect_filters(child)
+        elif hasattr(node, "field_id") and hasattr(node, "operator"):
+            all_filters.append(node)
+
+    _collect_filters(intent.filter_group)
     hints: list[str] = []
-    for flt in intent.filters:
+    for flt in all_filters:
         if flt.operator not in ("=", "IN", "LIKE_PREFIX", "CONTAINS"):
             continue
         samples = sample_values_map.get(int(flt.field_id)) or []
@@ -342,11 +489,11 @@ def _check_session_owner(ctx: Ctx, sess: dict[str, Any] | None) -> dict[str, Any
     return sess
 
 
-DEFAULT_AI_ANALYST_TIMEOUT_SEC = 300
+DEFAULT_AI_ANALYST_TIMEOUT_SEC = 400
 
 
 def resolve_ollama_runtime_config(timeout_override: int | None = None) -> dict[str, Any]:
-    """Đọc cấu hình Ollama từ UI override -> RECON_OCR_PROVIDER (OLLAMA_LOCAL) -> env -> mặc định 300s."""
+    """Đọc cấu hình Ollama từ UI override -> RECON_OCR_PROVIDER (OLLAMA_LOCAL) -> env -> mặc định 400s."""
     import os
 
     settings = get_settings()
@@ -425,8 +572,8 @@ def _instantiate_provider_row(
         extra_cfg = json.loads(str(raw_ex)) if isinstance(raw_ex, str) else dict(raw_ex)
 
     ptype = str(prov["PROVIDER_TYPE"] or "OPENAI_COMPATIBLE").upper()
-    default_t = int(prov.get("TIMEOUT_SEC") or DEFAULT_AI_ANALYST_TIMEOUT_SEC)
-    eff_timeout = max(15, min(1800, int(timeout_override))) if timeout_override is not None else max(30, default_t)
+    default_t = max(DEFAULT_AI_ANALYST_TIMEOUT_SEC, int(prov.get("TIMEOUT_SEC") or 0))
+    eff_timeout = max(15, min(1800, int(timeout_override))) if timeout_override is not None else default_t
     provider = build_llm_provider(
         {
             "id": int(prov["ID"]),
@@ -626,6 +773,8 @@ def _enrich_column_labels(
     return enriched
 
 
+_DEFAULT_ANALYST_LIMIT = 10000
+_CHART_FETCH_ROWS = 200
 _MATRIX_FETCH_ROWS = 1000
 _MATRIX_DISPLAY_MAX_ROWS = 200
 _MATRIX_DISPLAY_MAX_COLS = 36
@@ -818,20 +967,237 @@ def _choose_matrix_column_dimension(
     return int(chosen["idx"]), warning
 
 
+def _to_decimal_num(val: Any) -> Decimal | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, Decimal):
+        return val if val.is_finite() else None
+    if isinstance(val, int):
+        return Decimal(val)
+    if isinstance(val, float):
+        try:
+            d = Decimal(str(val))
+            return d if d.is_finite() else None
+        except InvalidOperation:
+            return None
+    return None
+
+
+def _decimal_to_py_num(d: Decimal) -> int | float:
+    if d == d.to_integral_value():
+        return int(d)
+    return float(d)
+
+
+def compute_matrix_totals(
+    cells: list[list[Any]],
+    col_headers: list[Any],
+    *,
+    value_labels: list[str] | None = None,
+) -> dict[str, Any]:
+    """Tính tổng hàng ngang (row_sums), tổng hàng dọc (col_sums) và tổng chung (grand_sums) bằng Decimal chính xác."""
+    clean_vlabels = [str(v) for v in (value_labels or []) if str(v).strip()]
+    multi_measure = len(clean_vlabels) > 1
+    sum_col_labels = [f"Tổng cộng · {lbl}" for lbl in clean_vlabels] if multi_measure else ["Tổng cộng"]
+    group_count = len(sum_col_labels)
+
+    col_group_map: list[int] = []
+    for j, ch in enumerate(col_headers):
+        if not multi_measure:
+            col_group_map.append(0)
+        else:
+            ch_txt = str(ch)
+            matched_g = next(
+                (mi for mi, ml in enumerate(clean_vlabels) if ch_txt.endswith(f" · {ml}")),
+                j % group_count,
+            )
+            col_group_map.append(matched_g)
+
+    num_cols = len(col_headers)
+    col_accs: list[Decimal] = [Decimal(0)] * num_cols
+    col_has_val: list[bool] = [False] * num_cols
+    grand_accs: list[Decimal] = [Decimal(0)] * group_count
+    grand_has_val: list[bool] = [False] * group_count
+    row_sums: list[list[int | float | None]] = []
+
+    for row_cells in cells:
+        r_accs: list[Decimal] = [Decimal(0)] * group_count
+        r_has: list[bool] = [False] * group_count
+        for j in range(num_cols):
+            val = row_cells[j] if j < len(row_cells) else None
+            dec = _to_decimal_num(val)
+            if dec is None:
+                continue
+            g_idx = col_group_map[j]
+            r_accs[g_idx] += dec
+            r_has[g_idx] = True
+            col_accs[j] += dec
+            col_has_val[j] = True
+            grand_accs[g_idx] += dec
+            grand_has_val[g_idx] = True
+        row_sums.append([_decimal_to_py_num(r_accs[g]) if r_has[g] else None for g in range(group_count)])
+
+    col_sums: list[int | float | None] = [
+        _decimal_to_py_num(col_accs[j]) if col_has_val[j] else None for j in range(num_cols)
+    ]
+    grand_sums: list[int | float | None] = [
+        _decimal_to_py_num(grand_accs[g]) if grand_has_val[g] else None for g in range(group_count)
+    ]
+    return {
+        "sum_col_labels": sum_col_labels,
+        "row_sums": row_sums,
+        "col_sums": col_sums,
+        "grand_sums": grand_sums,
+        "has_numeric_sums": any(col_has_val),
+    }
+
+
+def normalize_matrix_options(
+    dim_count: int,
+    value_count: int,
+    default_col_idx: int,
+    raw_options: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Chuẩn hóa lựa chọn Hàng / Cột / Chỉ số cho Matrix và các loại Biểu đồ (Bar/Line/Pie/KPI)."""
+    opts = dict(raw_options or {})
+    raw_m = opts.get("measure_idx")
+    measure_idx: int | None = None
+    if isinstance(raw_m, int) and not isinstance(raw_m, bool) and 0 <= raw_m < value_count:
+        measure_idx = raw_m
+    elif isinstance(raw_m, str) and raw_m.isdigit() and 0 <= int(raw_m) < value_count:
+        measure_idx = int(raw_m)
+
+    if dim_count <= 0:
+        res0: dict[str, Any] = {"row_dims": [], "col_dims": [], "measure_idx": measure_idx}
+        if opts.get("series_none"):
+            res0["series_none"] = True
+        return res0
+    if dim_count == 1:
+        res1: dict[str, Any] = {"row_dims": [0], "col_dims": [], "measure_idx": measure_idx}
+        if opts.get("series_none"):
+            res1["series_none"] = True
+        return res1
+
+    all_dims = list(range(dim_count))
+    raw_cols = opts.get("col_dims")
+    raw_rows = opts.get("row_dims")
+
+    col_dims: list[int] = []
+    if isinstance(raw_cols, list):
+        for x in raw_cols:
+            if isinstance(x, int) and not isinstance(x, bool) and 0 <= x < dim_count and x not in col_dims:
+                col_dims.append(x)
+    if not col_dims:
+        safe_def = default_col_idx if 0 <= default_col_idx < dim_count else max(0, dim_count - 1)
+        col_dims = [safe_def]
+    if len(col_dims) >= dim_count and dim_count >= 2:
+        col_dims = col_dims[: dim_count - 1]
+
+    row_dims: list[int] = []
+    if isinstance(raw_rows, list):
+        for x in raw_rows:
+            if (
+                isinstance(x, int)
+                and not isinstance(x, bool)
+                and 0 <= x < dim_count
+                and x not in col_dims
+                and x not in row_dims
+            ):
+                row_dims.append(x)
+    for d in all_dims:
+        if d not in col_dims and d not in row_dims:
+            row_dims.append(d)
+    if not row_dims and len(col_dims) >= 2:
+        row_dims = [col_dims.pop(0)]
+
+    out_opts: dict[str, Any] = {
+        "row_dims": row_dims,
+        "col_dims": col_dims,
+        "measure_idx": measure_idx,
+    }
+    if opts.get("series_none"):
+        out_opts["series_none"] = True
+    return out_opts
+
+
+def apply_matrix_chip_toggle(
+    dim_count: int,
+    value_count: int,
+    current_options: dict[str, Any],
+    *,
+    axis: str,
+    idx: str,
+) -> dict[str, Any]:
+    """Cập nhật cấu hình Hàng / Cột / Chỉ số khi người dùng bấm chip trên thẻ Matrix hoặc Biểu đồ."""
+    cur = normalize_matrix_options(dim_count, value_count, max(0, dim_count - 1), current_options)
+    row_dims = list(cur["row_dims"])
+    col_dims = list(cur["col_dims"])
+    measure_idx: int | None = cur["measure_idx"]
+    series_none = bool(cur.get("series_none"))
+
+    clean_axis = (axis or "").strip().lower()
+    clean_idx = (idx or "").strip().lower()
+
+    if clean_axis == "measure":
+        if clean_idx == "all":
+            measure_idx = None
+        elif clean_idx.isdigit() and 0 <= int(clean_idx) < value_count:
+            measure_idx = int(clean_idx)
+    elif clean_axis == "row" and clean_idx.isdigit() and dim_count >= 2:
+        d = int(clean_idx)
+        if 0 <= d < dim_count:
+            if d in col_dims:
+                if len(col_dims) > 1:
+                    col_dims.remove(d)
+                    row_dims.append(d)
+                else:
+                    # Cột chỉ còn 1 chiều -> hoán đổi chiều từ Hàng sang Cột để Cột không rỗng.
+                    swap_out = row_dims.pop(-1)
+                    col_dims = [swap_out]
+                    row_dims.append(d)
+            elif d in row_dims and len(row_dims) > 1:
+                row_dims.remove(d)
+                col_dims.append(d)
+    elif clean_axis == "col":
+        if clean_idx == "none":
+            series_none = True
+        elif clean_idx.isdigit() and dim_count >= 2:
+            series_none = False
+            d = int(clean_idx)
+            if 0 <= d < dim_count:
+                if d in row_dims:
+                    if len(row_dims) > 1:
+                        row_dims.remove(d)
+                        col_dims.append(d)
+                    else:
+                        # Hàng chỉ còn 1 chiều -> hoán đổi chiều từ Cột sang Hàng để Hàng không rỗng.
+                        swap_out = col_dims.pop(-1)
+                        row_dims = [swap_out]
+                        col_dims.append(d)
+                elif d in col_dims and len(col_dims) > 1:
+                    col_dims.remove(d)
+                    row_dims.append(d)
+
+    next_raw: dict[str, Any] = {"row_dims": row_dims, "col_dims": col_dims, "measure_idx": measure_idx}
+    if series_none:
+        next_raw["series_none"] = True
+    return normalize_matrix_options(
+        dim_count,
+        value_count,
+        col_dims[0] if col_dims else 0,
+        next_raw,
+    )
+
+
 def build_ai_analyst_matrix_preview(
     columns: list[dict[str, Any]],
     rows: list[dict[str, Any]],
     intent: SemanticQueryIntent,
     *,
     unbounded: bool = False,
+    matrix_options: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Pivot kết quả AI Analyst như Matrix Report Studio theo chiều cột ít giá trị nhất.
-
-    Tái sử dụng ``pivot_visual_rows`` với giới hạn hiển thị 200 hàng x 36 cột;
-    ``unbounded=True`` cho export. Chiều ngày/tháng, đơn vị hoặc trạng thái ít
-    giá trị được ưu tiên làm cột, các chiều còn lại gộp vào nhãn hàng và nhiều
-    measure/calculation thành cột riêng để không làm mất hoặc cộng dồn sai số liệu.
-    """
+    """Pivot kết quả AI Analyst như Matrix Report Studio kèm tổng ngang/dọc và tùy chọn Hàng/Cột/Chỉ số."""
     dim_count = len(intent.dimensions)
     value_count = len(intent.measures) + len(intent.calculations)
     if dim_count < 2 or value_count < 1 or len(columns) < dim_count + value_count:
@@ -839,7 +1205,7 @@ def build_ai_analyst_matrix_preview(
 
     keys = [str(c.get("key") or c.get("name") or "") for c in columns]
     labels = [str(c.get("label") or c.get("display_name") or k) for c, k in zip(columns, keys, strict=False)]
-    col_idx, orientation_warning = _choose_matrix_column_dimension(
+    default_col_idx, orientation_warning = _choose_matrix_column_dimension(
         columns,
         rows,
         intent,
@@ -848,20 +1214,35 @@ def build_ai_analyst_matrix_preview(
         value_count=value_count,
         unbounded=unbounded,
     )
-    row_idx = [idx for idx in range(dim_count) if idx != col_idx]
-    value_idx = list(range(dim_count, dim_count + value_count))
+    opts = normalize_matrix_options(dim_count, value_count, default_col_idx, matrix_options)
+    row_idx: list[int] = list(opts["row_dims"])
+    col_idx_list: list[int] = list(opts["col_dims"])
+    sel_measure_idx: int | None = opts["measure_idx"]
+    if matrix_options and col_idx_list != [default_col_idx]:
+        orientation_warning = None
+
+    all_value_idx = list(range(dim_count, dim_count + value_count))
+    active_value_idx = [all_value_idx[sel_measure_idx]] if sel_measure_idx is not None else all_value_idx
 
     def _cell_text(val: Any) -> str:
-        return "—" if val is None or val == "" else str(val)
+        if val is None:
+            return "—"
+        if val == "":
+            return "(Trống)"
+        return str(val)
 
     transformed: list[dict[str, Any]] = []
     for row in rows:
         row_key = " · ".join(_cell_text(row.get(keys[i])) for i in row_idx)
-        col_key = row.get(keys[col_idx])
-        for vi in value_idx:
-            out_col: Any = col_key
-            if len(value_idx) > 1:
-                out_col = f"{_cell_text(col_key)} · {labels[vi]}"
+        base_col_key: Any = (
+            row.get(keys[col_idx_list[0]])
+            if len(col_idx_list) == 1
+            else " · ".join(_cell_text(row.get(keys[i])) for i in col_idx_list)
+        )
+        for vi in active_value_idx:
+            out_col: Any = base_col_key
+            if len(active_value_idx) > 1:
+                out_col = f"{_cell_text(base_col_key)} · {labels[vi]}"
             transformed.append({"__row_key": row_key, "__col_key": out_col, "__value": row.get(keys[vi])})
 
     from app.services.report_studio import pivot_visual_rows
@@ -878,13 +1259,26 @@ def build_ai_analyst_matrix_preview(
         max_rows=_MATRIX_DISPLAY_MAX_ROWS,
         max_cols=_MATRIX_DISPLAY_MAX_COLS,
     )
+    active_value_labels = [labels[i] for i in active_value_idx]
+    col_label_joined = " · ".join(labels[i] for i in col_idx_list)
     pivot["row_label"] = " · ".join(labels[i] for i in row_idx)
-    pivot["col_label"] = labels[col_idx]
-    pivot["value_label"] = " · ".join(labels[i] for i in value_idx)
+    pivot["col_label"] = col_label_joined
+    pivot["value_label"] = " · ".join(active_value_labels)
     pivot["row_dimension_labels"] = [labels[i] for i in row_idx]
-    pivot["col_dimension_label"] = labels[col_idx]
+    pivot["col_dimension_label"] = col_label_joined
+    pivot["col_dimension_labels"] = [labels[i] for i in col_idx_list]
     pivot["orientation"] = (
-        f"Hàng: {pivot['row_label']} · Cột: {labels[col_idx]} · Giá trị: {pivot['value_label']}"
+        f"Hàng: {pivot['row_label']} · Cột: {col_label_joined} · Giá trị: {pivot['value_label']}"
+    )
+    pivot["available_dimensions"] = [{"idx": i, "label": labels[i]} for i in range(dim_count)]
+    pivot["available_measures"] = [{"idx": mi, "label": labels[dim_count + mi]} for mi in range(value_count)]
+    pivot["matrix_options"] = opts
+    pivot.update(
+        compute_matrix_totals(
+            list(pivot.get("cells") or []),
+            list(pivot.get("col_headers") or []),
+            value_labels=active_value_labels,
+        )
     )
     warnings = [orientation_warning] if orientation_warning else []
     if not unbounded and pivot.get("truncated"):
@@ -907,16 +1301,23 @@ def _apply_matrix_preview(
     intent: SemanticQueryIntent,
     *,
     total_rows: int,
+    matrix_options: dict[str, Any] | None = None,
 ) -> str | None:
     """Gắn pivot vào qdata hiển thị; trả warning nếu phải fallback Bảng hoặc pivot chưa đủ nguồn."""
-    rows = list(qdata.get("rows") or [])
-    pivot, warning = build_ai_analyst_matrix_preview(list(qdata.get("columns") or []), rows, intent)
+    rows = list(qdata.get("matrix_source_rows_list") or qdata.get("rows") or [])
+    pivot, warning = build_ai_analyst_matrix_preview(
+        list(qdata.get("columns") or []),
+        rows,
+        intent,
+        matrix_options=matrix_options,
+    )
     if pivot is None:
         qdata.pop("pivot", None)
         return warning
     qdata["pivot"] = pivot
     qdata["truncated"] = bool(pivot.get("truncated"))
     qdata["matrix_source_rows"] = len(rows)
+    qdata["matrix_source_rows_list"] = rows
     qdata["rows"] = rows[:20]
     qdata["row_count"] = len(qdata["rows"])
     qdata["page"] = 1
@@ -934,12 +1335,26 @@ def _matrix_export_table(
     columns: list[dict[str, Any]],
     rows: list[dict[str, Any]],
     intent: SemanticQueryIntent,
+    *,
+    matrix_options: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Biến kết quả phẳng thành bảng Ma trận để xuất Excel/Word không bị giới hạn hiển thị."""
-    pivot, warning = build_ai_analyst_matrix_preview(columns, rows, intent, unbounded=True)
+    """Biến kết quả phẳng thành bảng Ma trận (gồm tổng ngang & dọc in đậm) để xuất Excel/Word."""
+    pivot, warning = build_ai_analyst_matrix_preview(
+        columns,
+        rows,
+        intent,
+        unbounded=True,
+        matrix_options=matrix_options,
+    )
     if pivot is None:
         return None, warning
     col_headers = list(pivot.get("col_headers") or [])
+    has_sums = bool(pivot.get("has_numeric_sums"))
+    sum_labels = list(pivot.get("sum_col_labels") or ["Tổng cộng"]) if has_sums else []
+    row_sums = list(pivot.get("row_sums") or [])
+    col_sums = list(pivot.get("col_sums") or [])
+    grand_sums = list(pivot.get("grand_sums") or [])
+
     matrix_cols: list[dict[str, Any]] = [
         {"name": "__row_key", "label": str(pivot.get("row_label") or ""), "data_type": "STRING"}
     ]
@@ -947,36 +1362,123 @@ def _matrix_export_table(
         {"name": f"__col_{idx}", "label": "—" if h is None else str(h), "data_type": "NUMBER"}
         for idx, h in enumerate(col_headers)
     )
-    matrix_rows = [
-        {
+    if has_sums:
+        matrix_cols.extend(
+            {"name": f"__sum_{s_idx}", "label": str(s_lbl), "data_type": "NUMBER", "is_total": True}
+            for s_idx, s_lbl in enumerate(sum_labels)
+        )
+
+    matrix_rows: list[dict[str, Any]] = []
+    for r_idx, (row_header, cells) in enumerate(
+        zip(list(pivot.get("row_headers") or []), list(pivot.get("cells") or []), strict=False)
+    ):
+        r_dict: dict[str, Any] = {
             "__row_key": row_header,
             **{f"__col_{idx}": (cells[idx] if idx < len(cells) else None) for idx in range(len(col_headers))},
         }
-        for row_header, cells in zip(
-            list(pivot.get("row_headers") or []), list(pivot.get("cells") or []), strict=False
-        )
-    ]
+        if has_sums:
+            r_sum_vals = row_sums[r_idx] if r_idx < len(row_sums) else []
+            for s_idx in range(len(sum_labels)):
+                r_dict[f"__sum_{s_idx}"] = r_sum_vals[s_idx] if s_idx < len(r_sum_vals) else None
+        matrix_rows.append(r_dict)
+
+    if has_sums and matrix_rows:
+        total_row_dict: dict[str, Any] = {
+            "__row_key": "Tổng cộng",
+            "__is_total_row": True,
+            **{f"__col_{idx}": (col_sums[idx] if idx < len(col_sums) else None) for idx in range(len(col_headers))},
+            **{f"__sum_{s_idx}": (grand_sums[s_idx] if s_idx < len(grand_sums) else None) for s_idx in range(len(sum_labels))},
+        }
+        matrix_rows.append(total_row_dict)
+
     return {"columns": matrix_cols, "rows": matrix_rows}, None
 
 
+def _effective_user_cap(intent: SemanticQueryIntent) -> int | None:
+    """Trả giới hạn Top-N do người dùng/LLM yêu cầu nếu nhỏ hơn ngưỡng mặc định 10000."""
+    if intent.limit is not None and 1 <= int(intent.limit) < _DEFAULT_ANALYST_LIMIT:
+        return int(intent.limit)
+    return None
+
+
+def _execute_analyst_query_page(
+    ctx: Ctx,
+    version_id: int,
+    intent: SemanticQueryIntent,
+    *,
+    page: int,
+    page_size: int,
+) -> dict[str, Any]:
+    """Thực thi truy vấn phân trang có tôn trọng trần Top-N (intent.limit < 10000)."""
+    req_page = max(1, int(page))
+    req_psize = max(1, int(page_size))
+    user_cap = _effective_user_cap(intent)
+    if user_cap is None:
+        res = execute_semantic_query_for_run(ctx, version_id, intent, page=req_page, page_size=req_psize)
+        if not res.ok or not isinstance(res.data, dict):
+            raise ServiceError(res.code or ErrorCode.INTERNAL_ERROR, res.message or "Lỗi chạy truy vấn.")
+        return dict(res.data)
+
+    offset = (req_page - 1) * req_psize
+    if offset >= user_cap:
+        res = execute_semantic_query_for_run(ctx, version_id, intent, page=1, page_size=1)
+        if not res.ok or not isinstance(res.data, dict):
+            raise ServiceError(res.code or ErrorCode.INTERNAL_ERROR, res.message or "Lỗi chạy truy vấn.")
+        data = dict(res.data)
+        raw_total = int(data.get("total") or 0)
+        data["rows"] = []
+        data["row_count"] = 0
+        data["total"] = min(raw_total, user_cap)
+        data["page"] = req_page
+        data["page_size"] = req_psize
+        return data
+
+    eff_psize = min(req_psize, user_cap - offset)
+    call_psize = eff_psize if req_page == 1 else req_psize
+    res = execute_semantic_query_for_run(ctx, version_id, intent, page=req_page, page_size=call_psize)
+    if not res.ok or not isinstance(res.data, dict):
+        raise ServiceError(res.code or ErrorCode.INTERNAL_ERROR, res.message or "Lỗi chạy truy vấn.")
+    data = dict(res.data)
+    rows = list(data.get("rows") or [])[:eff_psize]
+    raw_t = data.get("total")
+    raw_total = int(raw_t) if raw_t is not None else len(rows)
+    data["rows"] = rows
+    data["row_count"] = len(rows)
+    data["total"] = min(raw_total, user_cap)
+    data["page"] = req_page
+    data["page_size"] = req_psize
+    return data
+
+
 def _compile_sql_preview(
-    bundle: dict[str, Any], intent: SemanticQueryIntent, *, username: str
+    bundle: dict[str, Any],
+    intent: SemanticQueryIntent,
+    *,
+    username: str = "",
+    ctx: Ctx | None = None,
+    org_scopes: dict[str, str | None] | None = None,
 ) -> tuple[str, dict[str, Any], str]:
-    ds_info = bundle.get("data_source") or {}
+    ds_info = (bundle.get("model") or {}).get("data_source") or bundle.get("data_source") or {}
     db_type = str(ds_info.get("db_type") or "SQLITE").upper()
     resolved = resolve_semantic_plan(intent, bundle)
     dialect: Any = "ORACLE" if db_type == "ORACLE" else "SQLITE"
-    eff_limit = int(intent.limit or 10000)
+    eff_limit = int(intent.limit or _DEFAULT_ANALYST_LIMIT)
     run_intent = intent.model_copy(update={"visual_type": "TABLE", "limit": eff_limit, "offset": 0})
+    eff_user = ctx.username if ctx is not None else username
+    eff_roles = [str(r) for r in ctx.roles] if ctx is not None else []
+    eff_admin = is_admin(ctx) if ctx is not None else False
     plan = compile_semantic_query(
         resolved,
         run_intent,
-        username=username,
+        username=eff_user,
+        roles=eff_roles,
+        is_admin=eff_admin,
+        org_scopes=dict(org_scopes or {}),
         dialect=dialect,
         # SQL preview phải phản ánh đúng limit của intent (mặc định 10.000);
         # không truyền export_max_rows vì compiler ưu tiên trần export và sẽ
         # biến SQL hiển thị thành LIMIT 100000 dù truy vấn thật không chạy như vậy.
-        preview_max_rows=max(eff_limit, 10000),
+        preview_max_rows=max(eff_limit, _DEFAULT_ANALYST_LIMIT),
     )
     explanation = explain_compiled_sql(resolved, run_intent, plan.sql, dict(plan.binds))
     return plan.sql, dict(plan.binds), explanation
@@ -1046,6 +1548,7 @@ def list_ollama_models_for_analyst(
                         recon_ocr_provider.c.MODEL_NAME,
                         recon_ocr_provider.c.TIMEOUT_SEC,
                         recon_ocr_provider.c.IS_DEFAULT,
+                        recon_ocr_provider.c.EXTRA_CONFIG_JSON,
                     )
                     .where(recon_ocr_provider.c.IS_ACTIVE == "Y")
                     .order_by(
@@ -1066,19 +1569,37 @@ def list_ollama_models_for_analyst(
         for r in rows:
             ptype = str(r["PROVIDER_TYPE"] or "OPENAI_COMPATIBLE").upper()
             mname = str(r.get("MODEL_NAME") or "").strip() or str(r.get("CODE") or "")
+            raw_ex = r.get("EXTRA_CONFIG_JSON")
+            extra_cfg: dict[str, Any] = {}
+            if raw_ex:
+                try:
+                    extra_cfg = json.loads(str(raw_ex)) if isinstance(raw_ex, str) else dict(raw_ex)
+                except Exception:
+                    extra_cfg = {}
+            t_lvl = normalize_thinking_level(extra_cfg.get("thinking_level"), default="auto")
             choices.append(
                 {
                     "value": f"provider:{int(r['ID'])}",
                     "label": f"[{type_short.get(ptype, ptype)}] {r['NAME']} · {mname}",
                     "provider_type": ptype,
                     "is_default": str(r.get("IS_DEFAULT") or "N") == "Y",
-                    "timeout_sec": int(r.get("TIMEOUT_SEC") or cfg["timeout_sec"]),
+                    "timeout_sec": max(int(cfg["timeout_sec"]), int(r.get("TIMEOUT_SEC") or 0)),
+                    "thinking_level": t_lvl,
                 }
             )
     except Exception:
         choices = []
 
-    client = ollama_client or _default_ollama_client()
+    if ollama_client is not None:
+        client = ollama_client
+    else:
+        # Dùng timeout kết nối ngắn (2s) khi dò /api/tags lúc mở trang để không treo UI khi Ollama local đang tắt.
+        client = OllamaRuntimeClient(
+            base_url=str(cfg["base_url"]),
+            timeout_sec=2,
+            allow_private_net=bool(cfg["allow_private_net"]),
+            local_privacy_mode=bool(cfg["local_privacy_mode"]),
+        )
     tags_names: list[str] = []
     ollama_online = False
     warning: str | None = None
@@ -1207,28 +1728,51 @@ def delete_session(ctx: Ctx, session_id: int) -> dict[str, Any]:
 def verify_analyst_message_query(ctx: Ctx, msg_id: int) -> dict[str, Any]:
     """Lưu truy vấn của message assistant thành Verified Query cho Semantic Model (B4)."""
     eng = get_recon_engine()
+    admin = is_admin(ctx, eng)
     now = utc_now_naive()
     with eng.begin() as conn:
         msg = get_message(conn, msg_id)
         if msg is None:
             raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy tin nhắn cần lưu mẫu.")
         sess = _check_session_owner(ctx, get_session(conn, int(msg["SESSION_ID"])))
+        if str(msg.get("ROLE") or "").upper() != "ASSISTANT" or str(msg.get("STATUS") or "").upper() != "OK":
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR,
+                "Chỉ lưu được tin nhắn trả lời thành công (STATUS=OK) làm mẫu kiểm chứng.",
+            )
         if not msg.get("INTENT_JSON"):
             raise ServiceError(ErrorCode.VALIDATION_ERROR, "Tin nhắn này chưa có truy vấn để lưu làm mẫu kiểm chứng.")
+        SemanticQueryIntent.model_validate(json.loads(str(msg["INTENT_JSON"])))
         question_text = str(sess["TITLE"])
         msgs = list_messages_for_session(conn, int(sess["ID"]))
         for idx, m in enumerate(msgs):
             if int(m["ID"]) == int(msg_id) and idx > 0 and str(msgs[idx - 1]["ROLE"]) == "USER":
                 question_text = str(msgs[idx - 1]["CONTENT"])
                 break
+        norm_key = _normalize_question_key(question_text)
+        existing = find_verified_query_by_key(conn, int(sess["MODEL_ID"]), norm_key)
+        if existing is not None and not admin and str(existing.get("CREATED_BY") or "") != ctx.username:
+            raise ServiceError(
+                ErrorCode.FORBIDDEN,
+                "Mẫu câu hỏi này đã được tạo bởi người dùng khác; chỉ người tạo hoặc Admin mới được cập nhật.",
+            )
         vq_id = upsert_verified_query(
             conn,
             model_id=int(sess["MODEL_ID"]),
             question_pattern=question_text,
-            normalized_key=_normalize_question_key(question_text),
+            normalized_key=norm_key,
             intent_json=str(msg["INTENT_JSON"]),
             chart_spec_json=str(msg["CHART_SPEC_JSON"]) if msg.get("CHART_SPEC_JSON") else None,
             actor=ctx.username,
+            now=now,
+        )
+        write_audit_log(
+            conn,
+            entity="AI_ANALYST_VERIFIED_Q",
+            entity_id=str(vq_id),
+            action="AI_ANALYST_UPSERT_VERIFIED_Q",
+            actor=ctx.username,
+            new_data={"model_id": int(sess["MODEL_ID"]), "msg_id": int(msg_id), "question": question_text[:200]},
             now=now,
         )
     return {"verified_query_id": vq_id, "question_pattern": question_text}
@@ -1258,10 +1802,26 @@ def list_model_verified_queries(ctx: Ctx, model_id: int) -> list[dict[str, Any]]
 @service
 @requires_menu("ai_analyst")
 def remove_verified_query(ctx: Ctx, vq_id: int) -> dict[str, Any]:
-    _ = ctx
     eng = get_recon_engine()
+    admin = is_admin(ctx, eng)
     with eng.begin() as conn:
+        row = get_verified_query(conn, int(vq_id))
+        if row is None:
+            raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy mẫu truy vấn kiểm chứng.")
+        if not admin and str(row.get("CREATED_BY") or "") != ctx.username:
+            raise ServiceError(
+                ErrorCode.FORBIDDEN,
+                "Chỉ người tạo hoặc Admin mới có quyền xóa mẫu truy vấn kiểm chứng này.",
+            )
         delete_verified_query(conn, int(vq_id))
+        write_audit_log(
+            conn,
+            entity="AI_ANALYST_VERIFIED_Q",
+            entity_id=str(vq_id),
+            action="AI_ANALYST_DELETE_VERIFIED_Q",
+            actor=ctx.username,
+            old_data={"model_id": int(row["MODEL_ID"]), "question": str(row.get("QUESTION_PATTERN") or "")[:200]},
+        )
     return {"deleted_id": int(vq_id)}
 
 
@@ -1277,6 +1837,7 @@ def _run_planner_with_optional_fallback(
     allowed_field_codes: list[str] | None,
     sample_values_map: dict[int, list[str]] | None,
     verified_queries: list[dict[str, Any]] | None,
+    thinking_level: ThinkingLevel | None = None,
     needs_cpu_lock: bool,
     on_progress: Any,
 ) -> tuple[Any, str]:
@@ -1293,6 +1854,7 @@ def _run_planner_with_optional_fallback(
                     allowed_field_codes=allowed_field_codes,
                     sample_values_map=sample_values_map,
                     verified_queries=verified_queries,
+                    thinking_level=thinking_level,
                     on_progress=on_progress,
                 )
         return plan_question_with_ollama(
@@ -1305,6 +1867,7 @@ def _run_planner_with_optional_fallback(
             allowed_field_codes=allowed_field_codes,
             sample_values_map=sample_values_map,
             verified_queries=verified_queries,
+            thinking_level=thinking_level,
             on_progress=on_progress,
         )
 
@@ -1348,6 +1911,7 @@ def _execute_ask_pipeline(
     allowed_field_codes: list[str] | None,
     sample_values_map: dict[int, list[str]] | None = None,
     verified_queries: list[dict[str, Any]] | None = None,
+    thinking_level: ThinkingLevel | None = None,
     asst_msg_id: int,
     started_at_ms: int,
     client: OllamaRuntimeClient | BaseLLMProvider,
@@ -1391,6 +1955,16 @@ def _execute_ask_pipeline(
     _register_active_job(asst_msg_id)
     active_model_label = ollama_model
     try:
+        eff_samples = (
+            sample_values_map
+            if sample_values_map is not None
+            else sample_dimension_values(
+                bundle,
+                question=question,
+                allowed_field_codes=allowed_field_codes,
+                ctx=ctx,
+            )
+        )
         plan_dto, active_model_label = _run_planner_with_optional_fallback(
             client,
             fallback_client,
@@ -1400,8 +1974,9 @@ def _execute_ask_pipeline(
             history_ctx=history_ctx,
             previous_intent=previous_intent,
             allowed_field_codes=allowed_field_codes,
-            sample_values_map=sample_values_map,
+            sample_values_map=eff_samples,
             verified_queries=verified_queries,
+            thinking_level=thinking_level,
             needs_cpu_lock=needs_cpu_lock,
             on_progress=lambda st, ex: _save_progress(st, ex),
         )
@@ -1446,7 +2021,7 @@ def _execute_ask_pipeline(
 
         intent = SemanticQueryIntent.model_validate(plan_dto.intent)
         t_comp = time.perf_counter()
-        compiled_sql, binds, sql_explanation = _compile_sql_preview(bundle, intent, username=ctx.username)
+        compiled_sql, binds, sql_explanation = _compile_sql_preview(bundle, intent, ctx=ctx)
         trace_steps.append(
             {
                 "step": len(trace_steps) + 1,
@@ -1474,16 +2049,11 @@ def _execute_ask_pipeline(
         version_id = int((bundle.get("version") or {}).get("id") or 0)
         page_size = 20
         wants_matrix = plan_dto.chart_spec.chart_type == "matrix" or intent.visual_type == "MATRIX"
-        exec_res = execute_semantic_query_for_run(
-            ctx,
-            version_id,
-            intent,
-            page=1,
-            page_size=_MATRIX_FETCH_ROWS if wants_matrix else page_size,
-        )
-        if not exec_res.ok or not isinstance(exec_res.data, dict):
-            raise ServiceError(exec_res.code or ErrorCode.INTERNAL_ERROR, exec_res.message or "Lỗi chạy truy vấn.")
-        qdata = dict(exec_res.data)
+        wants_chart = not wants_matrix and plan_dto.chart_spec.chart_type in ("bar", "line", "pie")
+        # Với TABLE trang 1, nạp trước tối đa 200 dòng tổng hợp để các truy vấn < 200 nhóm
+        # không phải chạy lại câu COUNT(*) lần 2 trên Oracle và chuyển sang Biểu đồ tức thì 0ms.
+        fetch_size = _MATRIX_FETCH_ROWS if wants_matrix else _CHART_FETCH_ROWS
+        qdata = _execute_analyst_query_page(ctx, version_id, intent, page=1, page_size=fetch_size)
         qdata["columns"] = _enrich_column_labels(list(qdata.get("columns") or []), bundle, intent)
         raw_total = qdata.get("total")
         total_rows = int(raw_total if raw_total is not None else (qdata.get("row_count") or 0))
@@ -1495,6 +2065,19 @@ def _execute_ask_pipeline(
                 plan_dto.chart_spec.chart_type = "table"
             if matrix_warning:
                 trace_extra["warnings"] = [*list(trace_extra.get("warnings") or []), matrix_warning]
+        elif wants_chart and total_rows > len(qdata.get("rows") or []):
+            qdata["truncated"] = True
+            chart_warn = (
+                f"Biểu đồ hiển thị {len(qdata.get('rows') or []):,}/{total_rows:,} điểm dữ liệu đầu tiên; "
+                "thu hẹp bộ lọc hoặc chuyển sang dạng Bảng để phân trang đầy đủ."
+            )
+            trace_extra["warnings"] = [*list(trace_extra.get("warnings") or []), chart_warn]
+        elif not wants_matrix and not wants_chart:
+            fetched_all = list(qdata.get("rows") or [])
+            qdata["chart_prefetch_rows"] = fetched_all[:_CHART_FETCH_ROWS]
+            qdata["rows"] = fetched_all[:page_size]
+            qdata["row_count"] = len(qdata["rows"])
+            qdata["page_size"] = page_size
         exec_ms = int((time.perf_counter() - t_exec) * 1000)
         trace_steps[-1] = {
             "step": len(trace_steps),
@@ -1506,19 +2089,25 @@ def _execute_ask_pipeline(
         }
         summary_text = plan_dto.summary or "Đã thực thi truy vấn dữ liệu thành công."
         if total_rows == 0:
-            zero_hint = _build_zero_row_suggestion(intent, sample_values_map or {}, bundle)
+            zero_hint = _build_zero_row_suggestion(intent, eff_samples or {}, bundle)
             if zero_hint:
                 summary_text = f"{summary_text}\nGợi ý: {zero_hint}"
                 trace_extra["warnings"] = [*list(trace_extra.get("warnings") or []), zero_hint]
 
         duration_ms = int((time.perf_counter() - started) * 1000)
+        snap_limit = _CHART_FETCH_ROWS if wants_chart else page_size
         preview_snapshot = {
             "columns": list(qdata.get("columns") or []),
-            "rows": list(qdata.get("rows") or [])[:page_size],
+            "rows": list(qdata.get("rows") or [])[:snap_limit],
             "row_count": len(qdata.get("rows") or []),
             "total": total_rows,
             "page": 1,
             "page_size": page_size,
+            **(
+                {"truncated": True}
+                if (wants_chart and bool(qdata.get("truncated")))
+                else {}
+            ),
             **({"pivot": qdata["pivot"], "truncated": bool(qdata.get("truncated"))} if qdata.get("pivot") else {}),
         }
         trace_payload = {
@@ -1655,6 +2244,36 @@ def _execute_ask_pipeline(
         _unregister_active_job(asst_msg_id)
 
 
+def _build_clean_history_pairs(prev_msgs: list[dict[str, Any]], *, max_pairs: int = 3) -> list[dict[str, str]]:
+    """Chỉ giữ các cặp hội thoại (USER, ASSISTANT) đã hoàn tất thành công (STATUS=OK).
+
+    Loại bỏ các tin USER mồ côi từ những lượt bị lỗi 503/timeout để tránh gửi nhiều tin
+    role='user' liên tiếp làm chậm hoặc hỏng ngữ cảnh hội thoại của Gemini/Claude.
+    """
+    pairs: list[tuple[dict[str, str], dict[str, str]]] = []
+    pending_user: str | None = None
+    for m in prev_msgs:
+        role = str(m.get("ROLE") or "").upper()
+        status = str(m.get("STATUS") or "OK").upper()
+        content = str(m.get("CONTENT") or "").strip()
+        if role == "USER":
+            pending_user = content if content else None
+        elif role == "ASSISTANT":
+            if status == "OK" and pending_user and content:
+                pairs.append(
+                    (
+                        {"role": "user", "content": pending_user},
+                        {"role": "assistant", "content": content},
+                    )
+                )
+            pending_user = None
+    out: list[dict[str, str]] = []
+    for u_msg, a_msg in pairs[-max_pairs:]:
+        out.append(u_msg)
+        out.append(a_msg)
+    return out
+
+
 def _prepare_ask_records(
     ctx: Ctx,
     dto: AiAnalystAskDTO,
@@ -1665,7 +2284,7 @@ def _prepare_ask_records(
     list[dict[str, str]],
     dict[str, Any] | None,
     list[str] | None,
-    dict[int, list[str]],
+    dict[int, list[str]] | None,
     list[dict[str, Any]],
     dict[str, Any],
     int,
@@ -1689,11 +2308,9 @@ def _prepare_ask_records(
         }
         for vq in raw_vqs
     ]
-    sample_values = sample_dimension_values(
-        bundle,
-        question=dto.question,
-        allowed_field_codes=allowed_field_codes,
-    )
+    # Không gọi sample_dimension_values đồng bộ tại đây để tránh chặn HTTP request của nút Gửi;
+    # luồng nền _execute_ask_pipeline sẽ tự nạp sample_values_map bất đồng bộ.
+    sample_values: dict[int, list[str]] | None = None
 
     last_ok_intent: dict[str, Any] | None = None
     for m in reversed(prev_msgs):
@@ -1759,11 +2376,7 @@ def _prepare_ask_records(
         user_row = get_message(conn, user_msg_id)
         asst_row = get_message(conn, asst_msg_id)
     assert user_row is not None and asst_row is not None
-    history_ctx = [
-        {"role": str(m["ROLE"]).lower(), "content": str(m["CONTENT"])}
-        for m in prev_msgs[-6:]
-        if str(m.get("STATUS") or "OK").upper() == "OK"
-    ]
+    history_ctx = _build_clean_history_pairs(prev_msgs, max_pairs=3)
     return (
         sess,
         ollama_model,
@@ -1854,23 +2467,20 @@ def switch_message_chart_view(ctx: Ctx, msg_id: int, chart_type: str) -> dict[st
         if msg is None:
             raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy tin nhắn kết quả.")
         sess = _check_session_owner(ctx, get_session(conn, int(msg["SESSION_ID"])))
-        bundle = load_bundle_cached(conn, int(sess["MODEL_VERSION_ID"])) if clean_type == "matrix" else None
+        bundle = load_bundle_cached(conn, int(sess["MODEL_VERSION_ID"])) if clean_type in ("matrix", "bar", "line", "pie") else None
     spec = json.loads(str(msg["CHART_SPEC_JSON"])) if msg.get("CHART_SPEC_JSON") else {}
     trace = json.loads(str(msg["TRACE_JSON"])) if msg.get("TRACE_JSON") else {}
     if clean_type == "matrix":
         if not msg.get("INTENT_JSON"):
             raise ServiceError(ErrorCode.VALIDATION_ERROR, "Tin nhắn này không có dữ liệu truy vấn.")
         intent = SemanticQueryIntent.model_validate(json.loads(str(msg["INTENT_JSON"])))
-        exec_res = execute_semantic_query_for_run(
-            ctx, int(sess["MODEL_VERSION_ID"]), intent, page=1, page_size=_MATRIX_FETCH_ROWS
-        )
-        if not exec_res.ok or not isinstance(exec_res.data, dict):
-            raise ServiceError(exec_res.code or ErrorCode.INTERNAL_ERROR, exec_res.message or "Lỗi tải dữ liệu Ma trận.")
-        qdata = dict(exec_res.data)
+        qdata = _execute_analyst_query_page(ctx, int(sess["MODEL_VERSION_ID"]), intent, page=1, page_size=_MATRIX_FETCH_ROWS)
         assert bundle is not None
         qdata["columns"] = _enrich_column_labels(list(qdata.get("columns") or []), bundle, intent)
-        total_rows = int(qdata.get("total") or qdata.get("row_count") or 0)
-        matrix_warning = _apply_matrix_preview(qdata, intent, total_rows=total_rows)
+        raw_mt = qdata.get("total")
+        total_rows = int(raw_mt) if raw_mt is not None else int(qdata.get("row_count") or 0)
+        saved_m_opts = spec.get("matrix_options") if isinstance(spec.get("matrix_options"), dict) else None
+        matrix_warning = _apply_matrix_preview(qdata, intent, total_rows=total_rows, matrix_options=saved_m_opts)
         if not qdata.get("pivot"):
             clean_type = "table"
         if matrix_warning:
@@ -1891,11 +2501,46 @@ def switch_message_chart_view(ctx: Ctx, msg_id: int, chart_type: str) -> dict[st
         if qdata.get("pivot"):
             preview["pivot"] = qdata["pivot"]
             preview["truncated"] = bool(qdata.get("truncated"))
+            spec["matrix_options"] = qdata["pivot"].get("matrix_options")
         else:
             preview.pop("pivot", None)
             preview.pop("truncated", None)
         trace["preview_data"] = preview
         _cache_live_query_result(msg_id, ctx.username, qdata)
+    elif clean_type in ("bar", "line", "pie") and msg.get("INTENT_JSON"):
+        preview = dict(trace.get("preview_data") or {})
+        cached_live = get_cached_query_result(msg_id, ctx.username)
+        prefetched = list((cached_live or {}).get("chart_prefetch_rows") or [])
+        prev_rows = prefetched if len(prefetched) > len(list(preview.get("rows") or [])) else list(preview.get("rows") or [])
+        prev_total = int(preview.get("total") or msg.get("row_count") or 0)
+        if prev_total > len(prev_rows) and len(prev_rows) < _CHART_FETCH_ROWS:
+            intent = SemanticQueryIntent.model_validate(json.loads(str(msg["INTENT_JSON"])))
+            qdata = _execute_analyst_query_page(
+                ctx, int(sess["MODEL_VERSION_ID"]), intent, page=1, page_size=_CHART_FETCH_ROWS
+            )
+            assert bundle is not None
+            qdata["columns"] = _enrich_column_labels(list(qdata.get("columns") or []), bundle, intent)
+            raw_ct = qdata.get("total")
+            total_rows = int(raw_ct) if raw_ct is not None else int(qdata.get("row_count") or 0)
+            preview.update(
+                {
+                    "columns": list(qdata.get("columns") or []),
+                    "rows": list(qdata.get("rows") or [])[:_CHART_FETCH_ROWS],
+                    "row_count": len(qdata.get("rows") or []),
+                    "total": total_rows,
+                    "page": 1,
+                    "page_size": 20,
+                }
+            )
+            preview.pop("pivot", None)
+            trace["preview_data"] = preview
+            _cache_live_query_result(msg_id, ctx.username, qdata)
+        elif prefetched and cached_live is not None:
+            chart_qdata = {**cached_live, "rows": prefetched[:_CHART_FETCH_ROWS], "row_count": len(prefetched[:_CHART_FETCH_ROWS])}
+            preview.update({"rows": chart_qdata["rows"], "row_count": chart_qdata["row_count"]})
+            preview.pop("pivot", None)
+            trace["preview_data"] = preview
+            _cache_live_query_result(msg_id, ctx.username, chart_qdata)
     spec["chart_type"] = clean_type
     with eng.begin() as conn:
         update_message_execution(
@@ -1907,6 +2552,130 @@ def switch_message_chart_view(ctx: Ctx, msg_id: int, chart_type: str) -> dict[st
         updated = get_message(conn, msg_id)
     assert updated is not None
     return _serialize_message(updated)
+
+
+@service
+@requires_menu("ai_analyst")
+def configure_message_matrix_view(ctx: Ctx, msg_id: int, *, axis: str, idx: str) -> dict[str, Any]:
+    """Đổi cấu hình nhóm Hàng / Cột / Chỉ số cho Matrix và các loại Biểu đồ (Bar/Line/Pie/KPI) từ cache RAM 0ms."""
+    eng = get_recon_engine()
+    with eng.connect() as conn:
+        msg = get_message(conn, msg_id)
+        if msg is None:
+            raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy tin nhắn kết quả.")
+        sess = _check_session_owner(ctx, get_session(conn, int(msg["SESSION_ID"])))
+        if not msg.get("INTENT_JSON"):
+            raise ServiceError(ErrorCode.VALIDATION_ERROR, "Tin nhắn này không có dữ liệu truy vấn.")
+        bundle = load_bundle_cached(conn, int(sess["MODEL_VERSION_ID"]))
+
+    intent = SemanticQueryIntent.model_validate(json.loads(str(msg["INTENT_JSON"])))
+    dim_count = len(intent.dimensions)
+    value_count = len(intent.measures) + len(intent.calculations)
+    spec = json.loads(str(msg["CHART_SPEC_JSON"])) if msg.get("CHART_SPEC_JSON") else {}
+    cur_ctype = str(spec.get("chart_type") or "matrix").strip().lower()
+    if value_count < 1 or (cur_ctype == "matrix" and dim_count < 2):
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, _MATRIX_FALLBACK_WARNING)
+
+    trace = json.loads(str(msg["TRACE_JSON"])) if msg.get("TRACE_JSON") else {}
+    preview = dict(trace.get("preview_data") or {})
+    raw_piv = preview.get("pivot")
+    cur_pivot: dict[str, Any] = raw_piv if isinstance(raw_piv, dict) else {}
+    cur_opts_raw = (
+        spec.get("matrix_options")
+        if isinstance(spec.get("matrix_options"), dict)
+        else (cur_pivot.get("matrix_options") if isinstance(cur_pivot.get("matrix_options"), dict) else {})
+    )
+
+    cached = get_cached_query_result(msg_id, ctx.username)
+    fetch_cap = _MATRIX_FETCH_ROWS if cur_ctype == "matrix" else _CHART_FETCH_ROWS
+    if cached is not None and cached.get("matrix_source_rows_list") is not None:
+        qdata = dict(cached)
+        qdata["rows"] = list(cached["matrix_source_rows_list"])
+    elif cached is not None and cur_ctype != "matrix" and (cached.get("chart_prefetch_rows") or cached.get("rows")):
+        qdata = dict(cached)
+        pref_rows = list(cached.get("chart_prefetch_rows") or cached.get("rows") or [])
+        qdata["rows"] = pref_rows
+    else:
+        qdata = _execute_analyst_query_page(
+            ctx, int(sess["MODEL_VERSION_ID"]), intent, page=1, page_size=fetch_cap
+        )
+        qdata["columns"] = _enrich_column_labels(list(qdata.get("columns") or []), bundle, intent)
+
+    cols = list(qdata.get("columns") or [])
+    src_rows = list(qdata.get("rows") or [])
+    keys = [str(c.get("key") or c.get("name") or "") for c in cols]
+    labels = [str(c.get("label") or c.get("display_name") or k) for c, k in zip(cols, keys, strict=False)]
+    if dim_count >= 2 and len(cols) >= dim_count + value_count:
+        def_col_idx, _ = _choose_matrix_column_dimension(
+            cols,
+            src_rows,
+            intent,
+            keys=keys,
+            labels=labels,
+            value_count=value_count,
+            unbounded=False,
+        )
+        # Với Bar/Line, mặc định trục X ưu tiên chiều thời gian/danh mục dễ đọc (ngược với Matrix chọn cột ít giá trị)
+        if cur_ctype in ("bar", "line") and not cur_opts_raw:
+            x_key = str(spec.get("x_field") or "")
+            if x_key in keys[:dim_count]:
+                x_i = keys[:dim_count].index(x_key)
+                other_dims = [i for i in range(dim_count) if i != x_i]
+                def_col_idx = other_dims[0] if other_dims else def_col_idx
+    else:
+        def_col_idx = 0
+
+    cur_opts = normalize_matrix_options(dim_count, value_count, def_col_idx, cur_opts_raw)
+    next_opts = apply_matrix_chip_toggle(dim_count, value_count, cur_opts, axis=axis, idx=idx)
+    if next_opts == cur_opts and spec.get("matrix_options") == next_opts:
+        return {"changed": False, "message": _serialize_message(msg)}
+
+    raw_mt = qdata.get("total")
+    total_rows = int(raw_mt) if raw_mt is not None else int(preview.get("total") or len(src_rows))
+    if cur_ctype == "matrix":
+        _apply_matrix_preview(qdata, intent, total_rows=total_rows, matrix_options=next_opts)
+        preview.update(
+            {
+                "columns": cols,
+                "rows": list(qdata.get("rows") or []),
+                "row_count": len(qdata.get("rows") or []),
+                "total": total_rows,
+                "page": 1,
+                "page_size": 20,
+                "pivot": qdata.get("pivot"),
+                "truncated": bool(qdata.get("truncated")),
+            }
+        )
+        spec["chart_type"] = "matrix"
+    else:
+        chart_rows = src_rows[:_CHART_FETCH_ROWS]
+        qdata["rows"] = chart_rows
+        qdata["row_count"] = len(chart_rows)
+        preview.update(
+            {
+                "columns": cols,
+                "rows": chart_rows,
+                "row_count": len(chart_rows),
+                "total": total_rows,
+                "page": 1,
+                "page_size": 20,
+            }
+        )
+        spec["chart_type"] = cur_ctype
+
+    trace["preview_data"] = preview
+    spec["matrix_options"] = next_opts
+    with eng.begin() as conn:
+        update_message_execution(
+            conn,
+            msg_id,
+            chart_spec_json=json.dumps(spec, ensure_ascii=False),
+            trace_json=json.dumps(trace, ensure_ascii=False, default=str),
+        )
+        updated = get_message(conn, msg_id)
+    assert updated is not None
+    _cache_live_query_result(msg_id, ctx.username, qdata)
+    return {"changed": True, "message": _serialize_message(updated)}
 
 
 @service
@@ -1925,10 +2694,7 @@ def get_message_table_page(ctx: Ctx, msg_id: int, *, page: int = 1, page_size: i
 
     intent = SemanticQueryIntent.model_validate(json.loads(str(msg["INTENT_JSON"])))
     version_id = int(sess["MODEL_VERSION_ID"])
-    exec_res = execute_semantic_query_for_run(ctx, version_id, intent, page=max(1, int(page)), page_size=page_size)
-    if not exec_res.ok or not isinstance(exec_res.data, dict):
-        raise ServiceError(exec_res.code or ErrorCode.INTERNAL_ERROR, exec_res.message or "Lỗi tải trang dữ liệu.")
-    qdata = dict(exec_res.data)
+    qdata = _execute_analyst_query_page(ctx, version_id, intent, page=max(1, int(page)), page_size=page_size)
     qdata["columns"] = _enrich_column_labels(list(qdata.get("columns") or []), bundle, intent)
     return qdata
 
@@ -1980,6 +2746,7 @@ def start_ask_job(
                 allowed_field_codes=allowed_codes,
                 sample_values_map=sample_vals,
                 verified_queries=verified_qs,
+                thinking_level=dto.thinking_level,
                 asst_msg_id=asst_msg_id,
                 started_at_ms=started_at_ms,
                 client=client,
@@ -2051,6 +2818,7 @@ def ask_question(
         allowed_field_codes=allowed_codes,
         sample_values_map=sample_vals,
         verified_queries=verified_qs,
+        thinking_level=dto.thinking_level,
         asst_msg_id=asst_msg_id,
         started_at_ms=started_at_ms,
         client=client,
@@ -2091,16 +2859,13 @@ def retest_message(ctx: Ctx, payload: AiAnalystRetestDTO | dict[str, Any]) -> di
     chart_spec = AiAnalystChartSpecDTO.model_validate(chart_dict)
 
     started = time.perf_counter()
-    compiled_sql, binds, sql_explanation = _compile_sql_preview(bundle, intent, username=ctx.username)
+    compiled_sql, binds, sql_explanation = _compile_sql_preview(bundle, intent, ctx=ctx)
     version_id = int(sess["MODEL_VERSION_ID"])
     page_size = 20
     wants_matrix = chart_spec.chart_type == "matrix" or intent.visual_type == "MATRIX"
-    exec_res = execute_semantic_query_for_run(
-        ctx, version_id, intent, page=1, page_size=_MATRIX_FETCH_ROWS if wants_matrix else page_size
-    )
-    if not exec_res.ok or not isinstance(exec_res.data, dict):
-        raise ServiceError(exec_res.code or ErrorCode.INTERNAL_ERROR, exec_res.message or "Lỗi chạy lại truy vấn.")
-    qdata = dict(exec_res.data)
+    wants_chart = not wants_matrix and chart_spec.chart_type in ("bar", "line", "pie")
+    fetch_size = _MATRIX_FETCH_ROWS if wants_matrix else (_CHART_FETCH_ROWS if wants_chart else page_size)
+    qdata = _execute_analyst_query_page(ctx, version_id, intent, page=1, page_size=fetch_size)
     qdata["columns"] = _enrich_column_labels(list(qdata.get("columns") or []), bundle, intent)
     raw_retest_total = qdata.get("total")
     total_rows = int(raw_retest_total if raw_retest_total is not None else (qdata.get("row_count") or 0))
@@ -2110,9 +2875,10 @@ def retest_message(ctx: Ctx, payload: AiAnalystRetestDTO | dict[str, Any]) -> di
     duration_ms = int((time.perf_counter() - started) * 1000)
     prev_trace = json.loads(str(msg["TRACE_JSON"])) if msg.get("TRACE_JSON") else {}
     prev_steps = list(prev_trace.get("steps") or [])
+    snap_limit = _CHART_FETCH_ROWS if wants_chart else page_size
     preview_snapshot = {
         "columns": list(qdata.get("columns") or []),
-        "rows": list(qdata.get("rows") or [])[:page_size],
+        "rows": list(qdata.get("rows") or [])[:snap_limit],
         "row_count": len(qdata.get("rows") or []),
         "total": total_rows,
         "page": 1,
@@ -2186,26 +2952,30 @@ def prepare_export_file(ctx: Ctx, msg_id: int, fmt: str) -> dict[str, Any]:
             break
 
     intent = SemanticQueryIntent.model_validate(json.loads(str(msg["INTENT_JSON"])))
-    compiled_sql, _binds, _expl = _compile_sql_preview(bundle, intent, username=ctx.username)
+    compiled_sql, _binds, _expl = _compile_sql_preview(bundle, intent, ctx=ctx)
     version_id = int(sess["MODEL_VERSION_ID"])
+    user_cap = _effective_user_cap(intent)
+    export_cap = min(50_000, user_cap) if user_cap is not None else 50_000
     raw_cols, stream_iter = open_semantic_export_stream(
         ctx,
         version_id,
         intent,
         batch_size=2000,
-        max_rows=50_000,
+        max_rows=export_cap,
     )
     cols = _enrich_column_labels(raw_cols, bundle, intent)
     all_rows: list[dict[str, Any]] = []
     for batch in stream_iter:
         all_rows.extend(batch)
-        if len(all_rows) >= 50_000:
+        if len(all_rows) >= export_cap:
+            all_rows = all_rows[:export_cap]
             break
     qdata = {"columns": cols, "rows": all_rows}
     export_summary = str(msg["CONTENT"])
     chart_spec = json.loads(str(msg["CHART_SPEC_JSON"])) if msg.get("CHART_SPEC_JSON") else {}
     if str(chart_spec.get("chart_type") or "").lower() == "matrix" or intent.visual_type == "MATRIX":
-        matrix_qdata, matrix_warning = _matrix_export_table(cols, all_rows, intent)
+        saved_m_opts = chart_spec.get("matrix_options") if isinstance(chart_spec.get("matrix_options"), dict) else None
+        matrix_qdata, matrix_warning = _matrix_export_table(cols, all_rows, intent, matrix_options=saved_m_opts)
         if matrix_qdata is not None:
             qdata = matrix_qdata
         elif matrix_warning:
@@ -2214,8 +2984,16 @@ def prepare_export_file(ctx: Ctx, msg_id: int, fmt: str) -> dict[str, Any]:
     settings = get_settings()
     export_dir = Path(settings.RECON_STORAGE_DIR).resolve() / "ai_analyst_exports"
     export_dir.mkdir(parents=True, exist_ok=True)
+    cutoff_ts = time.time() - 86400
+    for old_f in export_dir.glob("ai_analyst_msg_*"):
+        try:
+            if old_f.is_file() and old_f.stat().st_mtime < cutoff_ts:
+                old_f.unlink()
+        except OSError:
+            pass
     file_name = f"ai_analyst_msg_{int(msg_id)}.{clean_fmt}"
-    out_path = export_dir / file_name
+    safe_user = re.sub(r"[^A-Za-z0-9_.-]+", "_", ctx.username or "user")[:32] or "user"
+    out_path = export_dir / f"ai_analyst_msg_{int(msg_id)}_{safe_user}_{uuid.uuid4().hex[:8]}.{clean_fmt}"
     model_name = str((bundle.get("model") or {}).get("name") or sess["MODEL_ID"])
     now = utc_now_naive()
 

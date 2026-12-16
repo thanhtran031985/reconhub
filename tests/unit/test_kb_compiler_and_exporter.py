@@ -1251,9 +1251,9 @@ class TestDeepBlueprintAndDualModeExport:
             assert "supersecret123" not in prd_content
             assert "mypass" not in prd_content
 
-            # Kiểm tra DATABASE_SCHEMA.md chứa đủ 95 bảng thật từ schema-manifest.json
+            # Kiểm tra DATABASE_SCHEMA.md chứa đủ 107 bảng thật từ schema-manifest.json
             db_schema_md = zf.read("system-blueprint/DATABASE_SCHEMA.md").decode("utf-8")
-            assert "**Tổng số bảng**: 95" in db_schema_md
+            assert "**Tổng số bảng**: 107" in db_schema_md
             assert "`RECON_USER`" in db_schema_md
             assert "`RECON_TEMPLATE`" in db_schema_md
             assert "`RECON_KB_ITEM`" in db_schema_md
@@ -1302,7 +1302,7 @@ class TestDeepBlueprintAndDualModeExport:
             target_stack="angular-dotnet-sqlserver",
             db_dialect="SQL Server",
         )
-        assert "**Tổng số bảng**: 95" in db_md
+        assert "**Tổng số bảng**: 107" in db_md
         assert "SQL Server" in db_md
         assert "`RECON_KB_ITEM`" in db_md
 
@@ -1508,4 +1508,24 @@ class TestTaskArtifactsAndScreenshotsExport:
             min_names = zf_min.namelist()
             assert not any(n.startswith("task-artifacts/") for n in min_names)
             assert not any(n.startswith("screenshots/") for n in min_names)
+            explorer_no_shots = zf_min.read("kb-explorer.html").decode("utf-8")
+            assert "SCR_APPROVAL_WORKFLOW/main.png" not in explorer_no_shots
+            scr_no_shots = zf_min.read("screen-blueprints/SCR_APPROVAL_WORKFLOW.md").decode("utf-8")
+            assert "../screenshots/" not in scr_no_shots
+            assert "../task-artifacts/" not in scr_no_shots
+
+    def test_prefixed_env_secrets_and_sqlalchemy_driver_uris_redacted(self) -> None:
+        from app.engine.kb_introspector import find_secret_violations, redact_kb_secrets
+
+        sample = (
+            'RECON_SECRET_KEY="RealProdSecretKey987654"\n'
+            "FLASK_SECRET_KEY=AnotherRealSecretValue123\n"
+            "ORACLE_TEST_SRC_PASSWORD='SuperSecretOraPass!'\n"
+            "DB_URL=oracle+oracledb://recon_user:RealOraPass99@10.0.0.15:1521/?service_name=PROD\n"
+        )
+        violations = find_secret_violations(sample)
+        assert len(violations) >= 3
+        cleaned = redact_kb_secrets(sample)
+        for leak in ("RealProdSecretKey987654", "AnotherRealSecretValue123", "SuperSecretOraPass!", "RealOraPass99"):
+            assert leak not in cleaned
 

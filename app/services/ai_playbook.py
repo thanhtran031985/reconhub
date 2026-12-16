@@ -19,6 +19,7 @@ from __future__ import annotations
 import copy
 import re
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +32,9 @@ from app.core.time import utc_now_naive
 from app.db.engine import get_recon_engine
 from app.engine.kb_cross_ai_exporter import (
     BUNDLE_SCHEMA_VERSION,
+    _sanitize_item_for_export,
     build_starter_kit_zip_bytes,
+    filter_items_for_export,
     find_secret_violations,
     list_ai_targets,
     preview_item_for_ai_target,
@@ -40,13 +43,14 @@ from app.engine.kb_introspector import (
     detect_screen_drift,
     introspect_reconhub_repo,
     scan_dash_pages,
+    scan_screen_screenshots_manifest,
 )
 from app.engine.kb_prompt_compiler import (
     DEFAULT_STACK_CODE,
     compile_prompt,
     list_stack_profiles,
 )
-from app.engine.kb_seed_catalog import build_full_seed_catalog
+from app.engine.kb_seed_catalog import _blueprint_specs, build_full_seed_catalog
 from app.repo import ai_playbook_repo as kb_repo
 from app.schemas.ai_playbook import (
     KbBundleExportOptionsDTO,
@@ -65,6 +69,22 @@ _DEFAULT_REPO_ROOT: Path = Path(__file__).resolve().parents[2]
 
 # Cache nhẹ kết quả AST scan app/ui/pages theo (repo_root, chữ ký mtime các file .py)
 _PAGES_SCAN_CACHE: dict[str, tuple[tuple[tuple[str, int], ...], list[dict[str, Any]]]] = {}
+
+# Cache RAM chữ ký đã kiểm tra backfill theo engine_key -> (count_items, ver_sum, blueprint_specs_count)
+_BACKFILL_VERIFIED_CACHE: dict[str, tuple[int, int, int]] = {}
+
+
+def _engine_cache_key(engine: Engine) -> str:
+    url = getattr(engine, "url", None)
+    return str(url) if url is not None else str(id(engine))
+
+
+def invalidate_kb_backfill_cache(engine: Engine | None = None) -> None:
+    """Xóa cờ cache kiểm tra backfill khi có thay đổi CRUD / Đồng bộ / Nhập gói."""
+    if engine is None:
+        _BACKFILL_VERIFIED_CACHE.clear()
+    else:
+        _BACKFILL_VERIFIED_CACHE.pop(_engine_cache_key(engine), None)
 
 _AUTO_SCANNED_BLUEPRINT_META_KEYS: tuple[str, ...] = (
     "routes",
@@ -186,7 +206,7 @@ def _compute_screen_drift(
 
 
 def _needs_deep_catalog_backfill(conn: Connection) -> bool:
-    """Kiểm tra DB đã seed từ phiên bản cũ còn SCREEN_BLUEPRINT thiếu ``deep_anatomy``, ``related_tasks`` hoặc ``screenshots``."""
+    """Kiểm tra DB đã seed từ phiên bản cũ còn thiếu SCREEN_BLUEPRINT mới hoặc thiếu ``deep_anatomy``, ``related_tasks``, ``screenshots``."""
     if kb_repo.get_project_by_code(conn, "RECONHUB") is None:
         return False
     if kb_repo.has_reconhub_blueprint_missing_deep_anatomy(conn):
@@ -200,6 +220,21 @@ def _needs_deep_catalog_backfill(conn: Connection) -> bool:
     )
     if not blueprints:
         return False
+    expected_bp_codes = {
+        str(s.get("code") or "").strip().upper()
+        for s in _blueprint_specs()
+        if s.get("code")
+    }
+    existing_bp_codes = {
+        str(bp.get("code") or "").strip().upper()
+        for bp in blueprints
+        if bp.get("code")
+    }
+    missing_bp_codes = expected_bp_codes - existing_bp_codes
+    if missing_bp_codes:
+        deleted_bp_codes = kb_repo.list_deleted_reconhub_blueprint_codes(conn)
+        if missing_bp_codes - deleted_bp_codes:
+            return True
     required_keys = ("deep_anatomy", "related_tasks", "screenshots")
     return any(
         not isinstance(bp.get("meta"), Mapping)
@@ -308,17 +343,36 @@ def _backfill_deep_catalog_in_tx(
 
 
 def _ensure_seeded(engine: Engine, *, actor: str = "system", repo_root: Path | None = None) -> bool:
+    ekey = _engine_cache_key(engine)
+    bp_specs_len = len(_blueprint_specs())
     with engine.connect() as conn:
-        has_items = kb_repo.count_items(conn) > 0
-        needs_backfill = _needs_deep_catalog_backfill(conn) if has_items else False
-        if has_items and not needs_backfill:
-            return False
+        total_count = kb_repo.count_items(conn)
+        has_items = total_count > 0
+        if has_items:
+            sig = (total_count, kb_repo.sum_item_version_signature(conn), bp_specs_len)
+            if _BACKFILL_VERIFIED_CACHE.get(ekey) == sig:
+                return False
+            needs_backfill = _needs_deep_catalog_backfill(conn)
+            if not needs_backfill:
+                _BACKFILL_VERIFIED_CACHE[ekey] = sig
+                return False
+        else:
+            needs_backfill = False
     try:
         with engine.begin() as conn:
             if kb_repo.count_items(conn) == 0:
-                return ensure_seeded_in_tx(conn, actor=actor, repo_root=repo_root)
-            return _backfill_deep_catalog_in_tx(conn, actor=actor, repo_root=repo_root)
+                changed = ensure_seeded_in_tx(conn, actor=actor, repo_root=repo_root)
+            else:
+                changed = _backfill_deep_catalog_in_tx(conn, actor=actor, repo_root=repo_root)
+            final_sig = (
+                kb_repo.count_items(conn),
+                kb_repo.sum_item_version_signature(conn),
+                bp_specs_len,
+            )
+        _BACKFILL_VERIFIED_CACHE[ekey] = final_sig
+        return changed
     except IntegrityError:
+        invalidate_kb_backfill_cache(engine)
         with engine.connect() as conn:
             if kb_repo.count_items(conn) > 0:
                 return False
@@ -679,6 +733,7 @@ def create_kb_item(ctx: Ctx, dto: KbItemCreateDTO | dict[str, Any]) -> dict[str,
                 f"Mã mục tri thức {validated.code} đã tồn tại trong dự án {validated.project_code}.",
             )
 
+        eff_stack_pack = validated.stack_pack_code if validated.scope_tier == "STACK_PACK" else None
         item_id = kb_repo.insert_item(
             conn,
             {
@@ -687,7 +742,7 @@ def create_kb_item(ctx: Ctx, dto: KbItemCreateDTO | dict[str, Any]) -> dict[str,
                 "TITLE": validated.title,
                 "CATEGORY": validated.category,
                 "SCOPE_TIER": validated.scope_tier,
-                "STACK_PACK_CODE": validated.stack_pack_code,
+                "STACK_PACK_CODE": eff_stack_pack,
                 "ARCHETYPE_CODE": validated.archetype_code,
                 "SUMMARY": validated.summary,
                 "CONTENT_MD": validated.content_md,
@@ -734,6 +789,7 @@ def create_kb_item(ctx: Ctx, dto: KbItemCreateDTO | dict[str, Any]) -> dict[str,
             },
             now=now,
         )
+    invalidate_kb_backfill_cache(eng)
     return created
 
 
@@ -786,7 +842,7 @@ def update_kb_item(
         new_pack = (
             validated.stack_pack_code if "stack_pack_code" in fields_set else existing["stack_pack_code"]
         )
-        if new_tier == "UNIVERSAL" and "scope_tier" in fields_set and "stack_pack_code" not in fields_set:
+        if new_tier != "STACK_PACK":
             new_pack = None
         if new_tier == "STACK_PACK" and not new_pack:
             raise ServiceError(
@@ -926,6 +982,7 @@ def update_kb_item(
             },
             now=now,
         )
+    invalidate_kb_backfill_cache(eng)
     return updated
 
 
@@ -958,6 +1015,7 @@ def delete_kb_item(ctx: Ctx, item_id: int) -> dict[str, Any]:
             },
             now=now,
         )
+    invalidate_kb_backfill_cache(eng)
     return {"deleted": True, "id": int(item_id), "code": existing["code"]}
 
 
@@ -1085,12 +1143,19 @@ def promote_kb_item_tier(
             },
             now=now,
         )
+    invalidate_kb_backfill_cache(eng)
     return promoted
 
 
 @service
 @requires_menu("ai_playbook")
-def restore_kb_item_revision(ctx: Ctx, item_id: int, target_version: int) -> dict[str, Any]:
+def restore_kb_item_revision(
+    ctx: Ctx,
+    item_id: int,
+    target_version: int,
+    *,
+    expected_row_version: int | None = None,
+) -> dict[str, Any]:
     """Khôi phục nội dung mục tri thức từ một phiên bản lịch sử, tạo phiên bản mới (chỉ ADMIN)."""
     eng = get_recon_engine()
     _require_admin(ctx, "khôi phục phiên bản mục tri thức", engine=eng)
@@ -1100,6 +1165,13 @@ def restore_kb_item_revision(ctx: Ctx, item_id: int, target_version: int) -> dic
         existing = kb_repo.get_item_by_id(conn, item_id)
         if existing is None:
             raise ServiceError(ErrorCode.KB_ITEM_NOT_FOUND, "Không tìm thấy mục tri thức cần khôi phục.")
+
+        cur_row_ver = int(existing["row_version"])
+        if expected_row_version is not None and int(expected_row_version) != cur_row_ver:
+            raise ServiceError(
+                ErrorCode.STALE_DATA,
+                "Dữ liệu đã được cập nhật bởi phiên làm việc khác, vui lòng tải lại trước khi khôi phục.",
+            )
 
         rev = kb_repo.get_revision(conn, item_id, target_version)
         if rev is None:
@@ -1184,6 +1256,7 @@ def restore_kb_item_revision(ctx: Ctx, item_id: int, target_version: int) -> dic
             new_data={"item_version": next_version, "restored_from": int(target_version)},
             now=now,
         )
+    invalidate_kb_backfill_cache(eng)
     return restored
 
 
@@ -1435,6 +1508,57 @@ def sync_from_reconhub_repo(
                     updated_meta += 1
                 continue
 
+            # Hồ sơ Task từ docs/tasks/NN-slug/: cập nhật plan/decisions/checklist và related_screens khi chưa bị sửa tay
+            is_task_artifact_item = (
+                str(cur.get("archetype_code") or "").strip().upper() == "TASK_ARTIFACT"
+                or str((seed_item.get("meta") or {}).get("artifact_kind") or "").strip().upper() == "TASK_ARTIFACT"
+            )
+            if is_task_artifact_item:
+                is_user_customized = (
+                    int(cur.get("item_version") or 1) > 1
+                    or bool(str(cur.get("prompt_core_md") or "").strip())
+                    or bool(cur.get("business_pitfalls"))
+                    or bool(cur.get("tech_pitfalls"))
+                )
+                if is_user_customized:
+                    skipped_customized += 1
+                    continue
+                seed_content = str(seed_item["content_md"])
+                seed_title = str(seed_item["title"]).strip()
+                seed_summary = str(seed_item.get("summary") or "")
+                seed_meta = dict(seed_item.get("meta") or {})
+                seed_ref = seed_item.get("source_ref")
+                changed_task = (
+                    str(cur.get("content_md") or "") != seed_content
+                    or str(cur.get("title") or "") != seed_title
+                    or str(cur.get("summary") or "") != seed_summary
+                    or dict(cur.get("meta") or {}) != seed_meta
+                    or cur.get("source_ref") != seed_ref
+                )
+                if changed_task:
+                    affected = kb_repo.update_item(
+                        conn,
+                        int(cur["id"]),
+                        {
+                            "TITLE": seed_title,
+                            "SUMMARY": seed_summary,
+                            "CONTENT_MD": seed_content,
+                            "META_JSON": seed_meta,
+                            "SOURCE_REF": seed_ref,
+                            "UPDATED_BY": ctx.username,
+                            "UPDATED_AT": now,
+                            "ROW_VERSION": int(cur["row_version"]) + 1,
+                        },
+                        expected_row_version=int(cur["row_version"]),
+                    )
+                    if affected == 0:
+                        raise ServiceError(
+                            ErrorCode.STALE_DATA,
+                            "Dữ liệu mục tri thức vừa bị thay đổi đồng thời. Vui lòng tải lại.",
+                        )
+                    updated_meta += 1
+                continue
+
             # Tài liệu Sống từ docs/*.md và docs/specs/*.md: đồng bộ khi chưa bị tùy chỉnh thủ công (v1)
             if bool((seed_item.get("meta") or {}).get("is_living_doc")):
                 seed_content = str(seed_item["content_md"])
@@ -1524,6 +1648,7 @@ def sync_from_reconhub_repo(
             },
             now=now,
         )
+    invalidate_kb_backfill_cache(eng)
 
     md_written = 0
     if write_markdown_tree:
@@ -1586,6 +1711,126 @@ def resolve_kb_screenshot_file(
     return target
 
 
+def _extract_task_dir_from_ref(source_ref: str | None) -> str:
+    if not source_ref:
+        return ""
+    norm = source_ref.replace("\\", "/").strip("/")
+    parts = norm.split("/")
+    if len(parts) >= 3 and parts[0] == "docs" and parts[1] == "tasks":
+        return parts[2]
+    return ""
+
+
+def _extract_task_files_dict(item: Mapping[str, Any]) -> tuple[dict[str, str], list[str]]:
+    raw_meta = item.get("meta")
+    m_meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
+    raw_files_obj = m_meta.get("task_files")
+    raw_files: Mapping[str, Any] = raw_files_obj if isinstance(raw_files_obj, Mapping) else {}
+    task_md = str(raw_files.get("task_md") or item.get("content_md") or "")
+    plan_md = str(raw_files.get("plan_md") or "")
+    decisions_md = str(raw_files.get("decisions_md") or "")
+    checklist_md = str(raw_files.get("checklist_md") or "")
+    task_files = {
+        "task_md": task_md,
+        "plan_md": plan_md,
+        "decisions_md": decisions_md,
+        "checklist_md": checklist_md,
+    }
+    available_files: list[str] = []
+    for fname, key in (
+        ("task.md", "task_md"),
+        ("plan.md", "plan_md"),
+        ("decisions.md", "decisions_md"),
+        ("checklist.md", "checklist_md"),
+    ):
+        if task_files[key].strip():
+            available_files.append(fname)
+    return task_files, available_files
+
+
+def _select_effective_screenshots(
+    item: Mapping[str, Any],
+    db_shots: list[Any],
+    manifest_shots: list[dict[str, Any]],
+    repo_root: Path,
+) -> list[Any]:
+    """Ưu tiên danh sách screenshot mới hơn/đầy đủ hơn từ manifest.json trên đĩa (0ms mtime cache)."""
+    if not manifest_shots:
+        return db_shots
+    if not db_shots:
+        return manifest_shots
+
+    db_rel_paths = {
+        str(s.get("rel_path") or "").strip().lstrip("/")
+        for s in db_shots
+        if isinstance(s, Mapping) and s.get("rel_path")
+    }
+    manifest_rel_paths = {
+        str(s.get("rel_path") or "").strip().lstrip("/")
+        for s in manifest_shots
+        if isinstance(s, Mapping) and s.get("rel_path")
+    }
+    db_from_manifest = (
+        any(isinstance(s, Mapping) and "captured_at" in s for s in db_shots)
+        or (bool(db_rel_paths) and db_rel_paths <= manifest_rel_paths)
+    )
+    if not db_from_manifest:
+        return db_shots
+
+    if len(manifest_shots) > len(db_shots) or manifest_rel_paths != db_rel_paths:
+        return manifest_shots
+
+    manifest_path = repo_root / "docs" / "ai-playbook" / "screenshots" / "manifest.json"
+    updated_iso = str(item.get("updated_at") or "").strip()
+    if manifest_path.is_file() and updated_iso:
+        try:
+            manifest_dt = datetime.fromtimestamp(manifest_path.stat().st_mtime, tz=UTC).replace(tzinfo=None)
+            clean_iso = updated_iso[:-1] if updated_iso.endswith("Z") else updated_iso
+            item_dt = datetime.fromisoformat(clean_iso).replace(tzinfo=None)
+            if manifest_dt > item_dt:
+                return manifest_shots
+        except (OSError, ValueError):
+            pass
+    return manifest_shots if len(manifest_shots) >= len(db_shots) else db_shots
+
+
+@service
+@requires_menu("ai_playbook")
+def get_kb_task_artifact_files(
+    ctx: Ctx,
+    task_ref: int | str,
+    *,
+    project_code: str = "RECONHUB",
+) -> dict[str, Any]:
+    """Nạp lười nội dung 4 tệp Markdown (`task/plan/decisions/checklist`) của 1 Task Artifact khi người dùng chọn."""
+    eng = get_recon_engine()
+    _ensure_seeded(eng, actor=ctx.username)
+
+    norm_proj = (project_code or "RECONHUB").strip().upper()
+    with eng.connect() as conn:
+        task_item: dict[str, Any] | None = None
+        if isinstance(task_ref, int) or (isinstance(task_ref, str) and task_ref.strip().isdigit()):
+            task_item = kb_repo.get_item_by_id(conn, int(str(task_ref).strip()))
+        if task_item is None and isinstance(task_ref, str) and task_ref.strip():
+            task_item = kb_repo.get_item_by_project_code(conn, norm_proj, task_ref.strip().upper())
+        if task_item is None:
+            raise ServiceError(ErrorCode.KB_ITEM_NOT_FOUND, "Không tìm thấy hồ sơ Task yêu cầu.")
+
+    raw_meta = task_item.get("meta")
+    t_meta: Mapping[str, Any] = raw_meta if isinstance(raw_meta, Mapping) else {}
+    t_dir = str(t_meta.get("task_dir") or _extract_task_dir_from_ref(task_item.get("source_ref")) or "")
+    task_files, available_files = _extract_task_files_dict(task_item)
+    return {
+        "id": int(task_item["id"]),
+        "code": str(task_item["code"]),
+        "title": str(task_item["title"]),
+        "task_dir": t_dir,
+        "task_num": t_meta.get("task_num"),
+        "available_files": available_files,
+        "task_files": task_files,
+    }
+
+
 @service
 @requires_menu("ai_playbook")
 def get_kb_screen_context(ctx: Ctx, item_id: int) -> dict[str, Any]:
@@ -1602,105 +1847,140 @@ def get_kb_screen_context(ctx: Ctx, item_id: int) -> dict[str, Any]:
         raw_item_meta = item.get("meta")
         meta: Mapping[str, Any] = raw_item_meta if isinstance(raw_item_meta, Mapping) else {}
 
-        proj_items = kb_repo.list_items(
-            conn,
-            project_code=project_code,
-            only_active=True,
-            include_content=False,
-        )
+        proj_candidates = kb_repo.list_project_context_candidates(conn, project_code)
 
-    task_by_code: dict[str, dict[str, Any]] = {}
-    task_by_dir: dict[str, dict[str, Any]] = {}
-    project_docs: list[dict[str, Any]] = []
+        task_by_code: dict[str, dict[str, Any]] = {}
+        task_by_dir: dict[str, dict[str, Any]] = {}
+        project_docs: list[dict[str, Any]] = []
 
-    for p_it in proj_items:
-        raw_p_meta = p_it.get("meta")
-        p_meta: Mapping[str, Any] = raw_p_meta if isinstance(raw_p_meta, Mapping) else {}
-        is_task = (
-            str(p_it.get("archetype_code") or "").strip().upper() == "TASK_ARTIFACT"
-            or str(p_meta.get("artifact_kind") or "").strip().upper() == "TASK_ARTIFACT"
-        )
-        if is_task:
-            t_code = str(p_it.get("code") or "").strip().upper()
-            t_dir = str(p_meta.get("task_dir") or "").strip()
-            if t_code:
-                task_by_code[t_code] = p_it
-            if t_dir:
-                task_by_dir[t_dir] = p_it
-            continue
-
-        doc_role = str(p_meta.get("doc_role") or "").strip().upper()
-        p_cat = str(p_it.get("category") or "").strip().upper()
-        if (
-            doc_role in {"PRD", "DESIGN_SYSTEM", "SPEC", "PROMPT"}
-            or p_cat == "PROMPT_TEMPLATE"
-            or bool(p_meta.get("is_living_doc"))
-            or bool(p_meta.get("is_project_doc"))
-        ):
-            project_docs.append(
-                {
-                    "id": int(p_it["id"]),
-                    "code": str(p_it["code"]),
-                    "title": str(p_it["title"]),
-                    "doc_role": doc_role or None,
-                    "category": p_cat,
-                }
+        for p_it in proj_candidates:
+            raw_p_meta = p_it.get("meta")
+            p_meta: Mapping[str, Any] = raw_p_meta if isinstance(raw_p_meta, Mapping) else {}
+            is_task = (
+                str(p_it.get("archetype_code") or "").strip().upper() == "TASK_ARTIFACT"
+                or str(p_meta.get("artifact_kind") or "").strip().upper() == "TASK_ARTIFACT"
             )
-
-    related_tasks: list[dict[str, Any]] = []
-    seen_task_keys: set[str] = set()
-    raw_related = meta.get("related_tasks")
-    if isinstance(raw_related, list):
-        for entry in raw_related:
-            if isinstance(entry, Mapping):
-                req_code = str(entry.get("code") or "").strip().upper()
-                req_dir = str(entry.get("task_dir") or "").strip()
-            else:
-                req_code = ""
-                req_dir = str(entry or "").strip()
-            matched = (task_by_code.get(req_code) if req_code else None) or (
-                task_by_dir.get(req_dir) if req_dir else None
-            )
-            if matched is None:
+            if is_task:
+                t_code = str(p_it.get("code") or "").strip().upper()
+                t_dir = str(
+                    p_meta.get("task_dir")
+                    or _extract_task_dir_from_ref(p_it.get("source_ref"))
+                    or ""
+                ).strip()
+                p_entry = dict(p_it)
+                p_entry["_task_dir"] = t_dir
+                if t_code:
+                    task_by_code[t_code] = p_entry
+                if t_dir:
+                    task_by_dir[t_dir] = p_entry
                 continue
-            dedup_key = str(matched["code"]).upper()
-            if dedup_key in seen_task_keys:
-                continue
-            seen_task_keys.add(dedup_key)
-            raw_m_meta = matched.get("meta")
-            m_meta: Mapping[str, Any] = raw_m_meta if isinstance(raw_m_meta, Mapping) else {}
-            raw_files_obj = m_meta.get("task_files")
-            raw_files: Mapping[str, Any] = (
-                raw_files_obj if isinstance(raw_files_obj, Mapping) else {}
-            )
-            related_tasks.append(
-                {
-                    "id": int(matched["id"]),
-                    "code": str(matched["code"]),
-                    "task_dir": str(m_meta.get("task_dir") or req_dir),
-                    "task_num": m_meta.get("task_num"),
-                    "title": str(matched.get("title") or ""),
-                    "task_files": {
-                        "task_md": str(raw_files.get("task_md") or ""),
-                        "plan_md": str(raw_files.get("plan_md") or ""),
-                        "decisions_md": str(raw_files.get("decisions_md") or ""),
-                        "checklist_md": str(raw_files.get("checklist_md") or ""),
-                    },
-                }
-            )
 
+            doc_role = str(p_meta.get("doc_role") or "").strip().upper()
+            p_cat = str(p_it.get("category") or "").strip().upper()
+            if (
+                doc_role in {"PRD", "DESIGN_SYSTEM", "SPEC", "PROMPT"}
+                or p_cat == "PROMPT_TEMPLATE"
+                or bool(p_meta.get("is_living_doc"))
+                or bool(p_meta.get("is_project_doc"))
+            ):
+                project_docs.append(
+                    {
+                        "id": int(p_it["id"]),
+                        "code": str(p_it["code"]),
+                        "title": str(p_it["title"]),
+                        "doc_role": doc_role or None,
+                        "category": p_cat,
+                    }
+                )
+
+        related_tasks: list[dict[str, Any]] = []
+        seen_task_keys: set[str] = set()
+        raw_related = meta.get("related_tasks")
+        if isinstance(raw_related, list):
+            for entry in raw_related:
+                req_num: Any = None
+                if isinstance(entry, Mapping):
+                    req_code = str(entry.get("code") or "").strip().upper()
+                    req_dir = str(entry.get("task_dir") or "").strip()
+                    req_num = entry.get("task_num")
+                else:
+                    req_code = ""
+                    req_dir = str(entry or "").strip()
+                matched = (task_by_code.get(req_code) if req_code else None) or (
+                    task_by_dir.get(req_dir) if req_dir else None
+                )
+                if matched is None:
+                    continue
+                dedup_key = str(matched["code"]).upper()
+                if dedup_key in seen_task_keys:
+                    continue
+                seen_task_keys.add(dedup_key)
+
+                eff_dir = str(matched.get("_task_dir") or req_dir)
+                is_first = len(related_tasks) == 0
+                if is_first:
+                    full_first = kb_repo.get_item_by_id(conn, int(matched["id"]))
+                    if full_first is not None:
+                        raw_f_meta = full_first.get("meta")
+                        f_meta: Mapping[str, Any] = raw_f_meta if isinstance(raw_f_meta, Mapping) else {}
+                        task_files, available_files = _extract_task_files_dict(full_first)
+                        related_tasks.append(
+                            {
+                                "id": int(matched["id"]),
+                                "code": str(matched["code"]),
+                                "task_dir": str(f_meta.get("task_dir") or eff_dir),
+                                "task_id": str(f_meta.get("task_dir") or eff_dir),
+                                "task_slug": str(f_meta.get("task_dir") or eff_dir),
+                                "task_num": f_meta.get("task_num") if f_meta.get("task_num") is not None else req_num,
+                                "title": str(matched.get("title") or ""),
+                                "status": "ACTIVE",
+                                "available_files": available_files,
+                                "files_loaded": True,
+                                "task_files": task_files,
+                            }
+                        )
+                        continue
+
+                related_tasks.append(
+                    {
+                        "id": int(matched["id"]),
+                        "code": str(matched["code"]),
+                        "task_dir": eff_dir,
+                        "task_id": eff_dir,
+                        "task_slug": eff_dir,
+                        "task_num": req_num,
+                        "title": str(matched.get("title") or ""),
+                        "status": "ACTIVE",
+                        "available_files": ["task.md", "plan.md", "decisions.md", "checklist.md"],
+                        "files_loaded": False,
+                    }
+                )
+
+    manifest_shots = scan_screen_screenshots_manifest(_DEFAULT_REPO_ROOT).get(str(item["code"]), [])
+    raw_db_shots = meta.get("screenshots")
+    db_shots_list = list(raw_db_shots) if isinstance(raw_db_shots, list) else []
+    effective_shots = _select_effective_screenshots(
+        item,
+        db_shots_list,
+        manifest_shots,
+        _DEFAULT_REPO_ROOT,
+    )
+
+    screenshots_base = (_DEFAULT_REPO_ROOT / "docs" / "ai-playbook" / "screenshots").resolve()
     screenshots: list[dict[str, Any]] = []
-    raw_shots = meta.get("screenshots")
-    if isinstance(raw_shots, list):
-        for shot in raw_shots:
-            if not isinstance(shot, Mapping):
-                continue
-            rel_path = str(shot.get("rel_path") or "").strip().lstrip("/")
-            if not rel_path or ".." in rel_path or "\\" in rel_path:
-                continue
-            shot_entry = dict(shot)
-            shot_entry["url"] = f"/download/kb-screenshot/{rel_path}"
-            screenshots.append(shot_entry)
+    for shot in effective_shots:
+        if not isinstance(shot, Mapping):
+            continue
+        rel_path = str(shot.get("rel_path") or "").strip().lstrip("/")
+        if not rel_path or ".." in rel_path or "\\" in rel_path:
+            continue
+        shot_entry = dict(shot)
+        shot_entry["url"] = f"/download/kb-screenshot/{rel_path}"
+        candidate_file = (screenshots_base / rel_path).resolve()
+        shot_entry["available"] = bool(
+            candidate_file.is_relative_to(screenshots_base) and candidate_file.is_file()
+        )
+        screenshots.append(shot_entry)
 
     return {
         "item_id": int(item["id"]),
@@ -1732,7 +2012,10 @@ def export_starter_kit_zip(
         items = kb_repo.list_items(conn, only_active=True)
 
     options_dict = validated.model_dump()
-    zip_bytes, manifest = build_starter_kit_zip_bytes(items, projects, options=options_dict)
+    try:
+        zip_bytes, manifest = build_starter_kit_zip_bytes(items, projects, options=options_dict)
+    except ValueError as exc:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, str(exc)) from exc
     safe_slug = _safe_file_slug(validated.project_code.lower(), fallback="starter_kit")
     suffix = "system_blueprint" if validated.export_mode == "SYSTEM_BLUEPRINT" else "starter_kit"
     filename = f"{safe_slug}_{suffix}.zip"
@@ -1750,25 +2033,123 @@ def export_kb_bundle_json(
     ctx: Ctx,
     *,
     project_code: str | None = None,
+    export_mode: str | None = None,
+    include_tiers: list[str] | None = None,
+    stack_packs: list[str] | None = None,
+    target_stack: str | None = None,
+    include_screen_blueprints: bool | None = None,
+    include_task_artifacts: bool | None = None,
 ) -> dict[str, Any]:
-    """Xuất tệp trao đổi liên dự án ``kb-bundle.json`` chuẩn hóa theo ``KbBundlePayloadDTO``."""
+    """Xuất tệp trao đổi liên dự án ``kb-bundle.json`` đã lọc phạm vi và khử sạch bí mật."""
     eng = get_recon_engine()
     _ensure_seeded(eng, actor=ctx.username)
 
     norm_proj = project_code.strip().upper() if project_code and project_code.strip() else None
+    has_mode_filter = any(
+        x is not None
+        for x in (
+            export_mode,
+            include_tiers,
+            stack_packs,
+            target_stack,
+            include_screen_blueprints,
+            include_task_artifacts,
+        )
+    )
+
     with eng.connect() as conn:
         all_projects = kb_repo.list_projects(conn)
-        items = kb_repo.list_items(conn, project_code=norm_proj, only_active=True)
+        if has_mode_filter:
+            raw_items = kb_repo.list_items(conn, only_active=True)
+        else:
+            raw_items = kb_repo.list_items(conn, project_code=norm_proj, only_active=True)
 
-    if norm_proj:
-        proj_codes = {norm_proj} | {str(it["project_code"]).upper() for it in items}
-        projects = [p for p in all_projects if str(p["code"]).upper() in proj_codes]
-        source_project = norm_proj
-        filename = f"{_safe_file_slug(norm_proj.lower())}_kb-bundle.json"
+    if has_mode_filter:
+        eff_mode = str(export_mode or "NEW_PROJECT").strip().upper() or "NEW_PROJECT"
+        if eff_mode not in {"NEW_PROJECT", "SYSTEM_BLUEPRINT"}:
+            raise ServiceError(
+                ErrorCode.VALIDATION_ERROR,
+                f"Chế độ đóng gói không hợp lệ: {export_mode}.",
+            )
+        eff_tiers = (
+            [str(t).strip().upper() for t in include_tiers if str(t).strip()]
+            if include_tiers is not None
+            else (
+                ["UNIVERSAL", "STACK_PACK"]
+                if eff_mode == "NEW_PROJECT"
+                else ["UNIVERSAL", "STACK_PACK", "PROJECT_LOCAL"]
+            )
+        )
+        eff_packs = [str(p).strip() for p in (stack_packs or []) if str(p).strip()]
+        if eff_mode == "NEW_PROJECT":
+            filter_opts: dict[str, Any] = {
+                "export_mode": "NEW_PROJECT",
+                "include_tiers": eff_tiers,
+                "stack_packs": eff_packs,
+                "target_stack": target_stack,
+                "include_screen_blueprints": bool(include_screen_blueprints)
+                if (norm_proj == "RECONHUB" and include_screen_blueprints)
+                else False,
+                "include_task_artifacts": False,
+                "selected_project_codes": [norm_proj]
+                if (norm_proj and norm_proj != "RECONHUB")
+                else (["RECONHUB"] if norm_proj == "RECONHUB" else ["GLOBAL"]),
+            }
+        else:
+            filter_opts = {
+                "export_mode": "SYSTEM_BLUEPRINT",
+                "include_tiers": eff_tiers,
+                "stack_packs": eff_packs,
+                "target_stack": target_stack,
+                "include_screen_blueprints": True
+                if include_screen_blueprints is None
+                else bool(include_screen_blueprints),
+                "include_task_artifacts": True
+                if include_task_artifacts is None
+                else bool(include_task_artifacts),
+            }
+            if norm_proj:
+                filter_opts["selected_project_codes"] = [norm_proj]
+
+        try:
+            filtered = filter_items_for_export(raw_items, filter_opts)
+        except ValueError as exc:
+            raise ServiceError(ErrorCode.VALIDATION_ERROR, str(exc)) from exc
+
+        if eff_mode == "NEW_PROJECT" and norm_proj != "RECONHUB":
+            filtered = [
+                it
+                for it in filtered
+                if str(it.get("project_code") or "").strip().upper() != "RECONHUB"
+            ]
+
+        items = [_sanitize_item_for_export(it) for it in filtered]
+        ref_proj_codes = {"GLOBAL"} | {
+            str(it.get("project_code") or "GLOBAL").strip().upper() for it in items
+        }
+        if norm_proj and (eff_mode != "NEW_PROJECT" or norm_proj != "RECONHUB"):
+            ref_proj_codes.add(norm_proj)
+        projects = [
+            p for p in all_projects if str(p.get("code") or "").strip().upper() in ref_proj_codes
+        ]
+        source_project = norm_proj or ("NEW_PROJECT" if eff_mode == "NEW_PROJECT" else "RECONHUB")
+        slug_base = _safe_file_slug(source_project.lower(), fallback="kb")
+        filename = (
+            f"{slug_base}_kb-bundle.json"
+            if (norm_proj or eff_mode == "NEW_PROJECT")
+            else "kb-bundle.json"
+        )
     else:
-        projects = all_projects
-        source_project = "RECONHUB"
-        filename = "kb-bundle.json"
+        items = [_sanitize_item_for_export(it) for it in raw_items]
+        if norm_proj:
+            proj_codes = {norm_proj} | {str(it["project_code"]).upper() for it in items}
+            projects = [p for p in all_projects if str(p["code"]).upper() in proj_codes]
+            source_project = norm_proj
+            filename = f"{_safe_file_slug(norm_proj.lower())}_kb-bundle.json"
+        else:
+            projects = all_projects
+            source_project = "RECONHUB"
+            filename = "kb-bundle.json"
 
     payload: dict[str, Any] = {
         "schema_version": BUNDLE_SCHEMA_VERSION,
@@ -1777,6 +2158,8 @@ def export_kb_bundle_json(
         "projects": projects,
         "items": items,
     }
+    if export_mode:
+        payload["export_mode"] = str(export_mode).strip().upper()
     return {
         "filename": filename,
         "payload": payload,
@@ -1901,6 +2284,7 @@ def import_kb_bundle(
         for it_dto in validated_items:
             key = (it_dto.project_code, it_dto.code)
             existing = existing_by_key.get(key)
+            eff_pack = it_dto.stack_pack_code if it_dto.scope_tier == "STACK_PACK" else None
 
             if existing is None:
                 new_id = kb_repo.insert_item(
@@ -1911,7 +2295,7 @@ def import_kb_bundle(
                         "TITLE": it_dto.title,
                         "CATEGORY": it_dto.category,
                         "SCOPE_TIER": it_dto.scope_tier,
-                        "STACK_PACK_CODE": it_dto.stack_pack_code,
+                        "STACK_PACK_CODE": eff_pack,
                         "ARCHETYPE_CODE": it_dto.archetype_code,
                         "SUMMARY": it_dto.summary,
                         "CONTENT_MD": it_dto.content_md,
@@ -1951,7 +2335,7 @@ def import_kb_bundle(
                 str(existing["title"]) == it_dto.title
                 and str(existing["category"]) == it_dto.category
                 and str(existing["scope_tier"]) == it_dto.scope_tier
-                and existing["stack_pack_code"] == it_dto.stack_pack_code
+                and existing["stack_pack_code"] == eff_pack
                 and existing["archetype_code"] == it_dto.archetype_code
                 and (existing["summary"] or None) == it_dto.summary
                 and str(existing["content_md"]) == it_dto.content_md
@@ -1975,7 +2359,7 @@ def import_kb_bundle(
                     "TITLE": it_dto.title,
                     "CATEGORY": it_dto.category,
                     "SCOPE_TIER": it_dto.scope_tier,
-                    "STACK_PACK_CODE": it_dto.stack_pack_code,
+                    "STACK_PACK_CODE": eff_pack,
                     "ARCHETYPE_CODE": it_dto.archetype_code,
                     "SUMMARY": it_dto.summary,
                     "CONTENT_MD": it_dto.content_md,
@@ -2028,6 +2412,7 @@ def import_kb_bundle(
             },
             now=now,
         )
+    invalidate_kb_backfill_cache(eng)
 
     return {
         "projects_created": projects_created,

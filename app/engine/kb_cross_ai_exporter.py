@@ -33,6 +33,19 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
+from app.engine.kb_introspector import (
+    KB_DB_URI_CRED_RE,
+    KB_SECRET_ASSIGN_RE,
+    KB_SECRET_TOKEN_SPECS,
+    is_kb_placeholder_secret,
+    redact_kb_secrets,
+)
+from app.engine.kb_introspector import (
+    find_secret_violations as find_secret_violations,
+)
+from app.engine.kb_introspector import (
+    iter_text_values as iter_text_values,
+)
 from app.engine.kb_prompt_compiler import (
     BUSINESS_PITFALLS_HEADING,
     DEFAULT_STACK_CODE,
@@ -209,157 +222,18 @@ def _resolve_export_mode(options: Mapping[str, Any]) -> str:
     return mode
 
 
-_SECRET_TOKEN_SPECS: tuple[tuple[str, re.Pattern[str], re.Pattern[str], str], ...] = (
-    (
-        "AWS Access Key",
-        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-        re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-        "<REDACTED_AWS_KEY>",
-    ),
-    (
-        "Private Key PEM",
-        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
-        re.compile(
-            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
-        ),
-        "<REDACTED_PRIVATE_KEY>",
-    ),
-    (
-        "GitHub Token",
-        re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-        re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-        "<REDACTED_GH_TOKEN>",
-    ),
-    (
-        "API Secret Key",
-        re.compile(r"\bsk-[A-Za-z0-9\-_]{20,}\b"),
-        re.compile(r"\bsk-[A-Za-z0-9\-_]{20,}\b"),
-        "<REDACTED_API_KEY>",
-    ),
-    (
-        "Google API Key",
-        re.compile(r"\bAIza[0-9A-Za-z\-_]{30,}\b"),
-        re.compile(r"\bAIza[0-9A-Za-z\-_]{30,}\b"),
-        "<REDACTED_GOOGLE_KEY>",
-    ),
-)
-
-_SECRET_ASSIGN_RE: Final[re.Pattern[str]] = re.compile(
-    r"""(?i)(\b(?:password|passwd|secret_key|api_secret|client_secret)\s*[:=]\s*['"])([^'"]{4,})(['"])"""
-)
-_DB_URI_CRED_RE: Final[re.Pattern[str]] = re.compile(
-    r"(?i)((?:oracle|postgresql|postgres|mysql|mssql)://[^/\s:@<]+:)([^@\s<>{]{3,})(@)"
-)
-_PLACEHOLDER_MARKERS: Final[tuple[str, ...]] = (
-    "***",
-    "xxx",
-    "placeholder",
-    "changeme",
-    "your_",
-    "your-",
-    "example",
-    "sample",
-    "dummy",
-    "replace_me",
-    "secret_here",
-    "<",
-    "{{",
-)
+_SECRET_TOKEN_SPECS = KB_SECRET_TOKEN_SPECS
+_SECRET_ASSIGN_RE: Final[re.Pattern[str]] = KB_SECRET_ASSIGN_RE
+_DB_URI_CRED_RE: Final[re.Pattern[str]] = KB_DB_URI_CRED_RE
 
 
 def _is_placeholder_secret(value: str) -> bool:
-    low = value.strip().lower()
-    if not low or set(low) <= {"*", "x", "."}:
-        return True
-    return any(marker in low for marker in _PLACEHOLDER_MARKERS)
-
-
-def iter_text_values(obj: Any, prefix: str = "") -> list[tuple[str, str]]:
-    """Thu thập đệ quy mọi cặp ``(field_path, text)`` từ cấu trúc lồng nhau để kiểm tra/khử bí mật."""
-    out: list[tuple[str, str]] = []
-    if isinstance(obj, str):
-        if obj:
-            out.append((prefix or "text", obj))
-    elif isinstance(obj, Mapping):
-        for k, v in obj.items():
-            sub_prefix = f"{prefix}.{k}" if prefix else str(k)
-            out.extend(iter_text_values(v, sub_prefix))
-    elif isinstance(obj, (list, tuple)):
-        for idx, v in enumerate(obj):
-            sub_prefix = f"{prefix}[{idx}]"
-            out.extend(iter_text_values(v, sub_prefix))
-    return out
-
-
-def find_secret_violations(fields_to_scan: Mapping[str, Any]) -> list[dict[str, str]]:
-    """Phát hiện chuỗi bí mật hoặc mật khẩu thực gán cứng; trả danh sách vi phạm (rỗng nếu an toàn)."""
-    violations: list[dict[str, str]] = []
-    for field_path, text in iter_text_values(fields_to_scan):
-        for label, detect_re, _redact_re, _replacement in _SECRET_TOKEN_SPECS:
-            if detect_re.search(text):
-                violations.append(
-                    {
-                        "field": field_path,
-                        "rule": label,
-                        "message": (
-                            f"Phát hiện chuỗi nghi ngờ là {label} tại trường {field_path}. "
-                            "Vui lòng xóa hoặc thay bằng placeholder trước khi lưu."
-                        ),
-                    }
-                )
-                return violations
-        for match in _SECRET_ASSIGN_RE.finditer(text):
-            candidate = match.group(2)
-            if not _is_placeholder_secret(candidate):
-                violations.append(
-                    {
-                        "field": field_path,
-                        "rule": "hardcoded_password",
-                        "message": (
-                            f"Phát hiện mật khẩu hoặc khóa bí mật gán cứng tại trường {field_path}. "
-                            "Vui lòng thay bằng placeholder trước khi lưu."
-                        ),
-                    }
-                )
-                return violations
-        for match in _DB_URI_CRED_RE.finditer(text):
-            candidate = match.group(2)
-            if not _is_placeholder_secret(candidate):
-                violations.append(
-                    {
-                        "field": field_path,
-                        "rule": "db_uri_credential",
-                        "message": (
-                            f"Phát hiện chuỗi kết nối CSDL chứa mật khẩu thực tại trường {field_path}. "
-                            "Vui lòng thay bằng placeholder trước khi lưu."
-                        ),
-                    }
-                )
-                return violations
-    return violations
+    return is_kb_placeholder_secret(value)
 
 
 def sanitize_blueprint_text(text: str) -> str:
     """Khử sạch khóa bí mật hoặc mật khẩu thực trước khi đóng gói tài liệu hệ thống."""
-    cleaned = text
-    for _label, _detect_re, redact_re, replacement in _SECRET_TOKEN_SPECS:
-        cleaned = redact_re.sub(replacement, cleaned)
-
-    def _mask_assign(match: re.Match[str]) -> str:
-        val = match.group(2)
-        if _is_placeholder_secret(val):
-            return match.group(0)
-        return f"{match.group(1)}<REDACTED_SECRET>{match.group(3)}"
-
-    def _mask_uri(match: re.Match[str]) -> str:
-        val = match.group(2)
-        if _is_placeholder_secret(val):
-            return match.group(0)
-        return f"{match.group(1)}<REDACTED_PASSWORD>{match.group(3)}"
-
-    cleaned = _SECRET_ASSIGN_RE.sub(_mask_assign, cleaned)
-    cleaned = _DB_URI_CRED_RE.sub(_mask_uri, cleaned)
-    return cleaned
+    return redact_kb_secrets(text)
 
 
 def _sanitize_nested_value(obj: Any) -> Any:
@@ -803,6 +677,8 @@ def _build_root_guide_markdown(
     skills_location: str,
     export_mode: str = DEFAULT_EXPORT_MODE,
     db_dialect: str = "",
+    table_count: int = 0,
+    blueprint_count: int = 0,
 ) -> str:
     """Sinh nội dung tệp chỉ dẫn gốc (`AGENTS.md`, `CLAUDE.md`, `.github/copilot-instructions.md`)."""
     profile = get_stack_profile(target_stack)
@@ -860,12 +736,19 @@ def _build_root_guide_markdown(
         ]
     )
     if export_mode == "SYSTEM_BLUEPRINT":
+        eff_bp_count = blueprint_count or sum(
+            1
+            for it in items
+            if str(it.get("category") or "").strip().upper() == "SCREEN_BLUEPRINT"
+        )
+        table_suffix = f" ({table_count} bảng)" if table_count > 0 else ""
+        bp_suffix = f" ({eff_bp_count} screen-blueprints)" if eff_bp_count > 0 else ""
         lines.extend(
             [
                 "- Tài liệu Sống hệ thống: `docs/PRD.md`, `docs/DESIGN_SYSTEM.md`, `designs/tokens.json`, `docs/specs/00_*.md .. 11_*.md`",
-                "- Bản đồ Schema CSDL đầy đủ (94 bảng): `system-blueprint/DATABASE_SCHEMA.md`",
+                f"- Bản đồ Schema CSDL đầy đủ{table_suffix}: `system-blueprint/DATABASE_SCHEMA.md`",
                 "- Bản đồ Liên kết & Tương tác Màn hình: `system-blueprint/SCREEN_INTERACTION_MAP.md`",
-                "- Hồ sơ chi tiết từng màn hình kèm Giải phẫu 5 khối: `screen-blueprints/<CODE>.md`",
+                f"- Hồ sơ chi tiết từng màn hình kèm Giải phẫu 5 khối{bp_suffix}: `screen-blueprints/<CODE>.md`",
                 "- Hướng dẫn quy trình chuyển đổi toàn hệ thống: `README_SYSTEM_BLUEPRINT.md`",
             ]
         )
@@ -1497,14 +1380,12 @@ def _md_table_cell(value: Any, *, fallback: str = "—") -> str:
     return text.replace("|", "\\|") if text else fallback
 
 
-def build_database_schema_blueprint_md(
+def _load_schema_manifest_and_counts(
     *,
     repo_root: Path | None = None,
     schema_manifest: Mapping[str, Any] | None = None,
-    target_stack: str = DEFAULT_STACK_CODE,
-    db_dialect: str = "PostgreSQL",
-) -> str:
-    """Sinh `system-blueprint/DATABASE_SCHEMA.md` đầy đủ từ `docs/data-model/schema-manifest.json`."""
+) -> tuple[Mapping[str, Any], list[Mapping[str, Any]], int, int]:
+    """Đọc `schema-manifest.json` và trả về `(manifest, tables, total_tables, total_columns)`."""
     manifest: Mapping[str, Any]
     if isinstance(schema_manifest, Mapping):
         manifest = schema_manifest
@@ -1512,7 +1393,10 @@ def build_database_schema_blueprint_md(
         root = repo_root or DEFAULT_REPO_ROOT
         manifest_path = root / "docs" / "data-model" / "schema-manifest.json"
         if manifest_path.is_file():
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                manifest = {"tables": []}
         else:
             manifest = {"tables": []}
 
@@ -1523,6 +1407,21 @@ def build_database_schema_blueprint_md(
     total_tables = len(tables)
     total_columns = sum(
         len(t.get("columns") or []) for t in tables if isinstance(t.get("columns"), Sequence)
+    )
+    return manifest, tables, total_tables, total_columns
+
+
+def build_database_schema_blueprint_md(
+    *,
+    repo_root: Path | None = None,
+    schema_manifest: Mapping[str, Any] | None = None,
+    target_stack: str = DEFAULT_STACK_CODE,
+    db_dialect: str = "PostgreSQL",
+) -> str:
+    """Sinh `system-blueprint/DATABASE_SCHEMA.md` đầy đủ từ `docs/data-model/schema-manifest.json`."""
+    manifest, tables, total_tables, total_columns = _load_schema_manifest_and_counts(
+        repo_root=repo_root,
+        schema_manifest=schema_manifest,
     )
 
     profile = get_stack_profile(target_stack)
@@ -1935,6 +1834,8 @@ def _build_system_blueprint_readme(
     item_count: int,
     blueprint_count: int,
     include_explorer_html: bool,
+    table_count: int = 0,
+    column_count: int = 0,
 ) -> str:
     """Sinh hướng dẫn chuyển đổi toàn hệ thống `README_SYSTEM_BLUEPRINT.md` cho chế độ `SYSTEM_BLUEPRINT`."""
     profile = get_stack_profile(target_stack)
@@ -1951,6 +1852,15 @@ def _build_system_blueprint_readme(
         adapter = AI_TARGET_ADAPTERS[key]
         target_lines.append(f"- **{adapter['name']}**: `{adapter['description']}`")
 
+    if table_count > 0 and column_count > 0:
+        schema_stats = f"đủ {table_count} bảng, {column_count} cột, PK/FK/Index"
+    elif table_count > 0:
+        schema_stats = f"đủ {table_count} bảng, PK/FK/Index"
+    else:
+        schema_stats = "đầy đủ bảng, cột, PK/FK/Index"
+
+    bp_step_suffix = f" ({blueprint_count} screen-blueprints)" if blueprint_count > 0 else ""
+
     lines: list[str] = [
         f"# System Blueprint Migration Guide — {project_name}",
         "",
@@ -1962,10 +1872,10 @@ def _build_system_blueprint_readme(
         "1. **Hiểu tổng thể & quy tắc AI đích**: đọc tệp cấu hình AI tương ứng (`AGENTS.md`, `CLAUDE.md`, `.cursor/rules/*.mdc`, `.github/copilot-instructions.md`, `.windsurf/rules/`):",
         *target_lines,
         "2. **Nắm toàn bộ nghiệp vụ & kiến trúc gốc**: đọc `docs/PRD.md`, `docs/DESIGN_SYSTEM.md`, `designs/tokens.json` và trọn bộ `docs/specs/00_*.md .. 11_*.md`.",
-        "3. **Sinh Schema CSDL & Migration đích**: đọc `system-blueprint/DATABASE_SCHEMA.md` (đủ 94 bảng, >1.300 cột, PK/FK/Index) để tạo Prisma/Drizzle/SQLAlchemy/EF Core schema tương ứng trên "
+        f"3. **Sinh Schema CSDL & Migration đích**: đọc `system-blueprint/DATABASE_SCHEMA.md` ({schema_stats}) để tạo Prisma/Drizzle/SQLAlchemy/EF Core schema tương ứng trên "
         f"**{resolved_db}**.",
         "4. **Nắm bản đồ liên màn hình & phân quyền**: đọc `system-blueprint/SCREEN_INTERACTION_MAP.md` (tuyến đường, menu RBAC, luồng chuyển màn hình và tóm tắt ma trận sự kiện).",
-        "5. **Triển khai từng màn hình theo thứ tự phụ thuộc**: đọc từng tệp `screen-blueprints/<CODE>.md` — mỗi tệp chứa đầy đủ **5 khối Giải phẫu Màn hình Sâu** (Layout/Components, Interaction Matrix, DTO/RBAC/Audit, Schema CSDL màn hình, State Machine) và **Cảnh báo Lỗi Nghiệp vụ bắt buộc bảo toàn 100%**.",
+        f"5. **Triển khai từng màn hình theo thứ tự phụ thuộc{bp_step_suffix}**: đọc từng tệp `screen-blueprints/<CODE>.md` — mỗi tệp chứa đầy đủ **5 khối Giải phẫu Màn hình Sâu** (Layout/Components, Interaction Matrix, DTO/RBAC/Audit, Schema CSDL màn hình, State Machine) và **Cảnh báo Lỗi Nghiệp vụ bắt buộc bảo toàn 100%**.",
     ]
     if include_explorer_html:
         lines.append(
@@ -2952,15 +2862,31 @@ html, body {
     return lines.join("\n");
   }
 
+  function isTaskArtifactItem(it) {
+    if (!it || typeof it !== "object") { return false; }
+    if (String(it.archetype_code || "").toUpperCase() === "TASK_ARTIFACT") { return true; }
+    var m = it.meta || {};
+    return String(m.artifact_kind || "").toUpperCase() === "TASK_ARTIFACT";
+  }
+
   function populateDynamicFilters() {
     var cats = {};
     var projs = {};
+    var hasTaskArtifacts = false;
     ALL_ITEMS.forEach(function (it) {
-      if (it.category) { cats[it.category] = true; }
+      if (isTaskArtifactItem(it)) {
+        hasTaskArtifacts = true;
+      } else if (it.category) {
+        cats[it.category] = true;
+      }
       if (it.project_code) { projs[it.project_code] = true; }
     });
+    if (hasTaskArtifacts) {
+      cats["TASK_ARTIFACT"] = true;
+    }
     Object.keys(cats).sort().forEach(function (c) {
-      var opt = el("option", "", c);
+      var lbl = c === "TASK_ARTIFACT" ? "Hồ sơ Task (TASK_ARTIFACT)" : c;
+      var opt = el("option", "", lbl);
       opt.value = c;
       elCat.appendChild(opt);
     });
@@ -2977,7 +2903,13 @@ html, body {
     for (var i = 0; i < ALL_ITEMS.length; i++) {
       var it = ALL_ITEMS[i];
       if (state.tier && String(it.scope_tier || "") !== state.tier) { continue; }
-      if (state.category && String(it.category || "") !== state.category) { continue; }
+      if (state.category) {
+        if (state.category === "TASK_ARTIFACT") {
+          if (!isTaskArtifactItem(it) && String(it.category || "") !== "TASK_ARTIFACT") { continue; }
+        } else {
+          if (isTaskArtifactItem(it) || String(it.category || "") !== state.category) { continue; }
+        }
+      }
       if (state.project && String(it.project_code || "") !== state.project) { continue; }
       if (q && SEARCH_INDEX[i].indexOf(q) === -1) { continue; }
       matched.push(it);
@@ -3025,15 +2957,19 @@ html, body {
   function findProjectQuickDocs(item) {
     var proj = String(item.project_code || "").toUpperCase();
     if (!proj) { return []; }
-    var found = { PRD: null, DESIGN_SYSTEM: null, PROMPT: null };
+    var found = { PRD: null, SPECS: null, DESIGN_SYSTEM: null, PROMPT: null };
     ALL_ITEMS.forEach(function (it) {
       if (!it || String(it.project_code || "").toUpperCase() !== proj || it.code === item.code) { return; }
       var m = it.meta || {};
-      if (it.archetype_code === "TASK_ARTIFACT" || m.artifact_kind === "TASK_ARTIFACT") { return; }
+      if (isTaskArtifactItem(it)) { return; }
       var role = String(m.doc_role || "").toUpperCase();
       var cat = String(it.category || "").toUpperCase();
-      if (!found.PRD && (role === "PRD" || String(it.code || "").toUpperCase().indexOf("_PRD") !== -1)) {
+      var codeUpper = String(it.code || "").toUpperCase();
+      var docPath = String(m.doc_path || it.source_ref || "").replace(/\\/g, "/");
+      if (!found.PRD && (role === "PRD" || codeUpper.indexOf("_PRD") !== -1)) {
         found.PRD = it;
+      } else if (!found.SPECS && (role === "SPEC" || codeUpper.indexOf("DOC_SPEC_") === 0 || docPath.indexOf("docs/specs/") === 0)) {
+        found.SPECS = it;
       } else if (!found.DESIGN_SYSTEM && (role === "DESIGN_SYSTEM" || cat === "DESIGN_SYSTEM")) {
         found.DESIGN_SYSTEM = it;
       } else if (!found.PROMPT && (role === "PROMPT" || cat === "PROMPT_TEMPLATE")) {
@@ -3042,6 +2978,7 @@ html, body {
     });
     var out = [];
     if (found.PRD) { out.push({ label: "PRD", item: found.PRD }); }
+    if (found.SPECS) { out.push({ label: "Specs", item: found.SPECS }); }
     if (found.DESIGN_SYSTEM) { out.push({ label: "DESIGN_SYSTEM", item: found.DESIGN_SYSTEM }); }
     if (found.PROMPT) { out.push({ label: "Prompt", item: found.PROMPT }); }
     return out;
@@ -3255,7 +3192,7 @@ html, body {
     var metaRow = el("div", "row-meta");
     metaRow.appendChild(el("span", "badge mono", item.code || ""));
     metaRow.appendChild(el("span", "badge", item.scope_tier || ""));
-    metaRow.appendChild(el("span", "badge badge-ok", item.category || ""));
+    metaRow.appendChild(el("span", "badge badge-ok", isTaskArtifactItem(item) ? "TASK_ARTIFACT" : (item.category || "")));
     metaRow.appendChild(el("span", "badge badge-warn", item.project_code || "GLOBAL"));
     headCard.appendChild(metaRow);
     var quickDocs = findProjectQuickDocs(item);
@@ -3419,7 +3356,7 @@ html, body {
       var meta = el("div", "row-meta");
       meta.appendChild(el("span", "mono", it.code || ""));
       meta.appendChild(el("span", "", it.scope_tier || ""));
-      meta.appendChild(el("span", "", it.category || ""));
+      meta.appendChild(el("span", "", isTaskArtifactItem(it) ? "TASK_ARTIFACT" : (it.category || "")));
       var pfCount = (Array.isArray(it.business_pitfalls) ? it.business_pitfalls.length : 0)
         + (Array.isArray(it.tech_pitfalls) ? it.tech_pitfalls.length : 0);
       if (pfCount > 0) {
@@ -3705,6 +3642,64 @@ def _compile_starter_kit_internal(
     files: dict[str, str] = {}
     binary_files: dict[str, bytes] = {}
 
+    screen_blueprints = [
+        it
+        for it in filtered_items
+        if str(it.get("category") or "").strip().upper() == "SCREEN_BLUEPRINT"
+    ]
+    blueprint_count = len(screen_blueprints)
+
+    _manifest_obj, _manifest_tables, total_tables, total_columns = _load_schema_manifest_and_counts(
+        repo_root=repo_root,
+        schema_manifest=schema_manifest,
+    )
+
+    attach_task_artifacts = export_mode == "SYSTEM_BLUEPRINT" and include_task_artifacts
+    attach_screenshots = export_mode == "SYSTEM_BLUEPRINT" and include_screenshots
+
+    if attach_screenshots:
+        binary_files.update(
+            _collect_system_blueprint_screenshots(screen_blueprints, repo_root=repo_root)
+        )
+
+    # Đảm bảo không để lọt đường dẫn ảnh gãy (ERR_FILE_NOT_FOUND) vào kb-explorer.html,
+    # kb-bundle.json và screen-blueprints/*.md khi gói xuất không đính kèm screenshots
+    # hoặc khi mục chứa ảnh không tồn tại / path traversal.
+    for item_copy in filtered_items:
+        meta_obj = item_copy.get("meta")
+        if not isinstance(meta_obj, dict):
+            continue
+        if not attach_screenshots:
+            if "screenshots" in meta_obj:
+                meta_obj["screenshots"] = []
+        elif isinstance(meta_obj.get("screenshots"), Sequence) and not isinstance(
+            meta_obj.get("screenshots"), (str, bytes)
+        ):
+            bundled_shots: list[Any] = []
+            for shot in meta_obj["screenshots"]:
+                rel_raw = (
+                    shot.get("rel_path")
+                    if isinstance(shot, Mapping)
+                    else (shot if isinstance(shot, str) else None)
+                )
+                if not isinstance(rel_raw, str):
+                    continue
+                rel_clean = rel_raw.strip().lstrip("/")
+                if (
+                    not rel_clean
+                    or "\x00" in rel_clean
+                    or "\\" in rel_clean
+                    or ".." in rel_clean
+                ):
+                    continue
+                try:
+                    zip_rel = _normalize_zip_path(f"screenshots/{rel_clean}")
+                except ValueError:
+                    continue
+                if zip_rel in binary_files:
+                    bundled_shots.append(shot)
+            meta_obj["screenshots"] = bundled_shots
+
     core_rule_item = _build_core_rule_item(project_name, target_stack)
     has_skill_item = any(
         str(it.get("category") or "").strip().upper() in _SKILL_CATEGORIES
@@ -3727,6 +3722,8 @@ def _compile_starter_kit_internal(
                     skills_location=".agents/skills/<slug>/SKILL.md",
                     export_mode=export_mode,
                     db_dialect=db_dialect,
+                    table_count=total_tables,
+                    blueprint_count=blueprint_count,
                 ),
             )
             core_compiled = preview_item_for_ai_target(
@@ -3757,6 +3754,8 @@ def _compile_starter_kit_internal(
                     skills_location=".claude/commands/<slug>.md",
                     export_mode=export_mode,
                     db_dialect=db_dialect,
+                    table_count=total_tables,
+                    blueprint_count=blueprint_count,
                 ),
             )
             core_compiled = preview_item_for_ai_target(
@@ -3798,6 +3797,8 @@ def _compile_starter_kit_internal(
                     skills_location=".github/prompts/*.prompt.md",
                     export_mode=export_mode,
                     db_dialect=db_dialect,
+                    table_count=total_tables,
+                    blueprint_count=blueprint_count,
                 ),
             )
             core_compiled = preview_item_for_ai_target(
@@ -3842,11 +3843,6 @@ def _compile_starter_kit_internal(
                 )
 
     # 2. Tài liệu theo chế độ đóng gói (`NEW_PROJECT` vs `SYSTEM_BLUEPRINT`)
-    screen_blueprints = [
-        it
-        for it in filtered_items
-        if str(it.get("category") or "").strip().upper() == "SCREEN_BLUEPRINT"
-    ]
     if include_scaffold:
         if export_mode == "SYSTEM_BLUEPRINT":
             for path, content in _build_system_blueprint_docs(
@@ -3859,7 +3855,7 @@ def _compile_starter_kit_internal(
                 "system-blueprint/DATABASE_SCHEMA.md",
                 build_database_schema_blueprint_md(
                     repo_root=repo_root,
-                    schema_manifest=schema_manifest,
+                    schema_manifest=_manifest_obj,
                     target_stack=target_stack,
                     db_dialect=db_dialect,
                 ),
@@ -3883,23 +3879,23 @@ def _compile_starter_kit_internal(
                 _put_unique_file(files, path, content)
 
     # 3. Hồ sơ màn hình tham chiếu (`screen-blueprints/<CODE>.md`) kèm 5 khối Deep Screen Anatomy
-    if export_mode == "SYSTEM_BLUEPRINT":
-        if include_task_artifacts:
-            _write_system_blueprint_task_artifacts(files, filtered_items)
-        if include_screenshots:
-            binary_files.update(
-                _collect_system_blueprint_screenshots(screen_blueprints, repo_root=repo_root)
-            )
+    if attach_task_artifacts:
+        _write_system_blueprint_task_artifacts(files, filtered_items)
 
     blueprint_vars: dict[str, str] = {"project_name": project_name}
     if raw_db_dialect:
         blueprint_vars["db_dialect"] = raw_db_dialect
-    blueprint_count = 0
-    for item in screen_blueprints:
-        blueprint_count += 1
-        safe_code = _safe_filename_code(str(item.get("code") or f"SCREEN_{blueprint_count}"))
+    for idx_bp, item in enumerate(screen_blueprints, start=1):
+        safe_code = _safe_filename_code(str(item.get("code") or f"SCREEN_{idx_bp}"))
+        item_for_prompt: Mapping[str, Any] = item
+        if not attach_task_artifacts and isinstance(item.get("meta"), Mapping) and item["meta"].get("related_tasks"):
+            cloned_bp = dict(item)
+            cloned_meta = dict(item["meta"])
+            cloned_meta["related_tasks"] = []
+            cloned_bp["meta"] = cloned_meta
+            item_for_prompt = cloned_bp
         compiled_bp = compile_prompt(
-            item,
+            item_for_prompt,
             target_stack=target_stack,
             variables=blueprint_vars,
             include_business_pitfalls=True,
@@ -3909,7 +3905,7 @@ def _compile_starter_kit_internal(
         if export_mode == "SYSTEM_BLUEPRINT":
             bp_md = _append_blueprint_cross_links(
                 bp_md,
-                item,
+                item_for_prompt,
                 files=files,
                 binary_files=binary_files,
             )
@@ -3970,6 +3966,8 @@ def _compile_starter_kit_internal(
                 item_count=len(filtered_items),
                 blueprint_count=blueprint_count,
                 include_explorer_html=include_explorer_html,
+                table_count=total_tables,
+                column_count=total_columns,
             ),
         )
     else:

@@ -175,14 +175,45 @@ def render_studio_header(
             size="sm",
         )
 
+    ds_info = model.get("data_source") or {}
+    ds_badge: Any = None
+    if ds_info:
+        ds_name = str(ds_info.get("name") or f"DS #{model.get('data_source_id')}")
+        if model.get("is_fallback_data_source"):
+            cfg_name = str(model.get("configured_data_source_name") or f"DS #{model.get('configured_data_source_id')}")
+            ds_badge = dmc.Tooltip(
+                label=f"Nguồn gốc '{cfg_name}' đang tắt; đang chạy tự động qua nguồn hoạt động '{ds_name}'.",
+                withArrow=True,
+                children=dmc.Badge(
+                    f"Nguồn: {ds_name} (thay thế)",
+                    color="warn",
+                    variant="light",
+                    size="sm",
+                    leftSection=DashIconify(icon="lucide:database-zap", width=12),
+                ),
+            )
+        else:
+            is_ds_ok = bool(ds_info.get("is_active", True))
+            ds_badge = dmc.Badge(
+                f"Nguồn: {ds_name}",
+                color="blue" if is_ds_ok else "crit",
+                variant="light",
+                size="sm",
+                leftSection=DashIconify(icon="lucide:database", width=12),
+            )
+
+    title_items: list[Any] = [
+        dmc.Title(str(model.get("name") or "Model Studio"), order=4, size=18, fw=600),
+        dmc.Badge(str(model.get("code") or ""), variant="outline", size="sm", className="rh-code"),
+        dmc.Badge(f"v{ver_no}", variant="light", size="sm"),
+        status_chip(ver_status, size="sm"),
+        pub_badge,
+    ]
+    if ds_badge is not None:
+        title_items.append(ds_badge)
+
     title_group = dmc.Group(
-        [
-            dmc.Title(str(model.get("name") or "Model Studio"), order=4, size=18, fw=600),
-            dmc.Badge(str(model.get("code") or ""), variant="outline", size="sm", className="rh-code"),
-            dmc.Badge(f"v{ver_no}", variant="light", size="sm"),
-            status_chip(ver_status, size="sm"),
-            pub_badge,
-        ],
+        title_items,
         gap="xs",
         align="center",
         style={"minWidth": 0, "flexWrap": "wrap"},
@@ -1334,7 +1365,8 @@ def handle_fetch_source_objects(
     force_refresh = bool(req.get("refresh"))
     objects = list(cached_objs or [])
     if force_refresh or not objects:
-        ds_id = int((bundle.get("model") or {}).get("data_source_id") or 0)
+        model_meta = bundle.get("model") or {}
+        ds_id = int(model_meta.get("configured_data_source_id") or model_meta.get("data_source_id") or 0)
         res = discover_source_objects(ctx, ds_id, enrich=True, force_refresh=force_refresh)
         if not res.ok or not res.data:
             return (

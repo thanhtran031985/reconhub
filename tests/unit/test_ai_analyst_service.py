@@ -569,7 +569,7 @@ def test_ai_analyst_multi_llm_from_ocr_provider(analyst_env: dict[str, Any]) -> 
     prov_oai._resolver = lambda _host, _port: ["93.184.216.34"]  # type: ignore[attr-defined]
     raw_txt, metrics = prov_oai.chat_completion([{"role": "user", "content": "test"}])
     assert '"summary":"ok"' in raw_txt
-    assert metrics == {"prompt_tokens": 12, "eval_tokens": 8}
+    assert metrics == {"prompt_tokens": 12, "eval_tokens": 8, "thinking_level": "auto"}
 
 
 _FAKE_REPLY_OK = (
@@ -968,8 +968,12 @@ def test_matrix_export_table_is_pivoted_not_flat() -> None:
     qdata, warning = _matrix_export_table(columns, rows, intent)
     assert warning is None
     assert qdata is not None
-    assert [c["label"] for c in qdata["columns"]] == ["Chi nhánh", "2026-01", "2026-02"]
-    assert qdata["rows"] == [{"__row_key": "Hà Nội", "__col_0": 100, "__col_1": 150}]
+    assert [c["label"] for c in qdata["columns"]] == ["Chi nhánh", "2026-01", "2026-02", "Tổng cộng"]
+    assert qdata["columns"][-1]["is_total"] is True
+    assert qdata["rows"] == [
+        {"__row_key": "Hà Nội", "__col_0": 100, "__col_1": 150, "__sum_0": 250},
+        {"__row_key": "Tổng cộng", "__is_total_row": True, "__col_0": 100, "__col_1": 150, "__sum_0": 250},
+    ]
 
 
 def test_matrix_chooses_unit_rows_and_date_columns_like_report_studio() -> None:
@@ -1155,3 +1159,549 @@ def test_compile_sql_preview_uses_intent_limit_not_export_cap(monkeypatch: pytes
     assert sql.endswith("LIMIT 10000")
     assert captured["intent_limit"] == 10000
     assert "export_max_rows" not in captured
+
+
+def test_thinking_level_mapping_and_ollama_fallback() -> None:
+    import json
+
+    import httpx
+
+    from app.engine.ocr_llm import (
+        AnthropicProvider,
+        GeminiNativeProvider,
+        LlmProviderConfig,
+        OllamaLocalProvider,
+        OpenAICompatibleProvider,
+    )
+    from app.schemas.ai_analyst import AiAnalystAskDTO
+
+    dto = AiAnalystAskDTO(session_id=1, question="test", thinking_level="HIGH")
+    assert dto.thinking_level == "high"
+
+    captured: list[dict[str, object]] = []
+
+    def _transport(body: dict[str, object]) -> httpx.MockTransport:
+        def _h(req: httpx.Request) -> httpx.Response:
+            captured.append(json.loads(req.content.decode("utf-8")))
+            return httpx.Response(200, json=body)
+
+        return httpx.MockTransport(_h)
+
+    oai = OpenAICompatibleProvider(
+        LlmProviderConfig(
+            code="OAI",
+            name="OAI",
+            provider_type="OPENAI_COMPATIBLE",
+            base_url="https://api.openai.com/v1",
+            model_name="o4-mini",
+            exec_mode="TEXT_ONLY",
+            api_key="k",
+        )
+    )
+    oai._resolver = lambda _h, _p: ["93.184.216.34"]  # type: ignore[attr-defined]
+    oai._transport = _transport(  # type: ignore[attr-defined]
+        {
+            "choices": [{"message": {"content": '{"ok": true}'}}],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 20,
+                "completion_tokens_details": {"reasoning_tokens": 12},
+            },
+        }
+    )
+    _, m_oai = oai.chat_completion([{"role": "user", "content": "hi"}], think_level="high")
+    assert captured[-1]["reasoning_effort"] == "high"
+    assert m_oai["thoughts_tokens"] == 12
+
+    gem_pro = GeminiNativeProvider(
+        LlmProviderConfig(
+            code="GEM",
+            name="GEM",
+            provider_type="GEMINI",
+            base_url="https://generativelanguage.googleapis.com",
+            model_name="gemini-2.5-pro",
+            exec_mode="TEXT_ONLY",
+            api_key="k",
+        )
+    )
+    assert gem_pro._thinking_budget("off") == 128
+    assert gem_pro._thinking_budget("high") == 4096
+
+    ant = AnthropicProvider(
+        LlmProviderConfig(
+            code="ANT",
+            name="ANT",
+            provider_type="ANTHROPIC",
+            base_url="https://api.anthropic.com",
+            model_name="claude-sonnet-4-5",
+            exec_mode="TEXT_ONLY",
+            api_key="k",
+        )
+    )
+    ant._resolver = lambda _h, _p: ["93.184.216.34"]  # type: ignore[attr-defined]
+    ant._transport = _transport(  # type: ignore[attr-defined]
+        {
+            "content": [{"type": "text", "text": '{"ok": true}'}],
+            "usage": {"input_tokens": 15, "output_tokens": 25},
+        }
+    )
+    ant.chat_completion([{"role": "user", "content": "hi"}], think_level="medium")
+    assert captured[-1]["thinking"] == {"type": "enabled", "budget_tokens": 2048}
+    assert "temperature" not in captured[-1]
+
+    ol_calls: list[object] = []
+    ol = OllamaLocalProvider(
+        LlmProviderConfig(
+            code="OL",
+            name="OL",
+            provider_type="OLLAMA_LOCAL",
+            base_url="http://127.0.0.1:11434",
+            model_name="qwen3:8b",
+            exec_mode="TEXT_ONLY",
+            allow_private_net=True,
+        )
+    )
+    client = ol._make_client(local_privacy_mode=True)
+
+    def _ol_h(req: httpx.Request) -> httpx.Response:
+        b = json.loads(req.content.decode("utf-8"))
+        ol_calls.append(b.get("think"))
+        if b.get("think") == "medium":
+            return httpx.Response(400, json={"error": "invalid think"})
+        return httpx.Response(200, json={"message": {"content": '{"ok": true}'}, "done": True})
+
+    client._transport = httpx.MockTransport(_ol_h)  # type: ignore[attr-defined]
+    resp = client.chat(model="qwen3:8b", messages=[{"role": "user", "content": "hi"}], think="medium")
+    assert ol_calls == ["medium", True]
+    assert resp.content == '{"ok": true}'
+
+
+def test_ask_question_forwards_thinking_level_and_respects_top_n_limit(analyst_env: dict[str, Any]) -> None:
+    """Mục 1 & 2: thinking_level đi xuyên tới LLM client và Top-N limit=1 chỉ trả 1 dòng cả ở chat lẫn export."""
+    import sqlite3
+
+    from app.schemas.ai_analyst import AiAnalystAskDTO
+    from app.services.ai_analyst import ask_question, delete_session, prepare_export_file
+
+    op1 = analyst_env["op1"]
+    sess_id = _create_demo_session(op1, "Phiên Top 1 & Thinking")
+
+    class _CaptureThinkingClient(_FakeOllamaClient):
+        def __init__(self, reply: str) -> None:
+            super().__init__(reply)
+            self.seen_think: list[Any] = []
+
+        def chat(self, **kwargs: Any) -> Any:
+            self.seen_think.append(kwargs.get("think"))
+            return super().chat(**kwargs)
+
+    top1_reply = (
+        '{"intent":{"dimensions":[{"field_id":11}],"measures":[{"measure_id":21}],'
+        '"sorts":[{"target_type":"MEASURE","id":21,"direction":"DESC"}],'
+        '"visual_type":"TABLE","limit":1},'
+        '"chart_spec":{"chart_type":"table","title":"Top 1 chi nhánh"},'
+        '"summary":"Chi nhánh cao nhất."}'
+    )
+    client = _CaptureThinkingClient(top1_reply)
+    res = ask_question(
+        op1,
+        AiAnalystAskDTO(session_id=sess_id, question="Top 1 chi nhánh doanh thu cao nhất?", thinking_level="high"),
+        ollama_client=client,  # type: ignore[arg-type]
+    )
+    assert res.ok, res.message
+    assert client.seen_think == ["high"]
+    qdata = res.data["query_result"]
+    assert qdata["total"] == 1
+    assert len(qdata["rows"]) == 1
+
+    msg_id = int(res.data["assistant_message"]["id"])
+    exp = prepare_export_file(op1, msg_id, "xlsx")
+    assert exp.ok, exp.message
+    assert exp.data["file_name"] == f"ai_analyst_msg_{msg_id}.xlsx"
+    assert op1.username in exp.data["file_path"]
+    delete_session(op1, sess_id)
+
+    # Kiểm tra sqlite3 vẫn bình thường (import không thừa)
+    assert sqlite3.sqlite_version
+
+
+def test_compile_sql_preview_oracle_dialect_and_rls_admin_bypass() -> None:
+    """Mục 3: _compile_sql_preview đọc đúng model.data_source.db_type='ORACLE' và qua được RLS ORG_SCOPE_HOOK với Admin."""
+    from app.schemas.semantic_query import SemanticQueryIntent
+    from app.services.ai_analyst import _compile_sql_preview
+
+    admin_ctx = Ctx(user_id=1, username="admin", full_name="Admin", roles=[Role.ADMIN])
+    bundle = {
+        "model": {"id": 10, "code": "DTP", "data_source": {"id": 2, "db_type": "ORACLE"}},
+        "version": {"id": 100, "status": "ACTIVE"},
+        "tables": [
+            {
+                "id": 1,
+                "alias": "fact",
+                "source_owner": "GMD_OWNER",
+                "source_object": "FACT_SALES",
+                "table_role": "FACT",
+                "fields": [
+                    {
+                        "id": 11,
+                        "table_id": 1,
+                        "field_code": "BRANCH_NAME",
+                        "source_column": "BRANCH_NAME",
+                        "data_type": "STRING",
+                        "field_role": "DIMENSION",
+                        "is_visible": True,
+                    },
+                    {
+                        "id": 14,
+                        "table_id": 1,
+                        "field_code": "AMOUNT",
+                        "source_column": "AMOUNT",
+                        "data_type": "NUMBER",
+                        "field_role": "MEASURE_CANDIDATE",
+                        "is_visible": True,
+                    },
+                ],
+            }
+        ],
+        "relationships": [],
+        "measures": [],
+        "rls_policies": [
+            {
+                "id": 1,
+                "table_id": 1,
+                "column_name": "BRANCH_NAME",
+                "policy_type": "ORG_SCOPE_HOOK",
+                "scope_attr": "ORG_CODE",
+                "admin_bypass": True,
+                "is_active": True,
+            }
+        ],
+    }
+    intent = SemanticQueryIntent(
+        model_version_id=100,
+        dimensions=[{"field_id": 11}],
+        measures=[{"field_id": 14, "aggregation": "SUM"}],
+    )
+    sql, _binds, _expl = _compile_sql_preview(bundle, intent, ctx=admin_ctx)
+    assert "FETCH FIRST" in sql
+    assert '"GMD_OWNER"."FACT_SALES"' in sql
+
+
+def test_sample_dimension_values_respects_rls_and_restricted_sensitivity(analyst_env: dict[str, Any]) -> None:
+    """Mục 5: sample_dimension_values lọc theo RLS OWNER_USERNAME, bỏ cột RESTRICTED và không rò cache giữa 2 user."""
+    from app.services.ai_analyst import invalidate_ai_analyst_sample_cache, sample_dimension_values
+    from tests.conftest import seed_perm_basics
+
+    seed_perm_basics(analyst_env["engine"], {1: ["ADMIN"], 2: ["OPERATOR"], 3: ["OPERATOR"]})
+    invalidate_ai_analyst_sample_cache()
+    op1 = analyst_env["op1"]
+    op2 = analyst_env["op2"]
+    bundle = {
+        "model": {"id": 10, "data_source_id": 1, "configured_data_source_id": 1},
+        "version": {"id": 100, "status": "ACTIVE"},
+        "tables": [
+            {
+                "id": 1,
+                "alias": "fact",
+                "source_object": "FACT_SALES_DEMO",
+                "is_visible": True,
+                "fields": [
+                    {
+                        "id": 11,
+                        "table_id": 1,
+                        "field_code": "BRANCH_NAME",
+                        "source_column": "BRANCH_NAME",
+                        "display_name": "Chi nhánh",
+                        "data_type": "STRING",
+                        "field_role": "DIMENSION",
+                        "is_visible": True,
+                        "is_filterable": True,
+                        "sensitivity": "NORMAL",
+                    },
+                    {
+                        "id": 15,
+                        "table_id": 1,
+                        "field_code": "SECRET_COL",
+                        "source_column": "BRANCH_NAME",
+                        "display_name": "Bí mật",
+                        "data_type": "STRING",
+                        "field_role": "DIMENSION",
+                        "is_visible": True,
+                        "is_filterable": True,
+                        "sensitivity": "RESTRICTED",
+                    },
+                ],
+            }
+        ],
+        "rls_policies": [
+            {
+                "id": 1,
+                "table_id": 1,
+                "column_name": "BRANCH_NAME",
+                "policy_type": "OWNER_USERNAME",
+                "admin_bypass": True,
+                "is_active": True,
+            }
+        ],
+    }
+    # Không truyền ctx -> fail-closed trên bảng có RLS
+    assert sample_dimension_values(bundle) == {}
+    # Cột RESTRICTED (15) không bao giờ được sample; bảng lọc theo OWNER_USERNAME='op1' -> không thấy 'Hà Nội'/'Đà Nẵng'
+    s_op1 = sample_dimension_values(bundle, ctx=op1)
+    assert 15 not in s_op1
+    assert s_op1 == {}
+    # Admin được admin_bypass -> thấy dữ liệu đầy đủ, và không làm ô nhiễm cache của op2
+    admin_ctx = Ctx(user_id=1, username="admin", full_name="Admin", roles=[Role.ADMIN])
+    s_admin = sample_dimension_values(bundle, ctx=admin_ctx)
+    assert 11 in s_admin and "Hà Nội" in s_admin[11]
+    assert sample_dimension_values(bundle, ctx=op2) == {}
+
+
+def test_verified_query_rbac_and_migration_0047_oracle_case_insensitive(analyst_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mục 4 & 5: chống user khác xóa/ghi đè Verified Query và kiểm tra migration 0047 với tên bảng lowercase kiểu Oracle."""
+    import importlib
+    from types import SimpleNamespace
+
+    from app.schemas.ai_analyst import AiAnalystAskDTO
+    from app.services.ai_analyst import (
+        ask_question,
+        delete_session,
+        remove_verified_query,
+        verify_analyst_message_query,
+    )
+
+    op1, op2 = analyst_env["op1"], analyst_env["op2"]
+    sess_id = _create_demo_session(op1, "Phiên RBAC VerifiedQ")
+    ask_res = ask_question(
+        op1,
+        AiAnalystAskDTO(session_id=sess_id, question="Doanh thu theo chi nhánh?"),
+        ollama_client=_FakeOllamaClient(_FAKE_REPLY_OK),  # type: ignore[arg-type]
+    )
+    assert ask_res.ok
+    msg_id = int(ask_res.data["assistant_message"]["id"])
+    saved = verify_analyst_message_query(op1, msg_id)
+    assert saved.ok
+    vq_id = int(saved.data["verified_query_id"])
+
+    # op2 không được xóa verified query do op1 tạo
+    del_idor = remove_verified_query(op2, vq_id)
+    assert not del_idor.ok and del_idor.code == ErrorCode.FORBIDDEN
+    assert remove_verified_query(op1, vq_id).ok
+    delete_session(op1, sess_id)
+
+    # Kiểm tra migration 0047 với Oracle inspector trả tên bảng chữ thường
+    mig = importlib.import_module("migrations.versions.0047_ai_analyst_verified_queries")
+    added_cols: list[tuple[str, str]] = []
+
+    class _FakeBatch:
+        def __init__(self, tbl: str) -> None:
+            self.tbl = tbl
+
+        def __enter__(self) -> _FakeBatch:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def add_column(self, col: Any) -> None:
+            added_cols.append((self.tbl, str(col.name)))
+
+    monkeypatch.setattr(mig.op, "get_bind", lambda: object())
+    monkeypatch.setattr(mig.op, "batch_alter_table", lambda tbl: _FakeBatch(tbl))
+    monkeypatch.setattr(
+        mig.sa,
+        "inspect",
+        lambda _b: SimpleNamespace(
+            get_table_names=lambda: ["recon_ai_analyst_verified_q", "recon_rpt_model_field", "recon_rpt_model_measure"],
+            get_columns=lambda _t: [{"name": "ID"}],
+        ),
+    )
+    mig.upgrade()
+    assert ("RECON_RPT_MODEL_FIELD", "AI_SYNONYMS") in added_cols
+    assert ("RECON_RPT_MODEL_MEASURE", "AI_SYNONYMS") in added_cols
+
+
+def test_matrix_totals_and_interactive_chip_reconfiguration(tmp_path: Path) -> None:
+    """Matrix nhiều chỉ số: tổng ngang theo từng measure, tổng dọc cuối bảng, chip lọc measure & đổi Hàng/Cột + xuất Word/Excel in đậm."""
+    from docx import Document
+
+    from app.engine.ai_analyst_export import export_ai_analyst_docx, export_ai_analyst_xlsx
+    from app.schemas.semantic_query import SemanticQueryIntent
+    from app.services.ai_analyst import (
+        _matrix_export_table,
+        apply_matrix_chip_toggle,
+        build_ai_analyst_matrix_preview,
+    )
+
+    columns = [
+        {"name": "ORG_CODE", "label": "Đơn vị", "data_type": "STRING"},
+        {"name": "CONT_SIZE", "label": "Kích cỡ", "data_type": "STRING"},
+        {"name": "MONTH", "label": "Tháng", "data_type": "STRING"},
+        {"name": "AMOUNT", "label": "Thành tiền", "data_type": "NUMBER"},
+        {"name": "TEU", "label": "TEU", "data_type": "NUMBER"},
+    ]
+    rows = [
+        {"ORG_CODE": "BDP", "CONT_SIZE": "20", "MONTH": "2026-01", "AMOUNT": 1000, "TEU": 2},
+        {"ORG_CODE": "BDP", "CONT_SIZE": "20", "MONTH": "2026-02", "AMOUNT": 1500, "TEU": 3},
+        {"ORG_CODE": "GML", "CONT_SIZE": "40", "MONTH": "2026-01", "AMOUNT": 2000, "TEU": 4},
+    ]
+    intent = SemanticQueryIntent.model_validate(
+        {
+            "model_version_id": 100,
+            "dimensions": [{"field_id": 11}, {"field_id": 12}, {"field_id": 13, "date_part": "MONTH"}],
+            "measures": [{"measure_id": 21}, {"measure_id": 22}],
+            "visual_type": "MATRIX",
+        }
+    )
+
+    # 1. Mặc định Tất cả chỉ số: tách riêng 2 cột tổng ngang cho Thành tiền và TEU (không cộng trộn VND + TEU)
+    pivot_all, warn_all = build_ai_analyst_matrix_preview(columns, rows, intent)
+    assert warn_all is None and pivot_all is not None
+    assert pivot_all["sum_col_labels"] == ["Tổng cộng · Thành tiền", "Tổng cộng · TEU"]
+    assert pivot_all["row_sums"] == [[2500, 5], [2000, 4]]
+    assert pivot_all["col_sums"] == [3000, 6, 1500, 3]
+    assert pivot_all["grand_sums"] == [4500, 9]
+
+    # 2. Bấm chip chọn riêng measure 'TEU' (idx=1) và đổi chiều 'Đơn vị' (idx=0) sang Cột, 'Tháng' (idx=2) về Hàng
+    opts = pivot_all["matrix_options"]
+    opts = apply_matrix_chip_toggle(3, 2, opts, axis="measure", idx="1")
+    opts = apply_matrix_chip_toggle(3, 2, opts, axis="col", idx="0")
+    opts = apply_matrix_chip_toggle(3, 2, opts, axis="row", idx="2")
+    assert opts == {"row_dims": [1, 2], "col_dims": [0], "measure_idx": 1}
+
+    pivot_teu, _ = build_ai_analyst_matrix_preview(columns, rows, intent, matrix_options=opts)
+    assert pivot_teu is not None
+    assert pivot_teu["col_headers"] == ["BDP", "GML"]
+    assert pivot_teu["sum_col_labels"] == ["Tổng cộng"]
+    assert pivot_teu["grand_sums"] == [9]
+
+    # 3. Xuất Word & Excel theo đúng cấu hình chip và kiểm tra in đậm dòng/cột Tổng cộng
+    exp_qdata, _ = _matrix_export_table(columns, rows, intent, matrix_options=opts)
+    assert exp_qdata is not None
+    xlsx_p = export_ai_analyst_xlsx(
+        tmp_path / "matrix_totals.xlsx",
+        title="Ma trận TEU",
+        question="TEU theo kích cỡ và đơn vị",
+        summary="Tóm tắt",
+        model_name="Doanh Thu",
+        compiled_sql="SELECT 1",
+        columns=exp_qdata["columns"],
+        rows=exp_qdata["rows"],
+    )
+    docx_p = export_ai_analyst_docx(
+        tmp_path / "matrix_totals.docx",
+        title="Ma trận TEU",
+        question="TEU theo kích cỡ và đơn vị",
+        summary="Tóm tắt",
+        model_name="Doanh Thu",
+        compiled_sql="SELECT 1",
+        columns=exp_qdata["columns"],
+        rows=exp_qdata["rows"],
+    )
+    assert xlsx_p.exists() and docx_p.exists()
+    doc = Document(str(docx_p))
+    tbl = doc.tables[0]
+    # Ô cột Tổng cộng của dòng dữ liệu đầu và ô dòng Tổng cộng cuối đều phải bold
+    assert all(run.bold for run in tbl.cell(1, len(exp_qdata["columns"]) - 1).paragraphs[0].runs)
+    assert all(run.bold for run in tbl.cell(len(exp_qdata["rows"]), 0).paragraphs[0].runs)
+
+
+def test_timeout_400s_retry_503_thinking_auto_extra_config_and_clean_history() -> None:
+    """Kiểm tra: mặc định timeout 400s, tự retry HTTP 503, tôn trọng extra_config.thinking_level khi UI=auto, tách thought parts và lọc sạch lịch sử lỗi."""
+    import json
+
+    import httpx
+
+    from app.engine.ai_analyst_planner import _detect_needed_capabilities
+    from app.engine.ocr_llm import GeminiNativeProvider, LlmProviderConfig
+    from app.services.ai_analyst import (
+        DEFAULT_AI_ANALYST_TIMEOUT_SEC,
+        _build_clean_history_pairs,
+        _instantiate_provider_row,
+    )
+
+    assert DEFAULT_AI_ANALYST_TIMEOUT_SEC == 400
+    prov_client, _, _ = _instantiate_provider_row(
+        {
+            "ID": 2,
+            "CODE": "GEMINI",
+            "NAME": "GEMNINI API",
+            "PROVIDER_TYPE": "GEMINI",
+            "BASE_URL": "https://generativelanguage.googleapis.com/v1beta",
+            "MODEL_NAME": "gemini-flash-latest",
+            "EXEC_MODE": "TEXT_ONLY",
+            "TIMEOUT_SEC": 60,
+            "ALLOW_PRIVATE_NET": "N",
+            "EXTRA_CONFIG_JSON": '{"thinking_level": "low"}',
+        }
+    )
+    assert prov_client.config.timeout_sec == 400
+
+    # Gemini: retry 2 lần HTTP 503 rồi thành công ở lần 3; think_level='auto' đọc extra_config.thinking_level='low' (budget=256); tách thought part khỏi JSON
+    attempts = 0
+    captured_bodies: list[dict[str, Any]] = []
+
+    def _gem_handler(req: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        captured_bodies.append(json.loads(req.content.decode("utf-8")))
+        if attempts < 3:
+            return httpx.Response(503, text="The model is overloaded. Please try again later.")
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"thought": True, "text": "Phân tích trường ORG_CODE và INVOICE_DATE..."},
+                                {"text": '{"intent_status":"READY","intent":{"dimensions":[{"field_id":1}]}}'},
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 30, "thoughtsTokenCount": 42},
+            },
+        )
+
+    gem = GeminiNativeProvider(
+        LlmProviderConfig(
+            code="GEMINI",
+            name="GEMNINI API",
+            provider_type="GEMINI",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            model_name="gemini-flash-latest",
+            timeout_sec=400,
+            extra_config={"thinking_level": "low"},
+        ),
+        transport=httpx.MockTransport(_gem_handler),
+        resolver=lambda _h, _p: ["142.250.199.10"],
+    )
+    raw_txt, metrics = gem.chat_completion([{"role": "user", "content": "Doanh thu?"}], think_level="auto")
+    assert attempts == 3
+    assert captured_bodies[-1]["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 256}
+    assert raw_txt == '{"intent_status":"READY","intent":{"dimensions":[{"field_id":1}]}}'
+    assert metrics["thinking_level"] == "low"
+    assert metrics["thoughts_tokens"] == 42
+    assert "ORG_CODE" in metrics["thoughts_preview"]
+
+    # Lọc sạch lịch sử hội thoại: bỏ tin USER mồ côi của các lượt lỗi 503/timeout
+    prev_msgs = [
+        {"ROLE": "USER", "STATUS": "OK", "CONTENT": "Câu 1 thành công"},
+        {"ROLE": "ASSISTANT", "STATUS": "OK", "CONTENT": "Trả lời 1"},
+        {"ROLE": "USER", "STATUS": "OK", "CONTENT": "Câu 2 bị 503"},
+        {"ROLE": "ASSISTANT", "STATUS": "ERROR", "CONTENT": "Lỗi HTTP 503"},
+        {"ROLE": "USER", "STATUS": "OK", "CONTENT": "Câu 3 bị timeout"},
+        {"ROLE": "ASSISTANT", "STATUS": "ERROR", "CONTENT": "Timeout 60s"},
+    ]
+    assert _build_clean_history_pairs(prev_msgs) == [
+        {"role": "user", "content": "Câu 1 thành công"},
+        {"role": "assistant", "content": "Trả lời 1"},
+    ]
+
+    # Câu hỏi tổng hợp thường không bị bơm nhầm having / rank_spec
+    caps_simple = _detect_needed_capabilities("tổng hợp doanh thu theo từng chi nhánh và từng tháng trong năm 2026", None)
+    assert "having" not in caps_simple
+    assert "rank_spec" not in caps_simple
+    caps_rank = _detect_needed_capabilities("top 3 khách hàng doanh thu cao nhất mỗi chi nhánh", None)
+    assert "rank_spec" in caps_rank

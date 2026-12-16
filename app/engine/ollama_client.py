@@ -490,7 +490,7 @@ class OllamaRuntimeClient:
         format_schema: dict[str, Any] | str | None = None,
         options: dict[str, Any] | None = None,
         keep_alive: str | int | None = None,
-        think: bool | None = None,
+        think: bool | str | None = None,
     ) -> OllamaChatResponse:
         """Gửi yêu cầu ``POST /api/chat`` (non-streaming) hỗ trợ Structured Outputs & Vision."""
         clean_model = model.strip()
@@ -525,6 +525,12 @@ class OllamaRuntimeClient:
 
         started = time.perf_counter()
         resp = self._request_raw("POST", "/api/chat", json_body=payload)
+
+        # Fallback an toàn nếu phiên bản Ollama cũ không hỗ trợ mức think dạng chuỗi ("low"|"medium"|"high")
+        if resp.status_code == 400 and isinstance(think, str):
+            payload = dict(payload)
+            payload["think"] = True
+            resp = self._request_raw("POST", "/api/chat", json_body=payload)
 
         # Fallback an toàn nếu phiên bản Ollama cũ không hỗ trợ JSON Schema object ở tham số format
         if resp.status_code == 400 and isinstance(format_schema, dict):

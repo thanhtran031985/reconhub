@@ -92,10 +92,9 @@ Bảng tổng các task, chia theo giai đoạn GĐ0–GĐ3 (docs/PRD.md Phần 
 | 1010 | [1010-bug-analytics-report-and-safe-export](1010-bug-analytics-report-and-safe-export/task.md) — GĐ2 (2/2): Dashboard KPI & Báo cáo Tiến độ Fix Bug theo Team + Xuất CSV/Excel an toàn | ✅ | 1006, 1008, 1009 | feat/1010-bug-analytics-report-and-safe-export |
 | 1011 | [1011-ops-bug-chat-tree-and-workflow-polish](1011-ops-bug-chat-tree-and-workflow-polish/task.md) — Nâng cấp Chat trao đổi kèm File, Cây Cha–Con & Rollup %, Slider Tiến độ, Triage đầy đủ & Tự hoàn tất | ✅ | 1005, 1006, 1007, 1008 | feat/1011-ops-bug-chat-tree-and-workflow-polish |
 | 1012 | [1012-ai-analyst-accuracy-and-semantic-sql](1012-ai-analyst-accuracy-and-semantic-sql/task.md) — Nâng cấp Độ chính xác Nghiệp vụ AI Analyst & Mở rộng Semantic SQL Compiler (Đợt 1–3) | ✅ | 108, 109, 129, 1003, 1004 | feat/1012-ai-analyst-accuracy-and-semantic-sql |
+| 1013 | [1013-semantic-model-runtime-active-datasource](1013-semantic-model-runtime-active-datasource/task.md) — Phân giải Data Source đang Active lúc Runtime cho Semantic Model | ✅ | 02, 106, 107, 108, 109, 1003 | feat/1013-semantic-model-runtime-active-datasource |
 
 Thiết kế: 11 màn (designs/components/Screen01–Screen11), 13 thành phần, Gallery. Giao diện dựng bằng Dash Mantine Components.
-
-## Thứ tự làm đề xuất
 - **00 → 01 → 02** nền: repo Python trên Windows, SQLite + Alembic, người dùng và đăng nhập, Data Source Oracle qua VPN.
 - **03 → 04 → 05 → 06 → 07** engine và template (04 làm song song với 01–03 được). Xong 07: `uv run poe demo-run` chạy DTP end-to-end, có xóa dữ liệu tạm theo yêu cầu.
 - **08 → 09, 10, 11 → 12** giao diện MVP. Xong 12 đưa lên UAT.

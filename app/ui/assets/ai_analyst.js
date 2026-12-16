@@ -1,7 +1,18 @@
-/* Hỗ trợ Enter gửi (chống gửi trùng), cuộn mượt vùng live & đếm giây nhẹ cho /ai-analyst. */
+/* Hỗ trợ Enter/Click gửi (chống gửi trùng, phản hồi tức thì), cuộn mượt vùng live & đếm giây nhẹ cho /ai-analyst. */
 (function () {
   if (window.__aiAnalystKeyBound) return;
   window.__aiAnalystKeyBound = true;
+
+  function markSendInFlight(btn) {
+    btn.dataset.inFlight = "1";
+    btn.classList.add("is-sending");
+    window.setTimeout(function () {
+      if (btn) {
+        btn.dataset.inFlight = "0";
+        btn.classList.remove("is-sending");
+      }
+    }, 1500);
+  }
 
   document.addEventListener(
     "keydown",
@@ -13,16 +24,28 @@
         var btn = document.getElementById("ai-analyst-btn-send");
         if (!btn || btn.disabled || btn.dataset.inFlight === "1") return;
         if (!String(target.value || "").trim()) return;
-        btn.dataset.inFlight = "1";
-        btn.classList.add("is-sending");
-        window.setTimeout(function () {
-          if (btn) {
-            btn.dataset.inFlight = "0";
-            btn.classList.remove("is-sending");
-          }
-        }, 1200);
         btn.click();
       }
+    },
+    true
+  );
+
+  document.addEventListener(
+    "click",
+    function (e) {
+      var target = e.target;
+      var btn = target && target.closest ? target.closest("#ai-analyst-btn-send") : null;
+      if (!btn) return;
+      if (btn.disabled || btn.dataset.inFlight === "1") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
+      var input = document.getElementById("ai-analyst-question-input");
+      if (!input || !String(input.value || "").trim()) return;
+      window.setTimeout(function () {
+        markSendInFlight(btn);
+      }, 0);
     },
     true
   );

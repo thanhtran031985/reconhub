@@ -1035,16 +1035,19 @@ def _resolve_lov_options(
             raise ServiceError(
                 ErrorCode.VALIDATION_ERROR, "LOV SQL cần Data Source và SQL_TEXT."
             )
+        from app.services.source_conn import resolve_active_data_source_id
+
+        eff_ds_id, _ = resolve_active_data_source_id(int(ds_id))
         cache_seconds = int(lov.get("cache_seconds") or 0)
         max_rows = int(lov.get("max_rows") or 5000)
         timeout = int((version_row or {}).get("TIMEOUT_SEC") or 300)
-        cache_key = _lov_cache_key(ds_id, sql_text, dep_values)
+        cache_key = _lov_cache_key(eff_ds_id, sql_text, dep_values)
         if cache_seconds > 0:
             with engine.connect() as conn:
                 cached, is_fresh = _read_lov_cache(conn, cache_key)
             if cached is not None and is_fresh:
                 return cached
-        described = describe_report_sql(ds_id, sql_text, timeout)
+        described = describe_report_sql(eff_ds_id, sql_text, timeout)
         names = [str(c["name"]).upper() for c in described["columns"]]
         if "VALUE" not in names or "LABEL" not in names:
             raise ServiceError(
@@ -1059,7 +1062,7 @@ def _resolve_lov_options(
                 f"SQL LOV cần giá trị cho bind :{missing[0]}.",
             )
         options = _execute_lov_sql(
-            ds_id,
+            eff_ds_id,
             sql_text,
             {b: dep_values[b] for b in binds},
             timeout,

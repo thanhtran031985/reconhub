@@ -661,3 +661,209 @@ def test_fan_out_warning_when_sum_parent_over_one_to_many_join() -> None:
     )
     resolved = resolve_semantic_plan(intent, bundle)
     assert any("fan-out" in w for w in resolved.warnings)
+
+
+def test_calculated_measure_with_local_filter_pushes_case_when() -> None:
+    """Mục 6: filter cục bộ trên CALCULATED measure đẩy xuống từng phép tổng hợp lá, không nuốt filter."""
+    bundle = _bundle()
+    bundle["measures"].append(
+        {
+            "id": 22,
+            "code": "AVG_TICKET",
+            "name": "Giá trị TB",
+            "measure_type": "CALCULATED",
+            "table_id": 1,
+            "base_field_id": None,
+            "aggregation": None,
+            "expr_json": {
+                "op": "DIV",
+                "left": {"op": "SUM", "arg": {"op": "FIELD", "field_id": 14}},
+                "right": {"op": "SUM", "arg": {"op": "FIELD", "field_id": 17}},
+            },
+            "is_visible": True,
+        }
+    )
+    rows = [
+        _row("HN", 100, status="PAID", qty=2),
+        _row("HN", 200, status="PAID", qty=3),
+        _row("HN", 900, status="CANCELLED", qty=1),
+    ]
+    intent = SemanticQueryIntent.model_validate(
+        {
+            "model_version_id": 100,
+            "dimensions": [{"field_id": 11}],
+            "measures": [
+                {
+                    "measure_id": 22,
+                    "alias": "PAID_UNIT_PRICE",
+                    "filter": {"field_id": 15, "operator": "=", "value": "PAID"},
+                }
+            ],
+            "visual_type": "TABLE",
+            "limit": 100,
+        }
+    )
+    resolved = resolve_semantic_plan(intent, bundle)
+    plan_sq = compile_semantic_query(resolved, intent, username="admin", dialect="SQLITE")
+    con = sqlite3.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE FACT_SALES (BRANCH_NAME TEXT, TX_DATE TEXT, AMOUNT NUMBER, "
+            "STATUS TEXT, REGION TEXT, QTY NUMBER, NOTE TEXT, PRODUCT TEXT)"
+        )
+        con.executemany(f"INSERT INTO FACT_SALES ({', '.join(_COLUMNS)}) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        out = con.execute(plan_sq.sql, _prepare_binds("SQLITE", plan_sq.binds, plan_sq.bind_types)).fetchall()
+    finally:
+        con.close()
+    # Chỉ tính 2 dòng PAID: (100+200) / (2+3) = 60.0 (không bị dòng CANCELLED 900 làm lệch).
+    assert out == [("HN", 60.0)]
+
+
+def test_fan_out_warning_with_schema_many_to_one_reverse_and_dim_sum() -> None:
+    """Mục 7: cảnh báo fan-out hoạt động với CARDINALITY='MANY_TO_ONE' chuẩn schema DB."""
+    bundle = _bundle()
+    bundle["tables"].append(
+        {
+            "id": 2,
+            "alias": "dim_branch",
+            "source_object": "DIM_BRANCH",
+            "table_role": "DIMENSION",
+            "is_visible": True,
+            "fields": [
+                {
+                    "id": 31,
+                    "table_id": 2,
+                    "field_code": "BRANCH_NAME",
+                    "source_column": "BRANCH_NAME",
+                    "display_name": "BRANCH_NAME",
+                    "data_type": "STRING",
+                    "field_role": "KEY",
+                    "is_visible": True,
+                    "is_filterable": True,
+                    "default_agg": None,
+                },
+                {
+                    "id": 32,
+                    "table_id": 2,
+                    "field_code": "CREDIT_LIMIT",
+                    "source_column": "CREDIT_LIMIT",
+                    "display_name": "CREDIT_LIMIT",
+                    "data_type": "NUMBER",
+                    "field_role": "MEASURE_CANDIDATE",
+                    "is_visible": True,
+                    "is_filterable": True,
+                    "default_agg": "SUM",
+                },
+            ],
+        }
+    )
+    # Quan hệ chuẩn DB: FACT_SALES (N) -> DIM_BRANCH (1)
+    bundle["relationships"] = [
+        {
+            "id": 41,
+            "name": "fact_to_branch",
+            "from_table_id": 1,
+            "from_column": "BRANCH_NAME",
+            "to_table_id": 2,
+            "to_column": "BRANCH_NAME",
+            "cardinality": "MANY_TO_ONE",
+            "join_type": "LEFT_OUTER",
+            "cross_filter": "SINGLE",
+            "is_active": True,
+        }
+    ]
+    # Trường hợp A: Root là FACT, tính SUM trên cột của bảng DIMENSION đầu '1' -> bị nhân bản theo số dòng Fact.
+    intent_dim_sum = SemanticQueryIntent.model_validate(
+        {
+            "model_version_id": 100,
+            "dimensions": [{"field_id": 15}],
+            "measures": [{"field_id": 32, "aggregation": "SUM", "alias": "SUM_LIMIT"}],
+        }
+    )
+    res_a = resolve_semantic_plan(intent_dim_sum, bundle)
+    assert any("fan-out" in w for w in res_a.warnings)
+
+    # Trường hợp B: Không chọn Fact, chỉ chọn DIM làm root và nối ngược sang FACT (không bảng FACT nào -> root là DIM)
+    bundle_no_fact = _bundle()
+    bundle_no_fact["tables"][0]["table_role"] = "DIMENSION"
+    bundle_no_fact["tables"].append(bundle["tables"][1])
+    bundle_no_fact["relationships"] = [
+        {
+            "id": 42,
+            "name": "lines_to_dim",
+            "from_table_id": 1,
+            "from_column": "BRANCH_NAME",
+            "to_table_id": 2,
+            "to_column": "BRANCH_NAME",
+            "cardinality": "MANY_TO_ONE",
+            "join_type": "INNER",
+            "cross_filter": "SINGLE",
+            "is_active": True,
+        }
+    ]
+    intent_rev = SemanticQueryIntent.model_validate(
+        {
+            "model_version_id": 100,
+            "dimensions": [{"field_id": 11}],
+            "measures": [{"field_id": 32, "aggregation": "SUM", "alias": "SUM_LIMIT"}],
+        }
+    )
+    res_b = resolve_semantic_plan(intent_rev, bundle_no_fact)
+    assert any("fan-out" in w for w in res_b.warnings)
+
+
+def test_period_over_period_handles_sparse_missing_months() -> None:
+    """Mục 8: dữ liệu khuyết tháng không làm LAG so nhầm sang tháng sai."""
+    month_dim = [{"field_id": 12, "date_part": "MONTH", "alias": "TX_MONTH"}]
+    # Khuyết 2025-02..2025-12 và khuyết 2026-02
+    rows = [
+        _row("HN", 999, tx_date="2024-12-10"),
+        _row("HN", 100, tx_date="2025-01-10"),
+        _row("HN", 150, tx_date="2026-01-10"),
+        _row("HN", 200, tx_date="2026-03-10"),
+    ]
+    res_yoy, _sq, _ora = _run(
+        {
+            "dimensions": month_dim,
+            "measures": [{"measure_id": 21}],
+            "calculations": [
+                {
+                    "calc_type": "PERIOD_OVER_PERIOD",
+                    "measure_alias": "TOTAL_AMOUNT",
+                    "alias": "YOY_PREV",
+                    "compare_mode": "SAME_PERIOD_LAST_YEAR",
+                    "output_metric": "PREVIOUS_VALUE",
+                }
+            ],
+            "visual_type": "TABLE",
+            "limit": 100,
+        },
+        rows,
+    )
+    by_m_yoy = {r["TX_MONTH"]: r["YOY_PREV"] for r in res_yoy}
+    # 2026-01 phải khớp 2025-01 (100), không lấy nhầm 2024-12 (999); 2026-03 thiếu 2025-03 -> None
+    assert by_m_yoy["2026-01"] == 100
+    assert by_m_yoy["2026-03"] is None
+
+    res_pop, _sq2, _ora2 = _run(
+        {
+            "dimensions": month_dim,
+            "measures": [{"measure_id": 21}],
+            "calculations": [
+                {
+                    "calc_type": "PERIOD_OVER_PERIOD",
+                    "measure_alias": "TOTAL_AMOUNT",
+                    "alias": "PREV_VAL",
+                    "compare_mode": "PREVIOUS_PERIOD",
+                    "output_metric": "PREVIOUS_VALUE",
+                }
+            ],
+            "visual_type": "TABLE",
+            "limit": 100,
+        },
+        rows,
+    )
+    by_m_pop = {r["TX_MONTH"]: r["PREV_VAL"] for r in res_pop}
+    # 2025-01 liền sau 2024-12 -> 999; 2026-03 thiếu 2026-02 -> None (không lấy nhầm 2026-01)
+    assert by_m_pop["2025-01"] == 999
+    assert by_m_pop["2026-03"] is None

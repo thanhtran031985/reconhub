@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+from decimal import Decimal
 from typing import Any, cast
 
 import dash
@@ -28,6 +29,11 @@ from app.schemas.ai_analyst import (
     AiAnalystSessionCreateDTO,
 )
 from app.services.ai_analyst import (
+    DEFAULT_AI_ANALYST_TIMEOUT_SEC,
+    _decimal_to_py_num,
+    _to_decimal_num,
+    compute_matrix_totals,
+    configure_message_matrix_view,
     create_session,
     delete_session,
     get_cached_query_result,
@@ -38,6 +44,7 @@ from app.services.ai_analyst import (
     list_active_models_for_analyst,
     list_ollama_models_for_analyst,
     list_sessions,
+    normalize_matrix_options,
     retest_message,
     save_model_ai_fields_config,
     start_ask_job,
@@ -70,6 +77,14 @@ _SAMPLE_QUESTIONS: tuple[str, ...] = (
     "Top 5 đơn vị có giá trị cao nhất",
 )
 _TABLE_PAGE_SIZE = 20
+
+_ANALYST_THINKING_OPTIONS: list[dict[str, str]] = [
+    {"label": "Think: Auto", "value": "auto"},
+    {"label": "Think: Off", "value": "off"},
+    {"label": "Think: Low", "value": "low"},
+    {"label": "Think: Medium", "value": "medium"},
+    {"label": "Think: High", "value": "high"},
+]
 
 
 def _no_permission_view() -> Any:
@@ -192,13 +207,203 @@ def _render_dmc_table(
     return html.Div([html.Div(tbl, className="ai-analyst-chat-table-wrap"), pager])
 
 
-def _render_matrix_dmc_table(pivot: dict[str, Any], *, truncated: bool = False) -> Any:
-    """Vẽ Ma trận bằng dmc.Table (không AG Grid), đồng nhất bảng kết quả thường.
+def _matrix_pill_chip(*, msg_id: int, axis: str, idx: str, label: str, active: bool) -> Any:
+    """Chip dạng viên thuốc Mantine v8 (có icon check khi đang chọn, chuẩn Sáng/Tối không phụ thuộc cache CSS)."""
+    return dmc.Button(
+        label,
+        id={"type": "ai-analyst-matrix-chip", "msg_id": int(msg_id), "axis": axis, "idx": idx},
+        size="compact-xs",
+        radius="xl",
+        variant="light" if active else "default",
+        color="blue" if active else "gray",
+        fw=700 if active else 500,
+        leftSection=DashIconify(icon="lucide:check", width=12) if active else None,
+        className="ai-analyst-matrix-chip" + (" ai-analyst-matrix-chip-active" if active else ""),
+    )
 
-    Header cột căn giữa, số căn phải có dấu phân cách nghìn; cột hàng đầu
-    tiên dính trái và header dính trên khi cuộn trong bong bóng chat (CSS
-    ``.ai-analyst-matrix-table``), cuộn ngang nằm trong khung bảng.
-    """
+
+def _render_visual_chip_controls(
+    *,
+    avail_dims: list[dict[str, Any]],
+    avail_measures: list[dict[str, Any]],
+    options: dict[str, Any],
+    msg_id: int | None,
+    visual_kind: str = "matrix",
+) -> Any:
+    """Thanh chip Mantine v8 dùng chung cho Matrix và mọi loại Biểu đồ (Bar/Line/Pie/KPI)."""
+    if msg_id is None:
+        return None
+    vkind = visual_kind.lower()
+    show_measures = len(avail_measures) >= 2
+    show_row_dims = vkind in ("matrix", "bar", "line", "pie") and len(avail_dims) >= 2
+    show_col_dims = vkind in ("matrix", "bar", "line") and len(avail_dims) >= 2
+    if not (show_measures or show_row_dims or show_col_dims):
+        return None
+
+    row_dims = [int(x) for x in (options.get("row_dims") or []) if isinstance(x, int)]
+    col_dims = [int(x) for x in (options.get("col_dims") or []) if isinstance(x, int)]
+    series_none = bool(options.get("series_none")) and vkind in ("bar", "line")
+    raw_sel_m = options.get("measure_idx")
+    sel_m: int | None = int(raw_sel_m) if isinstance(raw_sel_m, int) and not isinstance(raw_sel_m, bool) else None
+    if vkind == "pie" and sel_m is None and avail_measures:
+        sel_m = int(avail_measures[0]["idx"])
+
+    sections: list[Any] = []
+    if show_measures:
+        m_chips: list[Any] = []
+        if vkind != "pie":
+            m_chips.append(
+                _matrix_pill_chip(
+                    msg_id=int(msg_id),
+                    axis="measure",
+                    idx="all",
+                    label="Tất cả",
+                    active=(sel_m is None),
+                )
+            )
+        for m in avail_measures:
+            mi = int(m["idx"])
+            mlbl = str(m.get("label") or f"Chỉ số {mi + 1}")
+            m_chips.append(
+                _matrix_pill_chip(
+                    msg_id=int(msg_id),
+                    axis="measure",
+                    idx=str(mi),
+                    label=mlbl,
+                    active=(sel_m == mi),
+                )
+            )
+        sections.append(
+            dmc.Group(
+                gap="xs",
+                wrap="wrap",
+                align="center",
+                className="ai-analyst-matrix-chip-group",
+                children=[
+                    dmc.Group(
+                        gap=4,
+                        wrap="nowrap",
+                        align="center",
+                        children=[
+                            DashIconify(icon="lucide:sigma", width=13),
+                            dmc.Text("Chỉ số:", size="xs", fw=700, c="dimmed"),
+                        ],
+                    ),
+                    dmc.Group(gap=6, wrap="wrap", align="center", children=m_chips),
+                ],
+            )
+        )
+
+    if show_row_dims:
+        row_title = "Hàng:" if vkind == "matrix" else ("Nhóm:" if vkind == "pie" else "Hàng (Trục X):")
+        r_chips = [
+            _matrix_pill_chip(
+                msg_id=int(msg_id),
+                axis="row",
+                idx=str(int(d["idx"])),
+                label=str(d.get("label") or f"Chiều {int(d['idx']) + 1}"),
+                active=(int(d["idx"]) in row_dims),
+            )
+            for d in avail_dims
+        ]
+        if sections:
+            sections.append(dmc.Divider(orientation="vertical"))
+        sections.append(
+            dmc.Group(
+                gap="xs",
+                wrap="wrap",
+                align="center",
+                className="ai-analyst-matrix-chip-group",
+                children=[
+                    dmc.Group(
+                        gap=4,
+                        wrap="nowrap",
+                        align="center",
+                        children=[
+                            DashIconify(icon="lucide:rows-3", width=13),
+                            dmc.Text(row_title, size="xs", fw=700, c="dimmed"),
+                        ],
+                    ),
+                    dmc.Group(gap=6, wrap="wrap", align="center", children=r_chips),
+                ],
+            )
+        )
+
+    if show_col_dims:
+        col_title = "Cột:" if vkind == "matrix" else "Cột (Phân nhóm):"
+        c_chips: list[Any] = []
+        if vkind in ("bar", "line"):
+            c_chips.append(
+                _matrix_pill_chip(
+                    msg_id=int(msg_id),
+                    axis="col",
+                    idx="none",
+                    label="Gộp chung",
+                    active=series_none,
+                )
+            )
+        for d in avail_dims:
+            di = int(d["idx"])
+            dlbl = str(d.get("label") or f"Chiều {di + 1}")
+            c_chips.append(
+                _matrix_pill_chip(
+                    msg_id=int(msg_id),
+                    axis="col",
+                    idx=str(di),
+                    label=dlbl,
+                    active=(not series_none and di in col_dims),
+                )
+            )
+        if sections:
+            sections.append(dmc.Divider(orientation="vertical"))
+        sections.append(
+            dmc.Group(
+                gap="xs",
+                wrap="wrap",
+                align="center",
+                className="ai-analyst-matrix-chip-group",
+                children=[
+                    dmc.Group(
+                        gap=4,
+                        wrap="nowrap",
+                        align="center",
+                        children=[
+                            DashIconify(icon="lucide:columns-3", width=13),
+                            dmc.Text(col_title, size="xs", fw=700, c="dimmed"),
+                        ],
+                    ),
+                    dmc.Group(gap=6, wrap="wrap", align="center", children=c_chips),
+                ],
+            )
+        )
+
+    return dmc.Paper(
+        withBorder=True,
+        radius="md",
+        p="xs",
+        className="ai-analyst-matrix-controls",
+        children=dmc.Group(gap="sm", wrap="wrap", align="center", children=sections),
+    )
+
+
+def _render_matrix_chip_controls(pivot: dict[str, Any], msg_id: int | None) -> Any:
+    """Wrapper tương thích cho Matrix từ dữ liệu pivot."""
+    return _render_visual_chip_controls(
+        avail_dims=list(pivot.get("available_dimensions") or []),
+        avail_measures=list(pivot.get("available_measures") or []),
+        options=dict(pivot.get("matrix_options") or {}),
+        msg_id=msg_id,
+        visual_kind="matrix",
+    )
+
+
+def _render_matrix_dmc_table(
+    pivot: dict[str, Any],
+    *,
+    truncated: bool = False,
+    msg_id: int | None = None,
+) -> Any:
+    """Vẽ Ma trận bằng dmc.Table kèm tổng hàng ngang/dọc in đậm và thanh chip chọn Hàng/Cột/Chỉ số."""
     row_headers = list(pivot.get("row_headers") or [])
     col_headers = list(pivot.get("col_headers") or [])
     cells = list(pivot.get("cells") or [])
@@ -208,6 +413,19 @@ def _render_matrix_dmc_table(pivot: dict[str, Any], *, truncated: bool = False) 
     row_label = str(pivot.get("row_label") or "")
     orientation = str(pivot.get("orientation") or "").strip()
     caption_left = orientation or (f"Hàng: {row_label}" if row_label else "Bảng xoay chiều (Matrix)")
+
+    if "row_sums" in pivot and "col_sums" in pivot:
+        totals_info = pivot
+    else:
+        raw_vlabel = str(pivot.get("value_label") or "")
+        vlabels = [p.strip() for p in raw_vlabel.split(" · ") if p.strip()] if " · " in raw_vlabel else ([raw_vlabel] if raw_vlabel else None)
+        totals_info = compute_matrix_totals(cells, col_headers, value_labels=vlabels)
+
+    has_sums = bool(totals_info.get("has_numeric_sums"))
+    sum_col_labels = list(totals_info.get("sum_col_labels") or ["Tổng cộng"]) if has_sums else []
+    row_sums = list(totals_info.get("row_sums") or [])
+    col_sums = list(totals_info.get("col_sums") or [])
+    grand_sums = list(totals_info.get("grand_sums") or [])
 
     banner = None
     if truncated or pivot.get("truncated"):
@@ -228,38 +446,104 @@ def _render_matrix_dmc_table(pivot: dict[str, Any], *, truncated: bool = False) 
             tone="warn",
         )
 
-    header = dmc.TableThead(
-        dmc.TableTr(
-            [
-                dmc.TableTh(row_label, style={"textAlign": "center", "whiteSpace": "nowrap"}),
-                *[
-                    dmc.TableTh(str(h), style={"textAlign": "center", "whiteSpace": "nowrap"})
-                    for h in col_headers
-                ],
-            ]
-        )
-    )
+    header_cells = [
+        dmc.TableTh(row_label, style={"textAlign": "center", "whiteSpace": "nowrap"}),
+        *[
+            dmc.TableTh(str(h), style={"textAlign": "center", "whiteSpace": "nowrap"})
+            for h in col_headers
+        ],
+    ]
+    if has_sums:
+        for s_lbl in sum_col_labels:
+            header_cells.append(
+                dmc.TableTh(
+                    str(s_lbl),
+                    className="ai-analyst-matrix-total-col",
+                    style={
+                        "textAlign": "center",
+                        "whiteSpace": "nowrap",
+                        "fontWeight": 700,
+                        "backgroundColor": "var(--mantine-color-blue-light)",
+                    },
+                )
+            )
+    header = dmc.TableThead(dmc.TableTr(header_cells))
+
     body_rows = []
     for i, rh in enumerate(row_headers):
         row_cells = list(cells[i]) if i < len(cells) and isinstance(cells[i], (list, tuple)) else []
-        body_rows.append(
-            dmc.TableTr(
-                [
-                    dmc.TableTd(str(rh), style={"textAlign": "left", "whiteSpace": "nowrap"}),
-                    *[
-                        dmc.TableTd(
-                            _format_num(row_cells[j] if j < len(row_cells) else None),
-                            style={
-                                "textAlign": "right",
-                                "whiteSpace": "nowrap",
-                                "fontVariantNumeric": "tabular-nums",
-                            },
-                        )
-                        for j in range(len(col_headers))
-                    ],
-                ]
-            )
-        )
+        tr_cells = [
+            dmc.TableTd(str(rh), style={"textAlign": "left", "whiteSpace": "nowrap"}),
+            *[
+                dmc.TableTd(
+                    _format_num(row_cells[j] if j < len(row_cells) else None),
+                    style={
+                        "textAlign": "right",
+                        "whiteSpace": "nowrap",
+                        "fontVariantNumeric": "tabular-nums",
+                    },
+                )
+                for j in range(len(col_headers))
+            ],
+        ]
+        if has_sums:
+            r_sum_list = row_sums[i] if i < len(row_sums) else []
+            for s_idx in range(len(sum_col_labels)):
+                tr_cells.append(
+                    dmc.TableTd(
+                        _format_num(r_sum_list[s_idx] if s_idx < len(r_sum_list) else None),
+                        className="ai-analyst-matrix-total-col",
+                        style={
+                            "textAlign": "right",
+                            "whiteSpace": "nowrap",
+                            "fontVariantNumeric": "tabular-nums",
+                            "fontWeight": 700,
+                            "backgroundColor": "var(--mantine-color-blue-light)",
+                        },
+                    )
+                )
+        body_rows.append(dmc.TableTr(tr_cells))
+
+    if has_sums:
+        total_tr_cells = [
+            dmc.TableTd(
+                "Tổng cộng",
+                style={
+                    "textAlign": "left",
+                    "whiteSpace": "nowrap",
+                    "fontWeight": 700,
+                    "backgroundColor": "var(--mantine-color-default-hover)",
+                },
+            ),
+            *[
+                dmc.TableTd(
+                    _format_num(col_sums[j] if j < len(col_sums) else None),
+                    style={
+                        "textAlign": "right",
+                        "whiteSpace": "nowrap",
+                        "fontVariantNumeric": "tabular-nums",
+                        "fontWeight": 700,
+                        "backgroundColor": "var(--mantine-color-default-hover)",
+                    },
+                )
+                for j in range(len(col_headers))
+            ],
+            *[
+                dmc.TableTd(
+                    _format_num(grand_sums[s_idx] if s_idx < len(grand_sums) else None),
+                    className="ai-analyst-matrix-total-col ai-analyst-matrix-grand-total",
+                    style={
+                        "textAlign": "right",
+                        "whiteSpace": "nowrap",
+                        "fontVariantNumeric": "tabular-nums",
+                        "fontWeight": 700,
+                        "backgroundColor": "var(--mantine-color-blue-light)",
+                    },
+                )
+                for s_idx in range(len(sum_col_labels))
+            ],
+        ]
+        body_rows.append(dmc.TableTr(total_tr_cells, className="ai-analyst-matrix-total-row"))
 
     tbl = dmc.Table(
         striped=True,
@@ -270,6 +554,7 @@ def _render_matrix_dmc_table(pivot: dict[str, Any], *, truncated: bool = False) 
         className="ai-analyst-matrix-table",
         children=[header, dmc.TableTbody(body_rows)],
     )
+    chip_controls = _render_matrix_chip_controls(pivot, msg_id)
     caption = dmc.Group(
         [
             dmc.Text(caption_left, size="xs", c="dimmed"),
@@ -279,8 +564,69 @@ def _render_matrix_dmc_table(pivot: dict[str, Any], *, truncated: bool = False) 
         align="center",
         gap="xs",
     )
-    children = [c for c in (banner, caption, html.Div(tbl, className="ai-analyst-chat-table-wrap ai-analyst-matrix-wrap")) if c is not None]
+    children = [
+        c
+        for c in (
+            banner,
+            chip_controls,
+            caption,
+            html.Div(tbl, className="ai-analyst-chat-table-wrap ai-analyst-matrix-wrap"),
+        )
+        if c is not None
+    ]
     return dmc.Stack(children, gap="xs")
+
+
+def _resolve_chart_dims_and_measures(
+    columns: list[dict[str, Any]],
+    spec: dict[str, Any],
+    intent: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
+    """Tách danh sách chiều (dimensions), chỉ số (measures) và cấu hình chip hiện hành cho Bar/Line/Pie/KPI."""
+    col_keys = [str(c.get("key") or c.get("name") or "") for c in columns]
+    col_labels = [str(c.get("label") or c.get("display_name") or k) for c, k in zip(columns, col_keys, strict=False)]
+    col_types = [str(c.get("data_type") or "STRING").upper() for c in columns]
+
+    intent_dims = list((intent or {}).get("dimensions") or [])
+    intent_measures = list((intent or {}).get("measures") or []) + list((intent or {}).get("calculations") or [])
+    if intent_dims and intent_measures and len(columns) >= len(intent_dims) + len(intent_measures):
+        d_cnt = len(intent_dims)
+        m_cnt = len(intent_measures)
+        dim_cols = [{"idx": i, "key": col_keys[i], "label": col_labels[i]} for i in range(d_cnt)]
+        meas_cols = [
+            {"idx": mi, "key": col_keys[d_cnt + mi], "label": col_labels[d_cnt + mi]} for mi in range(m_cnt)
+        ]
+    else:
+        num_set = {"NUMBER", "DECIMAL", "INT", "FLOAT", "INTEGER"}
+        raw_dims = [(i, col_keys[i], col_labels[i]) for i in range(len(columns)) if col_types[i] not in num_set]
+        raw_meas = [(i, col_keys[i], col_labels[i]) for i in range(len(columns)) if col_types[i] in num_set]
+        if not raw_meas and columns:
+            raw_meas = [(len(columns) - 1, col_keys[-1], col_labels[-1])]
+        dim_cols = [{"idx": di, "key": k, "label": lbl} for di, (_, k, lbl) in enumerate(raw_dims)]
+        meas_cols = [{"idx": mi, "key": k, "label": lbl} for mi, (_, k, lbl) in enumerate(raw_meas)]
+
+    raw_opts = spec.get("matrix_options") if isinstance(spec.get("matrix_options"), dict) else None
+    def_col_idx = max(0, len(dim_cols) - 1)
+    if not raw_opts and len(dim_cols) >= 2:
+        x_key = str(spec.get("x_field") or "")
+        dim_keys = [d["key"] for d in dim_cols]
+        if x_key in dim_keys:
+            xi = dim_keys.index(x_key)
+            others = [i for i in range(len(dim_cols)) if i != xi]
+            if others:
+                def_col_idx = others[0]
+    norm_opts = normalize_matrix_options(len(dim_cols), len(meas_cols), def_col_idx, raw_opts)
+    return dim_cols, meas_cols, norm_opts
+
+
+def _join_dim_label(row: dict[str, Any], keys: list[str]) -> str:
+    if not keys:
+        return "Tổng"
+    parts: list[str] = []
+    for k in keys:
+        v = row.get(k)
+        parts.append("—" if v is None else ("(Trống)" if v == "" else str(v)))
+    return " · ".join(parts)
 
 
 def render_output_visual(
@@ -295,8 +641,9 @@ def render_output_visual(
     page_size: int = _TABLE_PAGE_SIZE,
     pivot: dict[str, Any] | None = None,
     truncated: bool = False,
+    intent: dict[str, Any] | None = None,
 ) -> Any:
-    """Dựng Bảng / Ma trận / Biểu đồ Plotly / Thẻ KPI tương thích Sáng/Tối."""
+    """Dựng Bảng / Ma trận / Biểu đồ Plotly / Thẻ KPI tương thích Sáng/Tối kèm thanh chip Chỉ số/Hàng/Cột."""
     if not columns or not rows:
         return empty_state(
             title="Chưa có dữ liệu",
@@ -306,10 +653,9 @@ def render_output_visual(
     spec = chart_spec or {}
     ctype = str(spec.get("chart_type") or "table").lower()
     title = str(spec.get("title") or "Kết quả phân tích")
-    col_keys = [str(c.get("key") or c.get("name") or "") for c in columns]
 
     if ctype == "matrix" and pivot:
-        return _render_matrix_dmc_table(pivot, truncated=truncated)
+        return _render_matrix_dmc_table(pivot, truncated=truncated, msg_id=msg_id)
 
     if ctype in ("table", "matrix"):
         return _render_dmc_table(
@@ -321,28 +667,58 @@ def render_output_visual(
             total_rows=total_rows,
         )
 
-    x_field = str(spec.get("x_field") or (col_keys[0] if col_keys else ""))
-    y_fields = [str(y) for y in (spec.get("y_fields") or []) if str(y) in col_keys]
-    if not y_fields:
-        num_cols = [
-            str(c.get("key") or c.get("name") or "")
-            for c in columns
-            if str(c.get("data_type") or "").upper() in ("NUMBER", "DECIMAL", "INT", "FLOAT", "INTEGER")
-        ]
-        y_fields = num_cols[:2] or ([col_keys[-1]] if col_keys else [])
+    dim_cols, meas_cols, norm_opts = _resolve_chart_dims_and_measures(columns, spec, intent)
+    chip_bar = _render_visual_chip_controls(
+        avail_dims=[{"idx": d["idx"], "label": d["label"]} for d in dim_cols],
+        avail_measures=[{"idx": m["idx"], "label": m["label"]} for m in meas_cols],
+        options=norm_opts,
+        msg_id=msg_id,
+        visual_kind=ctype,
+    )
 
-    col_label_map = {str(c.get("key") or c.get("name") or ""): str(c.get("label") or c.get("name") or "") for c in columns}
+    sel_m_idx = norm_opts.get("measure_idx")
+    if isinstance(sel_m_idx, int) and 0 <= sel_m_idx < len(meas_cols):
+        active_measures = [meas_cols[sel_m_idx]]
+    elif ctype == "pie" and meas_cols:
+        active_measures = [meas_cols[0]]
+    else:
+        active_measures = list(meas_cols)
 
-    if ctype == "kpi" and y_fields:
-        val = rows[0].get(y_fields[0])
-        return html.Div(
-            kpi_card(
-                label=title or col_label_map.get(y_fields[0], y_fields[0]),
-                value=_format_num(val),
-                icon="lucide:trending-up",
-            ),
-            style={"maxWidth": "340px"},
+    row_dim_indices = [int(i) for i in (norm_opts.get("row_dims") or []) if 0 <= int(i) < len(dim_cols)]
+    col_dim_indices = [int(i) for i in (norm_opts.get("col_dims") or []) if 0 <= int(i) < len(dim_cols)]
+    series_none = bool(norm_opts.get("series_none"))
+
+    if ctype == "kpi" and active_measures:
+        kpi_cards: list[Any] = []
+        for m in active_measures:
+            mkey = str(m["key"])
+            mlbl = str(m["label"])
+            if len(rows) == 1:
+                agg_val: Any = rows[0].get(mkey)
+            else:
+                acc = Decimal(0)
+                has_num = False
+                for r in rows:
+                    d = _to_decimal_num(r.get(mkey))
+                    if d is not None:
+                        acc += d
+                        has_num = True
+                agg_val = _decimal_to_py_num(acc) if has_num else rows[0].get(mkey)
+            card_lbl = mlbl if len(active_measures) > 1 else (title if title and title != "Kết quả phân tích" else mlbl)
+            kpi_cards.append(
+                kpi_card(
+                    label=card_lbl,
+                    value=_format_num(agg_val),
+                    meta=f"Tổng hợp từ {len(rows):,} dòng" if len(rows) > 1 else None,
+                    icon="lucide:trending-up",
+                )
+            )
+        kpi_body: Any = (
+            html.Div(kpi_cards[0], style={"maxWidth": "360px"})
+            if len(kpi_cards) == 1
+            else dmc.SimpleGrid(cols={"base": 1, "sm": min(3, len(kpi_cards))}, spacing="sm", children=kpi_cards)
         )
+        return dmc.Stack([c for c in (chip_bar, kpi_body) if c is not None], gap="xs")
 
     palette = _CHART_SERIES_DARK if dark_mode else _CHART_SERIES
     chart_tokens = _CHART_DARK if dark_mode else _CHART_LIGHT
@@ -350,14 +726,33 @@ def render_output_visual(
     grid_color = chart_tokens["grid"]
     paper_color = "rgba(0,0,0,0)"
 
-    x_vals = [str(r.get(x_field, "")) for r in rows]
+    x_keys = [str(dim_cols[i]["key"]) for i in row_dim_indices] or (
+        [str(dim_cols[0]["key"])] if dim_cols else []
+    )
+    s_keys = (
+        [str(dim_cols[i]["key"]) for i in col_dim_indices]
+        if (ctype in ("bar", "line") and not series_none and col_dim_indices)
+        else []
+    )
+
     traces: list[dict[str, Any]] = []
-    if ctype == "pie" and y_fields:
+    if ctype == "pie" and active_measures:
+        mkey = str(active_measures[0]["key"])
+        pie_order: list[str] = []
+        pie_sums: dict[str, Decimal] = {}
+        for r in rows:
+            xl = _join_dim_label(r, x_keys)
+            if xl not in pie_sums:
+                pie_order.append(xl)
+                pie_sums[xl] = Decimal(0)
+            d = _to_decimal_num(r.get(mkey))
+            if d is not None:
+                pie_sums[xl] += d
         traces.append(
             {
                 "type": "pie",
-                "labels": x_vals,
-                "values": [r.get(y_fields[0], 0) for r in rows],
+                "labels": pie_order,
+                "values": [_decimal_to_py_num(pie_sums[k]) for k in pie_order],
                 "hole": 0.35,
                 "marker": {"colors": list(palette)},
             }
@@ -365,17 +760,50 @@ def render_output_visual(
     else:
         chart_mode = "lines+markers" if ctype == "line" else None
         trace_type = "scatter" if ctype == "line" else "bar"
-        for idx, yf in enumerate(y_fields):
-            tr: dict[str, Any] = {
-                "type": trace_type,
-                "name": col_label_map.get(yf, yf),
-                "x": x_vals,
-                "y": [r.get(yf, 0) for r in rows],
-                "marker": {"color": palette[idx % len(palette)]},
-            }
-            if chart_mode:
-                tr["mode"] = chart_mode
-            traces.append(tr)
+        x_order: list[str] = []
+        seen_x: set[str] = set()
+        series_order: list[str] = []
+        seen_s: set[str] = set()
+        cell_acc: dict[tuple[str, str, str], Decimal] = {}
+
+        for r in rows:
+            xl = _join_dim_label(r, x_keys)
+            if xl not in seen_x:
+                seen_x.add(xl)
+                x_order.append(xl)
+            sl = _join_dim_label(r, s_keys) if s_keys else ""
+            if sl not in seen_s:
+                seen_s.add(sl)
+                series_order.append(sl)
+            for m in active_measures:
+                mk = str(m["key"])
+                d = _to_decimal_num(r.get(mk))
+                if d is not None:
+                    ckey = (xl, sl, mk)
+                    cell_acc[ckey] = cell_acc.get(ckey, Decimal(0)) + d
+
+        color_idx = 0
+        for sl in series_order:
+            for m in active_measures:
+                mk = str(m["key"])
+                ml = str(m["label"])
+                if s_keys and len(active_measures) > 1:
+                    t_name = f"{sl} · {ml}"
+                elif s_keys:
+                    t_name = sl
+                else:
+                    t_name = ml
+                tr: dict[str, Any] = {
+                    "type": trace_type,
+                    "name": t_name,
+                    "x": x_order,
+                    "y": [_decimal_to_py_num(cell_acc[(xl, sl, mk)]) if (xl, sl, mk) in cell_acc else 0 for xl in x_order],
+                    "marker": {"color": palette[color_idx % len(palette)]},
+                }
+                if chart_mode:
+                    tr["mode"] = chart_mode
+                traces.append(tr)
+                color_idx += 1
 
     fig = {
         "data": traces,
@@ -390,11 +818,14 @@ def render_output_visual(
             "height": 320,
         },
     }
-    return dcc.Graph(
+    graph_el = dcc.Graph(
         figure=fig,
         config={"displayModeBar": True, "responsive": True},
         style={"width": "100%"},
     )
+    if chip_bar is None:
+        return graph_el
+    return dmc.Stack([chip_bar, graph_el], gap="xs")
 
 
 def _render_trace_steps_block(msg: dict[str, Any], *, open_by_default: bool = False) -> Any:
@@ -471,10 +902,31 @@ def _render_trace_steps_block(msg: dict[str, Any], *, open_by_default: bool = Fa
                 ],
             )
         )
+    thoughts_preview = str(llm_metrics.get("thoughts_preview") or "").strip()
+    if thoughts_preview:
+        ttok = int(llm_metrics.get("thoughts_tokens") or 0)
+        tlvl = str(llm_metrics.get("thinking_level") or "auto")
+        t_meta = f" (think={tlvl}" + (f" · {ttok} tokens)" if ttok else ")")
+        extra_blocks.append(
+            html.Details(
+                className="ai-analyst-sub-details",
+                children=[
+                    html.Summary(f"Suy luận của LLM{t_meta}", className="ai-analyst-sub-summary"),
+                    html.Pre(thoughts_preview, className="ai-analyst-sql-inline"),
+                ],
+            )
+        )
     if llm_raw_output:
         ptok = int(llm_metrics.get("prompt_tokens") or 0)
         etok = int(llm_metrics.get("eval_tokens") or 0)
-        tok_label = f" · {ptok}+{etok} tokens" if (ptok or etok) else ""
+        ttok = int(llm_metrics.get("thoughts_tokens") or 0)
+        tlvl = str(llm_metrics.get("thinking_level") or "").strip()
+        tok_parts: list[str] = []
+        if tlvl:
+            tok_parts.append(f"think={tlvl}")
+        if ptok or etok or ttok:
+            tok_parts.append(f"{ptok}+{etok} tokens" + (f", thinking {ttok}" if ttok else ""))
+        tok_label = f" · {' · '.join(tok_parts)}" if tok_parts else ""
         extra_blocks.append(
             html.Details(
                 className="ai-analyst-sub-details",
@@ -689,6 +1141,10 @@ def _render_msg_warnings_block(msg: dict[str, Any]) -> Any:
     """Hiện warnings minh bạch + trạng thái CLARIFY/UNSUPPORTED ngay trong bong bóng (TC-UI-01)."""
     trace = msg.get("trace") or {}
     warnings = [str(w) for w in (trace.get("warnings") or []) if str(w).strip()]
+    ctype = str((msg.get("chart_spec") or {}).get("chart_type") or "").lower()
+    has_matrix_pivot = ctype == "matrix" and isinstance((trace.get("preview_data") or {}).get("pivot"), dict)
+    if has_matrix_pivot:
+        warnings = [w for w in warnings if not w.startswith("Ma trận vượt giới hạn hiển thị")]
     intent_status = str(trace.get("intent_status") or "").upper()
     if not warnings and intent_status not in ("CLARIFY", "UNSUPPORTED"):
         return None
@@ -759,6 +1215,7 @@ def _render_single_message_item(msg: dict[str, Any], active_msg_id: int | None, 
                     page_size=psize_val,
                     pivot=qdata.get("pivot") if isinstance(qdata.get("pivot"), dict) else None,
                     truncated=bool(qdata.get("truncated")),
+                    intent=msg.get("intent") if isinstance(msg.get("intent"), dict) else None,
                 ),
             )
         else:
@@ -942,7 +1399,8 @@ def _render_sql_panel(msg: dict[str, Any] | None) -> Any:
                     dmc.Badge(f"Số dòng: {msg.get('row_count') or 0}", color="blue", variant="light"),
                     dmc.Badge(f"Tổng thời gian: {_format_sec(msg.get('duration_ms'))}", color="teal", variant="light"),
                     dmc.Badge(
-                        f"Tokens: {llm_metrics.get('prompt_tokens', 0)}+{llm_metrics.get('eval_tokens', 0)}",
+                        f"Tokens: {llm_metrics.get('prompt_tokens', 0)}+{llm_metrics.get('eval_tokens', 0)}"
+                        + (f" (think {llm_metrics.get('thoughts_tokens', 0)})" if llm_metrics.get("thoughts_tokens") else ""),
                         color="violet",
                         variant="light",
                     )
@@ -1066,16 +1524,32 @@ def layout(**_kwargs: Any) -> Any:
     default_model_val = model_options[0]["value"] if model_options else None
 
     ollama_res = list_ollama_models_for_analyst(ctx)
-    ollama_info = ollama_res.data if ollama_res.ok and isinstance(ollama_res.data, dict) else {"online": False, "models": [], "choices": [], "timeout_sec": 300}
+    ollama_info = (
+        ollama_res.data
+        if ollama_res.ok and isinstance(ollama_res.data, dict)
+        else {"online": False, "models": [], "choices": [], "timeout_sec": DEFAULT_AI_ANALYST_TIMEOUT_SEC}
+    )
     ollama_models = list(cast(list[str], ollama_info.get("models") or []))
     llm_choices = list(cast(list[dict[str, Any]], ollama_info.get("choices") or []))
-    default_timeout_sec = int(cast(Any, ollama_info.get("timeout_sec") or 300))
+    default_timeout_sec = max(
+        DEFAULT_AI_ANALYST_TIMEOUT_SEC,
+        int(cast(Any, ollama_info.get("timeout_sec") or DEFAULT_AI_ANALYST_TIMEOUT_SEC)),
+    )
+    default_thinking = "auto"
+    provider_meta_map: dict[str, dict[str, Any]] = {}
     if llm_choices:
         ollama_options = [{"value": str(c["value"]), "label": str(c["label"])} for c in llm_choices]
+        for c in llm_choices:
+            c_val = str(c["value"])
+            c_t = max(DEFAULT_AI_ANALYST_TIMEOUT_SEC, int(c.get("timeout_sec") or DEFAULT_AI_ANALYST_TIMEOUT_SEC))
+            c_th = str(c.get("thinking_level")) if c.get("thinking_level") in {"auto", "off", "low", "medium", "high"} else "auto"
+            provider_meta_map[c_val] = {"timeout_sec": c_t, "thinking_level": c_th}
         def_choice = next((c for c in llm_choices if c.get("is_default")), llm_choices[0])
         default_ollama = str(def_choice["value"])
         if def_choice.get("timeout_sec"):
-            default_timeout_sec = max(30, int(def_choice["timeout_sec"]))
+            default_timeout_sec = max(DEFAULT_AI_ANALYST_TIMEOUT_SEC, int(def_choice["timeout_sec"]))
+        if def_choice.get("thinking_level") in {"auto", "off", "low", "medium", "high"}:
+            default_thinking = str(def_choice["thinking_level"])
     else:
         ollama_options = [{"value": m, "label": m} for m in ollama_models]
         default_ollama = ollama_models[0] if ollama_models else "qwen2.5:7b"
@@ -1106,6 +1580,7 @@ def layout(**_kwargs: Any) -> Any:
         id="ai-analyst-page-root",
         className="ai-analyst-page-root",
         children=[
+            dcc.Store(id="ai-analyst-provider-meta-store", data=provider_meta_map),
             dcc.Store(
                 id="ai-analyst-state-store",
                 data={
@@ -1218,6 +1693,20 @@ def layout(**_kwargs: Any) -> Any:
                                                     ),
                                                 ),
                                                 label="Model LLM (lấy từ cấu hình Multi-LLM OCR)",
+                                            ),
+                                            dmc.Tooltip(
+                                                html.Div(
+                                                    dmc.Select(
+                                                        id="ai-analyst-thinking-select",
+                                                        data=_ANALYST_THINKING_OPTIONS,
+                                                        value=default_thinking,
+                                                        allowDeselect=False,
+                                                        size="xs",
+                                                        w=135,
+                                                        **cast(dict[str, Any], {"aria-label": "Mức suy luận LLM"}),
+                                                    ),
+                                                ),
+                                                label="Mức suy luận (Thinking Level)",
                                             ),
                                             dmc.Tooltip(
                                                 html.Div(
@@ -1440,6 +1929,31 @@ def layout(**_kwargs: Any) -> Any:
 
 
 @callback(
+    Output("ai-analyst-thinking-select", "value"),
+    Output("ai-analyst-timeout-input", "value"),
+    Input("ai-analyst-ollama-select", "value"),
+    State("ai-analyst-provider-meta-store", "data"),
+    State("ai-analyst-thinking-select", "value"),
+    State("ai-analyst-timeout-input", "value"),
+    prevent_initial_call=True,
+)
+def on_llm_provider_select_change(
+    ollama_val: str | None,
+    meta_map: dict[str, Any] | None,
+    cur_thinking: str | None,
+    cur_timeout: int | float | None,
+) -> tuple[Any, Any]:
+    if not ollama_val or not isinstance(meta_map, dict) or ollama_val not in meta_map:
+        return no_update, no_update
+    info = meta_map.get(ollama_val) or {}
+    next_th = str(info.get("thinking_level") or "auto")
+    next_to = max(DEFAULT_AI_ANALYST_TIMEOUT_SEC, int(info.get("timeout_sec") or DEFAULT_AI_ANALYST_TIMEOUT_SEC))
+    out_th: Any = no_update if next_th == cur_thinking else next_th
+    out_to: Any = no_update if (cur_timeout is not None and int(cur_timeout) == next_to) else next_to
+    return out_th, out_to
+
+
+@callback(
     Output("ai-analyst-question-input", "value", allow_duplicate=True),
     Input({"type": "ai-analyst-sample-chip", "idx": ALL}, "n_clicks"),
     prevent_initial_call=True,
@@ -1584,9 +2098,11 @@ def on_fields_modal_action(
     Input({"type": "ai-analyst-del-session", "session_id": ALL}, "n_clicks"),
     Input({"type": "ai-analyst-inspect-msg", "msg_id": ALL}, "n_clicks"),
     Input({"type": "ai-analyst-table-page", "msg_id": ALL, "dir": ALL}, "n_clicks"),
+    Input({"type": "ai-analyst-matrix-chip", "msg_id": ALL, "axis": ALL, "idx": ALL}, "n_clicks"),
     State("ai-analyst-state-store", "data"),
     State("ai-analyst-model-select", "value"),
     State("ai-analyst-ollama-select", "value"),
+    State("ai-analyst-thinking-select", "value"),
     State("ai-analyst-timeout-input", "value"),
     State("ai-analyst-question-input", "value"),
     prevent_initial_call=True,
@@ -1609,11 +2125,13 @@ def on_analyst_action(
     del_sess_clicks: list[int | None],
     inspect_msg_clicks: list[int | None],
     table_page_clicks: list[int | None],
-    state_data: dict[str, Any] | None,
-    model_val: str | None,
-    ollama_val: str | None,
-    timeout_val: int | float | None,
-    question_val: str | None,
+    matrix_chip_clicks: list[int | None] | None = None,
+    state_data: dict[str, Any] | None = None,
+    model_val: str | None = None,
+    ollama_val: str | None = None,
+    thinking_val: str | None = None,
+    timeout_val: int | float | None = None,
+    question_val: str | None = None,
 ) -> tuple[Any, ...]:
     ctx = get_current_ctx()
     if ctx is None:
@@ -1754,12 +2272,16 @@ def on_analyst_action(
             created_new_sess = True
 
         parsed_timeout = int(timeout_val) if timeout_val is not None else None
+        eff_thinking: Any = (
+            thinking_val if thinking_val in {"auto", "off", "low", "medium", "high"} else None
+        )
         jres = start_ask_job(
             ctx,
             AiAnalystAskDTO(
                 session_id=sess_id,
                 question=qtext,
                 ollama_model=ollama_val,
+                thinking_level=eff_thinking,
                 timeout_sec=parsed_timeout,
             ),
         )
@@ -1862,6 +2384,23 @@ def on_analyst_action(
             active_msg_id = target_mid
         else:
             feedback = error_state(title="Không tải được trang", message=pg_res.message or "Lỗi phân trang dữ liệu.")
+
+    elif isinstance(trig, dict) and trig.get("type") == "ai-analyst-matrix-chip":
+        # UI-015: kiểm tra giá trị click thực sự > 0 và bỏ qua no-op khi bấm chip đang active để tránh vòng lặp re-render.
+        trig_items = list(dash.ctx.triggered or [])
+        trig_val = trig_items[0].get("value") if trig_items else None
+        if not trig_val or not any(matrix_chip_clicks or []):
+            return (no_update,) * 13
+        target_mid = int(trig["msg_id"])
+        axis_str = str(trig.get("axis") or "")
+        idx_str = str(trig.get("idx") or "")
+        m_res = configure_message_matrix_view(ctx, target_mid, axis=axis_str, idx=idx_str)
+        if not m_res.ok or not isinstance(m_res.data, dict):
+            err_fb = error_state(title="Không đổi được cấu hình Ma trận", message=m_res.message or "Lỗi cập nhật Ma trận.")
+            return (no_update,) * 11 + (err_fb, no_update)
+        if not m_res.data.get("changed"):
+            return (no_update,) * 13
+        active_msg_id = target_mid
 
     elif trig == "ai-analyst-btn-retest" and active_msg_id and not running_msg_id:
         rres = retest_message(ctx, AiAnalystRetestDTO(msg_id=int(active_msg_id)))

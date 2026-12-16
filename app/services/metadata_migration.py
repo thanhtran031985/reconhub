@@ -72,6 +72,11 @@ RECON_TABLES_ORDER = [
     "RECON_RPT_MODEL_FIELD",
     "RECON_RPT_MODEL_MEASURE",
     "RECON_RPT_MODEL_RLS",
+    # AI Analyst (task 1003 & 1012): cấu hình model -> phiên chat -> tin nhắn.
+    "RECON_AI_ANALYST_MODEL_CFG",
+    "RECON_AI_ANALYST_VERIFIED_Q",
+    "RECON_AI_ANALYST_SESSION",
+    "RECON_AI_ANALYST_MSG",
     # Bảng Dynamic Reporting (task 21, spec 12a): cha trước con sau.
     "RECON_REPORT",
     "RECON_REPORT_TEMPLATE",
@@ -156,6 +161,8 @@ CONFIG_ONLY_TABLES = [
     "RECON_RPT_MODEL_FIELD",
     "RECON_RPT_MODEL_MEASURE",
     "RECON_RPT_MODEL_RLS",
+    "RECON_AI_ANALYST_MODEL_CFG",
+    "RECON_AI_ANALYST_VERIFIED_Q",
     # Visual Report Studio (task 109) là cấu hình báo cáo, đi cùng CONFIG_ONLY.
     "RECON_RPT_VISUAL",
     "RECON_RPT_VISUAL_FIELD",

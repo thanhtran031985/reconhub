@@ -4,26 +4,32 @@ Cung cấp dữ liệu khởi tạo thuần dict (không phụ thuộc SQLAlchem
 - 2 dự án hệ thống: `GLOBAL` và `RECONHUB`.
 - 8 trụ cột Khung Chuẩn xây dựng dự án bằng AI (`UNIVERSAL` + `STACK_PACK`) và đồng bộ
   trực tiếp các bài học `active` từ `docs/ai-memory/lessons/`.
-- 27 Hồ sơ Màn hình Thực chiến (`SCREEN_BLUEPRINT`) bao phủ 100% các trang nghiệp vụ
-  của ReconHub (kèm `SCR_AI_PLAYBOOK` cho trang `/ai-playbook`).
+- 29 Hồ sơ Màn hình Thực chiến (`SCREEN_BLUEPRINT`) bao phủ 100% các trang nghiệp vụ
+  của ReconHub (kèm `SCR_AI_PLAYBOOK`, `SCR_AI_ANALYST`, `SCR_OPS_INCIDENTS_WORKFLOW`).
 """
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from app.engine.kb_introspector import (
     build_static_deep_anatomy,
+    compute_screen_blueprints_cache_sig,
     extract_all_screen_deep_anatomies,
     match_lessons_for_page,
+    redact_kb_secrets,
     sanitize_kb_text,
+    scan_agent_rules_and_skills,
     scan_ai_memory_lessons,
     scan_dash_pages,
     scan_living_docs,
     scan_screen_screenshots_manifest,
     scan_task_artifacts,
+    strip_kb_emoji,
 )
 
 VALID_CATEGORIES: frozenset[str] = frozenset(
@@ -934,6 +940,9 @@ def _build_lesson_items(
             code = "LESSON_" + lesson["id"].replace("-", "_").upper()
             clean_title = sanitize_kb_text(lesson["title"])
             clean_summary = sanitize_kb_text(lesson["summary"])
+            clean_content = strip_kb_emoji(
+                redact_kb_secrets(str(lesson["content_md"] or clean_summary))
+            )
             items.append(
                 _make_item(
                     code=code,
@@ -943,7 +952,7 @@ def _build_lesson_items(
                     scope_tier=lesson["scope_tier"],
                     stack_pack_code=lesson["stack_pack_code"],
                     summary=clean_summary,
-                    content_md=lesson["content_md"] or clean_summary,
+                    content_md=clean_content,
                     meta={
                         "lesson_id": lesson["id"],
                         "severity": lesson["severity"],
@@ -1134,6 +1143,179 @@ def _build_task_artifact_items(
     return items
 
 
+_DYNAMIC_CODE_SLUG_RE = re.compile(r"[^A-Z0-9]+")
+
+
+def _dynamic_code_slug(raw: str) -> str:
+    return _DYNAMIC_CODE_SLUG_RE.sub("_", (raw or "").strip().upper()).strip("_") or "CUSTOM"
+
+
+def _ensure_dynamic_summary(raw_desc: str, fallback_title: str) -> str:
+    cleaned = sanitize_kb_text(" ".join((raw_desc or "").split()))
+    if len(cleaned.strip()) < 15:
+        cleaned = sanitize_kb_text(
+            f"{fallback_title} — quy chuẩn tự động đồng bộ từ cấu hình AI agent trong repository."
+        )
+    return cleaned[:450]
+
+
+def _ensure_dynamic_content(raw_body: str, summary: str) -> str:
+    cleaned = sanitize_kb_text(raw_body or "").strip()
+    if len(cleaned) < 40:
+        cleaned = f"{cleaned}\n\n{summary}".strip() if cleaned else f"## Tóm tắt\n\n{summary}"
+    if len(cleaned) < 40:
+        cleaned = f"{cleaned}\n\nÁp dụng thống nhất quy chuẩn này khi lập kế hoạch và triển khai mã nguồn."
+    return sanitize_kb_text(cleaned)
+
+
+def _build_dynamic_rule_and_skill_items(
+    repo_root: Path | None,
+    *,
+    static_items: Sequence[Mapping[str, Any]],
+    scanned_rules: Sequence[Mapping[str, Any]] | None = None,
+    scanned_skills: Sequence[Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Nạp động các rule/skill mới từ `.agents/rules` và `.agents/skills` chưa có trong danh mục tĩnh."""
+    if (
+        scanned_rules is None
+        and scanned_skills is None
+        and repo_root is not None
+        and (repo_root / ".agents").is_dir()
+    ):
+        scanned_pair = scan_agent_rules_and_skills(repo_root)
+        scanned_rules = scanned_pair.get("rules") or []
+        scanned_skills = scanned_pair.get("skills") or []
+
+    if not scanned_rules and not scanned_skills:
+        return []
+
+    covered_refs: set[str] = set()
+    covered_codes: set[str] = set()
+    covered_rules: set[str] = set()
+    covered_skills: set[str] = set()
+
+    for it in static_items:
+        code = str(it.get("code") or "").strip().upper()
+        if code:
+            covered_codes.add(code)
+        ref = str(it.get("source_ref") or "").strip().replace("\\", "/")
+        if ref:
+            covered_refs.add(ref)
+            if ref.startswith(".agents/rules/") and ref.endswith(".md"):
+                covered_rules.add(Path(ref).stem.lower())
+            elif ref.startswith(".agents/skills/") and ref.endswith("/SKILL.md"):
+                covered_skills.add(Path(ref).parent.name.lower())
+        meta = it.get("meta")
+        if isinstance(meta, Mapping):
+            if meta.get("rule_name"):
+                covered_rules.add(str(meta["rule_name"]).strip().lower())
+            for r_entry in meta.get("rules") or []:
+                if str(r_entry).strip():
+                    covered_rules.add(str(r_entry).strip().lower())
+            for s_entry in meta.get("skills") or []:
+                if str(s_entry).strip():
+                    covered_skills.add(str(s_entry).strip().lower())
+
+    dynamic_items: list[dict[str, Any]] = []
+
+    for rule in scanned_rules or []:
+        rname = str(rule.get("name") or "").strip()
+        rref = str(rule.get("source_ref") or "").strip().replace("\\", "/")
+        if not rname or rname.lower() in covered_rules or (rref and rref in covered_refs):
+            continue
+        scope_tier = str(rule.get("scope_tier") or "UNIVERSAL").strip().upper()
+        if scope_tier not in VALID_SCOPE_TIERS:
+            scope_tier = "UNIVERSAL"
+        stack_pack_code = str(rule.get("stack_pack_code") or "").strip() or None
+        if scope_tier != "STACK_PACK":
+            stack_pack_code = None
+        prefix = "STACK_" if (scope_tier == "STACK_PACK" and stack_pack_code) else "RULE_"
+        code = f"{prefix}{_dynamic_code_slug(stack_pack_code or rname)}"
+        if code in covered_codes:
+            code = f"RULE_{_dynamic_code_slug(rname)}"
+        if code in covered_codes:
+            continue
+        covered_codes.add(code)
+        covered_rules.add(rname.lower())
+        if rref:
+            covered_refs.add(rref)
+
+        raw_desc = str(rule.get("description") or rname).strip()
+        short_desc = raw_desc.split(". ")[0].strip()[:120]
+        title = sanitize_kb_text(f"Quy tắc Agent ({rname}) — {short_desc}")
+        summary = _ensure_dynamic_summary(raw_desc, title)
+        content_md = _ensure_dynamic_content(str(rule.get("content_md") or ""), summary)
+        dynamic_items.append(
+            _make_item(
+                code=code,
+                project_code="GLOBAL",
+                title=title,
+                category="AGENT_RULE",
+                scope_tier=scope_tier,
+                stack_pack_code=stack_pack_code,
+                summary=summary,
+                content_md=content_md,
+                meta={
+                    "globs": list(rule.get("globs") or []),
+                    "rule_name": rname,
+                    "auto_discovered": True,
+                },
+                source_ref=rref or None,
+            )
+        )
+
+    for skill in scanned_skills or []:
+        sname = str(skill.get("name") or "").strip()
+        sref = str(skill.get("source_ref") or "").strip().replace("\\", "/")
+        folder_name = Path(sref).parent.name.lower() if sref.endswith("/SKILL.md") else sname.lower()
+        if (
+            not sname
+            or sname.lower() in covered_skills
+            or folder_name in covered_skills
+            or (sref and sref in covered_refs)
+        ):
+            continue
+        scope_tier = str(skill.get("scope_tier") or "UNIVERSAL").strip().upper()
+        if scope_tier not in VALID_SCOPE_TIERS:
+            scope_tier = "UNIVERSAL"
+        stack_pack_code = str(skill.get("stack_pack_code") or "").strip() or None
+        if scope_tier != "STACK_PACK":
+            stack_pack_code = None
+        code = f"SKILL_{_dynamic_code_slug(sname)}"
+        if code in covered_codes:
+            continue
+        covered_codes.add(code)
+        covered_skills.add(sname.lower())
+        covered_skills.add(folder_name)
+        if sref:
+            covered_refs.add(sref)
+
+        raw_desc = str(skill.get("description") or sname).strip()
+        short_desc = raw_desc.split(". ")[0].strip()[:120]
+        title = sanitize_kb_text(f"Kỹ năng Agent ({sname}) — {short_desc}")
+        summary = _ensure_dynamic_summary(raw_desc, title)
+        content_md = _ensure_dynamic_content(str(skill.get("content_md") or ""), summary)
+        dynamic_items.append(
+            _make_item(
+                code=code,
+                project_code="GLOBAL",
+                title=title,
+                category="AGENT_SKILL",
+                scope_tier=scope_tier,
+                stack_pack_code=stack_pack_code,
+                summary=summary,
+                content_md=content_md,
+                meta={
+                    "skills": [sname],
+                    "auto_discovered": True,
+                },
+                source_ref=sref or None,
+            )
+        )
+
+    return dynamic_items
+
+
 def build_standard_framework_items(
     repo_root: Path | None = None,
     *,
@@ -1142,13 +1324,26 @@ def build_standard_framework_items(
     """Trả về toàn bộ mục Khung Chuẩn 8 trụ cột (`GLOBAL`), bài học và Tài liệu Sống (`RECONHUB`)."""
     scanned_lessons: Sequence[Mapping[str, Any]] | None = None
     scanned_docs: Sequence[Mapping[str, Any]] | None = None
+    scanned_rules: Sequence[Mapping[str, Any]] | None = None
+    scanned_skills: Sequence[Mapping[str, Any]] | None = None
     if repo_snapshot is not None:
         if "lessons" in repo_snapshot:
             scanned_lessons = repo_snapshot["lessons"]
         if "living_docs" in repo_snapshot:
             scanned_docs = repo_snapshot["living_docs"]
+        if "rules" in repo_snapshot:
+            scanned_rules = repo_snapshot["rules"]
+        if "skills" in repo_snapshot:
+            scanned_skills = repo_snapshot["skills"]
+    static_items = _build_static_framework_items()
     return (
-        _build_static_framework_items()
+        static_items
+        + _build_dynamic_rule_and_skill_items(
+            repo_root,
+            static_items=static_items,
+            scanned_rules=scanned_rules,
+            scanned_skills=scanned_skills,
+        )
         + _build_project_prompt_items()
         + _build_lesson_items(repo_root, scanned_lessons=scanned_lessons)
         + _build_living_doc_items(repo_root, scanned_docs=scanned_docs)
@@ -1156,7 +1351,7 @@ def build_standard_framework_items(
 
 
 def _blueprint_specs() -> list[dict[str, Any]]:
-    """27 Hồ sơ Màn hình Thực chiến bao phủ 100% trang nghiệp vụ + xác thực của ReconHub."""
+    """29 Hồ sơ Màn hình Thực chiến bao phủ 100% trang nghiệp vụ + xác thực của ReconHub."""
     return [
         # 1. Dashboard
         {
@@ -1924,19 +2119,20 @@ def _blueprint_specs() -> list[dict[str, Any]]:
                 "RECON_APPROVAL_INSTANCE",
                 "RECON_APPROVAL_STEP_TASK",
                 "RECON_APPROVAL_DELEGATION",
+                "RECON_APPROVAL_NOTIF_LOG",
             ],
             "services": ["app.services.approval_workflow", "app.services.perm"],
             "related_lessons": ["DB-002", "SEC-001", "UI-014", "UI-015"],
             "summary": (
                 "Động cơ phê duyệt đa cấp dùng chung toàn hệ thống: định nghĩa Policy theo loại đối tượng và điều kiện giá trị, "
-                "cấu hình chuỗi bước duyệt tuần tự/song song (ALL/ANY), ủy quyền có thời hạn và hộp thư việc cần duyệt."
+                "cấu hình chuỗi bước duyệt tuần tự/song song (ALL/ANY), ủy quyền có thời hạn, hộp thư duyệt và nhật ký thông báo đa kênh."
             ),
             "goal": "Chuẩn hóa quy trình Maker-Checker và phê duyệt nhiều cấp có thể gắn vào Chứng từ OCR, Issue chênh lệch hoặc bất kỳ nghiệp vụ mới nào.",
             "capabilities": [
                 "Quản lý Policy theo `ENTITY_TYPE`, thứ tự ưu tiên, điều kiện kích hoạt (ngưỡng tiền, đơn vị) và trạng thái DRAFT/ACTIVE/ARCHIVED.",
                 "Trình thiết kế bước duyệt trực quan: thêm/sửa/sắp xếp bước, chọn cơ chế duyệt ANY (1 người) hoặc ALL (mọi người), chỉ định vai trò/người duyệt và thời hạn SLA.",
                 "Quản lý Ủy quyền phê duyệt (`RECON_APPROVAL_DELEGATION`) theo khoảng thời gian hiệu lực.",
-                "Tab Hộp thư duyệt việc và Theo dõi hồ sơ: phê duyệt, từ chối bắt buộc nhập lý do, hoàn trả bước trước và xem sơ đồ trạng thái trực quan.",
+                "Tab Hộp thư duyệt việc và Theo dõi hồ sơ: phê duyệt, từ chối bắt buộc nhập lý do, hoàn trả bước trước, xem sơ đồ trạng thái và Track Log giao nhận thông báo đa kênh (`IN_APP`, `EMAIL`, `CHAT`) trên `RECON_APPROVAL_NOTIF_LOG`.",
             ],
             "data_contract": [
                 "Khi khởi tạo `RECON_APPROVAL_INSTANCE`, chụp cứng snapshot chuỗi bước hiện hành để việc sửa Policy sau này không phá hồ sơ đang chạy.",
@@ -1993,6 +2189,7 @@ def _blueprint_specs() -> list[dict[str, Any]]:
                 "RECON_OCR_PROVIDER",
                 "RECON_OCR_INGEST_CHANNEL",
                 "RECON_OCR_PARTNER_HINT",
+                "RECON_APPROVAL_NOTIF_LOG",
             ],
             "services": [
                 "app.services.ocr_studio",
@@ -2003,14 +2200,14 @@ def _blueprint_specs() -> list[dict[str, Any]]:
             "related_lessons": ["SEC-001", "UI-010", "UI-013", "UI-014", "UI-015"],
             "summary": (
                 "Phòng xử lý chứng từ PDF/ảnh tự động kết hợp RapidOCR + Ollama Local LLM, giao diện chia đôi "
-                "đối chiếu ảnh gốc với bảng dòng hàng hóa, kênh tự nhận chứng từ (Thư mục/Email/Webhook) và trình duyệt đa cấp."
+                "đối chiếu ảnh gốc với bảng dòng hàng hóa, kênh tự nhận chứng từ (Thư mục/Email/Webhook) và trình duyệt đa cấp kèm Track Log thông báo."
             ),
             "goal": "Số hóa nhanh hóa đơn, hợp đồng, biên bản thành dữ liệu có cấu trúc đáng tin cậy và đẩy thẳng vào Kho Dataset hoặc quy trình đối soát.",
             "capabilities": [
                 "Tải lên đơn lẻ hoặc hàng loạt PDF/ảnh (kèm tiền xử lý xoay nghiêng, khử nhiễu, chỉ báo tiến trình rõ ràng).",
                 "Màn đối soát chia đôi (Split-View): trái xem PDF/ảnh có phóng to/xoay/chuyển trang; phải sửa trường Header và lưới dòng hàng hóa (`RECON_OCR_LINE`) kèm mức độ tin cậy từng trường.",
                 "Quản trị loại chứng từ (`RECON_OCR_DOC_TYPE`), cấu hình nhà cung cấp OCR/Ollama Local, gợi ý đối tác và kênh Auto-Ingest.",
-                "Tích hợp thanh hành động 1 hàng gọn (Lưu, Chạy lại OCR, Trình duyệt/Phê duyệt, Đẩy sang Dataset) không có banner diễn giải thừa.",
+                "Tích hợp thanh hành động 1 hàng gọn (Lưu, Chạy lại OCR, Trình duyệt/Phê duyệt, Đẩy sang Dataset) kèm nhật ký thông báo phê duyệt đa kênh (`RECON_APPROVAL_NOTIF_LOG`).",
             ],
             "data_contract": [
                 "Tách rõ giá trị OCR thô và giá trị người dùng đã hiệu đính để đo độ chính xác và cải thiện gợi ý đối tác.",
@@ -2018,7 +2215,7 @@ def _blueprint_specs() -> list[dict[str, Any]]:
             ],
             "security_rules": [
                 "Kiểm tra magic bytes, giới hạn số trang PDF/dung lượng tệp chống zip/decompression bomb trước khi render ảnh.",
-                "Khóa sửa nội dung chứng từ khi đang Chờ duyệt hoặc Đã duyệt ở cả Service lẫn UI (`SEC-001`).",
+                "Khóa sửa nội dung chứng từ khi đang Chờ duyệt hoặc Đã duyệt ở cả Service lẫn UI (`SEC-001`) và kiểm quyền mức bản ghi (`ADMIN`, `CREATED_BY`, người duyệt hoặc người nhận ủy quyền hợp lệ).",
             ],
             "business_pitfalls": [
                 _pitfall(
@@ -2121,16 +2318,17 @@ def _blueprint_specs() -> list[dict[str, Any]]:
             "menu_codes": ["chat"],
             "roles": ["ADMIN", "TEMPLATE_OWNER", "OPERATOR", "VIEWER"],
             "tables": ["RECON_CHAT_ROOM", "RECON_CHAT_MEMBER", "RECON_CHAT_MESSAGE", "RECON_CHAT_ATTACHMENT"],
-            "services": ["app.services.perm"],
+            "services": ["app.services.chat", "app.services.perm"],
+            "schemas": ["app.schemas.chat"],
             "related_lessons": ["UI-010", "UI-012", "UI-013"],
             "summary": (
-                "Kênh trao đổi nội bộ gắn liền với quy trình đối soát: phòng chat trực tiếp và nhóm, "
-                "đính kèm tệp an toàn, đếm tin chưa đọc và giao tiếp nhẹ qua endpoint riêng không làm nặng Dash layout."
+                "Kênh trao đổi nội bộ gắn liền với quy trình đối soát và phê duyệt: phòng chat trực tiếp và nhóm, "
+                "đính kèm tệp an toàn, nhận thông báo đường dẫn bấm được và giao tiếp nhẹ qua endpoint REST/SSE riêng."
             ),
             "goal": "Giúp đội vận hành, kế toán và quản trị trao đổi xử lý chênh lệch ngay trong ứng dụng có lưu vết tập trung.",
             "capabilities": [
                 "Danh sách phòng chat trực tiếp (1-1) và nhóm, hiển thị tin nhắn mới nhất và bộ đếm chưa đọc.",
-                "Luồng tin nhắn cuộn ngược tải theo trang (cursor pagination), gửi tin nhắn nhanh bằng Enter và đính kèm tệp.",
+                "Luồng tin nhắn cuộn ngược tải theo trang (cursor pagination), gửi tin nhắn nhanh bằng Enter, đính kèm tệp và tự biến liên kết nội bộ (`/`) hoặc `http(s)://` thành thẻ neo an toàn.",
                 "Quản lý thành viên phòng nhóm, tìm kiếm tin nhắn và tải tệp đính kèm có kiểm tra quyền thành viên phòng.",
             ],
             "data_contract": [
@@ -2189,11 +2387,16 @@ def _blueprint_specs() -> list[dict[str, Any]]:
                 "RECON_RPT_MODEL_RLS",
                 "RECON_RPT_MODEL_VER",
             ],
-            "services": ["app.services.semantic_model", "app.services.semantic_model_validate", "app.services.data_source"],
+            "services": [
+                "app.services.semantic_model",
+                "app.services.semantic_model_validate",
+                "app.services.data_source",
+                "app.services.source_conn",
+            ],
             "related_lessons": ["UI-009", "UI-011", "CAND-SQL-001"],
             "summary": (
                 "Xây dựng tầng ngữ nghĩa (Semantic Layer) trên nguồn Oracle/Dataset: chọn bảng, định nghĩa quan hệ JOIN, "
-                "khai báo trường hiển thị, công thức Measure, luật bảo mật dòng RLS và kiểm định mô hình trước khi phát hành."
+                "khai báo trường hiển thị, công thức Measure, luật RLS, kiểm định mô hình và tự phân giải nguồn Active lúc runtime."
             ),
             "goal": "Chuẩn hóa định nghĩa nghiệp vụ dùng chung cho mọi báo cáo tự phục vụ mà không để người làm báo cáo phải viết lại SQL thô.",
             "capabilities": [
@@ -2201,11 +2404,12 @@ def _blueprint_specs() -> list[dict[str, Any]]:
                 "Nạp tự động metadata bảng/cột từ Data Source hoặc Dataset, đặt nhãn thân thiện và định dạng hiển thị.",
                 "Khai báo quan hệ JOIN giữa các bảng (1-N, N-1, hướng lọc), phát hiện vòng lặp quan hệ và bảng cô lập.",
                 "Định nghĩa Measure tổng hợp (SUM, COUNT, DISTINCT, biểu thức an toàn) và luật bảo mật theo dòng (Row-Level Security).",
-                "Nút Kiểm định mô hình (Validate) phát hiện lỗi quan hệ, trùng tên cột hoặc công thức sai trước khi publish.",
+                "Nút Kiểm định mô hình (Validate) phát hiện lỗi quan hệ, trùng tên cột hoặc công thức sai trước khi publish; tự phân giải sang Data Source `IS_ACTIVE = Y` tương thích cùng `DB_TYPE` và `PURPOSE` ở runtime khi nguồn gắn cứng tạm tắt (Task 1013).",
             ],
             "data_contract": [
                 "Mọi biểu thức Measure và RLS chỉ chấp nhận định danh đã đăng ký trong mô hình, sinh SQL hoàn toàn có tham số ràng buộc.",
                 "Lưu bản chụp bất biến vào `RECON_RPT_MODEL_VER` mỗi khi phát hành để báo cáo đang dùng không bị vỡ đột ngột.",
+                "Phân giải nguồn dữ liệu runtime ưu tiên `RECON_RPT_MODEL.DATA_SOURCE_ID` khi đang `IS_ACTIVE = Y`, fallback an toàn sang nguồn đang bật cùng `DB_TYPE` và `PURPOSE` mà không ghi đè cấu hình gốc, đồng thời phản hồi rõ `configured_data_source_id` và `is_fallback_data_source`.",
             ],
             "security_rules": [
                 "Luật RLS được cưỡng chế tự động tại tầng biên dịch truy vấn (`semantic_query`), người xem báo cáo không thể tắt RLS.",
@@ -2909,7 +3113,179 @@ def _blueprint_specs() -> list[dict[str, Any]]:
                 ),
             ],
         },
+        # 28. AI Data Analyst — Semantic BI Copilot (Tasks 1003, 1012)
+        {
+            "code": "SCR_AI_ANALYST",
+            "title": "AI Data Analyst — Trợ lý Phân tích Dữ liệu Multi-LLM trên Semantic Layer",
+            "archetype_code": "SEMANTIC_BI_COPILOT",
+            "ux_pattern": "3-Pane Copilot Workspace (Session History & Model Scope | NL2Semantics Stream & Matrix/Chart | Explainability, SQL & Verified Queries)",
+            "routes": ["/ai-analyst"],
+            "page_files": ["app/ui/pages/ai_analyst.py"],
+            "menu_codes": ["ai_analyst"],
+            "roles": ["ADMIN", "TEMPLATE_OWNER", "OPERATOR", "VIEWER"],
+            "tables": [
+                "RECON_AI_ANALYST_SESSION",
+                "RECON_AI_ANALYST_MSG",
+                "RECON_AI_ANALYST_MODEL_CFG",
+                "RECON_AI_ANALYST_VERIFIED_Q",
+            ],
+            "services": [
+                "app.services.ai_analyst",
+                "app.services.semantic_query",
+                "app.services.perm",
+            ],
+            "engines": [
+                "app.engine.ai_analyst_planner",
+                "app.engine.ai_analyst_export",
+                "app.engine.ocr_llm",
+            ],
+            "schemas": [
+                "app.schemas.ai_analyst",
+                "app.schemas.semantic_query",
+            ],
+            "repos": ["app.repo.ai_analyst_repo"],
+            "related_lessons": ["CAND-SQL-001", "SEC-001", "UI-010", "UI-012", "UI-013", "UI-014"],
+            "summary": (
+                "Trợ lý phân tích BI tự phục vụ đa mô hình LLM (Ollama Local và OpenAI-compatible có fallback tự động) "
+                "chuyển câu hỏi ngôn ngữ tự nhiên thành SemanticQueryIntent qua Semantic SQL Guard, hiển thị biểu đồ, bảng chéo Matrix và xuất Excel/Word."
+            ),
+            "goal": "Cho phép người dùng nghiệp vụ đặt câu hỏi tiếng Việt trên Semantic Model đã phát hành để nhận số liệu, biểu đồ, bảng chéo và lời giải thích có kiểm chứng bảo mật RLS mà tuyệt đối không cho LLM sinh SQL thô.",
+            "capabilities": [
+                "Quản lý phiên hội thoại phân tích (`RECON_AI_ANALYST_SESSION`) gắn với một Semantic Model đã phát hành, chọn nhà cung cấp Multi-LLM (Ollama Local hoặc OpenAI-compatible kèm `FALLBACK_PROVIDER_ID` và mức Thinking).",
+                "Kiến trúc NL2Semantics 2 bước: LLM chỉ sinh `SemanticQueryIntent` có cấu trúc (hỗ trợ `FilterGroup` lồng `AND`/`OR`, bộ lọc sau gộp `HAVING`, phép tính dẫn xuất `PCT_OF_TOTAL`, so sánh kỳ `PERIOD_OVER_PERIOD`, xếp hạng `ROW_NUMBER` theo nhóm `rank_spec`), sau đó biên dịch qua `resolve_semantic_plan` -> `semantic_sql` -> `check_report_sql`.",
+                "Tăng độ chính xác ngữ nghĩa bằng Value Indexing (`sample_values` cho trường phân loại), bộ câu hỏi mẫu đã kiểm chứng (`RECON_AI_ANALYST_VERIFIED_Q`) bơm làm few-shot và phản hồi minh bạch `warnings[]` hoặc trạng thái `CLARIFY` / `UNSUPPORTED`.",
+                "Hiển thị trực quan đa chế độ (`kpi`, `bar`, `line`, `pie`, `table`, bảng xoay 2 chiều `matrix` có tổng dòng/cột), drawer Giải thích truy vấn (SQL tham số hóa, trường đã dùng, RLS áp dụng) và xuất báo cáo `.xlsx` / `.docx` có kiểm quyền chủ phiên.",
+            ],
+            "data_contract": [
+                "LLM hoàn toàn không sinh chuỗi SQL trực tiếp; 100% truy vấn đi qua tầng biên dịch Semantic Layer có bind param, giới hạn dòng an toàn và cưỡng chế Row-Level Security theo `ctx`.",
+                "Bộ nhớ đệm kết quả truy vấn phiên phân tích bắt buộc phân tách theo khóa `(msg_id, username)` để không rò rỉ dữ liệu RLS giữa các người dùng khác nhau, và mọi giá trị tiền tệ giữ chuẩn `Decimal` khi xoay `matrix` hoặc xuất file.",
+            ],
+            "security_rules": [
+                "Kiểm tra quyền sở hữu phiên (`SESSION.USERNAME == ctx.username` hoặc `ADMIN` theo chính sách đọc) trên mọi thao tác xem tin nhắn, ghim Verified Query và tải tệp xuất `.xlsx`/`.docx` (chống IDOR).",
+                "Chỉ `ADMIN` và `TEMPLATE_OWNER` được bật/sửa cấu hình mô hình AI (`RECON_AI_ANALYST_MODEL_CFG`) và quản trị kho Verified Queries; khóa secrets API key qua Fernet, không trả khóa ra UI hay prompt log.",
+            ],
+            "business_pitfalls": [
+                _pitfall(
+                    title="Cho LLM tự viết SQL thô dẫn tới bịa tên cột, sai đường JOIN fan-out hoặc vượt rào RLS",
+                    severity="HIGH",
+                    detail="Text-to-SQL trực tiếp dễ sinh phép JOIN nhân bản dòng làm sai tổng tiền kế toán hoặc bỏ sót điều kiện phân quyền đơn vị.",
+                    guard="Khóa cứng kiến trúc NL2Semantics: LLM chỉ trả `SemanticQueryIntent` trên danh mục trường/measure đã duyệt, mọi SQL đều do `semantic_sql` sinh kèm RLS và `check_report_sql`.",
+                ),
+                _pitfall(
+                    title="Âm thầm bỏ điều kiện lọc hoặc phép tính nâng cao mà LLM sinh sai tên trường",
+                    severity="HIGH",
+                    detail="Nếu hệ thống lặng lẽ lờ đi bộ lọc lỗi và vẫn trả bảng số liệu, lãnh đạo sẽ hiểu nhầm kết quả đã được lọc đúng yêu cầu.",
+                    guard="Trả mảng `warnings[]` hiển thị rõ trên thẻ kết quả hoặc chuyển sang trạng thái `CLARIFY` / `UNSUPPORTED` yêu cầu người dùng xác nhận lại điều kiện.",
+                ),
+            ],
+            "tech_pitfalls": [
+                _pitfall(
+                    title="Cache kết quả dữ liệu chỉ theo msg_id mà không kèm ngữ cảnh người dùng RLS",
+                    severity="HIGH",
+                    detail="Hai người dùng có phạm vi đơn vị RLS khác nhau có thể đọc nhầm tập dòng đã cache của nhau.",
+                    guard="Định danh khóa cache theo `(msg_id, username)` kết hợp kiểm tra quyền sở hữu phiên trước khi đọc cache và xuất tệp.",
+                ),
+                _pitfall(
+                    title="Gọi LLM suy luận lâu trên giao diện mà không có cơ chế fallback provider và chỉ báo tiến trình",
+                    severity="MEDIUM",
+                    detail="Khi endpoint LLM chính quá tải hoặc ngắt kết nối, giao diện bị treo không rõ trạng thái (`UI-013`).",
+                    guard="Đặt timeout rõ ràng trên `ocr_llm`, tự động chuyển sang `FALLBACK_PROVIDER_ID` khi cấu hình cho phép và hiển thị trạng thái đang phân tích trên luồng hội thoại.",
+                ),
+            ],
+        },
+        # 29. Ops Incidents, Telemetry & Multi-View Ticket Workflow (Tasks 1004..1011)
+        {
+            "code": "SCR_OPS_INCIDENTS_WORKFLOW",
+            "title": "Trung tâm Giám sát Sự cố Vận hành, Telemetry và Quản trị Ticket Đa Chế độ",
+            "archetype_code": "OPS_INCIDENT_WORKFLOW",
+            "ux_pattern": "Dual-Portal Incident Suite (/ops-incidents & /my-incidents) + Shared Multi-View Workspace (Chat Rail | Table | Kanban | Monthly Calendar | Analytics) + Detail Drawer",
+            "routes": ["/ops-incidents", "/my-incidents"],
+            "page_files": [
+                "app/ui/pages/ops_incidents.py",
+                "app/ui/pages/my_incidents.py",
+            ],
+            "ui_components": ["app/ui/components/ops_ticket_view.py"],
+            "menu_codes": ["ops_incidents", "my_incidents"],
+            "roles": ["ADMIN", "TEMPLATE_OWNER", "OPERATOR", "VIEWER"],
+            "tables": [
+                "RECON_SYS_EVENT_LOG",
+                "RECON_SUPPORT_TICKET",
+                "RECON_SUPPORT_COMMENT",
+                "RECON_SUPPORT_ATTACHMENT",
+                "RECON_SUPPORT_COLLAB",
+                "RECON_SUPPORT_CHECKLIST",
+                "RECON_SUPPORT_EXT_REQ",
+                "RECON_SUPPORT_EVENT",
+            ],
+            "services": [
+                "app.services.ops_incident",
+                "app.services.notification",
+                "app.services.lookup",
+                "app.services.perm",
+            ],
+            "engines": [
+                "app.engine.ops_telemetry",
+                "app.engine.bug_workflow",
+                "app.engine.bug_sla",
+                "app.engine.bug_calendar",
+                "app.engine.bug_analytics",
+                "app.engine.bug_export",
+            ],
+            "schemas": ["app.schemas.ops_incident"],
+            "repos": ["app.repo.ops_incident_repo"],
+            "related_lessons": ["DB-002", "SEC-001", "UI-010", "UI-012", "UI-013", "UI-014", "UI-015"],
+            "summary": (
+                "Hệ thống khép kín giám sát nhật ký thực thi và lỗi tự động kèm `ERROR_FINGERPRINT`, hộp thoại báo lỗi toàn cục dán ảnh `Ctrl+V`, "
+                "cùng không gian quản trị Ticket hỗ trợ 5 góc nhìn (Chat, Bảng, Kanban, Lịch tháng, Thống kê SLA), cây cha-con và phê duyệt gia hạn."
+            ),
+            "goal": "Kết nối trực tiếp tín hiệu lỗi vận hành thực tế (`RECON_SYS_EVENT_LOG`) với quy trình xử lý sự cố và công việc có cam kết SLA, phê duyệt Maker-Checker và phân tích hiệu suất đội ngũ.",
+            "capabilities": [
+                "Thu thập tự động nhật ký thực thi & lỗi hệ thống (`@service` `request_id`, gom nhóm theo `ERROR_FINGERPRINT`, khử sạch secret) và cho phép tạo nhanh Ticket sự cố gắn thẳng mã vết lỗi.",
+                "Nút Báo lỗi toàn cục trên AppShell hỗ trợ dán ảnh chụp màn hình trực tiếp từ clipboard (`Ctrl+V`), đính kèm tệp có kiểm định magic bytes và trang `/my-incidents` để người dùng theo dõi yêu cầu liên quan.",
+                "Component dùng chung `ops_ticket_view.py` đồng bộ bộ lọc trên 5 chế độ xem: Luồng trao đổi (Chat Rail), Bảng Tabulator, Bảng kéo thả trạng thái Kanban, Lịch tháng 7 cột theo hạn xử lý (`bug_calendar`) và Bảng phân tích KPI/SLA (`bug_analytics`) kèm xuất Excel/CSV an toàn.",
+                "Quản trị chiều sâu công việc: phân rã cây Ticket cha-con có tự động cuộn tiến độ phần trăm (`ROLLUP_PROGRESS`), danh sách việc con (`RECON_SUPPORT_CHECKLIST`), người phối hợp (`RECON_SUPPORT_COLLAB`), luồng duyệt phương án và yêu cầu xin gia hạn hạn chót (`RECON_SUPPORT_EXT_REQ`).",
+            ],
+            "data_contract": [
+                "Mọi chuyển đổi trạng thái Ticket tuân thủ máy trạng thái thuần trong `bug_workflow`, kiểm tra khóa lạc quan `ROW_VERSION` và ghi dòng sự kiện bất biến vào `RECON_SUPPORT_EVENT` cùng `RECON_AUDIT_LOG`.",
+                "Tách hoàn toàn lời gọi gửi thông báo (`notify_user`) ra sau khi transaction DB đã commit xong để tránh khóa chéo `database is locked` trên SQLite (`DB-002`).",
+            ],
+            "security_rules": [
+                "Phân tách chặt phạm vi dữ liệu server-side: `/ops-incidents` dành cho đội vận hành có quyền `ops_incidents`; `/my-incidents` và endpoint tải tệp đính kèm `/download/ops-attachments/<id>` chỉ trả Ticket mà người dùng là người báo, người xử lý, người duyệt hoặc người phối hợp (chống IDOR).",
+                "Khử sạch tham số nhạy cảm trong payload Telemetry trước khi ghi `RECON_SYS_EVENT_LOG`, kiểm tra magic bytes tệp đính kèm và khử ký tự công thức nguy hiểm (`=`, `+`, `-`, `@`) khi xuất Excel/CSV (`bug_export`).",
+            ],
+            "business_pitfalls": [
+                _pitfall(
+                    title="Cho phép tạo quan hệ Ticket cha-con vòng tròn hoặc đóng Ticket cha khi việc con chưa hoàn tất",
+                    severity="HIGH",
+                    detail="Gây lặp vô hạn khi tính phần trăm tiến độ tổng hợp (rollup) và làm sai lệch báo cáo SLA hoàn thành.",
+                    guard="Kiểm tra chống chu trình cây cha-con trước khi lưu `PARENT_TICKET_ID` và chặn chuyển Ticket cha sang trạng thái hoàn tất khi còn Ticket con đang mở.",
+                ),
+                _pitfall(
+                    title="Cho người xử lý tự ý lùi hạn chót SLA hoặc tự duyệt yêu cầu gia hạn của chính mình",
+                    severity="HIGH",
+                    detail="Làm mất ý nghĩa cam kết SLA và vi phạm nguyên tắc kiểm soát chéo Maker-Checker.",
+                    guard="Bắt buộc tạo phiếu `RECON_SUPPORT_EXT_REQ` kèm lý do, khóa không cho người gửi tự phê duyệt gia hạn của mình và lưu lịch sử hạn cũ-mới vào `RECON_SUPPORT_EVENT`.",
+                ),
+            ],
+            "tech_pitfalls": [
+                _pitfall(
+                    title="Sao chép trùng lặp layout và chuỗi callback giữa hai trang /ops-incidents và /my-incidents",
+                    severity="MEDIUM",
+                    detail="Khi bổ sung chế độ xem Kanban, Lịch hoặc trường mới dễ bị lệch hành vi và phát sinh đụng độ ID callback.",
+                    guard="Đóng gói trọn bộ giao diện đa chế độ vào `app/ui/components/ops_ticket_view.py` với tiền tố ID tham số hóa (`prefix`) và kiểm quyền phạm vi tại tầng Service.",
+                ),
+                _pitfall(
+                    title="Ghi thẳng ngoại lệ hoặc tham số hàm vào RECON_SYS_EVENT_LOG không qua bộ lọc che bí mật và ngân sách kích thước",
+                    severity="HIGH",
+                    detail="Làm lộ mật khẩu/token trong bảng nhật ký sự kiện hoặc phình dung lượng DB khi xảy ra bão lỗi lặp lại.",
+                    guard="Chạy bộ khử secret, cắt gọn stack trace theo ngân sách ký tự và gom nhóm sự cố trùng bằng `ERROR_FINGERPRINT` trong `ops_telemetry`.",
+                ),
+            ],
+        },
     ]
+
+
+_SCREEN_BLUEPRINTS_CACHE: dict[str, tuple[tuple[Any, ...], str]] = {}
 
 
 def build_reconhub_screen_blueprints(
@@ -2917,7 +3293,16 @@ def build_reconhub_screen_blueprints(
     *,
     repo_snapshot: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Dựng 27 Hồ sơ Màn hình Thực chiến (`RECONHUB` / `SCREEN_BLUEPRINT`) bao phủ 100% trang nghiệp vụ."""
+    """Dựng 29 Hồ sơ Màn hình Thực chiến (`RECONHUB` / `SCREEN_BLUEPRINT`) bao phủ 100% trang nghiệp vụ."""
+    cache_key: str | None = None
+    cache_sig: tuple[Any, ...] | None = None
+    if repo_snapshot is None and repo_root is not None and (repo_root / "app" / "ui" / "pages").is_dir():
+        cache_key = str(repo_root.resolve())
+        cache_sig = compute_screen_blueprints_cache_sig(repo_root)
+        cached_entry = _SCREEN_BLUEPRINTS_CACHE.get(cache_key)
+        if cached_entry is not None and cached_entry[0] == cache_sig:
+            cached_bps: list[dict[str, Any]] = json.loads(cached_entry[1])
+            return cached_bps
     scanned_by_file: dict[str, dict[str, Any]] = {}
     scanned_lessons: list[dict[str, Any]] = []
     if repo_snapshot is not None:
@@ -3019,6 +3404,9 @@ def build_reconhub_screen_blueprints(
             "callback_count": callback_total,
             "deep_anatomy": deep_anatomy,
         }
+        for opt_key in ("ui_components", "engines", "schemas", "repos"):
+            if spec.get(opt_key):
+                meta[opt_key] = list(spec[opt_key])
 
         blueprints.append(
             _make_item(
@@ -3037,6 +3425,12 @@ def build_reconhub_screen_blueprints(
                 meta=meta,
                 source_ref=page_files[0] if page_files else None,
             )
+        )
+
+    if cache_key is not None and cache_sig is not None:
+        _SCREEN_BLUEPRINTS_CACHE[cache_key] = (
+            cache_sig,
+            json.dumps(blueprints, ensure_ascii=False),
         )
 
     return blueprints

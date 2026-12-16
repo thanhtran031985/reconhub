@@ -445,6 +445,8 @@ def create_ocr_provider(
             if dto.headers
             else None
         )
+        extra_cfg_create = dict(dto.extra_config or {})
+        extra_cfg_create["thinking_level"] = dto.thinking_level
         new_id = ocr_repo.create_provider(
             conn,
             {
@@ -460,7 +462,7 @@ def create_ocr_provider(
                 "PRIORITY": dto.priority,
                 "FALLBACK_PROVIDER_ID": dto.fallback_provider_id,
                 "ALLOW_PRIVATE_NET": "Y" if dto.allow_private_net else "N",
-                "EXTRA_CONFIG_JSON": dto.extra_config or None,
+                "EXTRA_CONFIG_JSON": extra_cfg_create,
                 "IS_DEFAULT": "Y" if dto.is_default else "N",
                 "IS_ACTIVE": "Y" if dto.is_active else "N",
                 "CREATED_BY": ctx.username,
@@ -525,8 +527,15 @@ def update_ocr_provider(
             values["FALLBACK_PROVIDER_ID"] = dto.fallback_provider_id
         if dto.allow_private_net is not None:
             values["ALLOW_PRIVATE_NET"] = "Y" if dto.allow_private_net else "N"
-        if dto.extra_config is not None:
-            values["EXTRA_CONFIG_JSON"] = dto.extra_config
+        if dto.extra_config is not None or dto.thinking_level is not None:
+            merged_extra = (
+                dict(dto.extra_config)
+                if dto.extra_config is not None
+                else dict(existing.get("extra_config") or {})
+            )
+            if dto.thinking_level is not None:
+                merged_extra["thinking_level"] = dto.thinking_level
+            values["EXTRA_CONFIG_JSON"] = merged_extra
         if dto.is_default is not None:
             if dto.is_default:
                 ocr_repo.clear_other_default_providers(conn, exclude_id=provider_id)

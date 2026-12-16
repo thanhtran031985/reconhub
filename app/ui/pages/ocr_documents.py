@@ -243,6 +243,14 @@ EXEC_MODE_OPTIONS: list[dict[str, str]] = [
     {"label": "VISION — Đọc trực tiếp ảnh trang", "value": "VISION"},
 ]
 
+THINKING_LEVEL_OPTIONS: list[dict[str, str]] = [
+    {"label": "Auto — Tự động theo model", "value": "auto"},
+    {"label": "Off — Tắt suy luận", "value": "off"},
+    {"label": "Low — Suy luận nhẹ", "value": "low"},
+    {"label": "Medium — Suy luận cân bằng", "value": "medium"},
+    {"label": "High — Suy luận sâu", "value": "high"},
+]
+
 _STATUS_BADGE_MAP: dict[str, tuple[str, str, str]] = {
     "AUTO_OK": ("Tự động khớp", "teal", "lucide:check-circle-2"),
     "APPROVED": ("Đã duyệt", "teal", "lucide:badge-check"),
@@ -1902,6 +1910,15 @@ def _build_providers_tab(is_admin_user: bool) -> html.Div:
                                         size="xs",
                                         disabled=disabled_edit,
                                         className="ocr-mono-input",
+                                    ),
+                                    dmc.Select(
+                                        id="ocr-pv-thinking-level",
+                                        label="Mức suy luận (Thinking)",
+                                        data=THINKING_LEVEL_OPTIONS,
+                                        value="auto",
+                                        size="xs",
+                                        allowDeselect=False,
+                                        disabled=disabled_edit,
                                     ),
                                 ],
                             ),
@@ -5250,6 +5267,7 @@ def select_provider_card(
     Output("ocr-pv-exec-mode", "value"),
     Output("ocr-pv-base-url", "value"),
     Output("ocr-pv-model-name", "value"),
+    Output("ocr-pv-thinking-level", "value"),
     Output("ocr-pv-api-key", "value"),
     Output("ocr-pv-api-key", "placeholder"),
     Output("ocr-pv-headers-json", "value"),
@@ -5281,6 +5299,7 @@ def populate_provider_form(
             "TEXT_ONLY",
             "",
             "",
+            "auto",
             "",
             "Nhập API Key mới",
             "",
@@ -5313,6 +5332,7 @@ def populate_provider_form(
         str(target.get("exec_mode") or "TEXT_ONLY"),
         str(target.get("base_url") or ""),
         str(target.get("model_name") or ""),
+        str(target.get("thinking_level") or "auto"),
         "",
         key_placeholder,
         "",
@@ -5494,6 +5514,7 @@ def handle_ollama_runtime_actions(
     State("ocr-pv-exec-mode", "value"),
     State("ocr-pv-base-url", "value"),
     State("ocr-pv-model-name", "value"),
+    State("ocr-pv-thinking-level", "value"),
     State("ocr-pv-api-key", "value"),
     State("ocr-pv-headers-json", "value"),
     State("ocr-pv-timeout", "value"),
@@ -5520,6 +5541,7 @@ def handle_provider_crud(
     exec_mode: str | None,
     base_url: str | None,
     model_name: str | None,
+    thinking_level: str | None,
     api_key: str | None,
     headers_json_str: str | None,
     timeout_sec: Any,
@@ -5544,8 +5566,13 @@ def handle_provider_crud(
         else "OPENAI_COMPATIBLE"
     )
     e_mode: Literal["TEXT_ONLY", "VISION"] = "VISION" if exec_mode == "VISION" else "TEXT_ONLY"
+    t_level: Literal["auto", "off", "low", "medium", "high"] = (
+        thinking_level  # type: ignore[assignment]
+        if thinking_level in {"auto", "off", "low", "medium", "high"}
+        else "auto"
+    )
 
-    extra_cfg: dict[str, Any] = {}
+    extra_cfg: dict[str, Any] = {"thinking_level": t_level}
     if p_type == "OLLAMA_LOCAL":
         extra_cfg = {
             "local_privacy_mode": True if ollama_privacy is None else bool(ollama_privacy),
@@ -5623,6 +5650,7 @@ def handle_provider_crud(
                 timeout_sec=int(timeout_sec or 60),
                 priority=int(priority or 10),
                 allow_private_net=bool(allow_private),
+                thinking_level=t_level,
                 extra_config=merged_extra,
                 is_default=bool(is_default),
                 is_active=bool(is_active),
@@ -5649,6 +5677,7 @@ def handle_provider_crud(
             timeout_sec=int(timeout_sec or 60),
             priority=int(priority or 10),
             allow_private_net=bool(allow_private),
+            thinking_level=t_level,
             extra_config=extra_cfg,
             is_default=bool(is_default),
             is_active=bool(is_active),

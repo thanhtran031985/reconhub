@@ -212,6 +212,7 @@ def _render_matrix(visual: dict[str, Any], preview: dict[str, Any]) -> Any:
     ]
     grid_options = {
         **GRID_DEFAULTS,
+        "suppressFieldDotNotation": True,
         "defaultColDef": {**dict(GRID_DEFAULTS.get("defaultColDef") or {}), "floatingFilter": True},
     }
     orientation = str(pivot.get("orientation") or "").strip()

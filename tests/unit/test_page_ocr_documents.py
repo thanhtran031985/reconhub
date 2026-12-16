@@ -144,6 +144,7 @@ def test_ocr_page_menu_code_and_layout_renders(monkeypatch: Any) -> None:
         "ocr-pv-exec-mode",
         "ocr-pv-base-url",
         "ocr-pv-model-name",
+        "ocr-pv-thinking-level",
         "ocr-pv-api-key",
         "ocr-pv-headers-json",
         "ocr-pv-timeout",

@@ -122,11 +122,13 @@ def load_bundle_cached(conn: Any, version_id: int) -> dict[str, Any]:
         .first()
     )
     if live_row is not None:
+        cache_dirty = str(cached_copy["version"].get("status") or "") != str(live_row["STATUS"])
         cached_copy["version"]["status"] = str(live_row["STATUS"])
         new_active_id = (
             int(live_row["ACTIVE_VERSION_ID"]) if live_row["ACTIVE_VERSION_ID"] is not None else None
         )
         if new_active_id != cached_copy["model"].get("active_version_id"):
+            cache_dirty = True
             cached_copy["model"]["active_version_id"] = new_active_id
             if new_active_id is None:
                 cached_copy["model"]["active_version_no"] = None
@@ -139,6 +141,33 @@ def load_bundle_cached(conn: Any, version_id: int) -> dict[str, Any]:
                     )
                 ).scalar_one_or_none()
                 cached_copy["model"]["active_version_no"] = int(av_no) if av_no is not None else None
+
+        from app.services.semantic_model import _remap_tables_runtime_owner, resolve_model_runtime_ds_map
+
+        cfg_ds_id = int(
+            cached_copy["model"].get("configured_data_source_id")
+            or cached_copy["model"].get("data_source_id")
+            or 0
+        )
+        if cfg_ds_id > 0:
+            ds_info, is_fb, cfg_name = resolve_model_runtime_ds_map(conn, {cfg_ds_id}).get(
+                cfg_ds_id, (None, False, None)
+            )
+            new_ds_id = int(ds_info["id"]) if ds_info is not None else cfg_ds_id
+            if (
+                new_ds_id != cached_copy["model"].get("data_source_id")
+                or bool(is_fb) != bool(cached_copy["model"].get("is_fallback_data_source"))
+                or ds_info != cached_copy["model"].get("data_source")
+            ):
+                cache_dirty = True
+                cached_copy["model"]["configured_data_source_id"] = cfg_ds_id
+                cached_copy["model"]["configured_data_source_name"] = cfg_name
+                cached_copy["model"]["is_fallback_data_source"] = is_fb
+                cached_copy["model"]["data_source"] = ds_info
+                cached_copy["model"]["data_source_id"] = new_ds_id
+                _remap_tables_runtime_owner(list(cached_copy.get("tables") or []), ds_info, bool(is_fb))
+
+        if cache_dirty:
             with _CACHE_LOCK:
                 if cache_key in _VERSION_CACHE:
                     _VERSION_CACHE[cache_key] = copy.deepcopy(cached_copy)
@@ -444,19 +473,26 @@ def execute_semantic_query_for_run(
         check_prod=True,
     )
     timeout_sec = int(settings.RUN_DB_CALL_TIMEOUT_SECONDS)
-    count_sql = f'SELECT COUNT(*) FROM ({plan.base_sql}) "t_count"'
-    ok, reason, _discovered = check_report_sql(count_sql)
-    if not ok:
-        raise ServiceError(ErrorCode.SQL_NOT_ALLOWED, reason or "SQL đếm total không được phép.")
     ds_id = int(bundle["model"]["data_source_id"])
     with _open_semantic_source(ds_id, db_type, file_path, timeout_sec) as raw_conn:
-        _cols, count_rows = _execute_compiled(
-            db_type, raw_conn, count_sql, plan.binds, timeout_sec, 1, plan.bind_types
-        )
-        total = int(count_rows[0][0]) if count_rows else 0
         _columns, rows = _execute_compiled(
             db_type, raw_conn, plan.sql, plan.binds, timeout_sec, plan.row_limit, plan.bind_types
         )
+        # Tối ưu hiệu năng Oracle/SQLite: nếu kết quả trả về chưa chạm trần trang (row_limit),
+        # tổng số dòng được suy ra chính xác ngay lập tức mà không cần chạy lại câu GROUP BY lần 2 cho COUNT(*).
+        if int(page) == 1 and len(rows) < int(plan.row_limit):
+            total = len(rows)
+        elif int(page) > 1 and 0 < len(rows) < int(plan.row_limit):
+            total = (int(page) - 1) * int(page_size) + len(rows)
+        else:
+            count_sql = f'SELECT COUNT(*) FROM ({plan.base_sql}) "t_count"'
+            ok, reason, _discovered = check_report_sql(count_sql)
+            if not ok:
+                raise ServiceError(ErrorCode.SQL_NOT_ALLOWED, reason or "SQL đếm total không được phép.")
+            _cols, count_rows = _execute_compiled(
+                db_type, raw_conn, count_sql, plan.binds, timeout_sec, 1, plan.bind_types
+            )
+            total = int(count_rows[0][0]) if count_rows else 0
     row_dicts = _rows_to_dicts(plan, rows)
     result = SemanticQueryResult(
         columns=plan.output_columns,

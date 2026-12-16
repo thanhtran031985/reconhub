@@ -374,7 +374,7 @@ class TestKbSeedCatalog:
         blueprints = build_reconhub_screen_blueprints(REPO_ROOT)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         assert elapsed_ms < 200.0, f"Cache deep_anatomy quá chậm: {elapsed_ms:.1f} ms"
-        assert len(blueprints) == 27
+        assert len(blueprints) == 29
 
         required_anatomy_keys = {
             "layout_and_components",

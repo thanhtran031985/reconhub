@@ -331,8 +331,26 @@ _ACTIVE_ENV_TTL_S = 30.0
 
 
 def invalidate_active_environment_cache() -> None:
-    """Xóa cache môi trường nguồn đang active."""
+    """Xóa cache môi trường nguồn đang active và các cache phụ thuộc runtime Data Source."""
     _ACTIVE_ENV_CACHE.clear()
+    try:
+        from app.engine.catalog import invalidate_catalog_cache
+
+        invalidate_catalog_cache()
+    except Exception:
+        pass
+    try:
+        from app.services.semantic_query import invalidate_semantic_query_cache
+
+        invalidate_semantic_query_cache()
+    except Exception:
+        pass
+    try:
+        from app.services.ai_analyst import invalidate_ai_analyst_sample_cache
+
+        invalidate_ai_analyst_sample_cache()
+    except Exception:
+        pass
 
 
 def get_active_environment() -> str:

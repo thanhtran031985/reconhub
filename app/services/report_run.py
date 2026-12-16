@@ -22,6 +22,8 @@ from app.db.metadata import (
     recon_report_run,
     recon_report_template,
     recon_rpt_column,
+    recon_rpt_model,
+    recon_rpt_model_ver,
     recon_rpt_param,
     recon_rpt_preset,
     recon_rpt_tpl_ver,
@@ -70,6 +72,37 @@ def _check_prod_admin(conn: Connection, data_source_id: int | None, admin: bool)
             ErrorCode.FORBIDDEN,
             "Chỉ ADMIN được chạy trên Data Source PROD.",
         )
+
+
+def _resolve_version_runtime_ds_id(
+    conn: Connection,
+    *,
+    source_type: Any,
+    model_version_id: Any,
+    fallback_ds_id: int | None,
+) -> int | None:
+    """Phân giải DATA_SOURCE_ID thực tế lúc runtime cho báo cáo SEMANTIC_MODEL trước khi kiểm PROD."""
+    if str(source_type or "").upper() != "SEMANTIC_MODEL" or model_version_id is None:
+        return fallback_ds_id
+    pref_ds_id = conn.execute(
+        select(recon_rpt_model.c.DATA_SOURCE_ID)
+        .select_from(
+            recon_rpt_model_ver.join(
+                recon_rpt_model,
+                recon_rpt_model.c.ID == recon_rpt_model_ver.c.MODEL_ID,
+            )
+        )
+        .where(recon_rpt_model_ver.c.ID == int(model_version_id))
+    ).scalar_one_or_none()
+    if pref_ds_id is None:
+        return fallback_ds_id
+    from app.services.source_conn import resolve_active_data_source
+
+    try:
+        eff_row, _is_fb = resolve_active_data_source(conn, int(pref_ds_id))
+        return int(eff_row["ID"])
+    except ServiceError:
+        return int(pref_ds_id)
 
 
 def load_version_detail(conn: Connection, version_id: int) -> dict[str, Any]:
@@ -445,14 +478,27 @@ def create_report_run(
     with engine.begin() as conn:
         load_report_row(conn, report_id, admin)
         tpl_id, version_id = _active_version_id(conn, report_id, template_id)
-        ds_id = conn.execute(
-            select(recon_rpt_tpl_ver.c.DATA_SOURCE_ID).where(recon_rpt_tpl_ver.c.ID == version_id)
-        ).scalar_one_or_none()
-        _check_prod_admin(conn, ds_id, admin)
-        source_type = conn.execute(
-            select(recon_rpt_tpl_ver.c.SOURCE_TYPE).where(recon_rpt_tpl_ver.c.ID == version_id)
-        ).scalar_one_or_none()
-        source_type = str(source_type or "")
+        ver_meta = (
+            conn.execute(
+                select(
+                    recon_rpt_tpl_ver.c.DATA_SOURCE_ID,
+                    recon_rpt_tpl_ver.c.SOURCE_TYPE,
+                    recon_rpt_tpl_ver.c.MODEL_VERSION_ID,
+                ).where(recon_rpt_tpl_ver.c.ID == version_id)
+            )
+            .mappings()
+            .first()
+        )
+        raw_ds_id = ver_meta["DATA_SOURCE_ID"] if ver_meta else None
+        source_type = str(ver_meta["SOURCE_TYPE"] or "") if ver_meta else ""
+        model_ver_id = ver_meta["MODEL_VERSION_ID"] if ver_meta else None
+        eff_ds_id = _resolve_version_runtime_ds_id(
+            conn,
+            source_type=source_type,
+            model_version_id=model_ver_id,
+            fallback_ds_id=int(raw_ds_id) if raw_ds_id is not None else None,
+        )
+        _check_prod_admin(conn, eff_ds_id, admin)
         if source_type == "SEMANTIC_MODEL":
             if visual_id is None:
                 raise ServiceError(
@@ -626,7 +672,13 @@ def execute_report_run(ctx: Ctx, run_id: int, page: int = 1, page_size: int = 50
                 "Chỉ chạy được run QUEUED; run đã chạy thì tạo run mới.",
             )
         detail = load_version_detail(conn, int(run["VERSION_ID"]))
-        _check_prod_admin(conn, detail["data_source_id"], admin)
+        eff_ds_id = _resolve_version_runtime_ds_id(
+            conn,
+            source_type=detail.get("source_type"),
+            model_version_id=detail.get("model_version_id"),
+            fallback_ds_id=detail.get("data_source_id"),
+        )
+        _check_prod_admin(conn, eff_ds_id, admin)
         resolved = dict(run["PARAMS_JSON"] or {})
         conn.execute(recon_report_run.update().where(recon_report_run.c.ID == run_id).values(STATUS="RUNNING"))
     started = time.monotonic()
@@ -828,7 +880,13 @@ def get_report_page(
         if status == "CANCELLED":
             raise ServiceError(ErrorCode.VALIDATION_ERROR, "Run đã bị hủy.")
         detail = load_version_detail(conn, int(run["VERSION_ID"]))
-        _check_prod_admin(conn, detail["data_source_id"], admin)
+        eff_ds_id = _resolve_version_runtime_ds_id(
+            conn,
+            source_type=detail.get("source_type"),
+            model_version_id=detail.get("model_version_id"),
+            fallback_ds_id=detail.get("data_source_id"),
+        )
+        _check_prod_admin(conn, eff_ds_id, admin)
         resolved = dict(run["PARAMS_JSON"] or {})
     if detail["source_type"] == "SEMANTIC_MODEL":
         total, rows, columns_meta, pivot = _execute_semantic_page(ctx, run, detail, resolved, page, page_size, sorts)

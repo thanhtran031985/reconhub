@@ -64,6 +64,7 @@ from app.services.ai_playbook import (
     create_kb_item,
     delete_kb_item,
     get_kb_item_detail,
+    get_kb_task_artifact_files,
     import_kb_bundle,
     list_kb_overview,
     preview_kb_item_ai_format,
@@ -111,6 +112,7 @@ TIER_SELECT_OPTIONS: list[dict[str, str]] = [
 CATEGORY_FILTER_OPTIONS: list[dict[str, str]] = [
     {"value": "ALL", "label": "Tất cả danh mục"},
     *[{"value": cat, "label": KB_CATEGORY_LABELS[cat]} for cat in KB_CATEGORIES],
+    {"value": "TASK_ARTIFACT", "label": "Hồ sơ Task (task/plan/decisions)"},
 ]
 
 CATEGORY_SELECT_OPTIONS: list[dict[str, str]] = [
@@ -189,6 +191,11 @@ SHOT_KIND_BADGE_COLORS: dict[str, str] = {
     "FEATURE": "info",
     "MODAL": "purple",
 }
+
+MAX_IMPORT_UPLOAD_BYTES: int = 10 * 1024 * 1024
+MAX_IMPORT_B64_CHARS: int = ((MAX_IMPORT_UPLOAD_BYTES + 2) // 3) * 4 + 64
+IMPORT_TEXTAREA_PREVIEW_LIMIT_BYTES: int = 150 * 1024
+_LARGE_UPLOAD_PREVIEW_MARKER: str = "/* RECONHUB_KB_LARGE_BUNDLE_PREVIEW */"
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +285,8 @@ def build_master_grid_rows(items: list[dict[str, Any]] | None) -> list[dict[str,
     rows: list[dict[str, Any]] = []
     for it in items or []:
         cat = str(it.get("category") or "").upper()
+        arch = str(it.get("archetype_code") or "").upper()
+        cat_label = "Hồ sơ Task" if arch == "TASK_ARTIFACT" else KB_CATEGORY_LABELS.get(cat, cat)
         biz_cnt = len(it.get("business_pitfalls") or [])
         tech_cnt = len(it.get("tech_pitfalls") or [])
         rows.append(
@@ -288,7 +297,8 @@ def build_master_grid_rows(items: list[dict[str, Any]] | None) -> list[dict[str,
                 "summary": str(it.get("summary") or ""),
                 "scope_tier": str(it.get("scope_tier") or "PROJECT_LOCAL").upper(),
                 "category": cat,
-                "category_label": KB_CATEGORY_LABELS.get(cat, cat),
+                "archetype_code": arch,
+                "category_label": cat_label,
                 "project_code": str(it.get("project_code") or "GLOBAL").upper(),
                 "business_pitfall_count": biz_cnt,
                 "tech_pitfall_count": tech_cnt,
@@ -349,17 +359,67 @@ def build_starter_kit_download_url(
     return f"/download/ai-playbook-kit?{urlencode(params)}"
 
 
-def render_export_mode_banner(export_mode: str | None) -> Any:
+def build_bundle_download_url(
+    *,
+    export_mode: str | None = "NEW_PROJECT",
+    project_code: str | None = "NEW_PROJECT",
+    target_stack: str | None = "python-dash-mantine",
+    tiers: list[str] | None = None,
+    stack_packs: list[str] | None = None,
+    include_blueprints: bool | None = True,
+    include_task_artifacts: bool | None = True,
+) -> str:
+    """Dựng URL GET `/download/ai-playbook-bundle?...` đồng bộ chế độ lọc và khử bí mật với Starter Kit."""
+    eff_mode = str(export_mode or "NEW_PROJECT").strip().upper() or "NEW_PROJECT"
+    if eff_mode not in KB_EXPORT_MODES:
+        eff_mode = "NEW_PROJECT"
+    eff_code = str(project_code or "NEW_PROJECT").strip().upper() or "NEW_PROJECT"
+    eff_stack = str(target_stack or "python-dash-mantine").strip() or "python-dash-mantine"
+    eff_tiers = [str(t).strip().upper() for t in (tiers or []) if str(t).strip()] or [
+        "UNIVERSAL",
+        "STACK_PACK",
+    ]
+    eff_packs = [str(p).strip() for p in (stack_packs or []) if str(p).strip()]
+    params: dict[str, str] = {
+        "export_mode": eff_mode,
+        "project_code": eff_code,
+        "target_stack": eff_stack,
+        "tiers": ",".join(eff_tiers),
+    }
+    if eff_packs:
+        params["stack_packs"] = ",".join(eff_packs)
+    if eff_mode == "SYSTEM_BLUEPRINT":
+        params["include_blueprints"] = "1" if include_blueprints else "0"
+        params["include_task_artifacts"] = "1" if include_task_artifacts else "0"
+    return f"/download/ai-playbook-bundle?{urlencode(params)}"
+
+
+def render_export_mode_banner(
+    export_mode: str | None,
+    *,
+    blueprint_count: int | None = None,
+    table_count: int | None = None,
+) -> Any:
     """Hiển thị thẻ tóm tắt thành phần gói xuất theo từng chế độ đóng gói."""
     eff_mode = str(export_mode or "NEW_PROJECT").strip().upper() or "NEW_PROJECT"
     if eff_mode not in KB_EXPORT_MODES:
         eff_mode = "NEW_PROJECT"
     mode_label = KB_EXPORT_MODE_LABELS.get(eff_mode, eff_mode)
     if eff_mode == "SYSTEM_BLUEPRINT":
+        db_part = (
+            f"system-blueprint/DATABASE_SCHEMA.md ({table_count} bảng)"
+            if table_count
+            else "system-blueprint/DATABASE_SCHEMA.md (toàn bộ bảng CSDL)"
+        )
+        bp_part = (
+            f"trọn bộ {blueprint_count} screen-blueprints/<CODE>.md"
+            if blueprint_count
+            else "trọn bộ screen-blueprints/<CODE>.md"
+        )
         desc = (
-            "Xuất 5 chuẩn AI + trọn bộ docs/PRD.md, docs/DESIGN_SYSTEM.md, docs/specs/00..11 "
-            "+ system-blueprint/DATABASE_SCHEMA.md (94 bảng) + system-blueprint/SCREEN_INTERACTION_MAP.md "
-            "+ trọn bộ 27 screen-blueprints/<CODE>.md kèm Deep Screen Anatomy biên dịch sang Tech Stack đích "
+            "Xuất 5 chuẩn AI + trọn bộ docs/PRD.md, docs/DESIGN_SYSTEM.md, docs/specs/ "
+            f"+ {db_part} + system-blueprint/SCREEN_INTERACTION_MAP.md "
+            f"+ {bp_part} kèm Deep Screen Anatomy biên dịch sang Tech Stack đích "
             "+ kb-explorer.html."
         )
         cls = "kb-mode-card is-blueprint"
@@ -369,7 +429,7 @@ def render_export_mode_banner(export_mode: str | None) -> Any:
         desc = (
             "Xuất 5 chuẩn AI + docs/DESIGN_SYSTEM.md Fluent Compact + designs/tokens.json "
             "+ khuôn docs/PRD.template.md và docs/specs/00..07 + 00_BOOTSTRAP_NEW_PROJECT.md "
-            "+ kb-explorer.html."
+            "+ kb-explorer.html (không xuất dữ liệu nội bộ dự án hiện hữu)."
         )
         cls = "kb-mode-card"
         badge_color = "info"
@@ -1105,6 +1165,23 @@ def render_detail_content_panel(item: dict[str, Any] | None) -> Any:
     )
 
 
+def _infer_doc_role(doc: Mapping[str, Any]) -> str:
+    raw_role = str(doc.get("doc_role") or doc.get("doc_kind") or "").strip().upper()
+    if raw_role:
+        return raw_role
+    code = str(doc.get("code") or "").strip().upper()
+    cat = str(doc.get("category") or "").strip().upper()
+    if code.startswith("DOC_SPEC_"):
+        return "SPEC"
+    if code == "DOC_RECONHUB_PRD" or code.endswith("_PRD"):
+        return "PRD"
+    if cat == "DESIGN_SYSTEM" or "DESIGN_SYSTEM" in code:
+        return "DESIGN_SYSTEM"
+    if cat == "PROMPT_TEMPLATE" or code.startswith("PROMPT_"):
+        return "PROMPT"
+    return ""
+
+
 def _compact_screen_context(
     raw_ctx: Mapping[str, Any] | None,
     item: Mapping[str, Any] | None = None,
@@ -1115,13 +1192,15 @@ def _compact_screen_context(
     for doc in data.get("project_docs") or []:
         if not isinstance(doc, Mapping) or doc.get("id") is None:
             continue
+        role = _infer_doc_role(doc)
         project_docs.append(
             {
                 "id": int(doc["id"]),
                 "code": str(doc.get("code") or "").strip(),
                 "title": str(doc.get("title") or doc.get("code") or "").strip(),
                 "category": str(doc.get("category") or "").strip().upper(),
-                "doc_kind": str(doc.get("doc_kind") or "").strip().upper(),
+                "doc_role": role,
+                "doc_kind": role,
             }
         )
 
@@ -1133,25 +1212,32 @@ def _compact_screen_context(
         task_item_id = int(raw_id) if raw_id is not None else None
         code = str(task.get("task_code") or task.get("code") or f"TASK_{idx + 1}").strip()
         title = str(task.get("title") or code).strip()
-        raw_files_obj = task.get("task_files") or task.get("files")
-        raw_files: Mapping[str, Any] = raw_files_obj if isinstance(raw_files_obj, Mapping) else {}
+        raw_files_obj = task.get("task_files") if task.get("task_files") is not None else task.get("files")
+        has_inline_files = isinstance(raw_files_obj, Mapping) and bool(
+            task.get("files_loaded", True)
+        )
         files: dict[str, str] = {}
-        for fname in TASK_FILE_TABS:
-            alt_key = fname.replace(".", "_")
-            val = raw_files.get(fname)
-            if val is None:
-                val = raw_files.get(alt_key)
-            if val is None:
-                val = task.get(alt_key)
-            if val is None and fname == "task.md":
-                val = task.get("content_md")
-            files[fname] = str(val or "")
+        if has_inline_files:
+            assert isinstance(raw_files_obj, Mapping)
+            for fname in TASK_FILE_TABS:
+                alt_key = fname.replace(".", "_")
+                val = raw_files_obj.get(fname)
+                if val is None:
+                    val = raw_files_obj.get(alt_key)
+                if val is None:
+                    val = task.get(alt_key)
+                if val is None and fname == "task.md":
+                    val = task.get("content_md")
+                files[fname] = str(val or "")
         related_tasks.append(
             {
                 "key": f"{task_item_id if task_item_id is not None else idx}:{code}",
                 "item_id": task_item_id,
                 "code": code,
                 "title": title,
+                "task_dir": str(task.get("task_dir") or task.get("task_slug") or ""),
+                "available_files": list(task.get("available_files") or TASK_FILE_TABS),
+                "files_loaded": has_inline_files,
                 "files": files,
             }
         )
@@ -1187,6 +1273,9 @@ def _compact_screen_context(
                 "item_id": item_id_val,
                 "code": code,
                 "title": str(item.get("title") or code).strip(),
+                "task_dir": str(item_meta_map.get("task_dir") or ""),
+                "available_files": list(TASK_FILE_TABS),
+                "files_loaded": True,
                 "files": direct_files,
             }
         )
@@ -1207,11 +1296,17 @@ def _compact_screen_context(
                 "title": str(shot.get("title") or shot.get("filename") or "Ảnh chụp màn hình").strip(),
                 "caption": str(shot.get("caption") or "").strip(),
                 "url": url,
+                "available": bool(shot.get("available", True)),
             }
         )
 
     return {
         "item_id": int(item["id"]) if (item and item.get("id") is not None) else None,
+        "project_code": str(
+            data.get("project_code") or (item.get("project_code") if item else "") or "RECONHUB"
+        )
+        .strip()
+        .upper(),
         "project_docs": project_docs,
         "related_tasks": related_tasks,
         "screenshots": screenshots,
@@ -1236,6 +1331,27 @@ def _fetch_screen_context(
     return _compact_screen_context({}, item)
 
 
+_CORE_DOC_SHORT_LABELS: dict[str, str] = {
+    "PRD": "PRD",
+    "DESIGN_SYSTEM": "Design System",
+    "PROMPT": "Prompt",
+}
+
+
+def _build_spec_jump_select(spec_options: list[dict[str, str]]) -> dmc.Select:
+    return dmc.Select(
+        id="kb-project-spec-jump-select",
+        data=spec_options,
+        value=None,
+        placeholder="Mở Spec 00–11...",
+        size="xs",
+        clearable=True,
+        w=210,
+        style={} if spec_options else {"display": "none"},
+        **{"aria-label": "Mở nhanh tài liệu Spec dự án"},
+    )
+
+
 def render_project_docs_panel(project_docs: Sequence[Mapping[str, Any]] | None) -> Any:
     docs = [d for d in (project_docs or []) if isinstance(d, Mapping) and d.get("id") is not None]
     if not docs:
@@ -1245,6 +1361,7 @@ def render_project_docs_panel(project_docs: Sequence[Mapping[str, Any]] | None) 
                 DashIconify(icon="lucide:book-open", width=14),
                 dmc.Text("Tài liệu dự án:", size="xs", fw=600, c="var(--ink-soft)"),
                 dmc.Text("Chưa có tài liệu dự án liên kết.", size="xs", c="dimmed"),
+                _build_spec_jump_select([]),
             ],
         )
 
@@ -1258,12 +1375,21 @@ def render_project_docs_panel(project_docs: Sequence[Mapping[str, Any]] | None) 
             ],
         )
     ]
+    spec_options: list[dict[str, str]] = []
     for doc in docs:
         doc_id = int(doc["id"])
-        label = str(doc.get("title") or doc.get("code") or f"Tài liệu {doc_id}").strip()
+        role = _infer_doc_role(doc)
+        code = str(doc.get("code") or "").strip()
+        full_title = str(doc.get("title") or code or f"Tài liệu {doc_id}").strip()
+        if role == "SPEC":
+            short_code = code.removeprefix("DOC_SPEC_") if code.upper().startswith("DOC_SPEC_") else code
+            spec_label = f"{short_code} — {full_title}" if (short_code and short_code not in full_title) else full_title
+            spec_options.append({"value": str(doc_id), "label": spec_label})
+            continue
+        btn_label = _CORE_DOC_SHORT_LABELS.get(role, full_title)
         chips.append(
             dmc.Button(
-                label,
+                btn_label,
                 id={"type": "kb-jump-item", "item_id": doc_id},
                 size="compact-xs",
                 variant="light",
@@ -1272,6 +1398,7 @@ def render_project_docs_panel(project_docs: Sequence[Mapping[str, Any]] | None) 
                 n_clicks=0,
             )
         )
+    chips.append(_build_spec_jump_select(spec_options))
     return html.Div(className="kb-project-jump-bar", children=chips)
 
 
@@ -1352,6 +1479,22 @@ def render_screenshots_grid(
         kind_label = SHOT_KIND_LABELS.get(kind, kind)
         badge_color = SHOT_KIND_BADGE_COLORS.get(kind, "info")
         title = str(shot.get("title") or f"Ảnh chụp {idx + 1}")
+        is_available = bool(shot.get("available", True))
+        thumb_node: Any = (
+            html.Img(
+                src=str(shot["url"]),
+                alt=title,
+                className="kb-shot-thumb",
+            )
+            if is_available
+            else html.Div(
+                className="kb-shot-fallback",
+                children=[
+                    DashIconify(icon="lucide:image-off", width=18),
+                    html.Span("Ảnh chụp chưa sẵn sàng trên đĩa", className="kb-cell-soft"),
+                ],
+            )
+        )
         cards.append(
             html.Button(
                 id={"type": "kb-open-shot", "index": idx},
@@ -1359,11 +1502,7 @@ def render_screenshots_grid(
                 className="kb-shot-card",
                 n_clicks=0,
                 children=[
-                    html.Img(
-                        src=str(shot["url"]),
-                        alt=title,
-                        className="kb-shot-thumb",
-                    ),
+                    thumb_node,
                     dmc.Badge(kind_label, color=badge_color, variant="light", size="xs"),
                     dmc.Text(title, size="xs", fw=600, c="var(--ink)", lineClamp=1),
                 ],
@@ -1708,6 +1847,7 @@ def _build_import_modal() -> dmc.Modal:
                     id="kb-import-upload",
                     accept=".json,application/json",
                     multiple=False,
+                    max_size=MAX_IMPORT_UPLOAD_BYTES,
                     children=html.Div(
                         className="kb-upload-dropzone",
                         children=[
@@ -1717,7 +1857,7 @@ def _build_import_modal() -> dmc.Modal:
                                 children=[
                                     DashIconify(icon="lucide:file-up", width=16),
                                     dmc.Text(
-                                        "Kéo thả hoặc bấm để chọn tệp kb-bundle.json từ dự án khác",
+                                        "Kéo thả hoặc bấm để chọn tệp kb-bundle.json từ dự án khác (tối đa 10 MB)",
                                         size="xs",
                                         fw=600,
                                     ),
@@ -1732,8 +1872,8 @@ def _build_import_modal() -> dmc.Modal:
                     label="Nội dung gói JSON (có thể dán trực tiếp)",
                     placeholder="Chọn tệp hoặc dán nội dung JSON gói trao đổi tri thức tại đây",
                     minRows=8,
-                    autosize=True,
-                    maxRows=14,
+                    maxRows=12,
+                    autosize=False,
                     size="xs",
                     className="kb-mono-input",
                 ),
@@ -1769,6 +1909,15 @@ def _build_export_modal(stack_options: list[dict[str, str]]) -> dmc.Modal:
         include_blueprints=True,
         include_explorer=True,
     )
+    default_bundle_href = build_bundle_download_url(
+        export_mode="NEW_PROJECT",
+        project_code="NEW_PROJECT",
+        target_stack="python-dash-mantine",
+        tiers=["UNIVERSAL", "STACK_PACK"],
+        stack_packs=["python-dash-mantine", "sqlalchemy-sqlite-oracle"],
+        include_blueprints=True,
+        include_task_artifacts=False,
+    )
     return dmc.Modal(
         id="kb-export-modal",
         title="Đóng gói Tri thức & Blueprint Đa-AI (.zip)",
@@ -1799,12 +1948,14 @@ def _build_export_modal(stack_options: list[dict[str, str]]) -> dmc.Modal:
                             label="Tên dự án mới",
                             value="NewProject",
                             size="xs",
+                            debounce=250,
                         ),
                         dmc.TextInput(
                             id="kb-exp-project-code",
                             label="Mã dự án",
                             value="NEW_PROJECT",
                             size="xs",
+                            debounce=250,
                             className="kb-mono-input",
                         ),
                     ],
@@ -1881,6 +2032,7 @@ def _build_export_modal(stack_options: list[dict[str, str]]) -> dmc.Modal:
                                 id="kb-exp-inc-tasks",
                                 label="Kèm Hồ sơ Task (task/plan/decisions/checklist)",
                                 checked=True,
+                                disabled=True,
                                 size="xs",
                             )
                         ),
@@ -1889,6 +2041,7 @@ def _build_export_modal(stack_options: list[dict[str, str]]) -> dmc.Modal:
                                 id="kb-exp-inc-screenshots",
                                 label="Kèm Ảnh chụp Screenshot",
                                 checked=True,
+                                disabled=True,
                                 size="xs",
                             )
                         ),
@@ -1907,7 +2060,7 @@ def _build_export_modal(stack_options: list[dict[str, str]]) -> dmc.Modal:
                     children=[
                         html.A(
                             id="kb-exp-bundle-link",
-                            href="/download/ai-playbook-bundle",
+                            href=default_bundle_href,
                             target="_blank",
                             className="kb-download-anchor",
                             children=dmc.Button(
@@ -2053,6 +2206,11 @@ def layout(**_: Any) -> Any:
         initial_screen_ctx,
         current_item_id=initial_selected_id,
     )
+    initial_has_docs = bool(initial_screen_ctx.get("project_docs"))
+    initial_show_shots = bool(
+        (initial_item and str(initial_item.get("category") or "").upper() == "SCREEN_BLUEPRINT")
+        or initial_screen_ctx.get("screenshots")
+    )
 
     return html.Div(
         className="kb-page-root",
@@ -2096,7 +2254,7 @@ def layout(**_: Any) -> Any:
                                 placeholder="Tìm mã, tiêu đề, tuyến, bảng...",
                                 leftSection=DashIconify(icon="lucide:search", width=14),
                                 size="xs",
-                                w=156,
+                                w=120,
                                 debounce=250,
                                 **{"aria-label": "Tìm kiếm mục tri thức"},
                             ),
@@ -2106,7 +2264,7 @@ def layout(**_: Any) -> Any:
                                 value="ALL",
                                 allowDeselect=False,
                                 size="xs",
-                                w=118,
+                                w=96,
                                 **{"aria-label": "Lọc theo tầng tri thức"},
                             ),
                             dmc.Select(
@@ -2115,7 +2273,7 @@ def layout(**_: Any) -> Any:
                                 value="ALL",
                                 allowDeselect=False,
                                 size="xs",
-                                w=134,
+                                w=108,
                                 **{"aria-label": "Lọc theo danh mục"},
                             ),
                             dmc.Select(
@@ -2124,8 +2282,22 @@ def layout(**_: Any) -> Any:
                                 value="ALL",
                                 allowDeselect=False,
                                 size="xs",
-                                w=108,
+                                w=86,
                                 **{"aria-label": "Lọc theo dự án"},
+                            ),
+                            dmc.Tooltip(
+                                dmc.ActionIcon(
+                                    DashIconify(icon="lucide:filter-x", width=14),
+                                    id="kb-btn-clear-filter",
+                                    variant="subtle",
+                                    color="gray",
+                                    size="sm",
+                                    n_clicks=0,
+                                    **{"aria-label": "Xóa bộ lọc"},
+                                ),
+                                label="Xóa bộ lọc",
+                                withArrow=True,
+                                openDelay=250,
                             ),
                         ],
                     ),
@@ -2201,9 +2373,28 @@ def layout(**_: Any) -> Any:
                                         ],
                                     ),
                                     dmc.Group(
-                                        id="kb-master-stats",
-                                        gap=4,
-                                        children=_render_master_stats_chips(stats),
+                                        gap=6,
+                                        align="center",
+                                        children=[
+                                            dmc.Group(
+                                                id="kb-master-stats",
+                                                gap=4,
+                                                children=_render_master_stats_chips(stats),
+                                            ),
+                                            dmc.Tooltip(
+                                                dmc.Switch(
+                                                    id="kb-sync-write-md",
+                                                    label="Xuất MD",
+                                                    checked=False,
+                                                    size="xs",
+                                                    disabled=not can_edit,
+                                                    style=admin_style,
+                                                ),
+                                                label="Xuất cây Markdown ra docs/ai-playbook/ khi bấm Đồng bộ Repo",
+                                                withArrow=True,
+                                                openDelay=250,
+                                            ),
+                                        ],
                                     ),
                                 ],
                             ),
@@ -2311,6 +2502,24 @@ def layout(**_: Any) -> Any:
                                 ],
                             ),
                             html.Div(
+                                id="kb-detail-error-bar",
+                                className="kb-master-error-bar",
+                                style={"display": "none"},
+                                children=dmc.Group(
+                                    gap=6,
+                                    align="center",
+                                    children=[
+                                        DashIconify(icon="lucide:alert-circle", width=15),
+                                        dmc.Text(
+                                            "",
+                                            id="kb-detail-error-text",
+                                            size="xs",
+                                            c="crit",
+                                        ),
+                                    ],
+                                ),
+                            ),
+                            html.Div(
                                 id="kb-detail-empty",
                                 className="kb-detail-empty",
                                 style={"display": "none"} if has_item else {},
@@ -2362,6 +2571,7 @@ def layout(**_: Any) -> Any:
                                                     ),
                                                     html.Div(
                                                         id="kb-project-docs-panel",
+                                                        style={} if initial_has_docs else {"display": "none"},
                                                         children=render_project_docs_panel(
                                                             initial_screen_ctx.get("project_docs")
                                                         ),
@@ -2449,6 +2659,7 @@ def layout(**_: Any) -> Any:
                                                     html.Div(
                                                         id="kb-screenshots-panel",
                                                         className="kb-task-artifacts-box",
+                                                        style={} if initial_show_shots else {"display": "none"},
                                                         children=[
                                                             dmc.Group(
                                                                 justify="space-between",
@@ -2937,18 +3148,27 @@ def load_kb_overview_cb(
     Output("kb-btn-open-full-task", "disabled"),
     Output("kb-shot-kind-filter", "value"),
     Output("kb-shot-grid", "children"),
+    Output("kb-project-docs-panel", "style"),
+    Output("kb-screenshots-panel", "style"),
+    Output("kb-detail-error-bar", "style"),
+    Output("kb-detail-error-text", "children"),
     Input("kb-selected-item-id", "data"),
     Input("kb-refresh-seq", "data"),
+    State("kb-active-item-store", "data"),
     prevent_initial_call=True,
 )
 def load_kb_detail_cb(
     selected_item_id: int | None,
     _refresh_seq: int | None,
+    previous_item: dict[str, Any] | None = None,
 ) -> tuple[Any, ...]:
     ctx = get_current_ctx()
     can_edit = _can_edit_kb(ctx)
     empty_ctx = _compact_screen_context({}, None)
-    if ctx is None or not selected_item_id:
+    if ctx is None:
+        err_msg = "Phiên đăng nhập đã hết hạn, vui lòng đăng nhập lại."
+        if previous_item:
+            return (no_update,) * 25 + ({}, err_msg)
         return (
             None,
             render_detail_header_info(None),
@@ -2973,19 +3193,57 @@ def load_kb_detail_cb(
             True,
             "ALL",
             render_screenshots_grid([], "ALL"),
+            {"display": "none"},
+            {"display": "none"},
+            {},
+            err_msg,
+        )
+
+    if not selected_item_id:
+        return (
+            None,
+            render_detail_header_info(None),
+            None,
+            None,
+            None,
+            render_revisions_panel([], current_version=1, can_edit=can_edit),
+            {},
+            {"display": "none"},
+            {"display": "none"},
+            {"display": "none"},
+            True,
+            True,
+            None,
+            empty_ctx,
+            render_project_docs_panel([]),
+            {"display": "none"},
+            [],
+            None,
+            "task.md",
+            "Chưa có dữ liệu hồ sơ task.",
+            True,
+            "ALL",
+            render_screenshots_grid([], "ALL"),
+            {"display": "none"},
+            {"display": "none"},
+            {"display": "none"},
+            "",
         )
 
     res = get_kb_item_detail(ctx, int(selected_item_id))
     if not res.ok or not isinstance(res.data, dict):
+        err_msg = _clean_msg(res.message or "Không thể tải chi tiết mục tri thức.")
+        if previous_item:
+            return (no_update,) * 25 + ({}, err_msg)
         return (
             None,
             render_detail_header_info(None),
-            alert_box(_clean_msg(res.message or "Không thể tải chi tiết mục tri thức."), tone="crit"),
+            None,
             None,
             None,
             render_revisions_panel([], current_version=1, can_edit=can_edit),
-            {"display": "none"},
             {},
+            {"display": "none"},
             {"display": "none"},
             {"display": "none"},
             True,
@@ -3001,6 +3259,10 @@ def load_kb_detail_cb(
             True,
             "ALL",
             render_screenshots_grid([], "ALL"),
+            {"display": "none"},
+            {"display": "none"},
+            {},
+            err_msg,
         )
 
     item = dict(res.data.get("item") or {})
@@ -3013,6 +3275,11 @@ def load_kb_detail_cb(
     task_opts, task_val, task_preview, task_open_disabled = _build_task_panel_state(
         screen_ctx,
         current_item_id=int(selected_item_id),
+    )
+    docs_style: dict[str, str] = {} if screen_ctx.get("project_docs") else {"display": "none"}
+    is_screen_bp = str(item.get("category") or "").upper() == "SCREEN_BLUEPRINT"
+    shots_style: dict[str, str] = (
+        {} if (is_screen_bp or bool(screen_ctx.get("screenshots"))) else {"display": "none"}
     )
 
     return (
@@ -3043,6 +3310,110 @@ def load_kb_detail_cb(
         task_open_disabled,
         "ALL",
         render_screenshots_grid(screen_ctx.get("screenshots"), "ALL"),
+        docs_style,
+        shots_style,
+        {"display": "none"},
+        "",
+    )
+
+
+@callback(
+    Output("kb-view-mode", "value", allow_duplicate=True),
+    Output("kb-search", "value", allow_duplicate=True),
+    Output("kb-filter-tier", "value", allow_duplicate=True),
+    Output("kb-filter-category", "value", allow_duplicate=True),
+    Output("kb-filter-project", "value", allow_duplicate=True),
+    Input("kb-btn-clear-filter", "n_clicks"),
+    State("kb-view-mode", "value"),
+    State("kb-search", "value"),
+    State("kb-filter-tier", "value"),
+    State("kb-filter-category", "value"),
+    State("kb-filter-project", "value"),
+    prevent_initial_call=True,
+)
+def clear_kb_filters_cb(
+    n_clicks: int | None,
+    view_mode: str | None,
+    search: str | None,
+    tier: str | None,
+    category: str | None,
+    project: str | None,
+) -> tuple[Any, ...]:
+    if not n_clicks:
+        return (no_update,) * 5
+    return (
+        "ALL" if (view_mode and view_mode != "ALL") else no_update,
+        "" if (search and search.strip()) else no_update,
+        "ALL" if (tier and tier != "ALL") else no_update,
+        "ALL" if (category and category != "ALL") else no_update,
+        "ALL" if (project and project != "ALL") else no_update,
+    )
+
+
+@callback(
+    Output("kb-selected-item-id", "data", allow_duplicate=True),
+    Output("kb-project-spec-jump-select", "value"),
+    Input("kb-project-spec-jump-select", "value"),
+    State("kb-selected-item-id", "data"),
+    prevent_initial_call=True,
+)
+def jump_to_spec_doc_cb(
+    spec_item_id: str | None,
+    current_selected_id: int | None,
+) -> tuple[Any, Any]:
+    if not spec_item_id or not str(spec_item_id).strip().isdigit():
+        return no_update, no_update
+    target_id = int(str(spec_item_id).strip())
+    if current_selected_id is not None and int(current_selected_id) == target_id:
+        return no_update, None
+    return target_id, None
+
+
+@callback(
+    Output("kb-view-mode", "value", allow_duplicate=True),
+    Output("kb-search", "value", allow_duplicate=True),
+    Output("kb-filter-tier", "value", allow_duplicate=True),
+    Output("kb-filter-category", "value", allow_duplicate=True),
+    Output("kb-filter-project", "value", allow_duplicate=True),
+    Input("kb-selected-item-id", "data"),
+    State("kb-items-store", "data"),
+    State("kb-view-mode", "value"),
+    State("kb-search", "value"),
+    State("kb-filter-tier", "value"),
+    State("kb-filter-category", "value"),
+    State("kb-filter-project", "value"),
+    prevent_initial_call=True,
+)
+def ensure_selected_visible_in_filters_cb(
+    selected_item_id: int | None,
+    current_rows: list[dict[str, Any]] | None,
+    view_mode: str | None,
+    search: str | None,
+    tier: str | None,
+    category: str | None,
+    project: str | None,
+) -> tuple[Any, ...]:
+    """Khi nhảy tới Tài liệu dự án / Spec / Task đang bị bộ lọc ẩn ở Master, tự mở bộ lọc để đồng bộ."""
+    if not selected_item_id:
+        return (no_update,) * 5
+    visible_ids = {int(r["id"]) for r in (current_rows or []) if isinstance(r, Mapping) and r.get("id") is not None}
+    if int(selected_item_id) in visible_ids:
+        return (no_update,) * 5
+    has_active_filter = bool(
+        (view_mode and view_mode != "ALL")
+        or (search and search.strip())
+        or (tier and tier != "ALL")
+        or (category and category != "ALL")
+        or (project and project != "ALL")
+    )
+    if not has_active_filter:
+        return (no_update,) * 5
+    return (
+        "ALL" if (view_mode and view_mode != "ALL") else no_update,
+        "" if (search and search.strip()) else no_update,
+        "ALL" if (tier and tier != "ALL") else no_update,
+        "ALL" if (category and category != "ALL") else no_update,
+        "ALL" if (project and project != "ALL") else no_update,
     )
 
 
@@ -3085,6 +3456,37 @@ def update_task_artifact_preview_cb(
     screen_ctx: dict[str, Any] | None,
     current_item_id: int | None,
 ) -> tuple[str, bool]:
+    tasks = list((screen_ctx or {}).get("related_tasks") or [])
+    chosen: Mapping[str, Any] | None = None
+    for t in tasks:
+        if isinstance(t, Mapping) and selected_task_key and str(t.get("key") or "") == str(selected_task_key):
+            chosen = t
+            break
+    if chosen is None and tasks and isinstance(tasks[0], Mapping):
+        chosen = tasks[0]
+
+    if chosen is not None and not bool(chosen.get("files_loaded", bool(chosen.get("files")))):
+        ctx = get_current_ctx()
+        task_ref = chosen.get("item_id") if chosen.get("item_id") is not None else chosen.get("code")
+        proj_code = str((screen_ctx or {}).get("project_code") or "RECONHUB")
+        if ctx is not None and task_ref is not None:
+            lazy_res = get_kb_task_artifact_files(ctx, task_ref, project_code=proj_code)
+            if lazy_res.ok and isinstance(lazy_res.data, Mapping):
+                raw_tf = lazy_res.data.get("task_files")
+                tf_map: Mapping[str, Any] = raw_tf if isinstance(raw_tf, Mapping) else {}
+                loaded_entry = dict(chosen)
+                loaded_entry["files_loaded"] = True
+                loaded_entry["files"] = {
+                    fname: str(tf_map.get(fname.replace(".", "_")) or "")
+                    for fname in TASK_FILE_TABS
+                }
+                preview_text = _resolve_task_file_content(loaded_entry, active_file)
+                target_id = chosen.get("item_id")
+                open_disabled = target_id is None or (
+                    current_item_id is not None and int(target_id) == int(current_item_id)
+                )
+                return preview_text, open_disabled
+
     _opts, _val, preview_text, open_disabled = _build_task_panel_state(
         screen_ctx,
         selected_task_key=selected_task_key,
@@ -3293,26 +3695,30 @@ def preview_cross_ai_cb(
     Output("kb-toast-slot", "sendNotifications", allow_duplicate=True),
     Input("kb-btn-sync-repo", "n_clicks"),
     State("kb-refresh-seq", "data"),
+    State("kb-sync-write-md", "checked"),
     running=[(Output("kb-btn-sync-repo", "loading"), True, False)],
     prevent_initial_call=True,
 )
 def sync_repo_cb(
     n_clicks: int | None,
     refresh_seq: int | None,
+    write_md: bool | None = False,
 ) -> tuple[Any, Any]:
     if not n_clicks:
         return no_update, no_update
     ctx = get_current_ctx()
     if ctx is None:
         return no_update, [toast_error("Phiên đăng nhập đã hết hạn.")]
-    res = sync_from_reconhub_repo(ctx, write_markdown_tree=False)
+    res = sync_from_reconhub_repo(ctx, write_markdown_tree=bool(write_md))
     if not res.ok or not isinstance(res.data, dict):
         return no_update, [toast_error(_clean_msg(res.message or "Không thể đồng bộ từ repository."))]
     d = res.data
+    md_cnt = int(d.get("markdown_files_written") or 0)
+    md_suffix = f" Đã xuất {md_cnt} tệp Markdown ra docs/ai-playbook/." if md_cnt > 0 else ""
     msg = (
         f"Đã đồng bộ từ Repo ReconHub: thêm mới {int(d.get('inserted') or 0)}, "
         f"cập nhật metadata {int(d.get('updated_meta') or 0)}, "
-        f"bảo toàn chỉnh sửa {int(d.get('skipped_customized') or 0)}."
+        f"bảo toàn chỉnh sửa {int(d.get('skipped_customized') or 0)}.{md_suffix}"
     )
     return int(refresh_seq or 0) + 1, [toast_success(msg, title="Đồng bộ hoàn tất")]
 
@@ -3460,13 +3866,15 @@ def save_editor_item_cb(
     state_obj = editor_state or {"mode": "create", "item_id": None, "row_version": None}
     mode = str(state_obj.get("mode") or "create")
 
+    eff_tier_val = str(scope_tier or "UNIVERSAL").strip().upper()
+    eff_pack_val = (str(stack_pack_code or "").strip() or None) if eff_tier_val == "STACK_PACK" else None
     payload: dict[str, Any] = {
         "code": str(code or "").strip(),
         "project_code": str(project_code or "GLOBAL").strip(),
         "title": str(title or "").strip(),
         "category": str(category or "ARCHITECTURE").strip(),
-        "scope_tier": str(scope_tier or "UNIVERSAL").strip(),
-        "stack_pack_code": str(stack_pack_code or "").strip() or None,
+        "scope_tier": eff_tier_val,
+        "stack_pack_code": eff_pack_val,
         "archetype_code": str(archetype_code or "").strip() or None,
         "summary": str(summary or "").strip() or None,
         "content_md": str(content_md or ""),
@@ -3592,10 +4000,13 @@ def confirm_promote_cb(
         return no_update, alert_box("Phiên đăng nhập đã hết hạn.", tone="crit"), no_update, no_update
 
     try:
+        eff_target_tier = str(target_tier or "UNIVERSAL").strip().upper()
         dto = KbPromoteTierDTO.model_validate(
             {
-                "target_tier": str(target_tier or "UNIVERSAL").strip().upper(),
-                "stack_pack_code": str(stack_pack_code or "").strip() or None,
+                "target_tier": eff_target_tier,
+                "stack_pack_code": (str(stack_pack_code or "").strip() or None)
+                if eff_target_tier == "STACK_PACK"
+                else None,
                 "change_note": str(change_note or "").strip() or None,
                 "row_version": active_item.get("row_version"),
             }
@@ -3688,12 +4099,14 @@ def confirm_delete_cb(
     Input({"type": "kb-btn-restore-rev", "version": ALL}, "n_clicks"),
     State("kb-selected-item-id", "data"),
     State("kb-refresh-seq", "data"),
+    State("kb-active-item-store", "data"),
     prevent_initial_call=True,
 )
 def restore_revision_cb(
     n_clicks_list: list[int | None],
     selected_item_id: int | None,
     refresh_seq: int | None,
+    active_item: dict[str, Any] | None = None,
 ) -> tuple[Any, Any]:
     if not n_clicks_list or not any(c for c in n_clicks_list if c):
         return no_update, no_update
@@ -3704,8 +4117,22 @@ def restore_revision_cb(
     if ctx is None:
         return no_update, [toast_error("Phiên đăng nhập đã hết hạn.")]
 
+    expected_rv: int | None = None
+    if (
+        isinstance(active_item, Mapping)
+        and active_item.get("id") is not None
+        and int(active_item["id"]) == int(selected_item_id)
+        and active_item.get("row_version") is not None
+    ):
+        expected_rv = int(active_item["row_version"])
+
     target_ver = int(trig["version"])
-    res = restore_kb_item_revision(ctx, int(selected_item_id), target_ver)
+    res = restore_kb_item_revision(
+        ctx,
+        int(selected_item_id),
+        target_ver,
+        expected_row_version=expected_rv,
+    )
     if not res.ok or not isinstance(res.data, dict):
         return no_update, [toast_error(_clean_msg(res.message or "Không thể khôi phục phiên bản."))]
 
@@ -3735,6 +4162,30 @@ def toggle_import_modal_cb(
     return no_update, no_update, no_update
 
 
+def _decode_import_upload_contents(contents: str) -> tuple[bytes | None, str | None, str | None]:
+    """Giải mã an toàn chuỗi data URL base64, kiểm tra giới hạn 10 MB trước khi b64decode."""
+    if not contents or "," not in contents:
+        return None, None, "Nội dung tệp tải lên trống hoặc không đúng định dạng."
+    _, b64_part = contents.split(",", 1)
+    b64_clean = b64_part.strip()
+    if len(b64_clean) > MAX_IMPORT_B64_CHARS:
+        return None, None, "Tệp tải lên vượt quá giới hạn dung lượng 10 MB."
+    try:
+        raw_bytes = base64.b64decode(b64_clean, validate=False)
+    except Exception:
+        return None, None, "Tệp tải lên không phải dữ liệu Base64 hợp lệ."
+    if len(raw_bytes) > MAX_IMPORT_UPLOAD_BYTES:
+        return None, None, "Tệp tải lên vượt quá giới hạn dung lượng 10 MB."
+    try:
+        decoded = raw_bytes.decode("utf-8")
+        parsed = json.loads(decoded)
+    except Exception:
+        return None, None, "Tệp tải lên không phải JSON UTF-8 hợp lệ."
+    if not isinstance(parsed, dict):
+        return None, None, "Gói kb-bundle.json phải là đối tượng JSON."
+    return raw_bytes, decoded, None
+
+
 @callback(
     Output("kb-import-json-text", "value"),
     Output("kb-import-file-status", "children", allow_duplicate=True),
@@ -3749,17 +4200,29 @@ def parse_import_upload_cb(
 ) -> tuple[Any, Any, Any]:
     if not contents or "," not in contents:
         return no_update, no_update, no_update
-    try:
-        _, b64_part = contents.split(",", 1)
-        decoded = base64.b64decode(b64_part).decode("utf-8")
-        json.loads(decoded)
-    except Exception:
+    raw_bytes, decoded, err_msg = _decode_import_upload_contents(contents)
+    if err_msg is not None or raw_bytes is None or decoded is None:
         return (
             no_update,
             None,
-            alert_box("Tệp tải lên không phải JSON UTF-8 hợp lệ.", tone="crit"),
+            alert_box(err_msg or "Tệp tải lên không phải JSON UTF-8 hợp lệ.", tone="crit"),
         )
     safe_name = str(filename or "kb-bundle.json")
+    if len(raw_bytes) > IMPORT_TEXTAREA_PREVIEW_LIMIT_BYTES:
+        size_kb = max(1, len(raw_bytes) // 1024)
+        preview_snippet = (
+            f"{_LARGE_UPLOAD_PREVIEW_MARKER}\n"
+            f"{decoded[:4096]}\n"
+            f"... [Tệp {safe_name} ({size_kb} KB) lớn hơn 150 KB nên chỉ hiển thị phần đầu để giữ mượt giao diện. "
+            "Bấm Nhập và hợp nhất để nạp toàn bộ dữ liệu tệp]"
+        )
+        badge = dmc.Badge(
+            f"Đã nạp tệp lớn: {safe_name} ({size_kb} KB — chế độ xem trước gọn)",
+            color="info",
+            variant="light",
+            size="xs",
+        )
+        return preview_snippet, badge, None
     return (
         decoded,
         dmc.Badge(f"Đã nạp tệp: {safe_name}", color="ok", variant="light", size="xs"),
@@ -3775,6 +4238,7 @@ def parse_import_upload_cb(
     Input("kb-import-confirm", "n_clicks"),
     State("kb-import-json-text", "value"),
     State("kb-refresh-seq", "data"),
+    State("kb-import-upload", "contents"),
     running=[(Output("kb-import-confirm", "loading"), True, False)],
     prevent_initial_call=True,
 )
@@ -3782,6 +4246,7 @@ def confirm_import_cb(
     n_clicks: int | None,
     json_text: str | None,
     refresh_seq: int | None,
+    upload_contents: str | None = None,
 ) -> tuple[Any, ...]:
     if not n_clicks:
         return no_update, no_update, no_update, no_update
@@ -3790,8 +4255,21 @@ def confirm_import_cb(
         return no_update, alert_box("Phiên đăng nhập đã hết hạn.", tone="crit"), no_update, no_update
 
     raw = str(json_text or "").strip()
+    if raw.startswith(_LARGE_UPLOAD_PREVIEW_MARKER) and upload_contents:
+        _bytes, full_decoded, up_err = _decode_import_upload_contents(upload_contents)
+        if up_err is not None or full_decoded is None:
+            return (
+                no_update,
+                alert_box(up_err or "Không thể đọc tệp kb-bundle.json đã tải lên.", tone="crit"),
+                no_update,
+                no_update,
+            )
+        raw = full_decoded
+
     if not raw:
         return no_update, alert_box("Vui lòng chọn tệp hoặc dán nội dung kb-bundle.json.", tone="warn"), no_update, no_update
+    if len(raw.encode("utf-8")) > MAX_IMPORT_UPLOAD_BYTES:
+        return no_update, alert_box("Nội dung gói JSON vượt quá giới hạn 10 MB.", tone="crit"), no_update, no_update
 
     try:
         parsed = json.loads(raw)
@@ -3851,6 +4329,7 @@ def toggle_export_modal_cb(
     Input("kb-exp-inc-tasks", "checked"),
     Input("kb-exp-inc-screenshots", "checked"),
     running=[(Output("kb-exp-download-btn", "loading"), True, False)],
+    prevent_initial_call=True,
 )
 def update_export_download_link_cb(
     project_name: str | None,
@@ -3899,3 +4378,41 @@ def update_export_download_link_cb(
         f"CSDL: {db_dialect or 'PostgreSQL'}."
     )
     return href, summary, render_export_mode_banner(eff_mode), btn_label
+
+
+@callback(
+    Output("kb-exp-bundle-link", "href"),
+    Output("kb-exp-inc-tasks", "disabled"),
+    Output("kb-exp-inc-screenshots", "disabled"),
+    Input("kb-exp-mode", "value"),
+    Input("kb-exp-project-code", "value"),
+    Input("kb-exp-target-stack", "value"),
+    Input("kb-exp-tiers", "value"),
+    Input("kb-exp-stack-packs", "value"),
+    Input("kb-exp-inc-blueprints", "checked"),
+    Input("kb-exp-inc-tasks", "checked"),
+    prevent_initial_call=True,
+)
+def sync_export_bundle_and_switches_cb(
+    export_mode: str | None,
+    project_code: str | None,
+    target_stack: str | None,
+    tiers: list[str] | None,
+    stack_packs: list[str] | None,
+    include_blueprints: bool | None,
+    include_tasks: bool | None,
+) -> tuple[str, bool, bool]:
+    eff_mode = str(export_mode or "NEW_PROJECT").strip().upper() or "NEW_PROJECT"
+    if eff_mode not in KB_EXPORT_MODES:
+        eff_mode = "NEW_PROJECT"
+    is_new_proj = eff_mode == "NEW_PROJECT"
+    bundle_href = build_bundle_download_url(
+        export_mode=eff_mode,
+        project_code=project_code,
+        target_stack=target_stack,
+        tiers=tiers,
+        stack_packs=stack_packs,
+        include_blueprints=include_blueprints,
+        include_task_artifacts=False if is_new_proj else include_tasks,
+    )
+    return bundle_href, is_new_proj, is_new_proj

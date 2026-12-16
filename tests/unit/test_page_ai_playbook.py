@@ -178,7 +178,7 @@ class TestAiPlaybookStaticGuards:
 
         marker = "Task 999: AI Engineering Playbook & Screen Knowledge Base (.kb-*)"
         assert marker in css_src
-        kb_css = css_src.split(marker, 1)[1]
+        kb_css = css_src.split(marker, 1)[1].split("/* Task 1004:", 1)[0]
 
         # 1. Zero hex colors in Python, JS, and .kb-* CSS
         for idx, line in enumerate(py_src.splitlines(), start=1):

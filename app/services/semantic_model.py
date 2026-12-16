@@ -59,6 +59,7 @@ from app.services import service
 from app.services.lookup import get_db_column_mappings
 from app.services.perm import engine_cache_key, register_cache_clear_hook, requires_menu
 from app.services.report_source import effective_column_label, map_oracle_type
+from app.services.source_conn import resolve_active_data_source
 
 _IMPACT_SCHEMA_CACHE: dict[str, tuple[bool, bool, bool]] = {}
 register_cache_clear_hook(_IMPACT_SCHEMA_CACHE.clear)
@@ -76,36 +77,73 @@ def _pk_from_insert(res: Any) -> int:
 # ─── Serializers & Loaders ───────────────────────────────────────────────────
 
 
-def _ds_summary_map(conn: Connection, ds_ids: set[int]) -> dict[int, dict[str, Any]]:
-    """Chỉ lấy metadata an toàn của Data Source (không lấy PASSWORD_ENC/secret)."""
-    if not ds_ids:
+def _ds_row_to_summary(r: Any) -> dict[str, Any]:
+    return {
+        "id": int(r["ID"]),
+        "name": str(r["NAME"]),
+        "env": str(r["ENV"]),
+        "purpose": str(r["PURPOSE"]),
+        "db_type": str(r["DB_TYPE"]),
+        "default_schema": r["DEFAULT_SCHEMA"] or r["USERNAME"],
+        "is_active": str(r["IS_ACTIVE"] or "").upper() == "Y",
+    }
+
+
+def resolve_model_runtime_ds_map(
+    conn: Connection,
+    configured_ds_ids: set[int],
+) -> dict[int, tuple[dict[str, Any] | None, bool, str | None]]:
+    """Phân giải batch Data Source runtime cho tập `configured_ds_ids`.
+
+    Trả map `{configured_ds_id: (effective_ds_summary, is_fallback, configured_ds_name)}`.
+    Nếu cả nguồn gốc lẫn nguồn thay thế đều tắt, vẫn trả metadata nguồn gốc (`is_active=False`)
+    để màn hình danh sách/chi tiết không sập khi chỉ đọc metadata.
+    """
+    if not configured_ds_ids:
         return {}
-    rows = (
-        conn.execute(
-            select(
-                recon_data_source.c.ID,
-                recon_data_source.c.NAME,
-                recon_data_source.c.ENV,
-                recon_data_source.c.DB_TYPE,
-                recon_data_source.c.DEFAULT_SCHEMA,
-                recon_data_source.c.USERNAME,
-                recon_data_source.c.IS_ACTIVE,
-            ).where(recon_data_source.c.ID.in_(sorted(ds_ids)))
-        )
+    cfg_rows = (
+        conn.execute(select(recon_data_source).where(recon_data_source.c.ID.in_(sorted(configured_ds_ids))))
         .mappings()
         .all()
     )
-    out: dict[int, dict[str, Any]] = {}
-    for r in rows:
-        out[int(r["ID"])] = {
-            "id": int(r["ID"]),
-            "name": str(r["NAME"]),
-            "env": str(r["ENV"]),
-            "db_type": str(r["DB_TYPE"]),
-            "default_schema": r["DEFAULT_SCHEMA"] or r["USERNAME"],
-            "is_active": r["IS_ACTIVE"] == "Y",
-        }
+    cfg_by_id = {int(r["ID"]): dict(r) for r in cfg_rows}
+    out: dict[int, tuple[dict[str, Any] | None, bool, str | None]] = {}
+
+    for cfg_id in configured_ds_ids:
+        cfg_row = cfg_by_id.get(int(cfg_id))
+        cfg_name = str(cfg_row["NAME"]) if cfg_row is not None else None
+        cfg_schema = (cfg_row["DEFAULT_SCHEMA"] or cfg_row["USERNAME"]) if cfg_row is not None else None
+        try:
+            eff_row, is_fallback = resolve_active_data_source(conn, int(cfg_id))
+            summary = _ds_row_to_summary(eff_row)
+            summary["configured_default_schema"] = cfg_schema
+            out[int(cfg_id)] = (summary, is_fallback, cfg_name)
+        except ServiceError:
+            fallback_summary = _ds_row_to_summary(cfg_row) if cfg_row is not None else None
+            if fallback_summary is not None:
+                fallback_summary["configured_default_schema"] = cfg_schema
+            out[int(cfg_id)] = (fallback_summary, False, cfg_name)
     return out
+
+
+def _remap_tables_runtime_owner(
+    tables: list[dict[str, Any]],
+    ds_info: dict[str, Any] | None,
+    is_fallback_ds: bool,
+) -> None:
+    """Ánh xạ `source_owner` sang schema nguồn Oracle fallback khi khớp schema gốc hoặc đang rỗng."""
+    db_type = str((ds_info or {}).get("db_type") or "").upper()
+    cfg_schema = str((ds_info or {}).get("configured_default_schema") or "").strip().upper()
+    eff_schema = str((ds_info or {}).get("default_schema") or "").strip().upper()
+    for tbl in tables:
+        if "configured_source_owner" not in tbl:
+            tbl["configured_source_owner"] = tbl.get("source_owner")
+        orig_owner = tbl.get("configured_source_owner")
+        if is_fallback_ds and db_type == "ORACLE" and eff_schema:
+            orig_up = str(orig_owner or "").strip().upper()
+            tbl["source_owner"] = eff_schema if (not orig_up or orig_up == cfg_schema) else orig_owner
+        else:
+            tbl["source_owner"] = orig_owner
 
 
 def _ver_summary(row: Any) -> dict[str, Any]:
@@ -156,6 +194,7 @@ def _table_dict(row: Any, fields: list[dict[str, Any]] | None = None) -> dict[st
         "id": int(row["ID"]),
         "model_version_id": int(row["MODEL_VERSION_ID"]),
         "source_owner": row["SOURCE_OWNER"],
+        "configured_source_owner": row["SOURCE_OWNER"],
         "source_object": str(row["SOURCE_OBJECT"]),
         "object_type": str(row["OBJECT_TYPE"]),
         "alias": str(row["ALIAS"]),
@@ -271,8 +310,11 @@ def load_version_bundle(conn: Connection, version_id: int) -> dict[str, Any]:
     """Đọc trọn gói metadata của một phiên bản mô hình (dùng chung cho Studio & Planner)."""
     ver = _load_version_row(conn, version_id)
     model = _load_model_row(conn, int(ver["MODEL_ID"]))
-    ds_map = _ds_summary_map(conn, {int(model["DATA_SOURCE_ID"])})
-    ds_info = ds_map.get(int(model["DATA_SOURCE_ID"]))
+    cfg_ds_id = int(model["DATA_SOURCE_ID"])
+    ds_info, is_fallback_ds, cfg_ds_name = resolve_model_runtime_ds_map(conn, {cfg_ds_id}).get(
+        cfg_ds_id, (None, False, None)
+    )
+    effective_ds_id = int(ds_info["id"]) if ds_info is not None else cfg_ds_id
 
     table_rows = (
         conn.execute(
@@ -299,6 +341,7 @@ def load_version_bundle(conn: Connection, version_id: int) -> dict[str, Any]:
             fields_by_table[int(fr["TABLE_ID"])].append(_field_dict(fr))
 
     tables = [_table_dict(tr, fields_by_table.get(int(tr["ID"]), [])) for tr in table_rows]
+    _remap_tables_runtime_owner(tables, ds_info, is_fallback_ds)
     rel_rows = (
         conn.execute(
             select(recon_rpt_model_rel)
@@ -345,7 +388,10 @@ def load_version_bundle(conn: Connection, version_id: int) -> dict[str, Any]:
             "code": str(model["CODE"]),
             "name": str(model["NAME"]),
             "description": model["DESCRIPTION"],
-            "data_source_id": int(model["DATA_SOURCE_ID"]),
+            "data_source_id": effective_ds_id,
+            "configured_data_source_id": cfg_ds_id,
+            "configured_data_source_name": cfg_ds_name,
+            "is_fallback_data_source": is_fallback_ds,
             "data_source": ds_info,
             "active_version_id": int(model["ACTIVE_VERSION_ID"]) if model["ACTIVE_VERSION_ID"] is not None else None,
             "active_version_no": active_vno,
@@ -366,7 +412,7 @@ def _assemble_model_item(
     vers: list[Any],
     role_counts: dict[str, int],
     rel_count: int,
-    ds_map: dict[int, dict[str, Any]],
+    runtime_ds_map: dict[int, tuple[dict[str, Any] | None, bool, str | None]],
 ) -> dict[str, Any]:
     model_id = int(model_row["ID"])
     ver_list = [_ver_summary(v) for v in vers]
@@ -386,13 +432,20 @@ def _assemble_model_item(
     else:
         overall_status = "DRAFT"
 
+    cfg_ds_id = int(model_row["DATA_SOURCE_ID"])
+    ds_info, is_fallback_ds, cfg_ds_name = runtime_ds_map.get(cfg_ds_id, (None, False, None))
+    effective_ds_id = int(ds_info["id"]) if ds_info is not None else cfg_ds_id
+
     return {
         "id": model_id,
         "code": str(model_row["CODE"]),
         "name": str(model_row["NAME"]),
         "description": model_row["DESCRIPTION"],
-        "data_source_id": int(model_row["DATA_SOURCE_ID"]),
-        "data_source": ds_map.get(int(model_row["DATA_SOURCE_ID"])),
+        "data_source_id": effective_ds_id,
+        "configured_data_source_id": cfg_ds_id,
+        "configured_data_source_name": cfg_ds_name,
+        "is_fallback_data_source": is_fallback_ds,
+        "data_source": ds_info,
         "active_version_id": int(model_row["ACTIVE_VERSION_ID"]) if model_row["ACTIVE_VERSION_ID"] is not None else None,
         "active_version_no": active_ver["version_no"] if active_ver else None,
         "draft_version": draft_ver,
@@ -415,7 +468,7 @@ def _assemble_model_item(
 def _build_model_responses_batch(
     conn: Connection,
     model_rows: Sequence[Any],
-    ds_map: dict[int, dict[str, Any]],
+    ds_map: dict[int, tuple[dict[str, Any] | None, bool, str | None]],
 ) -> list[dict[str, Any]]:
     if not model_rows:
         return []
@@ -493,7 +546,11 @@ def _build_model_responses_batch(
     return out
 
 
-def _build_model_response(conn: Connection, model_row: Any, ds_map: dict[int, dict[str, Any]]) -> dict[str, Any]:
+def _build_model_response(
+    conn: Connection,
+    model_row: Any,
+    ds_map: dict[int, tuple[dict[str, Any] | None, bool, str | None]],
+) -> dict[str, Any]:
     return _build_model_responses_batch(conn, [model_row], ds_map)[0]
 
 
@@ -588,6 +645,7 @@ def _clone_version_contents(conn: Connection, src_ver_id: int, dst_ver_id: int) 
                     ENABLE_DATE_HIERARCHY=fld["ENABLE_DATE_HIERARCHY"],
                     SENSITIVITY=fld["SENSITIVITY"],
                     DISPLAY_ORDER=fld["DISPLAY_ORDER"],
+                    AI_SYNONYMS=fld.get("AI_SYNONYMS"),
                 )
             )
             new_fid = _pk_from_insert(f_res)
@@ -660,13 +718,13 @@ def _clone_version_contents(conn: Connection, src_ver_id: int, dst_ver_id: int) 
                 FORMAT_MASK=meas["FORMAT_MASK"],
                 FOLDER=meas["FOLDER"],
                 DESCRIPTION=meas["DESCRIPTION"],
+                AI_SYNONYMS=meas.get("AI_SYNONYMS"),
             )
         )
         new_mid = _pk_from_insert(m_res)
         measure_id_map[old_mid] = new_mid
         if meas["EXPR_JSON"] is not None:
             pending_expr_updates.append((new_mid, meas["EXPR_JSON"]))
-
     for new_mid, expr in pending_expr_updates:
         remapped = _remap_expr_ids(expr, field_id_map, measure_id_map)
         conn.execute(
@@ -718,17 +776,17 @@ def list_models(
         stmt = select(recon_rpt_model).order_by(recon_rpt_model.c.UPDATED_AT.desc(), recon_rpt_model.c.CODE)
         if not include_archived:
             stmt = stmt.where(recon_rpt_model.c.IS_ARCHIVED == "N")
-        if data_source_id is not None:
-            stmt = stmt.where(recon_rpt_model.c.DATA_SOURCE_ID == int(data_source_id))
         rows = conn.execute(stmt).mappings().all()
         ds_ids = {int(r["DATA_SOURCE_ID"]) for r in rows}
-        ds_map = _ds_summary_map(conn, ds_ids)
+        ds_map = resolve_model_runtime_ds_map(conn, ds_ids)
         items = _build_model_responses_batch(conn, rows, ds_map)
 
     q_norm = (query or "").strip().lower()
     st_norm = (status or "").strip().upper()
     out: list[dict[str, Any]] = []
     for item in items:
+        if data_source_id is not None and int(item["data_source_id"]) != int(data_source_id):
+            continue
         if st_norm and st_norm != "ALL" and item["status"] != st_norm:
             continue
         if q_norm:
@@ -747,7 +805,7 @@ def get_model(ctx: Ctx, model_id: int) -> dict[str, Any]:
     engine = get_recon_engine()
     with engine.connect() as conn:
         row = _load_model_row(conn, model_id)
-        ds_map = _ds_summary_map(conn, {int(row["DATA_SOURCE_ID"])})
+        ds_map = resolve_model_runtime_ds_map(conn, {int(row["DATA_SOURCE_ID"])})
         return _build_model_response(conn, row, ds_map)
 
 
@@ -833,7 +891,7 @@ def create_model(ctx: Ctx, payload: dict[str, Any]) -> dict[str, Any]:
             now=now,
         )
         row = _load_model_row(conn, model_id)
-        ds_map = _ds_summary_map(conn, {dto.data_source_id})
+        ds_map = resolve_model_runtime_ds_map(conn, {dto.data_source_id})
         return _build_model_response(conn, row, ds_map)
 
 
@@ -948,7 +1006,7 @@ def save_draft_state(ctx: Ctx, version_id: int, payload: dict[str, Any]) -> dict
 
         _touch_draft_version(conn, version_id, ctx.username, reset_status=False)
         row = _load_model_row(conn, int(model["ID"]))
-        ds_map = _ds_summary_map(conn, {int(row["DATA_SOURCE_ID"])})
+        ds_map = resolve_model_runtime_ds_map(conn, {int(row["DATA_SOURCE_ID"])})
         return _build_model_response(conn, row, ds_map)
 
 
@@ -1023,7 +1081,7 @@ def clone_model(ctx: Ctx, source_model_id: int, payload: dict[str, Any]) -> dict
             now=now,
         )
         new_row = _load_model_row(conn, new_model_id)
-        ds_map = _ds_summary_map(conn, {int(new_row["DATA_SOURCE_ID"])})
+        ds_map = resolve_model_runtime_ds_map(conn, {int(new_row["DATA_SOURCE_ID"])})
         return _build_model_response(conn, new_row, ds_map)
 
 
@@ -1036,7 +1094,7 @@ def archive_model(ctx: Ctx, model_id: int) -> dict[str, Any]:
     with engine.begin() as conn:
         model = _load_model_row(conn, model_id)
         if model["IS_ARCHIVED"] == "Y":
-            ds_map = _ds_summary_map(conn, {int(model["DATA_SOURCE_ID"])})
+            ds_map = resolve_model_runtime_ds_map(conn, {int(model["DATA_SOURCE_ID"])})
             return _build_model_response(conn, model, ds_map)
 
         conn.execute(
@@ -1060,7 +1118,7 @@ def archive_model(ctx: Ctx, model_id: int) -> dict[str, Any]:
             now=now,
         )
         updated = _load_model_row(conn, model_id)
-        ds_map = _ds_summary_map(conn, {int(updated["DATA_SOURCE_ID"])})
+        ds_map = resolve_model_runtime_ds_map(conn, {int(updated["DATA_SOURCE_ID"])})
         return _build_model_response(conn, updated, ds_map)
 
 
@@ -1149,10 +1207,9 @@ def add_table_to_draft(ctx: Ctx, version_id: int, payload: dict[str, Any]) -> di
     engine = get_recon_engine()
     with engine.begin() as conn:
         model, _ = _require_editable_version(conn, version_id)
-        ds_id = int(model["DATA_SOURCE_ID"])
-        ds_info = _ds_summary_map(conn, {ds_id}).get(ds_id)
-        if ds_info is None:
-            raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy Data Source của mô hình.")
+        ds_row, _is_fallback = resolve_active_data_source(conn, int(model["DATA_SOURCE_ID"]))
+        ds_id = int(ds_row["ID"])
+        ds_info = _ds_row_to_summary(ds_row)
 
         db_type = str(ds_info["db_type"]).upper()
         schema = (
@@ -2228,23 +2285,22 @@ def discover_source_objects(
     norm_type = object_type.strip().upper() if object_type and object_type.strip().upper() in ("TABLE", "VIEW") else None
     engine = get_recon_engine()
     with engine.connect() as conn:
-        ds_map = _ds_summary_map(conn, {int(data_source_id)})
-    ds_info = ds_map.get(int(data_source_id))
-    if ds_info is None:
-        raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy Data Source đã chọn.")
+        ds_row, _is_fallback = resolve_active_data_source(conn, int(data_source_id))
+    resolved_ds_id = int(ds_row["ID"])
+    ds_info = _ds_row_to_summary(ds_row)
 
     target_schema = (schema or ds_info.get("default_schema") or "").strip() or None
     q_norm = (q or "").strip().lower()
 
     if enrich:
         all_items = list_schema_table_stats(
-            int(data_source_id),
+            resolved_ds_id,
             schema=target_schema,
             force_refresh=force_refresh,
         )
     else:
         raw_tables = catalog_list_tables(
-            int(data_source_id),
+            resolved_ds_id,
             schema=target_schema,
         )
         all_items = [

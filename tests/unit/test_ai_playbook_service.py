@@ -163,7 +163,7 @@ class TestLazySeedAndFilters:
         total_items = len(data["items"])
         assert data["stats"]["total"] == total_items
         assert data["stats"]["blueprints"] + data["stats"]["standards"] == total_items
-        assert data["stats"]["blueprints"] == 27
+        assert data["stats"]["blueprints"] == 29
         assert data["stats"]["standards"] >= 48
         assert data["can_edit"] is True
         assert len(data["stack_profiles"]) == 6
@@ -200,12 +200,12 @@ class TestLazySeedAndFilters:
         # Lọc theo view_mode
         res_bp = kb_svc.list_kb_overview(admin, view_mode="BLUEPRINTS")
         assert res_bp.ok
-        assert len(res_bp.data["items"]) == 27
+        assert len(res_bp.data["items"]) == 29
         assert all(it["category"] == "SCREEN_BLUEPRINT" for it in res_bp.data["items"])
 
         res_std = kb_svc.list_kb_overview(admin, view_mode="STANDARDS")
         assert res_std.ok
-        assert len(res_std.data["items"]) == total_items - 27
+        assert len(res_std.data["items"]) == total_items - 29
         assert all(it["category"] != "SCREEN_BLUEPRINT" for it in res_std.data["items"])
 
         # Lọc theo scope_tier, project_code, category và search
@@ -1128,7 +1128,7 @@ class TestFlaskDownloadRoutes:
         # Lọc theo search/category vẫn giữ stats & drift nhất quán với tổng bản ghi đang bật
         ov_bp = kb_svc.list_kb_overview(admin, view_mode="BLUEPRINTS", search="APPROVAL")
         assert ov_bp.ok
-        assert ov_bp.data["stats"]["blueprints"] == 27
+        assert ov_bp.data["stats"]["blueprints"] == 29
         assert ov_bp.data["stats"]["total"] == ov_after.data["stats"]["total"]
 
     def test_get_kb_screen_context_and_screenshot_route(
@@ -1155,6 +1155,13 @@ class TestFlaskDownloadRoutes:
             ]
             kb_repo.update_item(conn, bp_id, {"META_JSON": bp_meta})
 
+        fake_root: Path = kb_env["tmp_path"] / "shots_repo"
+        shot_dir = fake_root / "docs" / "ai-playbook" / "screenshots" / "SCR_APPROVAL_WORKFLOWS"
+        shot_dir.mkdir(parents=True, exist_ok=True)
+        png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRtest-png"
+        (shot_dir / "main.png").write_bytes(png_bytes)
+        monkeypatch.setattr(kb_svc, "_DEFAULT_REPO_ROOT", fake_root)
+
         # Operator không có quyền ai_playbook -> FORBIDDEN
         op_ctx = kb_svc.get_kb_screen_context(operator, bp_id)
         assert not op_ctx.ok
@@ -1180,13 +1187,6 @@ class TestFlaskDownloadRoutes:
         assert missing_res.code == ErrorCode.NOT_FOUND
 
         # Test Flask route /download/kb-screenshot/<screen_code>/<filename>
-        fake_root: Path = kb_env["tmp_path"] / "shots_repo"
-        shot_dir = fake_root / "docs" / "ai-playbook" / "screenshots" / "SCR_APPROVAL_WORKFLOWS"
-        shot_dir.mkdir(parents=True, exist_ok=True)
-        png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRtest-png"
-        (shot_dir / "main.png").write_bytes(png_bytes)
-        monkeypatch.setattr(kb_svc, "_DEFAULT_REPO_ROOT", fake_root)
-
         client = self._make_client()
 
         # 401 chưa đăng nhập
@@ -1204,8 +1204,34 @@ class TestFlaskDownloadRoutes:
         # 404 không tồn tại
         assert client.get("/download/kb-screenshot/SCR_APPROVAL_WORKFLOWS/missing.png").status_code == 404
 
-        # 200 trả PNG
+        # 200 trả PNG + Cache-Control private
         ok_resp = client.get("/download/kb-screenshot/SCR_APPROVAL_WORKFLOWS/main.png")
         assert ok_resp.status_code == 200
         assert ok_resp.mimetype == "image/png"
         assert ok_resp.data == png_bytes
+        assert "private" in (ok_resp.headers.get("Cache-Control") or "")
+
+    def test_all_29_blueprints_have_real_screenshots_and_bundle_new_project_isolation(
+        self, kb_env: dict[str, Any]
+    ) -> None:
+        admin: Ctx = kb_env["admin"]
+        ov = kb_svc.list_kb_overview(admin, view_mode="BLUEPRINTS")
+        assert ov.ok
+        bps = ov.data["items"]
+        assert len(bps) == 29
+        for bp in bps:
+            ctx_res = kb_svc.get_kb_screen_context(admin, int(bp["id"]))
+            assert ctx_res.ok
+            assert len(ctx_res.data["screenshots"]) >= 1, f"Blueprint {bp['code']} bị thiếu ảnh Thư viện Screenshot"
+
+        # /download/ai-playbook-bundle ở chế độ NEW_PROJECT tuyệt đối không rò rỉ dữ liệu nội bộ RECONHUB
+        client = self._make_client()
+        self._login(client, admin)
+        resp_new = client.get("/download/ai-playbook-bundle?export_mode=NEW_PROJECT&tiers=UNIVERSAL")
+        assert resp_new.status_code == 200
+        payload = resp_new.get_json()
+        assert payload is not None
+        exported_items = payload.get("items") or []
+        assert len(exported_items) > 0
+        assert all(it.get("scope_tier") == "UNIVERSAL" for it in exported_items)
+        assert not any(it.get("project_code") == "RECONHUB" for it in exported_items)
