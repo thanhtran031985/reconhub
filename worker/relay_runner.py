@@ -17,6 +17,7 @@ from app.core.logging import setup_logging
 from app.core.time import utc_now_naive
 from app.db.dialect import get_dialect
 from app.db.engine import get_db_engine
+from app.services.inbound_api import process_inbound_api_log
 from app.services.relay_heartbeat import get_open_circuit_route_ids_both, probe_due_routes
 from app.services.relay_message import (
     deliver_message_to_b,
@@ -108,6 +109,22 @@ class RelayWorker:
                 error=str(exc),
             )
 
+    def _run_inbound_api_safe(self, log_id: int, *, now: datetime | None = None) -> None:
+        try:
+            process_inbound_api_log(
+                self.engine,
+                log_id,
+                worker_id=self.worker_id,
+                now=now,
+            )
+        except Exception as exc:  # noqa: BLE001 - lỗi 1 log không được làm chết worker
+            logger.error(
+                "Lỗi không mong muốn khi xử lý bản ghi ASYNC Inbound Data API",
+                log_id=log_id,
+                worker_id=self.worker_id,
+                error=str(exc),
+            )
+
     def run_once(self, *, now: datetime | None = None) -> dict[str, int]:
         """Thực thi 1 chu kỳ Relay: heartbeat -> recover stale -> timeouts -> probe -> claim & deliver."""
         eff_now = now if now is not None else utc_now_naive()
@@ -125,7 +142,8 @@ class RelayWorker:
         try:
             stale_before = eff_now - timedelta(minutes=self.stale_lock_minutes)
             rec = self.dialect.recover_stale_relay_locks(stale_before, now=eff_now)
-            rec_total = int(rec.get("send_b_recovered", 0)) + int(rec.get("push_a_recovered", 0))
+            rec_inb = self.dialect.recover_stale_inbound_api_locks(stale_before, now=eff_now)
+            rec_total = int(rec.get("send_b_recovered", 0)) + int(rec.get("push_a_recovered", 0)) + int(rec_inb)
             if rec_total > 0:
                 logger.warn(
                     "Đã phục hồi các thông điệp Relay bị treo khóa",
@@ -189,14 +207,26 @@ class RelayWorker:
         except Exception as exc:  # noqa: BLE001
             logger.warn("Lỗi nhận thông điệp PENDING_PUSH từ hàng đợi", worker_id=self.worker_id, error=str(exc))
 
+        inbound_api_ids: list[int] = []
+        try:
+            for _ in range(self.max_workers):
+                lid = self.dialect.claim_next_inbound_api_log(self.worker_id, now=eff_now)
+                if lid is None:
+                    break
+                inbound_api_ids.append(lid)
+        except Exception as exc:  # noqa: BLE001
+            logger.warn("Lỗi nhận bản ghi ASYNC Inbound Data API từ hàng đợi", worker_id=self.worker_id, error=str(exc))
+
         # 7. Thực thi song song bằng ThreadPoolExecutor, cô lập ngoại lệ từng thông điệp
-        if send_b_ids or push_a_ids:
+        if send_b_ids or push_a_ids or inbound_api_ids:
             with ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="relay-io") as pool:
                 futures: list[Future[Any]] = []
                 for mid in send_b_ids:
                     futures.append(pool.submit(self._run_send_b_safe, mid, now=now))
                 for mid in push_a_ids:
                     futures.append(pool.submit(self._run_push_a_safe, mid, now=now))
+                for lid in inbound_api_ids:
+                    futures.append(pool.submit(self._run_inbound_api_safe, lid, now=now))
                 for fut in as_completed(futures):
                     try:
                         fut.result()
@@ -204,7 +234,7 @@ class RelayWorker:
                         logger.error("Lỗi ngoại lệ tầng pool RelayWorker", worker_id=self.worker_id, error=str(exc))
 
         # 8. Làm mới nhịp tim WORKER_HEARTBEAT_RELAY sau khi hoàn tất probe & delivery batch
-        if probed > 0 or send_b_ids or push_a_ids:
+        if probed > 0 or send_b_ids or push_a_ids or inbound_api_ids:
             try:
                 refresh_ts = now if now is not None else utc_now_naive()
                 write_worker_heartbeat(self.engine, self.worker_id, "relay", now=refresh_ts)
@@ -214,6 +244,7 @@ class RelayWorker:
         return {
             "sent_b": len(send_b_ids),
             "pushed_a": len(push_a_ids),
+            "inbound_api_processed": len(inbound_api_ids),
             "timeouts": timeouts,
             "recovered": rec_total,
             "probed": probed,

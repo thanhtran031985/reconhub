@@ -230,14 +230,17 @@ def test_create_add_column_and_drop_physical_table_sqlite(sqlite_engine: Engine)
     with sqlite_engine.connect() as conn:
         ti = conn.execute(text('PRAGMA table_info("RECON_DS_SALES_DAILY")')).fetchall()
         col_names = [str(r[1]) for r in ti]
-        assert col_names[:5] == [
+        assert col_names[:8] == [
             "__ID",
             "__BATCH_ID",
             "__ROW_NO",
             "__INGESTED_AT",
             "__UPDATED_AT",
+            "__IS_DELETED",
+            "__DELETED_AT",
+            "__EVENT_VERSION",
         ]
-        assert col_names[5:] == ["ORDER_ID", "ORG_CODE", "TX_DATE", "CREATED_TS", "AMOUNT"]
+        assert col_names[8:] == ["ORDER_ID", "ORG_CODE", "TX_DATE", "CREATED_TS", "AMOUNT"]
 
         idx_rows = conn.execute(text('PRAGMA index_list("RECON_DS_SALES_DAILY")')).fetchall()
         indexed_col_sets: list[list[str]] = []

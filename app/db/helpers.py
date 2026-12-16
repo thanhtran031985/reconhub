@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Hashable, Iterable, Iterator, Sequence
 from datetime import datetime
-from typing import Any
+from typing import Any, TypeVar
 
 from sqlalchemy import Connection, Engine, select
 
@@ -12,6 +12,7 @@ from app.core.time import utc_now_naive
 from app.db.metadata import recon_app_setting
 
 ORACLE_SAFE_IN_CHUNK = 500
+_T = TypeVar("_T", bound=Hashable)
 
 
 def pk_from_insert(res: Any, default: int | None = None) -> int:
@@ -29,6 +30,15 @@ def chunked_ints(values: Iterable[int], size: int = ORACLE_SAFE_IN_CHUNK) -> Ite
     items = sorted({int(v) for v in values})
     for idx in range(0, len(items), size):
         yield items[idx : idx + size]
+
+
+def chunked_values(values: Iterable[_T], size: int = ORACLE_SAFE_IN_CHUNK) -> Iterator[list[_T]]:
+    """Yield deduplicated chunks preserving first-seen order, safe for Oracle IN (...)."""
+    if size <= 0:
+        raise ValueError("size must be > 0")
+    unique_items: list[_T] = list(dict.fromkeys(values))
+    for idx in range(0, len(unique_items), size):
+        yield unique_items[idx : idx + size]
 
 
 def get_app_settings(target: Engine | Connection, keys: Sequence[str]) -> dict[str, str]:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+import sqlalchemy as sa
 from sqlalchemy import Connection, Engine, text
 
 from app.db.dialect import (
@@ -12,6 +13,7 @@ from app.db.dialect import (
     dataset_create_index_sql,
     dataset_create_table_sql,
     dataset_drop_table_sql,
+    dataset_lifecycle_columns_ddl_map,
     dataset_system_columns_ddl,
     normalize_dataset_dialect,
     resolve_conn_dialect_name,
@@ -244,3 +246,57 @@ def drop_physical_dataset_table(
     ddl = build_drop_dataset_table_ddl(table_name, dialect=dialect)
     _exec_ddls(conn_or_engine, [ddl], ignore_ora_missing=if_exists)
     return ddl
+
+
+def _inspect_physical_table_columns(
+    conn_or_engine: Engine | Connection,
+    safe_table: str,
+    dialect: str,
+) -> set[str]:
+    """Đọc danh sách tên cột viết hoa hiện có trên bảng vật lý (SQLite PRAGMA / SQLAlchemy inspect)."""
+    if dialect == "SQLITE":
+        quoted_table = quote_identifier(safe_table, dialect)
+        pragma_sql = text(f"PRAGMA table_info({quoted_table})")
+        if isinstance(conn_or_engine, Engine):
+            with conn_or_engine.connect() as conn:
+                rows = conn.execute(pragma_sql).fetchall()
+        else:
+            rows = conn_or_engine.execute(pragma_sql).fetchall()
+        return {str(r[1]).upper() for r in rows}
+
+    insp = sa.inspect(conn_or_engine)
+    cols = insp.get_columns(safe_table)
+    return {str(c["name"]).upper() for c in cols}
+
+
+def ensure_dataset_lifecycle_columns(
+    conn_or_engine: Engine | Connection,
+    table_name: str,
+) -> list[str]:
+    """Đảm bảo bảng vật lý RECON_DS_* có đủ 3 cột vòng đời mềm (__IS_DELETED, __DELETED_AT, __EVENT_VERSION).
+
+    QUAN TRỌNG (DB-002 / Oracle): Phải gọi TRƯỚC khi mở _atomic_tx vì lệnh DDL ALTER TABLE
+    trên Oracle tự động thực hiện implicit commit.
+    """
+    safe_table = validate_dataset_table_name(table_name)
+    dialect = resolve_conn_dialect_name(conn_or_engine)
+    quoted_table = quote_identifier(safe_table, dialect)
+    existing_cols = _inspect_physical_table_columns(conn_or_engine, safe_table, dialect)
+
+    ddls: list[str] = []
+    added: list[str] = []
+    for col_name, col_spec in dataset_lifecycle_columns_ddl_map(dialect):
+        if col_name.upper() not in existing_cols:
+            ddls.append(
+                dataset_alter_add_column_sql(
+                    quoted_table,
+                    quote_identifier(col_name, dialect),
+                    col_spec,
+                    dialect,
+                )
+            )
+            added.append(col_name)
+
+    if ddls:
+        _exec_ddls(conn_or_engine, ddls)
+    return added

@@ -25,6 +25,9 @@ RESERVED_DATASET_COLUMNS: frozenset[str] = frozenset(
         "__ROW_NO",
         "__INGESTED_AT",
         "__UPDATED_AT",
+        "__IS_DELETED",
+        "__DELETED_AT",
+        "__EVENT_VERSION",
     }
 )
 
@@ -49,9 +52,23 @@ class WriteMode(StrEnum):
     UPSERT = "UPSERT"
     REPLACE_RANGE = "REPLACE_RANGE"
     TRUNCATE_LOAD = "TRUNCATE_LOAD"
+    DELETE = "DELETE"
+    ACTION_DRIVEN = "ACTION_DRIVEN"
+    REPLACE_BY_PARENT_KEY = "REPLACE_BY_PARENT_KEY"
 
 
-WriteModeInput = WriteMode | Literal["APPEND", "UPSERT", "REPLACE_RANGE", "TRUNCATE_LOAD"]
+WriteModeInput = (
+    WriteMode
+    | Literal[
+        "APPEND",
+        "UPSERT",
+        "REPLACE_RANGE",
+        "TRUNCATE_LOAD",
+        "DELETE",
+        "ACTION_DRIVEN",
+        "REPLACE_BY_PARENT_KEY",
+    ]
+)
 
 
 class DedupPolicy(StrEnum):
@@ -344,6 +361,7 @@ class IngestWriteSummary(BaseModel):
     updated_rows: int = 0
     deleted_rows: int = 0
     rejected_rows: int = 0
+    skipped_stale: int = 0
     range_from: str | None = None
     range_to: str | None = None
     errors: list[IngestRowError] = Field(default_factory=list)

@@ -13,9 +13,9 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any, cast
+from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse
@@ -25,10 +25,8 @@ from starlette.responses import Response
 
 from app.core.config import get_settings
 from app.core.logging import get_logger, setup_logging
-from app.db.engine import get_db_engine
 from app.schemas.errors import ErrorCode
 from app.schemas.relay import (
-    MAX_ALLOWED_PAYLOAD_BYTES,
     RelayInboundAcceptOut,
     RelayMessageStatusOut,
 )
@@ -38,58 +36,24 @@ from app.services.relay_message import (
     receive_b_callback,
 )
 from app.services.worker_health import get_relay_worker_heartbeat
-from relay_api import mock_b
+from relay_api import ingest_routes, mock_b
+from relay_api.http_utils import (
+    TRANSPORT_MAX_BODY_BYTES as _TRANSPORT_MAX_BODY_BYTES,
+)
+from relay_api.http_utils import (
+    read_bounded_body as _read_bounded_body,
+)
+from relay_api.http_utils import (
+    resolve_engine as _resolve_engine,
+)
 
 logger = get_logger(__name__)
-
-_TRANSPORT_MAX_BODY_BYTES = MAX_ALLOWED_PAYLOAD_BYTES  # 50 MB
 
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     setup_logging()
     yield
-
-
-def _resolve_engine(request: Request) -> Engine:
-    eng = getattr(request.app.state, "engine", None)
-    if eng is not None:
-        return cast(Engine, eng)
-    return get_db_engine()
-
-
-def _payload_too_large_exception(limit: int) -> HTTPException:
-    return HTTPException(
-        status_code=413,
-        detail={
-            "ok": False,
-            "code": ErrorCode.RELAY_PAYLOAD_TOO_LARGE.value,
-            "message": f"Kích thước payload vượt quá giới hạn tối đa ({limit} bytes).",
-        },
-    )
-
-
-async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
-    """Đọc thân HTTP dạng luồng có giới hạn dung lượng (chống OOM cho chunked stream)."""
-    limit = min(max(0, int(max_bytes)), _TRANSPORT_MAX_BODY_BYTES)
-
-    raw_cl = request.headers.get("content-length")
-    if raw_cl is not None:
-        try:
-            declared_len = int(raw_cl.strip())
-        except ValueError:
-            declared_len = -1
-        if declared_len > limit:
-            raise _payload_too_large_exception(limit)
-
-    buf = bytearray()
-    async for chunk in request.stream():
-        if not chunk:
-            continue
-        if len(buf) + len(chunk) > limit:
-            raise _payload_too_large_exception(limit)
-        buf.extend(chunk)
-    return bytes(buf)
 
 
 def _check_health_sync(eng: Engine) -> tuple[bool, dict[str, Any] | None]:
@@ -228,6 +192,8 @@ def create_relay_app(
             reply_to_url=reply_to_url,
         )
         return JSONResponse(status_code=status_code, content=payload)
+
+    relay_app.include_router(ingest_routes.router)
 
     if mock_enabled:
         relay_app.include_router(mock_b.router)

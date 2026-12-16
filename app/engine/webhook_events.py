@@ -24,6 +24,8 @@ DOMAIN_EVENT_TYPES: Final[tuple[str, ...]] = (
     "REPORT_EXPORT_FAILED",
     "OCR_DOC_APPROVED",
     "OCR_DOC_READY",
+    "INBOUND_API_APPLIED",
+    "INBOUND_API_FAILED",
 )
 
 _DOMAIN_EVENT_SET: Final[frozenset[str]] = frozenset(DOMAIN_EVENT_TYPES)
@@ -64,6 +66,14 @@ DOMAIN_EVENT_CATALOG: Final[tuple[dict[str, str], ...]] = (
     {
         "value": "OCR_DOC_READY",
         "label": "OCR_DOC_READY — Chứng từ OCR quét xong chờ duyệt",
+    },
+    {
+        "value": "INBOUND_API_APPLIED",
+        "label": "INBOUND_API_APPLIED — Inbound Data API ghi dữ liệu thành công",
+    },
+    {
+        "value": "INBOUND_API_FAILED",
+        "label": "INBOUND_API_FAILED — Inbound Data API xử lý thất bại",
     },
 )
 
@@ -145,6 +155,10 @@ AUDIT_DOMAIN_GROUPS: Final[tuple[dict[str, Any], ...]] = (
             {
                 "value": "AUDIT.RECON_OCR_INGEST_CHANNEL.*",
                 "label": "AUDIT.RECON_OCR_INGEST_CHANNEL.* — Kênh nạp chứng từ OCR tự động",
+            },
+            {
+                "value": "AUDIT.RECON_INBOUND_API.*",
+                "label": "AUDIT.RECON_INBOUND_API.* — Cấu hình Inbound Data API động",
             },
         ],
     },

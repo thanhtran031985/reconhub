@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-16T08:34:13.883884+00:00",
+  "generated_at": "2026-12-16T14:58:52.572198+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -5514,6 +5514,871 @@
         "model": "app/db/metadata.py"
       },
       "unique_constraints": []
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(64)",
+          "unique": true
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "NAME",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(200)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "DESCRIPTION",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "N",
+          "foreign_key": null,
+          "name": "IS_ACTIVE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": "SYNC",
+          "foreign_key": null,
+          "name": "EXECUTION_MODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(16)",
+          "unique": false
+        },
+        {
+          "default": "POST,PUT,DELETE",
+          "foreign_key": null,
+          "name": "ALLOWED_METHODS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(40)",
+          "unique": false
+        },
+        {
+          "default": "HMAC_SHA256",
+          "foreign_key": null,
+          "name": "AUTH_TYPE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(32)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SECRET_ENC",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "X-ReconHub-Signature",
+          "foreign_key": null,
+          "name": "SIGNATURE_HEADER",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(80)",
+          "unique": false
+        },
+        {
+          "default": "X-ReconHub-Timestamp",
+          "foreign_key": null,
+          "name": "TIMESTAMP_HEADER",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(80)",
+          "unique": false
+        },
+        {
+          "default": "X-API-Key",
+          "foreign_key": null,
+          "name": "API_KEY_HEADER",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(80)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "OAUTH_CLIENT_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(120)",
+          "unique": false
+        },
+        {
+          "default": "3600",
+          "foreign_key": null,
+          "name": "OAUTH_TOKEN_TTL_SEC",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "OAUTH_SCOPE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(200)",
+          "unique": false
+        },
+        {
+          "default": "5242880",
+          "foreign_key": null,
+          "name": "MAX_PAYLOAD_BYTES",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ACTION_MODE_CONFIG_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "SOFT_DELETE",
+          "foreign_key": null,
+          "name": "DELETE_POLICY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(16)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "EVENT_VERSION_COL",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(64)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "VALIDATION_RULES_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "Y",
+          "foreign_key": null,
+          "name": "ASYNC_VALIDATE_ON_INGEST",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "POST_ACTION_CONFIG_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "3",
+          "foreign_key": null,
+          "name": "MAX_RETRIES",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "30",
+          "foreign_key": null,
+          "name": "RETENTION_WARN_DAYS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "ROW_VERSION",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_BY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(80)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_BY",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(80)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Cấu hình endpoint Inbound Data API động (xác thực HMAC/Bearer/API Key/OAuth2, chế độ SYNC/ASYNC, luật validate và chính sách xóa)",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [],
+      "indexes": [
+        {
+          "columns": [
+            "IS_ACTIVE"
+          ],
+          "name": "ix_inb_api_active",
+          "unique": false
+        },
+        {
+          "columns": [
+            "OAUTH_CLIENT_ID"
+          ],
+          "name": "ix_inb_api_oauth_cid",
+          "unique": true
+        }
+      ],
+      "name": "RECON_INBOUND_API",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0049_inbound_data_api",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": [
+        {
+          "columns": [
+            "CODE"
+          ],
+          "name": "uq_inb_api_code"
+        }
+      ]
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_INBOUND_API.ID",
+          "name": "API_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "IDEMPOTENCY_KEY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(128)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "HTTP_METHOD",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(10)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "EXECUTION_MODE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(16)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "STATUS",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(24)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "HTTP_STATUS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CLIENT_IP",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(64)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "HEADERS_REDACTED_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "PAYLOAD_SHA256",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(64)",
+          "unique": false
+        },
+        {
+          "default": "0",
+          "foreign_key": null,
+          "name": "PAYLOAD_BYTES",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "PAYLOAD_TEXT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "STORAGE_PATH",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(500)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_INGEST_BATCH.ID",
+          "name": "BATCH_ID",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "0",
+          "foreign_key": null,
+          "name": "ROWS_RECEIVED",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "0",
+          "foreign_key": null,
+          "name": "ROWS_INSERTED",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "0",
+          "foreign_key": null,
+          "name": "ROWS_UPDATED",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "0",
+          "foreign_key": null,
+          "name": "ROWS_DELETED",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "0",
+          "foreign_key": null,
+          "name": "ROWS_SKIPPED_STALE",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "TARGET_SUMMARY_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "VALIDATION_ERRORS_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ERROR_CODE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(64)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ERROR_MESSAGE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(1000)",
+          "unique": false
+        },
+        {
+          "default": "0",
+          "foreign_key": null,
+          "name": "RETRY_COUNT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "NEXT_RETRY_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "LOCKED_BY",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(80)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "LOCKED_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "DURATION_MS",
+          "nullable": true,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "ROW_VERSION",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "RECEIVED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "PROCESSED_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_BY",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(80)",
+          "unique": false
+        }
+      ],
+      "description": "Nhật ký tiếp nhận, idempotency, hàng đợi ASYNC và kết quả thực thi DML của Inbound Data API",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [
+        {
+          "column": "API_ID",
+          "constraint_name": "fk_inb_log_api",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_INBOUND_API"
+        },
+        {
+          "column": "BATCH_ID",
+          "constraint_name": "fk_inb_log_batch",
+          "on_delete": "SET NULL",
+          "references_column": "ID",
+          "references_table": "RECON_INGEST_BATCH"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "API_ID",
+            "RECEIVED_AT"
+          ],
+          "name": "ix_inb_log_api_recv",
+          "unique": false
+        },
+        {
+          "columns": [
+            "STATUS",
+            "NEXT_RETRY_AT"
+          ],
+          "name": "ix_inb_log_queue",
+          "unique": false
+        },
+        {
+          "columns": [
+            "STATUS",
+            "RECEIVED_AT"
+          ],
+          "name": "ix_inb_log_status",
+          "unique": false
+        }
+      ],
+      "name": "RECON_INBOUND_API_LOG",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0049_inbound_data_api",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": [
+        {
+          "columns": [
+            "API_ID",
+            "IDEMPOTENCY_KEY"
+          ],
+          "name": "uq_inb_log_idemp"
+        }
+      ]
+    },
+    {
+      "columns": [
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "ID",
+          "nullable": false,
+          "primary_key": true,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_INBOUND_API.ID",
+          "name": "API_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "1",
+          "foreign_key": null,
+          "name": "STEP_ORDER",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "TARGET_NAME",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(120)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": "RECON_DATASET.ID",
+          "name": "TARGET_DATASET_ID",
+          "nullable": false,
+          "primary_key": false,
+          "type": "INTEGER",
+          "unique": false
+        },
+        {
+          "default": "$",
+          "foreign_key": null,
+          "name": "RECORDS_PATH",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(200)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "PARENT_KEY_INHERIT_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": "UPSERT",
+          "foreign_key": null,
+          "name": "WRITE_ACTION_DEFAULT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(24)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "DELETE_POLICY_OVERRIDE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(16)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "BUSINESS_KEY_COLS_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "PARENT_KEY_COLS_JSON",
+          "nullable": true,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "FIELD_MAPPING_JSON",
+          "nullable": false,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "EVENT_VERSION_SOURCE",
+          "nullable": true,
+          "primary_key": false,
+          "type": "VARCHAR(120)",
+          "unique": false
+        },
+        {
+          "default": "LAST_WINS",
+          "foreign_key": null,
+          "name": "DEDUP_POLICY",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(20)",
+          "unique": false
+        },
+        {
+          "default": "Y",
+          "foreign_key": null,
+          "name": "IS_ENABLED",
+          "nullable": false,
+          "primary_key": false,
+          "type": "VARCHAR(1)",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "CREATED_AT",
+          "nullable": false,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "UPDATED_AT",
+          "nullable": true,
+          "primary_key": false,
+          "type": "DATETIME",
+          "unique": false
+        }
+      ],
+      "description": "Cấu hình bước ghi đích đa bảng Cha–Con nguyên tử của Inbound Data API trỏ vào Dataset (RECON_DS_*)",
+      "domain": "recon",
+      "domain_label": "Đối soát",
+      "foreign_keys": [
+        {
+          "column": "API_ID",
+          "constraint_name": "fk_inb_tgt_api",
+          "on_delete": "CASCADE",
+          "references_column": "ID",
+          "references_table": "RECON_INBOUND_API"
+        },
+        {
+          "column": "TARGET_DATASET_ID",
+          "constraint_name": "fk_inb_tgt_ds",
+          "on_delete": null,
+          "references_column": "ID",
+          "references_table": "RECON_DATASET"
+        }
+      ],
+      "indexes": [
+        {
+          "columns": [
+            "API_ID",
+            "STEP_ORDER"
+          ],
+          "name": "ix_inb_tgt_api",
+          "unique": false
+        },
+        {
+          "columns": [
+            "TARGET_DATASET_ID"
+          ],
+          "name": "ix_inb_tgt_ds",
+          "unique": false
+        }
+      ],
+      "name": "RECON_INBOUND_API_TARGET",
+      "primary_key": [
+        "ID"
+      ],
+      "source": {
+        "migration": "0049_inbound_data_api",
+        "model": "app/db/metadata.py"
+      },
+      "unique_constraints": [
+        {
+          "columns": [
+            "API_ID",
+            "STEP_ORDER"
+          ],
+          "name": "uq_inb_tgt_order"
+        }
+      ]
     },
     {
       "columns": [
@@ -18527,6 +19392,6 @@
       ]
     }
   ],
-  "version": "0048_async_message_relay",
+  "version": "0049_inbound_data_api",
   "warnings": []
 }

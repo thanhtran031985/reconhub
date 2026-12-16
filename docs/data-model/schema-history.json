@@ -1915,5 +1915,41 @@
     "migration_id": "0048_async_message_relay",
     "task_id": null,
     "timestamp": "2026-12-16T08:34:14.150609+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_INBOUND_API",
+    "migration_id": "0049_inbound_data_api",
+    "task_id": null,
+    "timestamp": "2026-12-16T14:07:00.097821+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_INBOUND_API_LOG",
+    "migration_id": "0049_inbound_data_api",
+    "task_id": null,
+    "timestamp": "2026-12-16T14:07:00.097821+00:00"
+  },
+  {
+    "after": "TABLE",
+    "before": null,
+    "change_type": "TABLE_CREATED",
+    "entity": "RECON_INBOUND_API_TARGET",
+    "migration_id": "0049_inbound_data_api",
+    "task_id": null,
+    "timestamp": "2026-12-16T14:07:00.097821+00:00"
+  },
+  {
+    "after": "ix_inb_api_active(IS_ACTIVE); ix_inb_api_oauth_cid(OAUTH_CLIENT_ID) UNIQUE",
+    "before": "ix_inb_api_active(IS_ACTIVE); ix_inb_api_oauth_cid(OAUTH_CLIENT_ID)",
+    "change_type": "INDEX_CHANGED",
+    "entity": "RECON_INBOUND_API",
+    "migration_id": "0049_inbound_data_api",
+    "task_id": null,
+    "timestamp": "2026-12-16T14:58:52.992124+00:00"
   }
 ]

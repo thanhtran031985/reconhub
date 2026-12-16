@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import secrets
 import time
 from collections.abc import Mapping
+from typing import Any
+
+import jwt
+from jwt import InvalidTokenError
 
 SIGNATURE_PREFIX = "sha256="
 REDACTED_HEADER_VALUE = "***"
@@ -116,6 +121,128 @@ def redact_webhook_headers(headers: Mapping[str, str]) -> dict[str, str]:
         else:
             redacted[key_str] = str(raw_val)
     return redacted
+
+
+def verify_api_key(expected_key: str, provided_key: str | None) -> bool:
+    """Xác thực API Key (header X-API-Key hoặc tùy cấu hình) bằng so sánh hằng thời gian."""
+    if not expected_key or not expected_key.strip():
+        return False
+    if provided_key is None:
+        return False
+    candidate = provided_key.strip()
+    if not candidate:
+        return False
+    return hmac.compare_digest(expected_key.encode("utf-8"), candidate.encode("utf-8"))
+
+
+def secret_fingerprint(secret: str, signing_key: str) -> str:
+    """Băm HMAC-SHA256 ngắn (16 ký tự hex) có khóa signing_key để phát hiện xoay khóa (chống offline brute-force)."""
+    return hmac.new(
+        signing_key.encode("utf-8"),
+        f"sfp:{secret}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:16]
+
+
+def _derive_oauth_jwt_key(signing_key: str) -> str:
+    return hashlib.sha256(f"reconhub-inbound-oauth2:{signing_key}".encode("utf-8")).hexdigest()
+
+
+def issue_oauth2_access_token(
+    *,
+    signing_key: str,
+    api_code: str,
+    client_id: str,
+    client_secret: str,
+    ttl_seconds: int = 3600,
+    scope: str | None = None,
+    now_ts: int | None = None,
+) -> tuple[str, int]:
+    """Cấp JWT access_token HS256 cho OAuth2 Client Credentials (RFC 6749).
+
+    Nhúng fingerprint `sfp` (HMAC keyed bởi `signing_key`) để tự động vô hiệu token cũ ngay khi xoay secret.
+    """
+    if not signing_key:
+        raise ValueError("signing_key không được rỗng")
+    iat = int(time.time()) if now_ts is None else int(now_ts)
+    ttl = max(60, min(int(ttl_seconds), 86400))
+    exp = iat + ttl
+    claims: dict[str, Any] = {
+        "iss": "reconhub-ingest-oauth2",
+        "sub": client_id,
+        "aud": f"inbound-api:{api_code}",
+        "api_code": api_code,
+        "client_id": client_id,
+        "sfp": secret_fingerprint(client_secret, signing_key),
+        "iat": iat,
+        "exp": exp,
+        "jti": secrets.token_hex(12),
+    }
+    if scope:
+        claims["scope"] = scope
+    token = jwt.encode(claims, _derive_oauth_jwt_key(signing_key), algorithm="HS256")
+    return str(token), ttl
+
+
+def verify_oauth2_access_token(
+    *,
+    signing_key: str,
+    auth_header: str | None,
+    expected_api_code: str,
+    expected_client_id: str,
+    expected_client_secret: str,
+    required_scope: str | None = None,
+    now_ts: int | None = None,
+) -> tuple[bool, str | None, dict[str, Any] | None]:
+    """Xác thực Bearer JWT cấp bởi OAuth2 Client Credentials."""
+    if not signing_key or not expected_client_id or not expected_client_secret:
+        return (False, "Cấu hình OAuth2 Client Credentials chưa đầy đủ", None)
+    if auth_header is None:
+        return (False, "Thiếu header Authorization Bearer", None)
+    parts = auth_header.strip().split()
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not parts[1]:
+        return (False, "Định dạng header Authorization phải là 'Bearer <token>'", None)
+
+    token = parts[1]
+    decode_kwargs: dict[str, Any] = {
+        "algorithms": ["HS256"],
+        "audience": f"inbound-api:{expected_api_code}",
+        "issuer": "reconhub-ingest-oauth2",
+        "options": {"require": ["exp", "iat", "sub", "aud", "iss", "sfp", "client_id"]},
+    }
+    if now_ts is not None:
+        # Custom clock check for deterministic unit tests
+        decode_kwargs["options"] = {
+            "require": ["exp", "iat", "sub", "aud", "iss", "sfp", "client_id"],
+            "verify_exp": False,
+        }
+    try:
+        claims = jwt.decode(token, _derive_oauth_jwt_key(signing_key), **decode_kwargs)
+    except InvalidTokenError:
+        return (False, "Access token OAuth2 không hợp lệ hoặc đã hết hạn", None)
+
+    if now_ts is not None:
+        exp_val = claims.get("exp")
+        if not isinstance(exp_val, (int, float)) or int(now_ts) >= int(exp_val):
+            return (False, "Access token OAuth2 đã hết hạn", None)
+
+    if str(claims.get("api_code") or "") != expected_api_code:
+        return (False, "Access token không khớp endpoint API", None)
+    if not hmac.compare_digest(str(claims.get("client_id") or ""), expected_client_id):
+        return (False, "Access token không khớp client_id", None)
+    if not hmac.compare_digest(
+        str(claims.get("sfp") or ""),
+        secret_fingerprint(expected_client_secret, signing_key),
+    ):
+        return (False, "Access token đã bị thu hồi do xoay client_secret", None)
+
+    if required_scope and required_scope.strip():
+        req_scopes = set(required_scope.strip().split())
+        tok_scopes = set(str(claims.get("scope") or "").split())
+        if not req_scopes.issubset(tok_scopes):
+            return (False, "Access token thiếu scope yêu cầu", None)
+
+    return (True, None, dict(claims))
 
 
 def compute_outbox_backoff_seconds(attempt: int) -> int:
