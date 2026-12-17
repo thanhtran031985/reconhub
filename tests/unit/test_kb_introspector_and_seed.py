@@ -304,6 +304,8 @@ class TestKbSeedCatalog:
         assert "SCR_AI_PLAYBOOK" in codes
         assert "SCR_APPROVAL_WORKFLOWS" in codes
         assert "SCR_OCR_DOCUMENT_STUDIO" in codes
+        assert "SCR_MESSAGE_RELAY" in codes
+        assert "SCR_INBOUND_APIS" in codes
 
         ai_bp = next(bp for bp in blueprints if bp["code"] == "SCR_AI_PLAYBOOK")
         assert "app/ui/pages/ai_playbook.py" in ai_bp["meta"]["page_files"]
@@ -374,7 +376,7 @@ class TestKbSeedCatalog:
         blueprints = build_reconhub_screen_blueprints(REPO_ROOT)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         assert elapsed_ms < 200.0, f"Cache deep_anatomy quá chậm: {elapsed_ms:.1f} ms"
-        assert len(blueprints) == 29
+        assert len(blueprints) == 31
 
         required_anatomy_keys = {
             "layout_and_components",

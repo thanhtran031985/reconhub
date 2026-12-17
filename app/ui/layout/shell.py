@@ -183,6 +183,13 @@ def build_breadcrumbs(pathname: str | None) -> list[dict[str, str]]:
                 {"label": "Data Sources & Lưu trữ"},
             ]
         )
+    elif pathname == "/inbound-apis":
+        items.extend(
+            [
+                {"label": "Cấu hình"},
+                {"label": "API Dữ liệu vào"},
+            ]
+        )
     elif pathname == "/lookups":
         items.extend(
             [

@@ -1345,3 +1345,228 @@ def discover_session_token(
 
     hint = f" (gợi ý tìm thấy: {', '.join(c['path'] for c in candidates[:4])})" if candidates else ""
     raise ValueError(f"Không tìm thấy chuỗi Token hợp lệ tại đường dẫn '{spec}'{hint}.")
+
+
+# ---------------------------------------------------------------------------
+# Trích xuất cây trường JSON mẫu phục vụ Multi-Target & Rule Builder (Task 1016)
+# ---------------------------------------------------------------------------
+
+
+def _infer_sample_value_type(val: Any) -> str:
+    if val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "boolean"
+    if isinstance(val, int):
+        return "integer"
+    if isinstance(val, (Decimal, float)):
+        return "number"
+    if isinstance(val, str):
+        s = val.strip()
+        if _ISO_DATE_RE.fullmatch(s):
+            return "date"
+        if _ISO_DATETIME_RE.fullmatch(s):
+            return "datetime"
+        return "string"
+    if isinstance(val, Mapping):
+        return "object"
+    if isinstance(val, Sequence):
+        return "array"
+    return "string"
+
+
+def _format_sample_preview(val: Any, max_len: int = 80) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bool):
+        s = "true" if val else "false"
+    elif isinstance(val, Decimal):
+        s = format(val, "f")
+    elif isinstance(val, (Mapping, list, tuple)):
+        s = json.dumps(val, ensure_ascii=False, default=str)
+    else:
+        s = str(val)
+    return s if len(s) <= max_len else f"{s[: max_len - 3]}..."
+
+
+def _merge_sample_mappings(items: Sequence[Any], max_inspect: int = 5) -> dict[str, Any]:
+    """Hợp nhất khóa từ tối đa ``max_inspect`` phần tử object đầu tiên để không bỏ sót trường tùy chọn."""
+    merged: dict[str, Any] = {}
+    for item in items[:max_inspect]:
+        if not isinstance(item, Mapping):
+            continue
+        for k, v in item.items():
+            ks = str(k)
+            if ks not in merged or (merged[ks] is None and v is not None):
+                merged[ks] = v
+    return merged
+
+
+def extract_sample_field_tree(
+    raw_json: str | bytes | Mapping[str, Any] | Sequence[Any],
+    *,
+    max_depth: int = 8,
+    max_nodes: int = 300,
+) -> dict[str, Any]:
+    """Trích xuất cây trường nguồn từ JSON mẫu cho Inbound Data API Studio.
+
+    Trả về:
+    - ``root_records_path``: ``"$"`` nếu gốc là object, ``"$[*]"`` nếu gốc là mảng object.
+    - ``root_fields``: danh sách ``{"path", "value_type", "sample_preview"}`` cho trường gốc / object lồng nhau.
+    - ``array_targets``: danh sách các mảng đối tượng con (vd ``$.lines[*]``) kèm danh sách trường con ``fields``.
+    - ``all_paths``: danh sách phẳng mọi đường dẫn gốc + ``<array>[].<field>`` cho dropdown chọn nhanh.
+    """
+    if isinstance(max_depth, bool) or max_depth < 1:
+        raise ValueError(f"max_depth phải >= 1 (nhận: {max_depth})")
+    if isinstance(max_nodes, bool) or max_nodes < 1:
+        raise ValueError(f"max_nodes phải >= 1 (nhận: {max_nodes})")
+
+    if isinstance(raw_json, (str, bytes)):
+        parsed = parse_json_safe(raw_json)
+    else:
+        parsed = raw_json
+
+    if isinstance(parsed, Mapping):
+        root_records_path = "$"
+        root_obj: dict[str, Any] = {str(k): v for k, v in parsed.items()}
+    elif isinstance(parsed, Sequence) and not isinstance(parsed, (str, bytes, bytearray)):
+        if not parsed or not isinstance(parsed[0], Mapping):
+            raise ValueError("Payload JSON mảng phải chứa ít nhất một đối tượng (dict).")
+        if any(not isinstance(it, Mapping) for it in parsed[:50]):
+            raise ValueError("Mọi phần tử trong mảng JSON mẫu phải là đối tượng (dict).")
+        root_records_path = "$[*]"
+        root_obj = _merge_sample_mappings(parsed)
+    else:
+        raise ValueError("Payload JSON mẫu phải là đối tượng (object) hoặc mảng đối tượng (array of objects).")
+
+    root_fields: list[dict[str, str]] = []
+    array_targets: list[dict[str, Any]] = []
+    all_paths: list[str] = []
+    seen_all_paths: set[str] = set()
+    node_count = [0]
+    truncated = [False]
+
+    def _add_all_path(p: str) -> None:
+        if p not in seen_all_paths:
+            seen_all_paths.add(p)
+            all_paths.append(p)
+
+    def _walk_flat_fields(
+        obj: Mapping[str, Any],
+        prefix: str,
+        depth: int,
+        out_list: list[dict[str, str]],
+        path_prefix_for_all: str | None = None,
+    ) -> None:
+        for raw_k, val in obj.items():
+            if node_count[0] >= max_nodes:
+                truncated[0] = True
+                return
+            key = str(raw_k)
+            dot_path = f"{prefix}.{key}" if prefix else key
+            if isinstance(val, Mapping):
+                if not val or depth >= max_depth:
+                    node_count[0] += 1
+                    out_list.append(
+                        {
+                            "path": dot_path,
+                            "value_type": "object",
+                            "sample_preview": "{}" if not val else _format_sample_preview(val),
+                        }
+                    )
+                    _add_all_path(f"{path_prefix_for_all}{dot_path}" if path_prefix_for_all else dot_path)
+                else:
+                    _walk_flat_fields(val, dot_path, depth + 1, out_list, path_prefix_for_all)
+            elif isinstance(val, Sequence) and not isinstance(val, (str, bytes, bytearray)):
+                node_count[0] += 1
+                out_list.append(
+                    {
+                        "path": dot_path,
+                        "value_type": "array",
+                        "sample_preview": _format_sample_preview(val),
+                    }
+                )
+                _add_all_path(f"{path_prefix_for_all}{dot_path}" if path_prefix_for_all else dot_path)
+            else:
+                node_count[0] += 1
+                out_list.append(
+                    {
+                        "path": dot_path,
+                        "value_type": _infer_sample_value_type(val),
+                        "sample_preview": _format_sample_preview(val),
+                    }
+                )
+                _add_all_path(f"{path_prefix_for_all}{dot_path}" if path_prefix_for_all else dot_path)
+
+    def _walk_root(obj: Mapping[str, Any], prefix: str, depth: int) -> None:
+        for raw_k, val in obj.items():
+            if node_count[0] >= max_nodes:
+                truncated[0] = True
+                return
+            key = str(raw_k)
+            dot_path = f"{prefix}.{key}" if prefix else key
+
+            if isinstance(val, Mapping):
+                if not val or depth >= max_depth:
+                    node_count[0] += 1
+                    root_fields.append(
+                        {
+                            "path": dot_path,
+                            "value_type": "object",
+                            "sample_preview": "{}" if not val else _format_sample_preview(val),
+                        }
+                    )
+                    _add_all_path(dot_path)
+                else:
+                    _walk_root(val, dot_path, depth + 1)
+            elif isinstance(val, Sequence) and not isinstance(val, (str, bytes, bytearray)):
+                is_obj_array = len(val) > 0 and isinstance(val[0], Mapping) and all(
+                    isinstance(it, Mapping) for it in val[:50]
+                )
+                if is_obj_array and depth < max_depth:
+                    node_count[0] += 1
+                    child_obj = _merge_sample_mappings(val)
+                    child_fields: list[dict[str, str]] = []
+                    _walk_flat_fields(
+                        child_obj,
+                        "",
+                        depth + 1,
+                        child_fields,
+                        path_prefix_for_all=f"{dot_path}[].",
+                    )
+                    array_targets.append(
+                        {
+                            "records_path": f"$.{dot_path}[*]",
+                            "field_name": dot_path,
+                            "fields": child_fields,
+                        }
+                    )
+                else:
+                    node_count[0] += 1
+                    root_fields.append(
+                        {
+                            "path": dot_path,
+                            "value_type": "array",
+                            "sample_preview": _format_sample_preview(val),
+                        }
+                    )
+                    _add_all_path(dot_path)
+            else:
+                node_count[0] += 1
+                root_fields.append(
+                    {
+                        "path": dot_path,
+                        "value_type": _infer_sample_value_type(val),
+                        "sample_preview": _format_sample_preview(val),
+                    }
+                )
+                _add_all_path(dot_path)
+
+    _walk_root(root_obj, "", 1)
+    return {
+        "root_records_path": root_records_path,
+        "root_fields": root_fields,
+        "array_targets": array_targets,
+        "all_paths": all_paths,
+        "truncated": truncated[0],
+    }

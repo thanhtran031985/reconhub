@@ -18,12 +18,15 @@ import json
 import os
 import secrets
 import time
+import uuid
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal, cast
+from urllib.parse import urlparse
 
+import httpx
 import polars as pl
 from sqlalchemy import Connection, Engine, case, delete, func, select, update
 from sqlalchemy.exc import IntegrityError
@@ -43,6 +46,7 @@ from app.db.metadata import (
     recon_inbound_api_log,
     recon_inbound_api_target,
     recon_ingest_batch,
+    recon_lookup_type,
 )
 from app.engine.dataset_writer import (
     MultiTargetWriteSpec,
@@ -64,6 +68,7 @@ from app.engine.webhook_sig import (
     compute_outbox_backoff_seconds,
     issue_oauth2_access_token,
     redact_webhook_headers,
+    sign_webhook_payload,
     verify_api_key,
     verify_bearer_token,
     verify_oauth2_access_token,
@@ -93,12 +98,13 @@ from app.schemas.inbound_api import (
 )
 from app.services import service
 from app.services.dataset import _col_row_to_spec
-from app.services.perm import has_role
+from app.services.perm import effective_menus, has_role, is_admin
 from app.services.webhook_outbound import emit_outbound_event
 
 logger = get_logger(__name__)
 
 INLINE_PAYLOAD_MAX_BYTES = 256 * 1024  # 256 KB
+_MAX_LOG_PREVIEW_BYTES = 200 * 1024  # 200 KB
 _INBOUND_STORAGE_SUBDIR = "inbound_api"
 _VALID_ROW_ACTIONS = frozenset({"INSERT", "UPDATE", "UPSERT", "DELETE"})
 
@@ -133,11 +139,29 @@ def _require_api_editor(ctx: Ctx, engine: Engine) -> None:
         )
 
 
+def _require_api_operator(ctx: Ctx, engine: Engine) -> None:
+    if not has_role(ctx, "ADMIN", "TEMPLATE_OWNER", "OPERATOR", engine=engine):
+        raise ServiceError(
+            ErrorCode.FORBIDDEN,
+            "Chỉ Quản trị viên (ADMIN), Chủ mẫu (TEMPLATE_OWNER) hoặc Vận hành (OPERATOR) mới được thực hiện thao tác này.",
+        )
+
+
 def _require_admin(ctx: Ctx, engine: Engine) -> None:
     if not has_role(ctx, "ADMIN", engine=engine):
         raise ServiceError(
             ErrorCode.FORBIDDEN,
             "Chỉ Quản trị viên (ADMIN) mới được thực hiện thao tác này.",
+        )
+
+
+def _require_inbound_menu(ctx: Ctx, engine: Engine) -> None:
+    if is_admin(ctx, engine=engine):
+        return
+    if "inbound_apis" not in effective_menus(ctx, engine=engine):
+        raise ServiceError(
+            ErrorCode.FORBIDDEN,
+            "Bạn không có quyền truy cập chức năng API Dữ liệu vào.",
         )
 
 
@@ -509,8 +533,8 @@ def get_inbound_api(
     *,
     engine: Engine | None = None,
 ) -> dict[str, Any]:
-    _ = ctx
     eng = engine if engine is not None else get_recon_engine()
+    _require_inbound_menu(ctx, eng)
     with eng.connect() as conn:
         row = (
             conn.execute(select(recon_inbound_api).where(recon_inbound_api.c.ID == int(api_id)))
@@ -530,8 +554,8 @@ def list_inbound_apis(
     active_only: bool = False,
     engine: Engine | None = None,
 ) -> list[dict[str, Any]]:
-    _ = ctx
     eng = engine if engine is not None else get_recon_engine()
+    _require_inbound_menu(ctx, eng)
     with eng.connect() as conn:
         stmt = select(recon_inbound_api).order_by(recon_inbound_api.c.ID.desc())
         if active_only:
@@ -623,7 +647,7 @@ def update_inbound_api(
         if parsed.name is not None:
             upd["NAME"] = parsed.name
         if parsed.description is not None:
-            upd["DESCRIPTION"] = parsed.description
+            upd["DESCRIPTION"] = parsed.description.strip() or None
         if parsed.execution_mode is not None:
             upd["EXECUTION_MODE"] = parsed.execution_mode.value
         if parsed.allowed_methods is not None:
@@ -641,7 +665,7 @@ def update_inbound_api(
         if parsed.oauth_token_ttl_sec is not None:
             upd["OAUTH_TOKEN_TTL_SEC"] = parsed.oauth_token_ttl_sec
         if parsed.oauth_scope is not None:
-            upd["OAUTH_SCOPE"] = parsed.oauth_scope
+            upd["OAUTH_SCOPE"] = parsed.oauth_scope.strip() or None
         if parsed.max_payload_bytes is not None:
             upd["MAX_PAYLOAD_BYTES"] = parsed.max_payload_bytes
         if parsed.action_mode_config is not None:
@@ -649,7 +673,7 @@ def update_inbound_api(
         if parsed.delete_policy is not None:
             upd["DELETE_POLICY"] = parsed.delete_policy.value
         if parsed.event_version_col is not None:
-            upd["EVENT_VERSION_COL"] = parsed.event_version_col
+            upd["EVENT_VERSION_COL"] = parsed.event_version_col.strip() or None
         if parsed.validation_rules is not None:
             upd["VALIDATION_RULES_JSON"] = _json_dumps(parsed.validation_rules.model_dump())
         if parsed.async_validate_on_ingest is not None:
@@ -2130,7 +2154,7 @@ def dry_run_inbound_api(
 ) -> dict[str, Any]:
     """Chạy thử validate + ánh xạ + dự báo INSERT/UPDATE/DELETE/SKIPPED_STALE mà KHÔNG ghi DB (API-001)."""
     eng = engine if engine is not None else get_recon_engine()
-    _require_api_editor(ctx, eng)
+    _require_api_operator(ctx, eng)
 
     try:
         parsed_payload = parse_json_safe(payload) if isinstance(payload, (str, bytes)) else payload
@@ -2263,29 +2287,180 @@ def dry_run_inbound_api(
 # ---------------------------------------------------------------------------
 
 
+def _to_naive_utc(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        return dt.astimezone(UTC).replace(tzinfo=None)
+    return dt
+
+
+@service
+def list_inbound_studio_metadata(
+    ctx: Ctx,
+    *,
+    engine: Engine | None = None,
+) -> dict[str, Any]:
+    """Nạp metadata Dataset (kèm danh sách cột) và Lookup Types đang hoạt động cho Studio (0 N+1)."""
+    eng = engine if engine is not None else get_recon_engine()
+    _require_inbound_menu(ctx, eng)
+    with eng.connect() as conn:
+        ds_rows = (
+            conn.execute(
+                select(
+                    recon_dataset.c.ID,
+                    recon_dataset.c.CODE,
+                    recon_dataset.c.NAME,
+                    recon_dataset.c.TABLE_NAME,
+                    recon_dataset.c.BUSINESS_KEYS_JSON,
+                )
+                .where(recon_dataset.c.IS_ACTIVE == "Y")
+                .order_by(recon_dataset.c.CODE.asc())
+            )
+            .mappings()
+            .all()
+        )
+        ds_ids = [int(r["ID"]) for r in ds_rows]
+        cols_by_ds: dict[int, list[dict[str, Any]]] = {did: [] for did in ds_ids}
+        for chunk in chunked_ints(ds_ids):
+            col_rows = (
+                conn.execute(
+                    select(
+                        recon_dataset_col.c.DATASET_ID,
+                        recon_dataset_col.c.COL_NAME,
+                        recon_dataset_col.c.LABEL,
+                        recon_dataset_col.c.DATA_TYPE,
+                        recon_dataset_col.c.IS_REQUIRED,
+                        recon_dataset_col.c.IS_BUSINESS_KEY,
+                    )
+                    .where(recon_dataset_col.c.DATASET_ID.in_(chunk))
+                    .order_by(
+                        recon_dataset_col.c.DATASET_ID.asc(),
+                        recon_dataset_col.c.DISPLAY_ORDER.asc(),
+                        recon_dataset_col.c.ID.asc(),
+                    )
+                )
+                .mappings()
+                .all()
+            )
+            for c in col_rows:
+                cols_by_ds[int(c["DATASET_ID"])].append(
+                    {
+                        "col_name": str(c["COL_NAME"]),
+                        "label": str(c["LABEL"]),
+                        "data_type": str(c["DATA_TYPE"]),
+                        "is_required": str(c["IS_REQUIRED"]).upper() == "Y",
+                        "is_business_key": str(c["IS_BUSINESS_KEY"]).upper() == "Y",
+                    }
+                )
+
+        lt_rows = (
+            conn.execute(
+                select(
+                    recon_lookup_type.c.LOOKUP_TYPE,
+                    recon_lookup_type.c.TYPE_NAME,
+                )
+                .where(recon_lookup_type.c.IS_ACTIVE == "Y")
+                .order_by(recon_lookup_type.c.LOOKUP_TYPE.asc())
+            )
+            .mappings()
+            .all()
+        )
+
+    datasets_out: list[dict[str, Any]] = []
+    for r in ds_rows:
+        did = int(r["ID"])
+        raw_bks = r["BUSINESS_KEYS_JSON"]
+        bks = list(raw_bks) if isinstance(raw_bks, list) else (_json_loads_opt(raw_bks) or [])
+        datasets_out.append(
+            {
+                "id": did,
+                "code": str(r["CODE"]),
+                "name": str(r["NAME"]),
+                "table_name": str(r["TABLE_NAME"]),
+                "business_keys": [str(k) for k in bks],
+                "columns": cols_by_ds.get(did, []),
+            }
+        )
+
+    lookup_types_out = [
+        {
+            "lookup_type": str(r["LOOKUP_TYPE"]),
+            "type_name": str(r["TYPE_NAME"]),
+        }
+        for r in lt_rows
+    ]
+    return {
+        "datasets": datasets_out,
+        "lookup_types": lookup_types_out,
+    }
+
+
 @service
 def list_inbound_logs(
     ctx: Ctx,
     *,
     api_id: int | None = None,
     status: str | None = None,
+    from_dt: datetime | None = None,
+    to_dt: datetime | None = None,
     limit: int = 50,
     engine: Engine | None = None,
 ) -> list[dict[str, Any]]:
-    _ = ctx
     eng = engine if engine is not None else get_recon_engine()
+    _require_inbound_menu(ctx, eng)
     safe_limit = max(1, min(int(limit), 500))
+    from_val = _to_naive_utc(from_dt)
+    to_val = _to_naive_utc(to_dt)
+    joined = recon_inbound_api_log.outerjoin(
+        recon_inbound_api,
+        recon_inbound_api_log.c.API_ID == recon_inbound_api.c.ID,
+    )
     with eng.connect() as conn:
-        stmt = select(recon_inbound_api_log).order_by(recon_inbound_api_log.c.ID.desc()).limit(safe_limit)
+        stmt = (
+            select(
+                recon_inbound_api_log.c.ID,
+                recon_inbound_api_log.c.API_ID,
+                recon_inbound_api.c.CODE.label("API_CODE"),
+                recon_inbound_api.c.NAME.label("API_NAME"),
+                recon_inbound_api_log.c.IDEMPOTENCY_KEY,
+                recon_inbound_api_log.c.HTTP_METHOD,
+                recon_inbound_api_log.c.EXECUTION_MODE,
+                recon_inbound_api_log.c.STATUS,
+                recon_inbound_api_log.c.HTTP_STATUS,
+                recon_inbound_api_log.c.PAYLOAD_BYTES,
+                recon_inbound_api_log.c.BATCH_ID,
+                recon_inbound_api_log.c.ROWS_RECEIVED,
+                recon_inbound_api_log.c.ROWS_INSERTED,
+                recon_inbound_api_log.c.ROWS_UPDATED,
+                recon_inbound_api_log.c.ROWS_DELETED,
+                recon_inbound_api_log.c.ROWS_SKIPPED_STALE,
+                recon_inbound_api_log.c.ERROR_CODE,
+                recon_inbound_api_log.c.ERROR_MESSAGE,
+                recon_inbound_api_log.c.RETRY_COUNT,
+                recon_inbound_api_log.c.DURATION_MS,
+                recon_inbound_api_log.c.RECEIVED_AT,
+                recon_inbound_api_log.c.PROCESSED_AT,
+            )
+            .select_from(joined)
+            .order_by(recon_inbound_api_log.c.ID.desc())
+            .limit(safe_limit)
+        )
         if api_id is not None:
             stmt = stmt.where(recon_inbound_api_log.c.API_ID == int(api_id))
         if status:
             stmt = stmt.where(recon_inbound_api_log.c.STATUS == status.strip().upper())
+        if from_val is not None:
+            stmt = stmt.where(recon_inbound_api_log.c.RECEIVED_AT >= from_val)
+        if to_val is not None:
+            stmt = stmt.where(recon_inbound_api_log.c.RECEIVED_AT <= to_val)
         rows = conn.execute(stmt).mappings().all()
     return [
         {
             "id": int(r["ID"]),
             "api_id": int(r["API_ID"]),
+            "api_code": str(r["API_CODE"]) if r["API_CODE"] else None,
+            "api_name": str(r["API_NAME"]) if r["API_NAME"] else None,
             "idempotency_key": str(r["IDEMPOTENCY_KEY"]),
             "http_method": str(r["HTTP_METHOD"]),
             "execution_mode": str(r["EXECUTION_MODE"]),
@@ -2301,11 +2476,334 @@ def list_inbound_logs(
             "error_code": str(r["ERROR_CODE"]) if r["ERROR_CODE"] else None,
             "error_message": str(r["ERROR_MESSAGE"]) if r["ERROR_MESSAGE"] else None,
             "retry_count": int(r["RETRY_COUNT"] or 0),
+            "duration_ms": int(r["DURATION_MS"]) if r["DURATION_MS"] is not None else None,
             "received_at": to_iso(r["RECEIVED_AT"]),
             "processed_at": to_iso(r["PROCESSED_AT"]),
         }
         for r in rows
     ]
+
+
+@service
+def get_inbound_log_detail(
+    ctx: Ctx,
+    log_id: int,
+    *,
+    engine: Engine | None = None,
+) -> dict[str, Any]:
+    """Đọc chi tiết 1 dòng log Inbound API (tải lười payload/overflow + che lại header nhạy cảm)."""
+    eng = engine if engine is not None else get_recon_engine()
+    _require_inbound_menu(ctx, eng)
+    joined = recon_inbound_api_log.outerjoin(
+        recon_inbound_api,
+        recon_inbound_api_log.c.API_ID == recon_inbound_api.c.ID,
+    )
+    with eng.connect() as conn:
+        row = (
+            conn.execute(
+                select(
+                    recon_inbound_api_log,
+                    recon_inbound_api.c.CODE.label("API_CODE"),
+                    recon_inbound_api.c.NAME.label("API_NAME"),
+                )
+                .select_from(joined)
+                .where(recon_inbound_api_log.c.ID == int(log_id))
+            )
+            .mappings()
+            .first()
+        )
+    if row is None:
+        raise ServiceError(ErrorCode.INGEST_API_LOG_NOT_FOUND, f"Không tìm thấy log Inbound API id={log_id}.")
+
+    payload_text = row["PAYLOAD_TEXT"]
+    storage_path = row["STORAGE_PATH"]
+    if payload_text is not None:
+        raw_bytes = str(payload_text).encode("utf-8")
+        payload_truncated = len(raw_bytes) > _MAX_LOG_PREVIEW_BYTES
+        preview_bytes = raw_bytes[:_MAX_LOG_PREVIEW_BYTES] if payload_truncated else raw_bytes
+        payload_preview = preview_bytes.decode("utf-8", errors="replace")
+    elif storage_path:
+        base_dir = _storage_dir().resolve()
+        candidate = (base_dir / str(storage_path)).resolve()
+        if not candidate.is_relative_to(base_dir):
+            raise ServiceError(ErrorCode.FORBIDDEN, "Đường dẫn tệp payload nằm ngoài thư mục cho phép.")
+        if not candidate.is_file():
+            payload_preview = "[Tệp payload tràn trên đĩa không còn tồn tại hoặc đã được xóa]"
+            payload_truncated = True
+        else:
+            try:
+                with candidate.open("rb") as f:
+                    chunk = f.read(_MAX_LOG_PREVIEW_BYTES + 1)
+            except FileNotFoundError:
+                payload_preview = "[Tệp payload tràn trên đĩa không còn tồn tại hoặc đã được xóa]"
+                payload_truncated = True
+            else:
+                payload_truncated = len(chunk) > _MAX_LOG_PREVIEW_BYTES
+                payload_preview = chunk[:_MAX_LOG_PREVIEW_BYTES].decode("utf-8", errors="replace")
+    else:
+        payload_preview = ""
+        payload_truncated = False
+
+    raw_headers = _json_loads_opt(row["HEADERS_REDACTED_JSON"]) or {}
+    if isinstance(raw_headers, Mapping):
+        safe_headers = redact_webhook_headers({str(k): str(v) for k, v in raw_headers.items()})
+    else:
+        safe_headers = {}
+
+    validation_errors = _json_loads_opt(row["VALIDATION_ERRORS_JSON"]) or []
+    target_summary = _json_loads_opt(row["TARGET_SUMMARY_JSON"]) or []
+    status_str = str(row["STATUS"])
+
+    response_body: dict[str, Any] = {
+        "ok": status_str in ("ACCEPTED", "PROCESSING", "VALIDATED", "APPLIED"),
+        "log_id": int(row["ID"]),
+        "api_code": str(row["API_CODE"]) if row["API_CODE"] else None,
+        "status": status_str,
+        "http_status": int(row["HTTP_STATUS"]) if row["HTTP_STATUS"] is not None else None,
+        "execution_mode": str(row["EXECUTION_MODE"]),
+        "batch_id": int(row["BATCH_ID"]) if row["BATCH_ID"] is not None else None,
+        "received": int(row["ROWS_RECEIVED"] or 0),
+        "inserted": int(row["ROWS_INSERTED"] or 0),
+        "updated": int(row["ROWS_UPDATED"] or 0),
+        "deleted": int(row["ROWS_DELETED"] or 0),
+        "skipped_stale": int(row["ROWS_SKIPPED_STALE"] or 0),
+        "targets": target_summary,
+    }
+    if validation_errors:
+        response_body["code"] = ErrorCode.INGEST_API_VALIDATION_FAILED.value
+        response_body["errors"] = validation_errors
+    elif row["ERROR_CODE"]:
+        response_body["code"] = str(row["ERROR_CODE"])
+        response_body["message"] = str(row["ERROR_MESSAGE"] or "")
+
+    return {
+        "id": int(row["ID"]),
+        "api_id": int(row["API_ID"]),
+        "api_code": str(row["API_CODE"]) if row["API_CODE"] else None,
+        "api_name": str(row["API_NAME"]) if row["API_NAME"] else None,
+        "idempotency_key": str(row["IDEMPOTENCY_KEY"]),
+        "http_method": str(row["HTTP_METHOD"]),
+        "execution_mode": str(row["EXECUTION_MODE"]),
+        "status": status_str,
+        "http_status": int(row["HTTP_STATUS"]) if row["HTTP_STATUS"] is not None else None,
+        "client_ip": str(row["CLIENT_IP"]) if row["CLIENT_IP"] else None,
+        "payload_sha256": str(row["PAYLOAD_SHA256"]),
+        "payload_bytes": int(row["PAYLOAD_BYTES"] or 0),
+        "batch_id": int(row["BATCH_ID"]) if row["BATCH_ID"] is not None else None,
+        "rows_received": int(row["ROWS_RECEIVED"] or 0),
+        "rows_inserted": int(row["ROWS_INSERTED"] or 0),
+        "rows_updated": int(row["ROWS_UPDATED"] or 0),
+        "rows_deleted": int(row["ROWS_DELETED"] or 0),
+        "rows_skipped_stale": int(row["ROWS_SKIPPED_STALE"] or 0),
+        "error_code": str(row["ERROR_CODE"]) if row["ERROR_CODE"] else None,
+        "error_message": str(row["ERROR_MESSAGE"]) if row["ERROR_MESSAGE"] else None,
+        "retry_count": int(row["RETRY_COUNT"] or 0),
+        "duration_ms": int(row["DURATION_MS"]) if row["DURATION_MS"] is not None else None,
+        "received_at": to_iso(row["RECEIVED_AT"]),
+        "processed_at": to_iso(row["PROCESSED_AT"]),
+        "request_headers": safe_headers,
+        "payload_preview": payload_preview,
+        "payload_truncated": payload_truncated,
+        "validation_errors": validation_errors,
+        "target_summary": target_summary,
+        "response_body": response_body,
+    }
+
+
+def _resolve_loopback_base_url(base_url_override: str | None) -> tuple[str, int]:
+    """Xác định URL loopback nội bộ tới FastAPI Inbound, chặn SSRF tuyệt đối."""
+    if base_url_override is not None and base_url_override.strip():
+        cleaned = base_url_override.strip().rstrip("/")
+        if not (cleaned.startswith("http://127.0.0.1:") or cleaned.startswith("http://localhost:")):
+            raise ServiceError(
+                ErrorCode.SSRF_BLOCKED,
+                "Chỉ cho phép gửi thử nội bộ tới địa chỉ loopback http://127.0.0.1:<port> hoặc http://localhost:<port>.",
+            )
+        parsed = urlparse(cleaned)
+        try:
+            port_val = parsed.port
+        except ValueError as exc:
+            raise ServiceError(
+                ErrorCode.SSRF_BLOCKED,
+                "Cổng kết nối FastAPI nội bộ không hợp lệ.",
+            ) from exc
+        if (
+            parsed.scheme != "http"
+            or parsed.hostname not in {"127.0.0.1", "localhost"}
+            or port_val is None
+            or port_val < 1
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+            or (parsed.path not in ("", "/"))
+        ):
+            raise ServiceError(
+                ErrorCode.SSRF_BLOCKED,
+                "Địa chỉ loopback FastAPI không hợp lệ.",
+            )
+        return f"http://{parsed.hostname}:{port_val}", int(port_val)
+
+    settings = get_settings()
+    raw_host = (settings.RECON_RELAY_API_HOST or "127.0.0.1").strip()
+    host = "127.0.0.1" if raw_host in ("", "0.0.0.0", "::") or raw_host not in {"127.0.0.1", "localhost"} else raw_host
+    port = int(settings.RECON_RELAY_API_PORT)
+    return f"http://{host}:{port}", port
+
+
+@service
+def send_live_inbound_api_test(
+    ctx: Ctx,
+    api_id: int,
+    payload: Any,
+    *,
+    http_method: str = "POST",
+    idempotency_key: str | None = None,
+    base_url_override: str | None = None,
+    engine: Engine | None = None,
+) -> dict[str, Any]:
+    """Gửi thử trực tiếp vào FastAPI Inbound nội bộ (CHỈ ADMIN, ký/đổi OAuth2 ở server Python, zero secret leak)."""
+    eng = engine if engine is not None else get_recon_engine()
+    _require_admin(ctx, eng)
+
+    method_up = (http_method or "POST").strip().upper()
+    with eng.connect() as conn:
+        api_row = (
+            conn.execute(select(recon_inbound_api).where(recon_inbound_api.c.ID == int(api_id)))
+            .mappings()
+            .first()
+        )
+    if api_row is None:
+        raise ServiceError(ErrorCode.INGEST_API_NOT_FOUND, f"Không tìm thấy Inbound API id={api_id}.")
+
+    api_code = str(api_row["CODE"])
+    if str(api_row["IS_ACTIVE"]).upper() != "Y":
+        raise ServiceError(
+            ErrorCode.INGEST_API_INACTIVE,
+            f"Inbound API '{api_code}' đang tạm ngưng. Hãy bật API trước khi gửi thử trực tiếp.",
+        )
+
+    allowed_methods = {m.strip().upper() for m in str(api_row["ALLOWED_METHODS"] or "POST").split(",") if m.strip()}
+    if method_up not in allowed_methods:
+        raise ServiceError(
+            ErrorCode.INGEST_API_METHOD_NOT_ALLOWED,
+            f"Phương thức HTTP {method_up} không được bật cho API '{api_code}'.",
+        )
+
+    if isinstance(payload, (str, bytes)):
+        try:
+            parsed_payload = parse_json_safe(payload)
+        except ValueError as exc:
+            raise ServiceError(ErrorCode.VALIDATION_ERROR, f"Payload JSON không hợp lệ: {exc}") from exc
+    elif isinstance(payload, (Mapping, list)):
+        parsed_payload = payload
+    else:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, "Payload phải là chuỗi JSON, đối tượng hoặc danh sách hợp lệ.")
+
+    try:
+        raw_bytes = _json_dumps(parsed_payload).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, f"Không thể tuần tự hóa payload JSON: {exc}") from exc
+
+    secret_enc = api_row["SECRET_ENC"]
+    if not secret_enc:
+        raise ServiceError(ErrorCode.VALIDATION_ERROR, f"API '{api_code}' chưa có khóa bí mật xác thực.")
+    secret = decrypt_secret(str(secret_enc))
+    if not secret:
+        raise ServiceError(ErrorCode.INTERNAL_ERROR, "Không thể giải mã khóa bí mật xác thực của API.")
+
+    base_url, port = _resolve_loopback_base_url(base_url_override)
+    auth_type = str(api_row["AUTH_TYPE"] or AuthType.HMAC_SHA256.value).upper()
+    eff_idemp = (idempotency_key or "").strip() or f"studio-{uuid.uuid4().hex[:12]}"
+    req_headers: dict[str, str] = {
+        "Content-Type": "application/json",
+        "Idempotency-Key": eff_idemp,
+    }
+    oauth_token_exchanged = False
+
+    t0 = time.monotonic()
+    try:
+        with httpx.Client(timeout=15.0, follow_redirects=False, trust_env=False) as client:
+            if auth_type == AuthType.HMAC_SHA256.value:
+                ts_int = int(time.time())
+                sig = sign_webhook_payload(secret, ts_int, raw_bytes)
+                sig_hdr = str(api_row["SIGNATURE_HEADER"] or "X-ReconHub-Signature")
+                ts_hdr = str(api_row["TIMESTAMP_HEADER"] or "X-ReconHub-Timestamp")
+                req_headers[sig_hdr] = sig
+                req_headers[ts_hdr] = str(ts_int)
+            elif auth_type == AuthType.BEARER_TOKEN.value:
+                req_headers["Authorization"] = f"Bearer {secret}"
+            elif auth_type == AuthType.API_KEY.value:
+                key_hdr = str(api_row["API_KEY_HEADER"] or "X-API-Key")
+                req_headers[key_hdr] = secret
+            elif auth_type == AuthType.OAUTH2_CLIENT_CREDENTIALS.value:
+                client_id = str(api_row["OAUTH_CLIENT_ID"] or "").strip()
+                if not client_id:
+                    raise ServiceError(
+                        ErrorCode.VALIDATION_ERROR,
+                        f"API '{api_code}' dùng OAuth2 nhưng chưa khai báo oauth_client_id.",
+                    )
+                tok_body: dict[str, str] = {
+                    "grant_type": "client_credentials",
+                    "client_id": client_id,
+                    "client_secret": secret,
+                    "api_code": api_code,
+                }
+                oauth_scope = str(api_row["OAUTH_SCOPE"] or "").strip()
+                if oauth_scope:
+                    tok_body["scope"] = oauth_scope
+                tok_resp = client.post(f"{base_url}/api/v1/ingest/oauth/token", json=tok_body)
+                if tok_resp.status_code != 200:
+                    raise ServiceError(
+                        ErrorCode.INGEST_API_OAUTH_INVALID,
+                        f"Đổi OAuth2 access_token thất bại tại cổng {port} (HTTP {tok_resp.status_code}).",
+                    )
+                try:
+                    tok_data = tok_resp.json()
+                except ValueError as exc:
+                    raise ServiceError(
+                        ErrorCode.INGEST_API_OAUTH_INVALID,
+                        "Phản hồi OAuth2 token không phải JSON hợp lệ.",
+                    ) from exc
+                access_token = str(tok_data.get("access_token") or "").strip() if isinstance(tok_data, Mapping) else ""
+                if not access_token:
+                    raise ServiceError(
+                        ErrorCode.INGEST_API_OAUTH_INVALID,
+                        "Phản hồi OAuth2 không chứa access_token.",
+                    )
+                req_headers["Authorization"] = f"Bearer {access_token}"
+                oauth_token_exchanged = True
+            else:
+                raise ServiceError(ErrorCode.VALIDATION_ERROR, f"Cơ chế xác thực không hỗ trợ: {auth_type}.")
+
+            resp = client.request(
+                method_up,
+                f"{base_url}/api/v1/ingest/{api_code}",
+                content=raw_bytes,
+                headers=req_headers,
+            )
+    except httpx.HTTPError as exc:
+        raise ServiceError(
+            ErrorCode.API_FETCH_FAILED,
+            f"Không thể kết nối dịch vụ FastAPI Inbound trên cổng {port} ({type(exc).__name__}). Hãy kiểm tra dịch vụ FastAPI đang chạy.",
+        ) from exc
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    try:
+        response_body: Any = resp.json()
+    except ValueError:
+        response_body = {"raw_text": resp.text[:4000]}
+
+    return {
+        "http_status": int(resp.status_code),
+        "api_code": api_code,
+        "http_method": method_up,
+        "idempotency_key": eff_idemp,
+        "auth_type": auth_type,
+        "oauth_token_exchanged": oauth_token_exchanged,
+        "response_body": response_body,
+        "elapsed_ms": elapsed_ms,
+    }
 
 
 @service
@@ -2317,7 +2815,7 @@ def replay_inbound_log(
     engine: Engine | None = None,
 ) -> dict[str, Any]:
     eng = engine if engine is not None else get_recon_engine()
-    _require_api_editor(ctx, eng)
+    _require_api_operator(ctx, eng)
     now = utc_now_naive()
 
     with eng.begin() as conn:

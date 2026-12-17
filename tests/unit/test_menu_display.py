@@ -263,10 +263,11 @@ class TestSidebarDisplayValues:
         ).ok
         labels = _labels(_group(_sidebar(_admin(), engine, True), "CẤU HÌNH"))
         assert "Danh mục hệ thống (Đang ẩn)" in labels
-        # Operator có menu datasets (Kho dữ liệu) và message_relay (Trung chuyển API) ở nhóm Cấu hình;
-        # khi ẩn cả hai thì nhóm này ẩn hẳn.
+        # Operator có menu datasets (Kho dữ liệu), inbound_apis (API Dữ liệu vào) và message_relay (Trung chuyển API) ở nhóm Cấu hình;
+        # khi ẩn cả ba thì nhóm này ẩn hẳn.
         assert _labels(_group(_sidebar(_operator(), engine, False), "CẤU HÌNH")) == [
             "Kho dữ liệu",
+            "API Dữ liệu vào",
             "Trung chuyển API",
         ]
         assert save_menu_changes(
@@ -275,6 +276,13 @@ class TestSidebarDisplayValues:
                 {
                     "kind": "menu",
                     "code": "datasets",
+                    "hidden": True,
+                    "hidden_reason": "Bảo trì",
+                    "row_version": 1,
+                },
+                {
+                    "kind": "menu",
+                    "code": "inbound_apis",
                     "hidden": True,
                     "hidden_reason": "Bảo trì",
                     "row_version": 1,

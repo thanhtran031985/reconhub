@@ -4,8 +4,9 @@ Cung cấp dữ liệu khởi tạo thuần dict (không phụ thuộc SQLAlchem
 - 2 dự án hệ thống: `GLOBAL` và `RECONHUB`.
 - 8 trụ cột Khung Chuẩn xây dựng dự án bằng AI (`UNIVERSAL` + `STACK_PACK`) và đồng bộ
   trực tiếp các bài học `active` từ `docs/ai-memory/lessons/`.
-- 29 Hồ sơ Màn hình Thực chiến (`SCREEN_BLUEPRINT`) bao phủ 100% các trang nghiệp vụ
-  của ReconHub (kèm `SCR_AI_PLAYBOOK`, `SCR_AI_ANALYST`, `SCR_OPS_INCIDENTS_WORKFLOW`).
+- 31 Hồ sơ Màn hình Thực chiến (`SCREEN_BLUEPRINT`) bao phủ 100% các trang nghiệp vụ
+  của ReconHub (kèm `SCR_AI_PLAYBOOK`, `SCR_AI_ANALYST`, `SCR_OPS_INCIDENTS_WORKFLOW`,
+  `SCR_MESSAGE_RELAY`, `SCR_INBOUND_APIS`).
 """
 
 from __future__ import annotations
@@ -3282,6 +3283,170 @@ def _blueprint_specs() -> list[dict[str, Any]]:
                 ),
             ],
         },
+        # 30. Message Relay — 2-Phase Async API Relay (Task 1014)
+        {
+            "code": "SCR_MESSAGE_RELAY",
+            "title": "Trung chuyển API Bất đồng bộ 2 Pha và Giám sát Heartbeat",
+            "archetype_code": "ASYNC_API_RELAY",
+            "ux_pattern": "3-Tab Master-Detail Workspace (Theo dõi & Workflow 4 chặng | Tuyến kết nối & Luồng mẫu | Giám sát Heartbeat)",
+            "routes": ["/message-relay"],
+            "page_files": ["app/ui/pages/message_relay.py"],
+            "ui_components": ["app/ui/components/relay_workflow_diagram.py"],
+            "menu_codes": ["message_relay"],
+            "roles": ["ADMIN", "TEMPLATE_OWNER", "OPERATOR", "VIEWER"],
+            "tables": [
+                "RECON_RELAY_ROUTE",
+                "RECON_RELAY_MESSAGE",
+                "RECON_RELAY_HOP_LOG",
+                "RECON_RELAY_HEALTH_LOG",
+            ],
+            "services": [
+                "app.services.relay_route",
+                "app.services.relay_message",
+                "app.services.relay_heartbeat",
+                "app.services.perm",
+            ],
+            "schemas": ["app.schemas.relay"],
+            "related_lessons": ["DB-002", "SEC-001", "UI-006", "UI-010", "UI-012", "UI-014", "UI-015"],
+            "summary": (
+                "Trung chuyển bản tin RESTful bất đồng bộ 2 pha giữa Hệ thống A và Hệ thống B qua FastAPI cùng Worker: "
+                "theo dõi sơ đồ Workflow 4 chặng, phát lại chọn lọc, quản trị tuyến khóa SEC-001 và giám sát Heartbeat Circuit Breaker."
+            ),
+            "goal": "Điều phối giao tiếp API bất đồng bộ 2 pha an toàn giữa các hệ thống đối tác, hỗ trợ cả cơ chế đẩy Callback lẫn tra cứu Pull, kèm truy vết từng chặng và giám sát sức khỏe đầu cuối.",
+            "capabilities": [
+                "Tab Theo dõi và Workflow: lọc thông điệp trên lưới Tabulator có Saved Views và Ẩn/hiện cột, bấm chọn từng chặng trên sơ đồ 4 chặng để xem Payload, Response, Headers đã che bí mật và phát lại chọn lọc sang B hoặc về A.",
+                "Tab Tuyến kết nối và Luồng mẫu: CRUD tuyến trung chuyển có khóa chỉnh sửa khi đang bật theo SEC-001, xoay khóa bí mật hiển thị một lần, sơ đồ luồng cấu hình tĩnh và sao chép cURL mẫu cho hai phía.",
+                "Tab Giám sát Heartbeat: 5 thẻ KPI trạng thái Worker và đầu cuối, lọc sức khỏe UP/DEGRADED/DOWN, Ping tức thời và chạy thử End-to-End qua Mock System B.",
+                "Xóa chủ động payload cũ theo yêu cầu của Quản trị viên và ghi đầy đủ dấu vết vào RECON_AUDIT_LOG.",
+            ],
+            "data_contract": [
+                "Mọi bản ghi thông điệp có khóa chống trùng Idempotency-Key và mã đối chiếu correlation_id duy nhất; payload lớn tràn an toàn ra thư mục lưu trữ tạm thay vì phình cột DB.",
+                "Cập nhật tuyến kết nối bắt buộc kiểm tra optimistic lock ROW_VERSION và ghi RECON_AUDIT_LOG cùng transaction.",
+            ],
+            "security_rules": [
+                "Khóa bí mật đầu vào A và Callback B mã hóa Fernet, chỉ hiển thị duy nhất một lần khi khởi tạo hoặc xoay khóa và tuyệt đối không lưu vào dcc.Store hay DOM thường trực.",
+                "Kiểm quyền server-side theo vai trò: ADMIN và TEMPLATE_OWNER quản trị tuyến; OPERATOR được phát lại và kiểm tra Heartbeat; chỉ ADMIN được xóa payload cũ.",
+            ],
+            "business_pitfalls": [
+                _pitfall(
+                    title="Chỉnh sửa URL đích hoặc khóa xác thực của tuyến đang nhận lưu lượng sản xuất",
+                    severity="HIGH",
+                    detail="Gây sai lệch định tuyến đột ngột và làm thất lạc Callback đang chờ từ đối tác (`SEC-001`).",
+                    guard="Bắt buộc tạm ngưng (khóa) tuyến trước khi sửa hoặc xóa, đồng thời kiểm tra ROW_VERSION ở tầng Service.",
+                ),
+                _pitfall(
+                    title="Để lộ Authorization hoặc token Callback trong hộp kiểm tra Headers của màn hình theo dõi",
+                    severity="HIGH",
+                    detail="Người dùng chỉ có quyền xem có thể đọc được bí mật tích hợp của đối tác.",
+                    guard="Chạy bộ lọc che bí mật toàn bộ Headers và không bao giờ trả cột *_ENC ra DTO giao diện.",
+                ),
+            ],
+            "tech_pitfalls": [
+                _pitfall(
+                    title="Gây vòng lặp callback khi đồng bộ trạng thái khóa form tuyến hoặc chọn chặng sơ đồ",
+                    severity="HIGH",
+                    detail="Phát sinh chuỗi render lặp vô hạn làm treo trình duyệt (`UI-015`).",
+                    guard="Ngắn mạch so sánh prev == next trả no_update và giữ nút chặng sơ đồ ở dạng click-only.",
+                ),
+                _pitfall(
+                    title="Ghi khóa bí mật mới tạo vào dcc.Store dùng chung cho tính năng sao chép",
+                    severity="HIGH",
+                    detail="Khóa bí mật tồn tại trong bộ nhớ ứng dụng client kể cả sau khi đã đóng hộp thoại.",
+                    guard="Sao chép khóa trực tiếp bằng clientside callback từ thẻ DOM và xóa rỗng nội dung khi đóng hộp thoại.",
+                ),
+            ],
+        },
+        # 31. Inbound Data API Studio — Configurable Data Ingestion & O2C/P2P Blueprints (Tasks 1015, 1016)
+        {
+            "code": "SCR_INBOUND_APIS",
+            "title": "Inbound Data API Studio — Cấu hình API Nhận Dữ liệu, Validate Động và Mapping Cha–Con",
+            "archetype_code": "INBOUND_API_STUDIO",
+            "ux_pattern": "3-Tab Master-Detail Studio (Cấu hình API & Mapping 4 sub-tab | Chạy thử Dry-Run & Mô phỏng | Nhật ký & Hàng đợi)",
+            "routes": ["/inbound-apis"],
+            "page_files": ["app/ui/pages/inbound_apis.py"],
+            "ui_components": ["app/ui/components/inbound_api_builders.py"],
+            "menu_codes": ["inbound_apis"],
+            "roles": ["ADMIN", "TEMPLATE_OWNER", "OPERATOR", "VIEWER"],
+            "tables": [
+                "RECON_INBOUND_API",
+                "RECON_INBOUND_API_TARGET",
+                "RECON_INBOUND_API_LOG",
+            ],
+            "services": [
+                "app.services.inbound_api",
+                "app.services.inbound_api_blueprints",
+                "app.services.perm",
+            ],
+            "engines": [
+                "app.engine.payload_validator",
+                "app.engine.dataset_writer",
+                "app.engine.json_extract",
+            ],
+            "schemas": ["app.schemas.inbound_api"],
+            "related_lessons": [
+                "API-001",
+                "DB-002",
+                "E2E-001",
+                "SEC-001",
+                "UI-001",
+                "UI-006",
+                "UI-007",
+                "UI-008",
+                "UI-010",
+                "UI-012",
+                "UI-013",
+                "UI-014",
+                "UI-015",
+            ],
+            "summary": (
+                "Studio cấu hình endpoint nhận dữ liệu Inbound API không cần viết code mới: hỗ trợ 4 cơ chế xác thực "
+                "(HMAC, Bearer, API Key, OAuth2 Client Credentials), luật kiểm tra động đa tầng, ánh xạ đa bảng Cha–Con, "
+                "cài nhanh bộ mẫu O2C và P2P, mô phỏng Dry-Run 422/DML và theo dõi nhật ký kèm Replay."
+            ),
+            "goal": "Cho phép đội vận hành và chủ mẫu khai báo API nhận dữ liệu ERP/đối tác trực tiếp vào bảng Dataset RECON_DS_* có kiểm tra dữ liệu chặt chẽ, ghi nguyên tử Cha–Con và mô phỏng kiểm thử an toàn trước khi đưa vào vận hành.",
+            "capabilities": [
+                "Tab Cấu hình API và Mapping: quản trị danh sách Inbound API bằng Tabulator có Saved Views, Ẩn/hiện cột và menu nổi 3 chấm; khung chi tiết hiển thị sơ đồ Pipeline 4 chặng cùng 4 sub-tab (Tổng quan và Auth đủ 4 cơ chế, Luật Validate 4 nhóm, Mapping Cha–Con kèm phân tích JSON mẫu và gợi ý ánh xạ, cURL tích hợp kể cả luồng OAuth2 2 bước).",
+                "Bộ cài mẫu Blueprint idempotent cho hai quy trình ERP chuẩn Order-to-Cash (O2C) và Procure-to-Pay (P2P) gồm Danh mục Lookup, Dataset vật lý và 8 Inbound API phủ đủ 4 cơ chế xác thực.",
+                "Tab Chạy thử Dry-Run và Mô phỏng: nạp bộ dữ liệu mẫu hợp lệ hoặc lỗi 422 theo từng API, chạy thử Dry-Run không ghi DB để xem dự báo INSERT/UPDATE/DELETE/SKIPPED_STALE từng bảng Cha–Con, và nút Gửi thật qua FastAPI dành riêng cho ADMIN.",
+                "Tab Nhật ký và Hàng đợi: lọc theo API, trạng thái và khoảng ngày giờ, xem chi tiết payload/header đã che bí mật cùng danh sách lỗi kiểm tra, phát lại (Replay) bản ghi lỗi và xóa chủ động log cũ (ADMIN).",
+            ],
+            "data_contract": [
+                "Bộ kiểm tra payload động chạy hoàn toàn bằng DSL whitelist thuần Python (không eval), kiểm tra kiểu dữ liệu Decimal cho tiền tệ, danh mục Lookup, điều kiện When/Then, tổng dòng con và khóa cha trong bảng RECON_DS_*.",
+                "Mọi thao tác ghi đa bảng Cha–Con chạy nguyên tử trong một giao dịch duy nhất, chỉ ghi vào bảng RECON_DS_* hợp lệ, hỗ trợ khóa chống trùng Idempotency-Key và chặn ghi đè sự kiện cũ theo EVENT_VERSION.",
+            ],
+            "security_rules": [
+                "Khóa sửa, xóa và thêm/xóa luật hoặc bảng đích khi API đang bật (IS_ACTIVE='Y') ở cả giao diện lẫn Service theo SEC-001, kèm kiểm tra optimistic lock expected_row_version.",
+                "Tách chặt phân quyền server-side: ADMIN và TEMPLATE_OWNER quản trị cấu hình và cài Blueprint; OPERATOR được chạy Dry-Run và Replay; chỉ ADMIN được Gửi thật qua FastAPI (chặn SSRF chỉ cho phép loopback nội bộ) và Xóa log cũ; VIEWER chỉ đọc và không lộ secret trong Store hay DOM.",
+            ],
+            "business_pitfalls": [
+                _pitfall(
+                    title="Bật API hoặc chỉnh sửa ánh xạ bảng đích khi chưa kiểm thử dữ liệu đầu vào",
+                    severity="HIGH",
+                    detail="Dữ liệu sai định dạng hoặc lệch tổng dòng con có thể ghi hỏng bảng Dataset đối soát hoặc bị từ chối hàng loạt.",
+                    guard="Bắt buộc tạm ngưng API khi chỉnh sửa (`SEC-001`), yêu cầu ít nhất một bảng đích hợp lệ khi kích hoạt và cung cấp Tab Dry-Run dự báo DML không chạm DB.",
+                ),
+                _pitfall(
+                    title="Cho phép người dùng không phải Quản trị viên gửi dữ liệu thật qua cổng FastAPI hoặc xóa log lịch sử",
+                    severity="HIGH",
+                    detail="Làm phát sinh bản ghi dữ liệu thật ngoài kiểm soát hoặc xóa mất vết đối chiếu tiếp nhận.",
+                    guard="Khóa nút Gửi thật qua FastAPI và Xóa log cũ chỉ hiển thị cho ADMIN, đồng thời cưỡng chế `_require_admin` và ghi `RECON_AUDIT_LOG` ở tầng Service.",
+                ),
+            ],
+            "tech_pitfalls": [
+                _pitfall(
+                    title="Tạo vòng lặp callback với pattern-matching ALL inputs trong trình sửa Luật Validate và Mapping",
+                    severity="HIGH",
+                    detail="Đưa Input ALL của các ô nhập bên trong container làm đầu vào dựng lại chính container đó sẽ làm treo trình duyệt (`UI-015`).",
+                    guard="Giữ nút xóa/sửa trên thẻ danh sách ở dạng click-only, chỉnh sửa qua biểu mẫu cố định kết hợp `dcc.Store` và ngắn mạch `prev == next -> no_update` cho callback khóa SEC-001.",
+                ),
+                _pitfall(
+                    title="Ghi khóa bí mật mới tạo hoặc vừa xoay vào dcc.Store hoặc tải toàn bộ PAYLOAD_TEXT lớn khi liệt kê nhật ký",
+                    severity="HIGH",
+                    detail="Làm rò rỉ secret ở phía trình duyệt và gây chậm màn hình khi nhật ký có payload hàng trăm KB.",
+                    guard="Khử toàn bộ khóa nhạy cảm trước khi lưu Store, hiển thị secret một lần trong modal copy clientside và chỉ tải lười nội dung payload qua `get_inbound_log_detail` khi chọn dòng.",
+                ),
+            ],
+        },
     ]
 
 
@@ -3293,7 +3458,7 @@ def build_reconhub_screen_blueprints(
     *,
     repo_snapshot: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Dựng 29 Hồ sơ Màn hình Thực chiến (`RECONHUB` / `SCREEN_BLUEPRINT`) bao phủ 100% trang nghiệp vụ."""
+    """Dựng 31 Hồ sơ Màn hình Thực chiến (`RECONHUB` / `SCREEN_BLUEPRINT`) bao phủ 100% trang nghiệp vụ."""
     cache_key: str | None = None
     cache_sig: tuple[Any, ...] | None = None
     if repo_snapshot is None and repo_root is not None and (repo_root / "app" / "ui" / "pages").is_dir():
