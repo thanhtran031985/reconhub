@@ -132,6 +132,9 @@ INBOUND_BLUEPRINTS: dict[str, dict[str, Any]] = {
                     _col("STATUS", "Trạng thái đơn", "STRING", req=True, max_length=32),
                     _col("TOTAL_AMOUNT", "Tổng tiền đơn", "NUMBER", req=True, precision=18, scale=2),
                     _col("CANCEL_REASON", "Lý do hủy", "STRING", max_length=300),
+                    _col("ORDER_UUID", "Khóa UUID tự sinh", "STRING", max_length=40),
+                    _col("CREATED_AT_VN", "Thời điểm tạo (VN)", "STRING", max_length=32),
+                    _col("SOURCE_SYS", "Hệ thống nguồn", "STRING", max_length=40),
                 ],
             },
             {
@@ -141,12 +144,14 @@ INBOUND_BLUEPRINTS: dict[str, dict[str, Any]] = {
                 "default_write_mode": "UPSERT",
                 "columns": [
                     _col("ORDER_NO", "Số đơn hàng", "STRING", req=True, bk=True, max_length=80),
+                    _col("ORDER_ID", "ID đơn hàng cha", "NUMBER", precision=19, scale=0),
                     _col("LINE_NO", "Số dòng", "NUMBER", req=True, bk=True, precision=10, scale=0),
                     _col("SKU", "Mã hàng hóa", "STRING", req=True, max_length=80),
                     _col("ITEM_NAME", "Tên hàng hóa", "STRING", max_length=250),
                     _col("QTY", "Số lượng", "NUMBER", req=True, precision=18, scale=4),
                     _col("UNIT_PRICE", "Đơn giá", "NUMBER", req=True, precision=18, scale=2),
                     _col("LINE_AMOUNT", "Thành tiền dòng", "NUMBER", precision=18, scale=2),
+                    _col("LINE_CALC_AMT", "Thành tiền tự tính", "NUMBER", precision=18, scale=2),
                 ],
             },
             {
@@ -222,25 +227,60 @@ INBOUND_BLUEPRINTS: dict[str, dict[str, Any]] = {
                 "validation_rules": {
                     "records_path": "$",
                     "fields": [
-                        {"field": "order_no", "required": True, "data_type": "STRING", "min_length": 3},
-                        {"field": "customer_code", "required": True, "data_type": "STRING"},
-                        {"field": "order_date", "required": True, "data_type": "DATE"},
+                        {
+                            "rule_id": "o2c_ord_no_req",
+                            "name": "Bắt buộc số đơn hàng",
+                            "field": "order_no",
+                            "required": True,
+                            "data_type": "STRING",
+                            "apply_on_actions": ["INSERT", "UPDATE", "DELETE"],
+                            "message": "Số đơn hàng (order_no) là bắt buộc.",
+                        },
+                        {
+                            "rule_id": "o2c_ord_no_len",
+                            "name": "Độ dài tối thiểu số đơn hàng",
+                            "field": "order_no",
+                            "min_length": 3,
+                            "apply_on_actions": ["INSERT", "UPDATE"],
+                            "message": "Số đơn hàng (order_no) phải có tối thiểu 3 ký tự.",
+                        },
+                        {
+                            "field": "customer_code",
+                            "required": True,
+                            "data_type": "STRING",
+                            "apply_on_actions": ["INSERT", "UPDATE"],
+                        },
+                        {
+                            "field": "order_date",
+                            "required": True,
+                            "data_type": "DATE",
+                            "apply_on_actions": ["INSERT", "UPDATE"],
+                        },
                         {
                             "field": "currency",
                             "required": True,
                             "lookup": {"lookup_type": "O2C_CURRENCY"},
+                            "apply_on_actions": ["INSERT", "UPDATE"],
                         },
                         {
                             "field": "status",
                             "required": True,
                             "lookup": {"lookup_type": "O2C_ORDER_STATUS"},
+                            "apply_on_actions": ["INSERT", "UPDATE"],
                         },
-                        {"field": "total_amount", "required": True, "data_type": "DECIMAL", "min_value": "0"},
+                        {
+                            "field": "total_amount",
+                            "required": True,
+                            "data_type": "DECIMAL",
+                            "min_value": "0",
+                            "apply_on_actions": ["INSERT", "UPDATE"],
+                        },
                         {
                             "field": "sku",
                             "records_path": "$.lines[*]",
                             "required": True,
                             "data_type": "STRING",
+                            "apply_on_actions": ["INSERT", "UPDATE"],
                         },
                         {
                             "field": "qty",
@@ -248,6 +288,7 @@ INBOUND_BLUEPRINTS: dict[str, dict[str, Any]] = {
                             "required": True,
                             "data_type": "DECIMAL",
                             "min_value": "1",
+                            "apply_on_actions": ["INSERT", "UPDATE"],
                         },
                         {
                             "field": "unit_price",
@@ -255,6 +296,7 @@ INBOUND_BLUEPRINTS: dict[str, dict[str, Any]] = {
                             "required": True,
                             "data_type": "DECIMAL",
                             "min_value": "0",
+                            "apply_on_actions": ["INSERT", "UPDATE"],
                         },
                     ],
                     "conditional": [
@@ -262,6 +304,7 @@ INBOUND_BLUEPRINTS: dict[str, dict[str, Any]] = {
                             "name": "cancel_reason_required",
                             "when": {"field": "status", "op": "eq", "value": "CANCELLED"},
                             "then_required": ["cancel_reason"],
+                            "apply_on_actions": ["INSERT", "UPDATE"],
                             "message": "Đơn hàng trạng thái CANCELLED bắt buộc khai báo lý do hủy (cancel_reason).",
                         }
                     ],
@@ -272,6 +315,7 @@ INBOUND_BLUEPRINTS: dict[str, dict[str, Any]] = {
                             "op": "eq",
                             "right": "sum(lines.qty * lines.unit_price)",
                             "compare_as": "DECIMAL",
+                            "apply_on_actions": ["INSERT", "UPDATE"],
                             "message": "Tổng tiền đơn hàng (total_amount) phải khớp tổng (qty * unit_price) các dòng chi tiết.",
                         }
                     ],
@@ -295,6 +339,21 @@ INBOUND_BLUEPRINTS: dict[str, dict[str, Any]] = {
                             "STATUS": "status",
                             "TOTAL_AMOUNT": "total_amount",
                             "CANCEL_REASON": "cancel_reason",
+                            "ORDER_UUID": {
+                                "source": "AUTO_KEY",
+                                "auto_key_kind": "UUIDV7",
+                                "write_on": "INSERT_ONLY",
+                            },
+                            "CREATED_AT_VN": {
+                                "source": "SYSTEM",
+                                "system_var": "$now_vn",
+                                "write_on": "INSERT_ONLY",
+                            },
+                            "SOURCE_SYS": {
+                                "source": "CONSTANT",
+                                "value": "O2C_ERP",
+                                "write_on": "INSERT_ONLY",
+                            },
                         },
                     },
                     {
@@ -307,12 +366,17 @@ INBOUND_BLUEPRINTS: dict[str, dict[str, Any]] = {
                         "business_key_cols": ["ORDER_NO", "LINE_NO"],
                         "parent_key_cols": ["ORDER_NO"],
                         "field_mapping": {
+                            "ORDER_ID": {"source": "PARENT_REF", "parent_ref": "$parent.__ID"},
                             "LINE_NO": "line_no",
                             "SKU": "sku",
                             "ITEM_NAME": "item_name",
                             "QTY": "qty",
                             "UNIT_PRICE": "unit_price",
                             "LINE_AMOUNT": "line_amount",
+                            "LINE_CALC_AMT": {
+                                "source": "EXPR",
+                                "expr": "round(qty * unit_price, 2)",
+                            },
                         },
                     },
                 ],

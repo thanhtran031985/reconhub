@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,7 @@ from app.schemas.errors import ErrorCode
 from app.schemas.inbound_api import (
     ActionModeConfig,
     AuthType,
+    ConditionalRule,
     CrossFieldRule,
     DeletePolicy,
     ExecutionMode,
@@ -387,3 +389,193 @@ def test_inbound_api_dto_validation_guards() -> None:
     )
     assert len(cfg.fields) == 2
     assert cfg.referential[0].target_table_name == "RECON_DS_O2C_ORDER"
+
+
+def test_task1017_multi_field_rules_apply_on_actions_and_field_mapping_specs() -> None:
+    from app.schemas.inbound_api import (
+        AutoKeyKind,
+        FieldMappingSpec,
+        LookupDeriveConfig,
+        MappingSourceType,
+        MissingPolicy,
+        PostActionConfig,
+        WriteOnPolicy,
+        parse_field_mapping_spec,
+    )
+
+    assert ErrorCode.INGEST_API_CONFLICT == "INGEST_API_CONFLICT"
+
+    # 1. Multiple independent FieldValidationRules on the SAME (records_path, field)
+    # with distinct rule_id, name, when, apply_on_actions, and message
+    cfg = PayloadValidationConfig(
+        fields=[
+            FieldValidationRule(
+                rule_id="r_ord_req",
+                name="Bắt buộc mã đơn",
+                field="order_no",
+                required=True,
+                apply_on_actions=["INSERT", "UPDATE", "DELETE"],
+                message="Thiếu mã đơn hàng",
+            ),
+            FieldValidationRule(
+                rule_id="r_ord_fmt",
+                name="Định dạng mã đơn",
+                field="order_no",
+                regex=r"^SO-\d{4,}$",
+                apply_on_actions=["INSERT", "UPDATE"],
+                when={"field": "channel", "op": "eq", "value": "ERP"},
+                message="Mã đơn ERP phải có tiền tố SO-",
+            ),
+            FieldValidationRule(
+                rule_id="r_amt_min",
+                field="total_amount",
+                data_type="DECIMAL",
+                min_value=Decimal("0"),
+                apply_on_actions=["INSERT", "UPDATE"],
+                message="Tổng tiền không âm",
+            ),
+        ],
+        conditional=[
+            ConditionalRule(
+                name="cancel_reason_req",
+                when={"field": "status", "op": "eq", "value": "CANCELLED"},
+                then_required=["cancel_reason"],
+                apply_on_actions=["UPDATE"],
+            )
+        ],
+        cross_field=[
+            CrossFieldRule(
+                name="total_eq_lines",
+                left="total_amount",
+                op="eq",
+                right="sum(lines.qty * lines.unit_price)",
+                apply_on_actions=["INSERT", "UPDATE"],
+            )
+        ],
+        referential=[
+            ReferentialCheckRule(
+                field="customer_code",
+                dataset_code="O2C_CUSTOMER",
+                key_col="CUST_CODE",
+                apply_on_actions=["INSERT", "UPDATE"],
+            )
+        ],
+    )
+    assert len(cfg.fields) == 3
+    assert cfg.fields[1].apply_on_actions == ["INSERT", "UPDATE"]
+    assert cfg.fields[1].when == {"field": "channel", "op": "eq", "value": "ERP"}
+    assert cfg.conditional[0].apply_on_actions == ["UPDATE"]
+    assert cfg.cross_field[0].apply_on_actions == ["INSERT", "UPDATE"]
+    assert cfg.referential[0].apply_on_actions == ["INSERT", "UPDATE"]
+
+    # Invalid when / invalid apply_on_actions rejected fail-closed
+    with pytest.raises(ValidationError):
+        FieldValidationRule(field="order_no", when={"field": "x", "op": "eval_op", "value": 1})
+    with pytest.raises(ValidationError):
+        FieldValidationRule(field="order_no", apply_on_actions=["DROP_TABLE"])  # type: ignore[list-item]
+
+    # 2. Backward-compatible & 6-source FieldMappingSpec parsing
+    legacy_str = parse_field_mapping_spec("$.order_no")
+    assert legacy_str.source == MappingSourceType.PAYLOAD
+    assert legacy_str.path == "$.order_no"
+    assert legacy_str.write_on == WriteOnPolicy.ALWAYS
+
+    legacy_dict = parse_field_mapping_spec({"path": "$.currency", "default": "VND", "norm": ["trim", "upper"]})
+    assert legacy_dict.source == MappingSourceType.PAYLOAD
+    assert legacy_dict.default == "VND"
+    assert legacy_dict.norm == ["trim", "upper"]
+
+    parent_shorthand = parse_field_mapping_spec("$parent.__ID")
+    assert parent_shorthand.source == MappingSourceType.PARENT_REF
+    assert parent_shorthand.parent_ref == "$parent.__ID"
+
+    sys_shorthand = parse_field_mapping_spec("$now_vn")
+    assert sys_shorthand.source == MappingSourceType.SYSTEM
+    assert sys_shorthand.system_var == "$now_vn"
+
+    full_specs = {
+        "ORDER_UUID": FieldMappingSpec(
+            source=MappingSourceType.AUTO_KEY,
+            auto_key_kind=AutoKeyKind.UUIDV7,
+            write_on=WriteOnPolicy.INSERT_ONLY,
+        ),
+        "ORDER_NO": FieldMappingSpec(
+            source=MappingSourceType.PAYLOAD,
+            path="$.order_no",
+            missing_policy=MissingPolicy.KEEP_OLD,
+            write_on=WriteOnPolicy.ALWAYS,
+        ),
+        "SOURCE_SYS": FieldMappingSpec(
+            source=MappingSourceType.CONSTANT,
+            value="ERP_SAP",
+            write_on=WriteOnPolicy.INSERT_ONLY,
+        ),
+        "CREATED_AT_VN": FieldMappingSpec(
+            source=MappingSourceType.SYSTEM,
+            system_var="$now_vn",
+            write_on=WriteOnPolicy.INSERT_ONLY,
+        ),
+        "GROSS_AMOUNT": FieldMappingSpec(
+            source=MappingSourceType.EXPR,
+            expr="round(qty * unit_price, 2)",
+            write_on=WriteOnPolicy.ALWAYS,
+        ),
+        "CURRENCY_LABEL": FieldMappingSpec(
+            source=MappingSourceType.LOOKUP_DERIVE,
+            lookup_derive=LookupDeriveConfig(
+                source_kind="LOOKUP_CODE",
+                source_field="$.currency",
+                lookup_type="CURRENCY_CODE",
+                return_field="LABEL",
+            ),
+        ),
+        "ORDER_ID": FieldMappingSpec(
+            source=MappingSourceType.PARENT_REF,
+            parent_ref="$parent.__ID",
+        ),
+    }
+    target = InboundApiTargetIn(
+        step_order=1,
+        target_name="Order Master",
+        target_dataset_id=10,
+        records_path="$",
+        write_action_default=WriteAction.UPSERT,
+        business_key_cols=["ORDER_NO"],
+        field_mapping={k: v.model_dump(mode="json") for k, v in full_specs.items()},
+    )
+    assert "ORDER_UUID" in target.field_mapping
+
+    # Fail-closed validation guards on FieldMappingSpec
+    with pytest.raises(ValidationError):
+        FieldMappingSpec(source=MappingSourceType.SYSTEM, system_var="$os_environ")
+    with pytest.raises(ValidationError):
+        FieldMappingSpec(source=MappingSourceType.PARENT_REF, parent_ref="$parent.__class__")
+    with pytest.raises(ValidationError):
+        LookupDeriveConfig(
+            source_kind="DATASET",
+            source_field="$.user_id",
+            dataset_code="RECON_USER",
+            key_col="USERNAME",
+            return_col="EMAIL",
+        )
+    with pytest.raises(ValidationError):
+        InboundApiTargetIn(
+            step_order=1,
+            target_name="Bad Target",
+            target_dataset_id=10,
+            records_path="$",
+            write_action_default=WriteAction.INSERT,
+            field_mapping={"COL_A": {"source": "SYSTEM", "system_var": "$bad_var"}},
+        )
+
+    # 3. PostActionConfig hook_code storage (zero schema change)
+    post_cfg = PostActionConfig(
+        emit_outbound_event=True,
+        pre_write_hook_code="O2C_NORMALIZE_ORDER",
+        post_write_hook_code="O2C_AUDIT_HOOK",
+        target_hooks={"1": "MASTER_ENRICH"},
+    )
+    assert post_cfg.pre_write_hook_code == "O2C_NORMALIZE_ORDER"
+    assert post_cfg.target_hooks == {"1": "MASTER_ENRICH"}
+    with pytest.raises(ValidationError):
+        PostActionConfig(pre_write_hook_code="bad hook!")

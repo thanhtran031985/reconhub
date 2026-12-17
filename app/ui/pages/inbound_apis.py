@@ -1,11 +1,11 @@
-"""Trang Inbound Data API Studio (/inbound-apis) — Task 1016 Bước 3.
+"""Trang Inbound Data API Studio (/inbound-apis) — Tasks 1016 & 1017.
 
 Giao diện 3 Tab Master–Detail chuẩn Fluent Compact:
 1. Cấu hình API & Mapping: Danh sách Inbound API (Tabulator + Saved Views + Ẩn/hiện cột + 3-dot Menu),
-   Sơ đồ Pipeline 4 chặng tĩnh và 4 sub-tab (Tổng quan & Auth, Luật Validate, Mapping Cha–Con, cURL & Tích hợp).
-   Áp dụng khóa SEC-001 khi API đang bật, khóa bí mật hiển thị 1 lần và cài bộ mẫu chuẩn O2C / P2P.
+   Sơ đồ Pipeline 4 chặng tĩnh và 3 sub-tab (Tổng quan & Auth, Mapping & Validate + Modal kéo-thả 3 cột,
+   cURL & Tích hợp). Áp dụng khóa SEC-001 khi API đang bật, khóa bí mật hiển thị 1 lần và cài bộ mẫu O2C / P2P.
 2. Chạy thử Dry-Run & Mô phỏng: Chọn API, chọn preset payload mẫu, chỉnh JSON và chạy thử Dry-Run
-   (hiển thị lỗi 422 / dự báo DML từng bảng Cha–Con) hoặc gửi thật qua FastAPI nội bộ (chỉ ADMIN).
+   (hiển thị lỗi 422 / xung đột 409 / dự báo DML từng bảng Cha–Con) hoặc gửi thật qua FastAPI nội bộ (chỉ ADMIN).
 3. Nhật ký & Hàng đợi: Lọc nhật ký tiếp nhận (Tabulator), xem chi tiết payload/header đã che bí mật,
    phát lại (Replay) bản ghi lỗi và xóa log cũ theo yêu cầu (chỉ ADMIN).
 """
@@ -20,26 +20,20 @@ from typing import Any
 
 import dash
 import dash_mantine_components as dmc
-from dash import ALL, Input, Output, State, callback, clientside_callback, dcc, html, no_update
+from dash import Input, Output, State, callback, clientside_callback, dcc, html, no_update
 from dash import ctx as dash_ctx
 from dash_iconify import DashIconify
-from pydantic import ValidationError
 
 from app.core.config import get_settings
 from app.core.context import Ctx
 from app.core.session import get_current_ctx
 from app.core.time import utc_now_naive
-from app.engine.json_extract import extract_sample_field_tree, parse_json_safe
+from app.engine.json_extract import parse_json_safe
 from app.schemas.inbound_api import (
     AuthType,
-    ConditionalRule,
-    CrossFieldRule,
     DeletePolicy,
     ExecutionMode,
-    FieldDataType,
-    FieldValidationRule,
     InboundLogStatus,
-    ReferentialCheckRule,
     WriteAction,
 )
 from app.services.inbound_api import (
@@ -69,16 +63,14 @@ from app.ui.components.approval_flow_diagram import format_vn_datetime
 from app.ui.components.inbound_api_builders import (
     AUTH_TYPE_LABELS,
     INBOUND_STATUS_META,
-    WRITE_ACTION_LABELS,
     build_inbound_curl_snippets,
     inbound_status_badge,
     render_dry_run_result_panel,
     render_inbound_pipeline_card,
     render_log_detail_panel,
-    render_sample_field_tree,
-    render_targets_list,
-    render_validation_rules_list,
+    render_mapping_validate_summary,
 )
+from app.ui.components.inbound_visual_mapper import render_inbound_visual_mapper_modal
 from app.ui.components.notification import toast_error, toast_success, toast_warning
 from app.ui.components.page_header import page_header
 from app.ui.components.saved_view_toolbar import (
@@ -149,43 +141,6 @@ DEFAULT_ACTION_OPTIONS: list[dict[str, str]] = [
     {"value": "DELETE", "label": "Xóa bản ghi"},
 ]
 
-WRITE_ACTION_OPTIONS: list[dict[str, str]] = [
-    {"value": wa.value, "label": WRITE_ACTION_LABELS.get(wa.value, wa.value)} for wa in WriteAction
-]
-
-RULE_KIND_OPTIONS: list[dict[str, str]] = [
-    {"value": "field", "label": "Theo trường và Danh mục"},
-    {"value": "conditional", "label": "Điều kiện rẽ nhánh"},
-    {"value": "cross_field", "label": "So sánh chéo và Tổng dòng con"},
-    {"value": "referential", "label": "Đối chiếu khóa cha Dataset"},
-]
-
-FIELD_DTYPE_OPTIONS: list[dict[str, str]] = [
-    {"value": "", "label": "Không ép kiểu"},
-    *[{"value": dt.value, "label": dt.value} for dt in FieldDataType],
-]
-
-COND_OP_OPTIONS: list[dict[str, str]] = [
-    {"value": "eq", "label": "Bằng (=)"},
-    {"value": "neq", "label": "Khác (≠)"},
-    {"value": "in", "label": "Thuộc danh sách"},
-    {"value": "empty", "label": "Rỗng"},
-    {"value": "not_empty", "label": "Có giá trị"},
-    {"value": "gt", "label": "Lớn hơn (>)"},
-    {"value": "gte", "label": "Lớn hơn hoặc bằng (≥)"},
-    {"value": "lt", "label": "Nhỏ hơn (<)"},
-    {"value": "lte", "label": "Nhỏ hơn hoặc bằng (≤)"},
-]
-
-CROSS_OP_OPTIONS: list[dict[str, str]] = [
-    {"value": "eq", "label": "Bằng (=)"},
-    {"value": "neq", "label": "Khác (≠)"},
-    {"value": "gt", "label": "Lớn hơn (>)"},
-    {"value": "gte", "label": "Lớn hơn hoặc bằng (≥)"},
-    {"value": "lt", "label": "Nhỏ hơn (<)"},
-    {"value": "lte", "label": "Nhỏ hơn hoặc bằng (≤)"},
-]
-
 LOG_STATUS_FILTER_OPTIONS: list[dict[str, str]] = [
     {"value": "", "label": "Tất cả trạng thái"},
     *[
@@ -254,18 +209,6 @@ def _format_service_error(res: Any, fallback: str) -> str:
             if parts:
                 return f"{base} ({'; '.join(parts)})"
     return base
-
-
-def _format_pydantic_error(exc: ValidationError, fallback: str = "Cấu hình luật không hợp lệ.") -> str:
-    parts: list[str] = []
-    for err in exc.errors()[:2]:
-        loc = ".".join(str(x) for x in (err.get("loc") or ()) if str(x))
-        msg = _clean_msg(str(err.get("msg") or "").replace("Value error, ", ""), "")
-        if msg:
-            parts.append(f"{loc}: {msg}" if loc else msg)
-    if parts:
-        return f"Luật không hợp lệ: {'; '.join(parts)}"
-    return fallback
 
 
 def _int_or_default(val: Any, default: int) -> int:
@@ -343,6 +286,20 @@ def _normalize_rules_dict(raw: Any) -> dict[str, Any]:
         "conditional": [dict(x) for x in (raw.get("conditional") or []) if isinstance(x, Mapping)],
         "cross_field": [dict(x) for x in (raw.get("cross_field") or []) if isinstance(x, Mapping)],
         "referential": [dict(x) for x in (raw.get("referential") or []) if isinstance(x, Mapping)],
+    }
+
+
+def _normalize_post_action_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, Mapping):
+        out = dict(raw)
+        out.setdefault("target_hooks", {})
+        out.setdefault("response_templates", {})
+        return out
+    return {
+        "emit_outbound_event": True,
+        "event_type": "INBOUND_API_APPLIED",
+        "target_hooks": {},
+        "response_templates": {},
     }
 
 
@@ -519,41 +476,6 @@ def _build_api_select_options(
     return opts
 
 
-def _build_dataset_options(meta: Mapping[str, Any] | None) -> list[dict[str, str]]:
-    datasets = (meta or {}).get("datasets") or []
-    return [
-        {
-            "value": str(ds["id"]),
-            "label": f"{ds['code']} — {ds.get('name') or ds.get('table_name') or ''}".strip(" —"),
-        }
-        for ds in datasets
-        if isinstance(ds, Mapping) and ds.get("id") is not None
-    ]
-
-
-def _build_dataset_code_options(meta: Mapping[str, Any] | None) -> list[dict[str, str]]:
-    datasets = (meta or {}).get("datasets") or []
-    return [
-        {
-            "value": str(ds["code"]),
-            "label": f"{ds['code']} ({ds.get('table_name') or ''})",
-        }
-        for ds in datasets
-        if isinstance(ds, Mapping) and ds.get("code")
-    ]
-
-
-def _build_lookup_options(meta: Mapping[str, Any] | None) -> list[dict[str, str]]:
-    lts = (meta or {}).get("lookup_types") or []
-    opts = [{"value": "", "label": "Không đối chiếu danh mục"}]
-    for lt in lts:
-        if isinstance(lt, Mapping) and lt.get("lookup_type"):
-            code = str(lt["lookup_type"])
-            name = str(lt.get("type_name") or "")
-            opts.append({"value": code, "label": f"{code} — {name}" if name else code})
-    return opts
-
-
 def _dataset_map_from_meta(meta: Mapping[str, Any] | None) -> dict[int, Mapping[str, Any]]:
     datasets = (meta or {}).get("datasets") or []
     out: dict[int, Mapping[str, Any]] = {}
@@ -589,55 +511,6 @@ def _render_detail_status_header(detail: Mapping[str, Any] | None) -> Any:
     )
 
 
-def _format_kv_lines(mapping: Mapping[str, Any] | None) -> str:
-    if not isinstance(mapping, Mapping) or not mapping:
-        return ""
-    lines: list[str] = []
-    for k, v in mapping.items():
-        if isinstance(v, Mapping):
-            src = str(v.get("source") or v.get("path") or "").strip()
-            lines.append(f"{str(k).upper()}={src}")
-        else:
-            lines.append(f"{str(k).upper()}={str(v).strip()}")
-    return "\n".join(lines)
-
-
-def _parse_kv_lines(raw: str | None) -> dict[str, str]:
-    out: dict[str, str] = {}
-    for line in str(raw or "").splitlines():
-        cleaned = line.strip()
-        if not cleaned or cleaned.startswith("#") or "=" not in cleaned:
-            continue
-        left, right = cleaned.split("=", 1)
-        k = left.strip().upper()
-        v = right.strip()
-        if k and v:
-            out[k] = v
-    return out
-
-
-def _parse_csv_cols(raw: str | None) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for part in str(raw or "").replace("\n", ",").split(","):
-        col = part.strip().upper()
-        if col and col not in seen:
-            seen.add(col)
-            out.append(col)
-    return out
-
-
-def _parse_csv_fields(raw: str | None) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for part in str(raw or "").replace("\n", ",").split(","):
-        fld = part.strip()
-        if fld and fld not in seen:
-            seen.add(fld)
-            out.append(fld)
-    return out
-
-
 def _parse_vn_date_bound(raw: str | None, *, end_of_day: bool = False) -> datetime | None:
     s = str(raw or "").strip()
     if not s:
@@ -664,18 +537,6 @@ def _auth_visibility_styles(auth_type: str | None) -> tuple[dict[str, str], dict
         show if norm == AuthType.HMAC_SHA256.value else hide,
         show if norm == AuthType.API_KEY.value else hide,
         show if norm == AuthType.OAUTH2_CLIENT_CREDENTIALS.value else hide,
-    )
-
-
-def _rule_kind_styles(kind: str | None) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
-    norm = str(kind or "field").strip().lower()
-    show = {"display": "block"}
-    hide = {"display": "none"}
-    return (
-        show if norm == "field" else hide,
-        show if norm == "conditional" else hide,
-        show if norm == "cross_field" else hide,
-        show if norm == "referential" else hide,
     )
 
 
@@ -771,12 +632,9 @@ def layout(**_: Any) -> Any:
     meta_data: dict[str, Any] = (
         dict(meta_res.data)
         if meta_res.ok and isinstance(meta_res.data, Mapping)
-        else {"datasets": [], "lookup_types": []}
+        else {"datasets": [], "lookup_types": [], "hooks": []}
     )
     dataset_map = _dataset_map_from_meta(meta_data)
-    dataset_opts = _build_dataset_options(meta_data)
-    dataset_code_opts = _build_dataset_code_options(meta_data)
-    lookup_opts = _build_lookup_options(meta_data)
 
     apis_res = list_inbound_apis(ctx)
     apis_raw = list(apis_res.data or []) if apis_res.ok and isinstance(apis_res.data, list) else []
@@ -795,10 +653,10 @@ def layout(**_: Any) -> Any:
 
     initial_rules = _normalize_rules_dict(initial_api_detail.get("validation_rules"))
     initial_targets = list(initial_api_detail.get("targets") or [])
+    initial_post_action = _normalize_post_action_dict(initial_api_detail.get("post_action_config"))
     lock = compute_api_lock_flags(initial_api_detail, can_edit=can_edit)
     fvals = _extract_api_form_values(initial_api_detail)
     hmac_style, apikey_style, oauth_style = _auth_visibility_styles(fvals[6])
-    rk_field_st, rk_cond_st, rk_cross_st, rk_ref_st = _rule_kind_styles("field")
     (
         curl_endpoint_url,
         curl_token_url,
@@ -1134,537 +992,43 @@ def layout(**_: Any) -> Any:
         ),
     )
 
-    subtab_rules = dmc.TabsPanel(
-        value="rules",
+    subtab_mapping_validate = dmc.TabsPanel(
+        value="mapping_validate",
         className="ia-subtab-panel",
         children=dmc.Stack(
             [
-                dmc.SimpleGrid(
-                    cols=2,
-                    spacing="xs",
-                    children=[
-                        dmc.TextInput(
-                            id="ia-rule-records-path",
-                            label="Đường dẫn bản ghi gốc",
-                            placeholder="$",
-                            value=initial_rules["records_path"],
-                            size="xs",
-                            className="ia-mono",
-                            disabled=lock["form_locked"],
+                dmc.Group(
+                    [
+                        dmc.Stack(
+                            [
+                                dmc.Text("Thiết kế ánh xạ Cha–Con & Luật kiểm tra Payload", size="xs", fw=600),
+                                dmc.Text(
+                                    "Kéo-thả trường JSON nguồn sang cột DB vật lý, cấu hình 6 nguồn Business Logic, $parent.__ID và nhiều luật Validate theo hành động.",
+                                    size="xs",
+                                    c="dimmed",
+                                ),
+                            ],
+                            gap=2,
                         ),
-                        dmc.Select(
-                            id="ia-rule-kind",
-                            label="Loại luật kiểm tra",
-                            data=RULE_KIND_OPTIONS,
-                            value="field",
-                            allowDeselect=False,
+                        dmc.Button(
+                            "Mở Trình thiết kế Mapping & Validate",
+                            id="ia-btn-open-visual-mapper",
                             size="xs",
+                            color="primary",
+                            variant="filled",
+                            leftSection=DashIconify(icon="lucide:git-merge", width=14),
                         ),
                     ],
-                ),
-                dmc.Paper(
-                    withBorder=True,
-                    radius="sm",
-                    p="xs",
-                    children=dmc.Stack(
-                        [
-                            html.Div(
-                                id="ia-rule-wrap-field",
-                                style=rk_field_st,
-                                children=dmc.Stack(
-                                    [
-                                        dmc.SimpleGrid(
-                                            cols=4,
-                                            spacing="xs",
-                                            children=[
-                                                dmc.TextInput(
-                                                    id="ia-r-field",
-                                                    label="Tên trường",
-                                                    placeholder="order_no",
-                                                    value="",
-                                                    size="xs",
-                                                    className="ia-mono",
-                                                ),
-                                                dmc.TextInput(
-                                                    id="ia-r-path",
-                                                    label="Đường dẫn mảng con",
-                                                    placeholder="Để trống nếu ở gốc hoặc $.lines[*]",
-                                                    value="",
-                                                    size="xs",
-                                                    className="ia-mono",
-                                                ),
-                                                dmc.Select(
-                                                    id="ia-r-dtype",
-                                                    label="Kiểu dữ liệu",
-                                                    data=FIELD_DTYPE_OPTIONS,
-                                                    value="",
-                                                    clearable=True,
-                                                    size="xs",
-                                                ),
-                                                html.Div(
-                                                    className="rh-inline-switch-cell",
-                                                    children=[
-                                                        dmc.Switch(
-                                                            id="ia-r-required",
-                                                            label="Bắt buộc nhập",
-                                                            checked=True,
-                                                            size="xs",
-                                                        )
-                                                    ],
-                                                ),
-                                            ],
-                                        ),
-                                        dmc.SimpleGrid(
-                                            cols=4,
-                                            spacing="xs",
-                                            children=[
-                                                dmc.TextInput(
-                                                    id="ia-r-min",
-                                                    label="Giá trị nhỏ nhất",
-                                                    placeholder="0",
-                                                    value="",
-                                                    size="xs",
-                                                    className="ia-mono",
-                                                ),
-                                                dmc.TextInput(
-                                                    id="ia-r-max",
-                                                    label="Giá trị lớn nhất",
-                                                    placeholder="999999999",
-                                                    value="",
-                                                    size="xs",
-                                                    className="ia-mono",
-                                                ),
-                                                dmc.TextInput(
-                                                    id="ia-r-regex",
-                                                    label="Biểu thức chính quy",
-                                                    placeholder="^[A-Z0-9-]+$",
-                                                    value="",
-                                                    size="xs",
-                                                    className="ia-mono",
-                                                ),
-                                                dmc.TextInput(
-                                                    id="ia-r-enum",
-                                                    label="Danh sách giá trị hợp lệ",
-                                                    placeholder="NEW, CONFIRMED, CANCELLED",
-                                                    value="",
-                                                    size="xs",
-                                                    className="ia-mono",
-                                                ),
-                                            ],
-                                        ),
-                                        dmc.Select(
-                                            id="ia-r-lookup-type",
-                                            label="Danh mục đối chiếu",
-                                            data=lookup_opts,
-                                            value="",
-                                            searchable=True,
-                                            clearable=True,
-                                            size="xs",
-                                        ),
-                                    ],
-                                    gap="xs",
-                                ),
-                            ),
-                            html.Div(
-                                id="ia-rule-wrap-conditional",
-                                style=rk_cond_st,
-                                children=dmc.Stack(
-                                    [
-                                        dmc.SimpleGrid(
-                                            cols=2,
-                                            spacing="xs",
-                                            children=[
-                                                dmc.TextInput(
-                                                    id="ia-r-cond-name",
-                                                    label="Tên luật điều kiện",
-                                                    placeholder="cancel_reason_required",
-                                                    value="",
-                                                    size="xs",
-                                                    className="ia-mono",
-                                                ),
-                                                dmc.TextInput(
-                                                    id="ia-r-cond-then-req",
-                                                    label="Trường bắt buộc khi đúng",
-                                                    placeholder="cancel_reason, cancelled_by",
-                                                    value="",
-                                                    size="xs",
-                                                    className="ia-mono",
-                                                ),
-                                            ],
-                                        ),
-                                        dmc.SimpleGrid(
-                                            cols=3,
-                                            spacing="xs",
-                                            children=[
-                                                dmc.TextInput(
-                                                    id="ia-r-cond-field",
-                                                    label="Trường điều kiện",
-                                                    placeholder="status",
-                                                    value="",
-                                                    size="xs",
-                                                    className="ia-mono",
-                                                ),
-                                                dmc.Select(
-                                                    id="ia-r-cond-op",
-                                                    label="Toán tử so sánh",
-                                                    data=COND_OP_OPTIONS,
-                                                    value="eq",
-                                                    allowDeselect=False,
-                                                    size="xs",
-                                                ),
-                                                dmc.TextInput(
-                                                    id="ia-r-cond-val",
-                                                    label="Giá trị điều kiện",
-                                                    placeholder="CANCELLED",
-                                                    value="",
-                                                    size="xs",
-                                                    className="ia-mono",
-                                                ),
-                                            ],
-                                        ),
-                                    ],
-                                    gap="xs",
-                                ),
-                            ),
-                            html.Div(
-                                id="ia-rule-wrap-cross",
-                                style=rk_cross_st,
-                                children=dmc.Stack(
-                                    [
-                                        dmc.SimpleGrid(
-                                            cols=2,
-                                            spacing="xs",
-                                            children=[
-                                                dmc.TextInput(
-                                                    id="ia-r-cross-name",
-                                                    label="Tên luật đối chiếu",
-                                                    placeholder="order_total_matches_lines",
-                                                    value="",
-                                                    size="xs",
-                                                    className="ia-mono",
-                                                ),
-                                                dmc.TextInput(
-                                                    id="ia-r-cross-tol",
-                                                    label="Sai số cho phép",
-                                                    placeholder="0",
-                                                    value="0",
-                                                    size="xs",
-                                                    className="ia-mono",
-                                                ),
-                                            ],
-                                        ),
-                                        dmc.SimpleGrid(
-                                            cols=3,
-                                            spacing="xs",
-                                            children=[
-                                                dmc.TextInput(
-                                                    id="ia-r-cross-left",
-                                                    label="Vế trái",
-                                                    placeholder="total_amount",
-                                                    value="",
-                                                    size="xs",
-                                                    className="ia-mono",
-                                                ),
-                                                dmc.Select(
-                                                    id="ia-r-cross-op",
-                                                    label="Toán tử",
-                                                    data=CROSS_OP_OPTIONS,
-                                                    value="eq",
-                                                    allowDeselect=False,
-                                                    size="xs",
-                                                ),
-                                                dmc.TextInput(
-                                                    id="ia-r-cross-right",
-                                                    label="Vế phải",
-                                                    placeholder="sum(lines.qty * lines.unit_price)",
-                                                    value="",
-                                                    size="xs",
-                                                    className="ia-mono",
-                                                ),
-                                            ],
-                                        ),
-                                    ],
-                                    gap="xs",
-                                ),
-                            ),
-                            html.Div(
-                                id="ia-rule-wrap-ref",
-                                style=rk_ref_st,
-                                children=dmc.SimpleGrid(
-                                    cols=3,
-                                    spacing="xs",
-                                    children=[
-                                        dmc.TextInput(
-                                            id="ia-r-ref-field",
-                                            label="Trường khóa ngoại",
-                                            placeholder="order_no",
-                                            value="",
-                                            size="xs",
-                                            className="ia-mono",
-                                        ),
-                                        dmc.Select(
-                                            id="ia-r-ref-dataset",
-                                            label="Dataset cha",
-                                            data=dataset_code_opts,
-                                            value=None,
-                                            searchable=True,
-                                            clearable=True,
-                                            size="xs",
-                                        ),
-                                        dmc.TextInput(
-                                            id="ia-r-ref-keycol",
-                                            label="Cột khóa cha",
-                                            placeholder="ORDER_NO",
-                                            value="",
-                                            size="xs",
-                                            className="ia-mono",
-                                        ),
-                                    ],
-                                ),
-                            ),
-                            dmc.Grid(
-                                gutter="xs",
-                                align="flex-end",
-                                children=[
-                                    dmc.GridCol(
-                                        span=9,
-                                        children=dmc.TextInput(
-                                            id="ia-r-message",
-                                            label="Thông báo lỗi tùy chỉnh",
-                                            placeholder="Thông báo trả về khi dữ liệu không đạt luật",
-                                            value="",
-                                            size="xs",
-                                        ),
-                                    ),
-                                    dmc.GridCol(
-                                        span=3,
-                                        children=dmc.Button(
-                                            "Thêm luật",
-                                            id="ia-btn-add-rule",
-                                            size="xs",
-                                            color="primary",
-                                            variant="light",
-                                            fullWidth=True,
-                                            leftSection=DashIconify(icon="lucide:plus", width=13),
-                                            disabled=lock["form_locked"],
-                                        ),
-                                    ),
-                                ],
-                            ),
-                        ],
-                        gap="xs",
-                    ),
+                    justify="space-between",
+                    align="center",
+                    wrap="wrap",
                 ),
                 html.Div(
-                    id="ia-rules-list-slot",
-                    children=render_validation_rules_list(initial_rules, disabled=lock["form_locked"]),
-                ),
-            ],
-            gap="xs",
-        ),
-    )
-
-    subtab_mapping = dmc.TabsPanel(
-        value="mapping",
-        className="ia-subtab-panel",
-        children=dmc.Stack(
-            [
-                dmc.Paper(
-                    withBorder=True,
-                    radius="sm",
-                    p="xs",
-                    children=dmc.Stack(
-                        [
-                            dmc.Group(
-                                [
-                                    dmc.Text("Phân tích cây trường từ JSON mẫu", size="xs", fw=600),
-                                    dmc.Button(
-                                        "Phân tích JSON mẫu",
-                                        id="ia-btn-parse-sample",
-                                        size="xs",
-                                        variant="default",
-                                        leftSection=DashIconify(icon="lucide:braces", width=13),
-                                    ),
-                                ],
-                                justify="space-between",
-                                align="center",
-                            ),
-                            dmc.Textarea(
-                                id="ia-sample-json-input",
-                                label="JSON mẫu đầu vào",
-                                placeholder='{"order_no": "SO-001", "lines": [{"line_no": 1, "sku": "ITEM-1"}]}',
-                                value="",
-                                minRows=3,
-                                maxRows=6,
-                                size="xs",
-                                className="ia-mono",
-                            ),
-                            html.Div(
-                                id="ia-sample-tree-slot",
-                                children=render_sample_field_tree(None),
-                            ),
-                        ],
-                        gap="xs",
-                    ),
-                ),
-                dmc.Paper(
-                    withBorder=True,
-                    radius="sm",
-                    p="xs",
-                    children=dmc.Stack(
-                        [
-                            dmc.Group(
-                                [
-                                    dmc.Text("Biểu mẫu bảng đích Dataset", size="xs", fw=600),
-                                    dmc.Button(
-                                        "Gợi ý ánh xạ từ Dataset",
-                                        id="ia-btn-autofill-mapping",
-                                        size="xs",
-                                        variant="default",
-                                        leftSection=DashIconify(icon="lucide:sparkles", width=13),
-                                        disabled=lock["form_locked"],
-                                    ),
-                                ],
-                                justify="space-between",
-                                align="center",
-                            ),
-                            dmc.SimpleGrid(
-                                cols=3,
-                                spacing="xs",
-                                children=[
-                                    dmc.NumberInput(
-                                        id="ia-t-step-order",
-                                        label="Thứ tự bước",
-                                        value=len(initial_targets) + 1,
-                                        min=1,
-                                        max=100,
-                                        size="xs",
-                                    ),
-                                    dmc.TextInput(
-                                        id="ia-t-name",
-                                        label="Tên bảng đích",
-                                        placeholder="Order Header hoặc Order Lines",
-                                        value="",
-                                        size="xs",
-                                    ),
-                                    dmc.Select(
-                                        id="ia-t-dataset-id",
-                                        label="Dataset đích",
-                                        data=dataset_opts,
-                                        value=None,
-                                        searchable=True,
-                                        clearable=True,
-                                        size="xs",
-                                    ),
-                                ],
-                            ),
-                            dmc.SimpleGrid(
-                                cols=3,
-                                spacing="xs",
-                                children=[
-                                    dmc.TextInput(
-                                        id="ia-t-records-path",
-                                        label="Đường dẫn mảng bản ghi",
-                                        placeholder="$ hoặc $.lines[*]",
-                                        value="$",
-                                        size="xs",
-                                        className="ia-mono",
-                                    ),
-                                    dmc.Select(
-                                        id="ia-t-write-action",
-                                        label="Chế độ ghi",
-                                        data=WRITE_ACTION_OPTIONS,
-                                        value=WriteAction.UPSERT.value,
-                                        allowDeselect=False,
-                                        size="xs",
-                                    ),
-                                    dmc.TextInput(
-                                        id="ia-t-event-ver",
-                                        label="Nguồn phiên bản sự kiện",
-                                        placeholder="event_version",
-                                        value="",
-                                        size="xs",
-                                        className="ia-mono",
-                                    ),
-                                ],
-                            ),
-                            dmc.SimpleGrid(
-                                cols=2,
-                                spacing="xs",
-                                children=[
-                                    dmc.TextInput(
-                                        id="ia-t-biz-keys",
-                                        label="Khóa nghiệp vụ",
-                                        placeholder="ORDER_NO, LINE_NO",
-                                        value="",
-                                        size="xs",
-                                        className="ia-mono",
-                                    ),
-                                    dmc.TextInput(
-                                        id="ia-t-parent-keys",
-                                        label="Khóa cha",
-                                        placeholder="ORDER_NO",
-                                        value="",
-                                        size="xs",
-                                        className="ia-mono",
-                                    ),
-                                ],
-                            ),
-                            dmc.SimpleGrid(
-                                cols=2,
-                                spacing="xs",
-                                children=[
-                                    dmc.Textarea(
-                                        id="ia-t-mapping-text",
-                                        label="Ánh xạ cột đích và nguồn",
-                                        placeholder="ORDER_NO=order_no\nCUSTOMER_CODE=customer_code",
-                                        value="",
-                                        minRows=4,
-                                        maxRows=8,
-                                        size="xs",
-                                        className="ia-mono",
-                                    ),
-                                    dmc.Textarea(
-                                        id="ia-t-parent-inherit",
-                                        label="Kế thừa khóa cha",
-                                        placeholder="ORDER_NO=order_no",
-                                        value="",
-                                        minRows=4,
-                                        maxRows=8,
-                                        size="xs",
-                                        className="ia-mono",
-                                    ),
-                                ],
-                            ),
-                            dmc.Group(
-                                [
-                                    dmc.Button(
-                                        "Thêm bảng đích",
-                                        id="ia-btn-save-target",
-                                        size="xs",
-                                        color="primary",
-                                        variant="light",
-                                        leftSection=DashIconify(icon="lucide:plus", width=13),
-                                        disabled=lock["form_locked"],
-                                    ),
-                                    dmc.Button(
-                                        "Hủy sửa đích",
-                                        id="ia-btn-cancel-target",
-                                        size="xs",
-                                        variant="subtle",
-                                        color="gray",
-                                    ),
-                                ],
-                                gap="xs",
-                            ),
-                        ],
-                        gap="xs",
-                    ),
-                ),
-                html.Div(
-                    id="ia-targets-list-slot",
-                    children=render_targets_list(
+                    id="ia-mv-summary-slot",
+                    children=render_mapping_validate_summary(
+                        initial_rules,
                         initial_targets,
+                        initial_post_action,
                         dataset_map=dataset_map,
                         disabled=lock["form_locked"],
                     ),
@@ -1870,14 +1234,9 @@ def layout(**_: Any) -> Any:
                                                         leftSection=DashIconify(icon="lucide:sliders-horizontal", width=13),
                                                     ),
                                                     dmc.TabsTab(
-                                                        "Luật Validate",
-                                                        value="rules",
-                                                        leftSection=DashIconify(icon="lucide:shield-check", width=13),
-                                                    ),
-                                                    dmc.TabsTab(
-                                                        "Mapping Cha–Con",
-                                                        value="mapping",
-                                                        leftSection=DashIconify(icon="lucide:table-properties", width=13),
+                                                        "Mapping & Validate",
+                                                        value="mapping_validate",
+                                                        leftSection=DashIconify(icon="lucide:git-merge", width=13),
                                                     ),
                                                     dmc.TabsTab(
                                                         "cURL & Tích hợp",
@@ -1887,8 +1246,7 @@ def layout(**_: Any) -> Any:
                                                 ],
                                             ),
                                             subtab_general,
-                                            subtab_rules,
-                                            subtab_mapping,
+                                            subtab_mapping_validate,
                                             subtab_curl,
                                         ],
                                     ),
@@ -1943,6 +1301,7 @@ def layout(**_: Any) -> Any:
                             data=api_select_opts,
                             value=initial_dr_api_val,
                             searchable=True,
+                            allowDeselect=False,
                             size="xs",
                             w=240,
                         ),
@@ -2366,8 +1725,7 @@ def layout(**_: Any) -> Any:
             dcc.Store(id="ia-selected-api-store", data=initial_api_detail),
             dcc.Store(id="ia-rules-store", data=initial_rules),
             dcc.Store(id="ia-targets-store", data=initial_targets),
-            dcc.Store(id="ia-target-edit-idx-store", data=None),
-            dcc.Store(id="ia-sample-tree-store", data=None),
+            dcc.Store(id="ia-post-action-store", data=initial_post_action),
             dcc.Store(
                 id="ia-lock-state-store",
                 data={
@@ -2414,6 +1772,7 @@ def layout(**_: Any) -> Any:
                 ],
             ),
             *modals_list,
+            render_inbound_visual_mapper_modal(),
         ],
     )
 
@@ -2518,20 +1877,6 @@ def cb_toggle_auth_fields(auth_type: str | None) -> tuple[dict[str, str], dict[s
 
 
 @callback(
-    Output("ia-rule-wrap-field", "style"),
-    Output("ia-rule-wrap-conditional", "style"),
-    Output("ia-rule-wrap-cross", "style"),
-    Output("ia-rule-wrap-ref", "style"),
-    Input("ia-rule-kind", "value"),
-    prevent_initial_call=True,
-)
-def cb_toggle_rule_kind_fields(
-    rule_kind: str | None,
-) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
-    return _rule_kind_styles(rule_kind)
-
-
-@callback(
     Output("ia-lock-state-store", "data"),
     Output("ia-btn-save-api", "disabled"),
     Output("ia-btn-toggle-active", "disabled"),
@@ -2539,10 +1884,6 @@ def cb_toggle_rule_kind_fields(
     Output("ia-btn-toggle-active", "color"),
     Output("ia-btn-rotate-secret", "disabled"),
     Output("ia-btn-delete-api", "disabled"),
-    Output("ia-rule-records-path", "disabled"),
-    Output("ia-btn-add-rule", "disabled"),
-    Output("ia-btn-save-target", "disabled"),
-    Output("ia-btn-autofill-mapping", "disabled"),
     *[Output(fid, "disabled") for fid in _API_FORM_FIELD_IDS],
     Input("ia-selected-api-store", "data"),
     State("ia-perms-store", "data"),
@@ -2555,7 +1896,7 @@ def cb_sync_api_lock_states(
     prev_lock_state: Mapping[str, Any] | None,
 ) -> tuple[Any, ...]:
     """Đồng bộ trạng thái khóa SEC-001 với ngắn mạch prev == next theo UI-015."""
-    total_out = 11 + len(_API_FORM_FIELD_IDS)
+    total_out = 7 + len(_API_FORM_FIELD_IDS)
     can_edit = bool((perms or {}).get("can_edit", False))
     flags = compute_api_lock_flags(detail, can_edit=can_edit)
     next_state = {
@@ -2578,10 +1919,6 @@ def cb_sync_api_lock_states(
         flags["toggle_color"],
         flags["rotate_disabled"],
         flags["delete_disabled"],
-        flags["form_locked"],
-        flags["form_locked"],
-        flags["form_locked"],
-        flags["form_locked"],
         *field_disabled,
     )
 
@@ -2697,13 +2034,13 @@ def _apply_detail_to_outputs(
 ) -> tuple[Any, ...]:
     rules = _normalize_rules_dict(detail.get("validation_rules"))
     targets = list(detail.get("targets") or [])
+    post_act = _normalize_post_action_dict(detail.get("post_action_config"))
     return (
         dict(detail),
         _render_detail_status_header(detail),
         rules,
-        rules["records_path"],
         targets,
-        None,
+        post_act,
         grid_out,
         del_modal_open,
         del_summary,
@@ -2720,9 +2057,8 @@ def _apply_detail_to_outputs(
     Output("ia-selected-api-store", "data", allow_duplicate=True),
     Output("ia-detail-status-slot", "children", allow_duplicate=True),
     Output("ia-rules-store", "data", allow_duplicate=True),
-    Output("ia-rule-records-path", "value", allow_duplicate=True),
     Output("ia-targets-store", "data", allow_duplicate=True),
-    Output("ia-target-edit-idx-store", "data", allow_duplicate=True),
+    Output("ia-post-action-store", "data", allow_duplicate=True),
     Output("ia-apis-grid-store", "data", allow_duplicate=True),
     Output("ia-delete-api-modal", "opened", allow_duplicate=True),
     Output("ia-delete-api-summary", "children", allow_duplicate=True),
@@ -2745,7 +2081,7 @@ def cb_api_select_or_row_action(
     row_trigger: Mapping[str, Any] | None,
     nonce: int | None = None,
 ) -> tuple[Any, ...]:
-    total_out = 14 + len(_API_FORM_FIELD_IDS)
+    total_out = 13 + len(_API_FORM_FIELD_IDS)
     trig = dash_ctx.triggered_id
     ctx = get_current_ctx()
     if ctx is None:
@@ -2771,7 +2107,7 @@ def cb_api_select_or_row_action(
 
     def _err_tuple(toast: dict[str, Any]) -> tuple[Any, ...]:
         arr: list[Any] = [no_update] * total_out
-        arr[10] = [toast]
+        arr[9] = [toast]
         return tuple(arr)
 
     if action in ("select", "edit"):
@@ -2843,12 +2179,12 @@ def cb_api_select_or_row_action(
         code = str(cur_res.data.get("code") or "")
         name = str(cur_res.data.get("name") or "")
         arr: list[Any] = [no_update] * total_out
-        arr[7] = True
-        arr[8] = (
+        arr[6] = True
+        arr[7] = (
             f"Xác nhận xóa Inbound API {code} — {name}. Cấu hình API, bảng ánh xạ đích và lịch sử log sẽ bị xóa; "
             "dữ liệu đã ghi trong các bảng Dataset vẫn được giữ nguyên."
         )
-        arr[9] = {"id": api_id, "code": code, "name": name}
+        arr[8] = {"id": api_id, "code": code, "name": name}
         return tuple(arr)
 
     return (no_update,) * total_out
@@ -2875,8 +2211,8 @@ def cb_api_select_or_row_action(
     Input("ia-btn-rotate-secret", "n_clicks"),
     State("ia-selected-api-store", "data"),
     State("ia-rules-store", "data"),
-    State("ia-rule-records-path", "value"),
     State("ia-targets-store", "data"),
+    State("ia-post-action-store", "data"),
     State("ia-refresh-nonce", "data"),
     *[
         State(fid, "checked" if fid in _API_SWITCH_FIELD_IDS else "value")
@@ -2890,8 +2226,8 @@ def cb_api_save_and_lifecycle(
     rotate_clicks: int | None,
     current_detail: Mapping[str, Any] | None,
     rules_store: Mapping[str, Any] | None,
-    rules_root_path: str | None,
     targets_store: Sequence[Mapping[str, Any]] | None,
+    post_action_store: Mapping[str, Any] | None,
     nonce: int | None,
     *form_vals: Any,
 ) -> tuple[Any, ...]:
@@ -2935,8 +2271,21 @@ def cb_api_save_and_lifecycle(
         ) = form_vals
 
         rules_payload = _normalize_rules_dict(rules_store)
-        rules_payload["records_path"] = str(rules_root_path or "$").strip() or "$"
+        rules_payload["records_path"] = str(rules_payload.get("records_path") or "$").strip() or "$"
         targets_payload = _prepare_target_dto_list(targets_store)
+        pa_base = dict(post_action_store) if isinstance(post_action_store, Mapping) else {}
+        post_action_payload: dict[str, Any] = {
+            "emit_outbound_event": bool(emit_event),
+            "event_type": str(pa_base.get("event_type") or "INBOUND_API_APPLIED"),
+        }
+        if pa_base.get("pre_write_hook_code"):
+            post_action_payload["pre_write_hook_code"] = pa_base["pre_write_hook_code"]
+        if pa_base.get("post_write_hook_code"):
+            post_action_payload["post_write_hook_code"] = pa_base["post_write_hook_code"]
+        if isinstance(pa_base.get("target_hooks"), Mapping) and pa_base["target_hooks"]:
+            post_action_payload["target_hooks"] = dict(pa_base["target_hooks"])
+        if isinstance(pa_base.get("response_templates"), Mapping) and pa_base["response_templates"]:
+            post_action_payload["response_templates"] = dict(pa_base["response_templates"])
         max_bytes = max(1, min(50, _int_or_default(max_payload_mb, 5))) * 1024 * 1024
 
         common_payload: dict[str, Any] = {
@@ -2961,10 +2310,7 @@ def cb_api_save_and_lifecycle(
             "event_version_col": str(event_ver_col or "").strip() or None,
             "validation_rules": rules_payload,
             "async_validate_on_ingest": bool(async_validate),
-            "post_action_config": {
-                "emit_outbound_event": bool(emit_event),
-                "event_type": "INBOUND_API_APPLIED",
-            },
+            "post_action_config": post_action_payload,
             "max_retries": max(0, min(20, _int_or_default(max_retries, 3))),
             "retention_warn_days": max(1, min(3650, _int_or_default(retention_days, 30))),
             "targets": targets_payload,
@@ -3106,8 +2452,8 @@ def cb_close_secret_modal(close_clicks: int | None) -> tuple[Any, Any]:
     Output("ia-selected-api-store", "data", allow_duplicate=True),
     Output("ia-detail-status-slot", "children", allow_duplicate=True),
     Output("ia-rules-store", "data", allow_duplicate=True),
-    Output("ia-rule-records-path", "value", allow_duplicate=True),
     Output("ia-targets-store", "data", allow_duplicate=True),
+    Output("ia-post-action-store", "data", allow_duplicate=True),
     Output("ia-apis-grid-store", "data", allow_duplicate=True),
     Output("ia-dr-api-select", "data", allow_duplicate=True),
     Output("ia-log-filter-api", "data", allow_duplicate=True),
@@ -3185,6 +2531,7 @@ def cb_delete_api_modal(
             if nd_res.ok and isinstance(nd_res.data, Mapping):
                 next_detail = _strip_api_secrets(nd_res.data) or _blank_api_detail()
         next_rules = _normalize_rules_dict(next_detail.get("validation_rules"))
+        next_pa = _normalize_post_action_dict(next_detail.get("post_action_config"))
         return (
             False,
             "",
@@ -3192,8 +2539,8 @@ def cb_delete_api_modal(
             next_detail,
             _render_detail_status_header(next_detail),
             next_rules,
-            next_rules["records_path"],
             list(next_detail.get("targets") or []),
+            next_pa,
             {"rows": _normalize_api_grid_rows(apis_raw), "can_edit": can_edit, "selected_id": next_id},
             _build_api_select_options(apis_raw, include_all=False),
             _build_api_select_options(apis_raw, include_all=True),
@@ -3205,620 +2552,34 @@ def cb_delete_api_modal(
 
 
 # ---------------------------------------------------------------------------
-# Tab 1 Sub-tab 2 Callbacks: Validation Rules CRUD (UI-015 click-only delete)
+# Tab 1 Sub-tab 2 Callback: Tóm tắt Mapping & Validate (Đồng bộ 0ms với Modal 3 cột)
 # ---------------------------------------------------------------------------
 
 
 @callback(
-    Output("ia-rules-store", "data", allow_duplicate=True),
-    Output("ia-toast-slot", "sendNotifications", allow_duplicate=True),
-    Input("ia-btn-add-rule", "n_clicks"),
-    Input({"type": "ia-rule-del-btn", "group": ALL, "idx": ALL}, "n_clicks"),
-    State("ia-rules-store", "data"),
-    State("ia-selected-api-store", "data"),
-    State("ia-rule-kind", "value"),
-    State("ia-r-field", "value"),
-    State("ia-r-path", "value"),
-    State("ia-r-dtype", "value"),
-    State("ia-r-required", "checked"),
-    State("ia-r-min", "value"),
-    State("ia-r-max", "value"),
-    State("ia-r-regex", "value"),
-    State("ia-r-enum", "value"),
-    State("ia-r-lookup-type", "value"),
-    State("ia-r-cond-name", "value"),
-    State("ia-r-cond-field", "value"),
-    State("ia-r-cond-op", "value"),
-    State("ia-r-cond-val", "value"),
-    State("ia-r-cond-then-req", "value"),
-    State("ia-r-cross-name", "value"),
-    State("ia-r-cross-left", "value"),
-    State("ia-r-cross-op", "value"),
-    State("ia-r-cross-right", "value"),
-    State("ia-r-cross-tol", "value"),
-    State("ia-r-ref-field", "value"),
-    State("ia-r-ref-dataset", "value"),
-    State("ia-r-ref-keycol", "value"),
-    State("ia-r-message", "value"),
-    prevent_initial_call=True,
-)
-def cb_manage_validation_rules(
-    add_clicks: int | None,
-    _del_clicks: list[int | None] | None,
-    current_rules: Mapping[str, Any] | None,
-    current_detail: Mapping[str, Any] | None,
-    rule_kind: str | None,
-    r_field: str | None,
-    r_path: str | None,
-    r_dtype: str | None,
-    r_required: bool | None,
-    r_min: str | None,
-    r_max: str | None,
-    r_regex: str | None,
-    r_enum: str | None,
-    r_lookup_type: str | None,
-    cond_name: str | None,
-    cond_field: str | None,
-    cond_op: str | None,
-    cond_val: str | None,
-    cond_then_req: str | None,
-    cross_name: str | None,
-    cross_left: str | None,
-    cross_op: str | None,
-    cross_right: str | None,
-    cross_tol: str | None,
-    ref_field: str | None,
-    ref_dataset: str | None,
-    ref_keycol: str | None,
-    r_message: str | None,
-) -> tuple[Any, Any]:
-    trig = dash_ctx.triggered_id
-    if not trig:
-        return no_update, no_update
-    if isinstance(trig, dict):
-        if trig.get("type") != "ia-rule-del-btn":
-            return no_update, no_update
-        trig_val = dash_ctx.triggered[0].get("value") if dash_ctx.triggered else None
-        if not trig_val:
-            return no_update, no_update
-    elif trig == "ia-btn-add-rule":
-        if not add_clicks:
-            return no_update, no_update
-    else:
-        return no_update, no_update
-
-    ctx = get_current_ctx()
-    if ctx is None:
-        return no_update, no_update
-    can_edit = bool(has_role(ctx, "ADMIN", "TEMPLATE_OWNER"))
-    flags = compute_api_lock_flags(current_detail, can_edit=can_edit)
-    if flags["form_locked"]:
-        return no_update, [toast_warning("Cấu hình đang bị khóa hoặc bạn không có quyền chỉnh sửa luật.")]
-
-    rules = _normalize_rules_dict(current_rules)
-
-    if isinstance(trig, dict) and trig.get("type") == "ia-rule-del-btn":
-        group = str(trig.get("group") or "")
-        idx = _int_or_default(trig.get("idx"), -1)
-        if group in ("fields", "conditional", "cross_field", "referential") and 0 <= idx < len(rules[group]):
-            rules[group].pop(idx)
-            return rules, [toast_success("Đã xóa luật khỏi bản nháp. Bấm Lưu cấu hình để áp dụng.")]
-        return no_update, no_update
-
-    kind = str(rule_kind or "field").strip().lower()
-    msg = str(r_message or "").strip() or None
-
-    if kind == "field":
-        fld = str(r_field or "").strip()
-        if not fld:
-            return no_update, [toast_warning("Vui lòng nhập tên trường cần kiểm tra.")]
-        rule_obj: dict[str, Any] = {"field": fld, "required": bool(r_required)}
-        if str(r_path or "").strip():
-            rule_obj["records_path"] = str(r_path).strip()
-        if str(r_dtype or "").strip():
-            rule_obj["data_type"] = str(r_dtype).strip().upper()
-        if str(r_min or "").strip():
-            rule_obj["min_value"] = str(r_min).strip()
-        if str(r_max or "").strip():
-            rule_obj["max_value"] = str(r_max).strip()
-        if str(r_regex or "").strip():
-            rule_obj["regex"] = str(r_regex).strip()
-        enum_list = _parse_csv_fields(r_enum)
-        if enum_list:
-            rule_obj["enum"] = enum_list
-        if str(r_lookup_type or "").strip():
-            rule_obj["lookup"] = {"lookup_type": str(r_lookup_type).strip().upper()}
-        if msg:
-            rule_obj["message"] = msg
-        try:
-            validated_field = FieldValidationRule.model_validate(rule_obj)
-        except ValidationError as exc:
-            return no_update, [toast_warning(_format_pydantic_error(exc, "Luật theo trường không hợp lệ."))]
-        rules["fields"].append(validated_field.model_dump(mode="json", exclude_none=True))
-        return rules, [toast_success(f"Đã thêm luật trường {fld}.")]
-
-    if kind == "conditional":
-        name_c = str(cond_name or "").strip()
-        cfld = str(cond_field or "").strip()
-        then_req = _parse_csv_fields(cond_then_req)
-        if not name_c or not cfld or not then_req:
-            return no_update, [toast_warning("Vui lòng nhập tên luật, trường điều kiện và trường bắt buộc khi đúng.")]
-        op_c = str(cond_op or "eq").strip().lower()
-        when_node: dict[str, Any] = {"field": cfld, "op": op_c}
-        if op_c not in ("empty", "not_empty"):
-            raw_v = str(cond_val or "").strip()
-            when_node["value"] = _parse_csv_fields(raw_v) if op_c == "in" else raw_v
-        cond_obj: dict[str, Any] = {
-            "name": name_c,
-            "when": when_node,
-            "then_required": then_req,
-        }
-        if msg:
-            cond_obj["message"] = msg
-        try:
-            validated_cond = ConditionalRule.model_validate(cond_obj)
-        except ValidationError as exc:
-            return no_update, [toast_warning(_format_pydantic_error(exc, "Luật điều kiện không hợp lệ."))]
-        rules["conditional"].append(validated_cond.model_dump(mode="json", exclude_none=True))
-        return rules, [toast_success(f"Đã thêm luật điều kiện {name_c}.")]
-
-    if kind == "cross_field":
-        name_x = str(cross_name or "").strip()
-        left_x = str(cross_left or "").strip()
-        right_x = str(cross_right or "").strip()
-        if not name_x or not left_x or not right_x:
-            return no_update, [toast_warning("Vui lòng nhập đầy đủ tên luật, vế trái và vế phải.")]
-        cross_obj: dict[str, Any] = {
-            "name": name_x,
-            "left": left_x,
-            "op": str(cross_op or "eq").strip().lower(),
-            "right": right_x,
-            "tolerance": str(cross_tol or "0").strip() or "0",
-            "compare_as": "AUTO",
-        }
-        if msg:
-            cross_obj["message"] = msg
-        try:
-            validated_cross = CrossFieldRule.model_validate(cross_obj)
-        except ValidationError as exc:
-            return no_update, [toast_warning(_format_pydantic_error(exc, "Luật đối chiếu chéo không hợp lệ."))]
-        rules["cross_field"].append(validated_cross.model_dump(mode="json", exclude_none=True))
-        return rules, [toast_success(f"Đã thêm luật đối chiếu {name_x}.")]
-
-    if kind == "referential":
-        rfld = str(ref_field or "").strip()
-        rds = str(ref_dataset or "").strip().upper()
-        rcol = str(ref_keycol or "").strip().upper()
-        if not rfld or not rds or not rcol:
-            return no_update, [toast_warning("Vui lòng nhập trường khóa ngoại, Dataset cha và cột khóa cha.")]
-        ref_obj: dict[str, Any] = {
-            "field": rfld,
-            "dataset_code": rds,
-            "key_col": rcol,
-            "exclude_deleted": True,
-        }
-        if msg:
-            ref_obj["message"] = msg
-        try:
-            validated_ref = ReferentialCheckRule.model_validate(ref_obj)
-        except ValidationError as exc:
-            return no_update, [toast_warning(_format_pydantic_error(exc, "Luật đối chiếu khóa cha không hợp lệ."))]
-        rules["referential"].append(validated_ref.model_dump(mode="json", exclude_none=True))
-        return rules, [toast_success(f"Đã thêm luật khóa cha tới {rds}.{rcol}.")]
-
-    return no_update, no_update
-
-
-@callback(
-    Output("ia-rules-list-slot", "children"),
+    Output("ia-mv-summary-slot", "children"),
     Input("ia-rules-store", "data"),
-    Input("ia-selected-api-store", "data"),
-    State("ia-perms-store", "data"),
-    prevent_initial_call=True,
-)
-def cb_render_rules_list(
-    rules: Mapping[str, Any] | None,
-    detail: Mapping[str, Any] | None,
-    perms: Mapping[str, Any] | None,
-) -> Any:
-    can_edit = bool((perms or {}).get("can_edit", False))
-    flags = compute_api_lock_flags(detail, can_edit=can_edit)
-    return render_validation_rules_list(rules, disabled=flags["form_locked"])
-
-
-# ---------------------------------------------------------------------------
-# Tab 1 Sub-tab 3 Callbacks: Sample JSON Tree & Multi-Target Cha–Con CRUD
-# ---------------------------------------------------------------------------
-
-
-@callback(
-    Output("ia-sample-tree-store", "data", allow_duplicate=True),
-    Output("ia-sample-tree-slot", "children", allow_duplicate=True),
-    Output("ia-toast-slot", "sendNotifications", allow_duplicate=True),
-    Input("ia-btn-parse-sample", "n_clicks"),
-    State("ia-sample-json-input", "value"),
-    prevent_initial_call=True,
-)
-def cb_parse_sample_json(
-    n_clicks: int | None,
-    raw_text: str | None,
-) -> tuple[Any, Any, Any]:
-    if not n_clicks:
-        return no_update, no_update, no_update
-    text_in = str(raw_text or "").strip()
-    if not text_in:
-        return no_update, no_update, [toast_warning("Vui lòng dán JSON mẫu trước khi phân tích.")]
-    try:
-        tree = extract_sample_field_tree(text_in)
-    except ValueError as exc:
-        return no_update, no_update, [toast_error(_clean_msg(exc, "JSON mẫu không hợp lệ."))]
-    return (
-        tree,
-        render_sample_field_tree(tree),
-        [toast_success(f"Đã phân tích {len(tree.get('root_fields') or [])} trường gốc và {len(tree.get('array_targets') or [])} mảng con.")],
-    )
-
-
-@callback(
-    Output("ia-t-mapping-text", "value", allow_duplicate=True),
-    Output("ia-t-biz-keys", "value", allow_duplicate=True),
-    Output("ia-toast-slot", "sendNotifications", allow_duplicate=True),
-    Input("ia-btn-autofill-mapping", "n_clicks"),
-    State("ia-t-dataset-id", "value"),
-    State("ia-t-records-path", "value"),
-    State("ia-t-biz-keys", "value"),
-    State("ia-meta-store", "data"),
-    State("ia-sample-tree-store", "data"),
-    prevent_initial_call=True,
-)
-def cb_autofill_target_mapping(
-    n_clicks: int | None,
-    dataset_id_raw: str | int | None,
-    records_path: str | None,
-    current_biz_keys: str | None,
-    meta: Mapping[str, Any] | None,
-    sample_tree: Mapping[str, Any] | None,
-) -> tuple[Any, Any, Any]:
-    if not n_clicks:
-        return no_update, no_update, no_update
-    if not dataset_id_raw:
-        return no_update, no_update, [toast_warning("Vui lòng chọn Dataset đích trước khi gợi ý ánh xạ.")]
-
-    ds_map = _dataset_map_from_meta(meta)
-    ds = ds_map.get(_int_or_default(dataset_id_raw, 0))
-    if ds is None:
-        return no_update, no_update, [toast_warning("Không tìm thấy thông tin cột cho Dataset đã chọn.")]
-
-    # Thu thập danh sách đường dẫn ứng viên từ cây JSON mẫu theo records_path
-    rec_path = str(records_path or "$").strip() or "$"
-    candidate_fields: list[str] = []
-    if isinstance(sample_tree, Mapping):
-        if rec_path in ("$", "$[*]"):
-            candidate_fields = [
-                str(f.get("path") or "")
-                for f in (sample_tree.get("root_fields") or [])
-                if isinstance(f, Mapping) and f.get("path")
-            ]
-        else:
-            for arr in sample_tree.get("array_targets") or []:
-                if isinstance(arr, Mapping) and str(arr.get("records_path") or "") == rec_path:
-                    candidate_fields = [
-                        str(f.get("path") or "")
-                        for f in (arr.get("fields") or [])
-                        if isinstance(f, Mapping) and f.get("path")
-                    ]
-                    break
-            if not candidate_fields:
-                candidate_fields = [
-                    str(f.get("path") or "")
-                    for f in (sample_tree.get("root_fields") or [])
-                    if isinstance(f, Mapping) and f.get("path")
-                ]
-
-    by_leaf_lower: dict[str, str] = {}
-    for path_str in candidate_fields:
-        leaf = path_str.split(".")[-1].lower()
-        by_leaf_lower.setdefault(leaf, path_str)
-
-    lines: list[str] = []
-    for col in ds.get("columns") or []:
-        if not isinstance(col, Mapping):
-            continue
-        cname = str(col.get("col_name") or "").strip().upper()
-        if not cname:
-            continue
-        src = by_leaf_lower.get(cname.lower(), cname.lower())
-        lines.append(f"{cname}={src}")
-
-    next_bkeys: Any = no_update
-    if not str(current_biz_keys or "").strip():
-        bks = [str(k).upper() for k in (ds.get("business_keys") or []) if str(k).strip()]
-        if bks:
-            next_bkeys = ", ".join(bks)
-
-    return (
-        "\n".join(lines),
-        next_bkeys,
-        [toast_success(f"Đã gợi ý ánh xạ cho {len(lines)} cột của Dataset {ds.get('code', '')}.")],
-    )
-
-
-@callback(
-    Output("ia-targets-store", "data", allow_duplicate=True),
-    Output("ia-target-edit-idx-store", "data", allow_duplicate=True),
-    Output("ia-t-step-order", "value", allow_duplicate=True),
-    Output("ia-t-name", "value", allow_duplicate=True),
-    Output("ia-t-dataset-id", "value", allow_duplicate=True),
-    Output("ia-t-records-path", "value", allow_duplicate=True),
-    Output("ia-t-write-action", "value", allow_duplicate=True),
-    Output("ia-t-biz-keys", "value", allow_duplicate=True),
-    Output("ia-t-parent-keys", "value", allow_duplicate=True),
-    Output("ia-t-parent-inherit", "value", allow_duplicate=True),
-    Output("ia-t-event-ver", "value", allow_duplicate=True),
-    Output("ia-t-mapping-text", "value", allow_duplicate=True),
-    Output("ia-btn-save-target", "children", allow_duplicate=True),
-    Output("ia-toast-slot", "sendNotifications", allow_duplicate=True),
-    Input("ia-btn-save-target", "n_clicks"),
-    Input("ia-btn-cancel-target", "n_clicks"),
-    Input({"type": "ia-tgt-edit-btn", "idx": ALL}, "n_clicks"),
-    Input({"type": "ia-tgt-del-btn", "idx": ALL}, "n_clicks"),
-    State("ia-targets-store", "data"),
-    State("ia-target-edit-idx-store", "data"),
-    State("ia-selected-api-store", "data"),
-    State("ia-meta-store", "data"),
-    State("ia-t-step-order", "value"),
-    State("ia-t-name", "value"),
-    State("ia-t-dataset-id", "value"),
-    State("ia-t-records-path", "value"),
-    State("ia-t-write-action", "value"),
-    State("ia-t-biz-keys", "value"),
-    State("ia-t-parent-keys", "value"),
-    State("ia-t-parent-inherit", "value"),
-    State("ia-t-event-ver", "value"),
-    State("ia-t-mapping-text", "value"),
-    prevent_initial_call=True,
-)
-def cb_manage_targets(
-    save_clicks: int | None,
-    cancel_clicks: int | None,
-    _edit_clicks: list[int | None] | None,
-    _del_clicks: list[int | None] | None,
-    current_targets: Sequence[Mapping[str, Any]] | None,
-    edit_idx: int | None,
-    current_detail: Mapping[str, Any] | None,
-    meta: Mapping[str, Any] | None,
-    step_order: Any,
-    t_name: str | None,
-    t_dataset_id: str | int | None,
-    t_records_path: str | None,
-    t_write_action: str | None,
-    t_biz_keys: str | None,
-    t_parent_keys: str | None,
-    t_parent_inherit: str | None,
-    t_event_ver: str | None,
-    t_mapping_text: str | None,
-) -> tuple[Any, ...]:
-    total_out = 14
-    trig = dash_ctx.triggered_id
-    if not trig:
-        return (no_update,) * total_out
-    if isinstance(trig, dict):
-        if trig.get("type") not in ("ia-tgt-edit-btn", "ia-tgt-del-btn"):
-            return (no_update,) * total_out
-        trig_val = dash_ctx.triggered[0].get("value") if dash_ctx.triggered else None
-        if not trig_val:
-            return (no_update,) * total_out
-    elif trig == "ia-btn-save-target":
-        if not save_clicks:
-            return (no_update,) * total_out
-    elif trig == "ia-btn-cancel-target":
-        if not cancel_clicks:
-            return (no_update,) * total_out
-    else:
-        return (no_update,) * total_out
-
-    ctx = get_current_ctx()
-    if ctx is None:
-        return (no_update,) * total_out
-
-    targets = [dict(t) for t in (current_targets or ()) if isinstance(t, Mapping)]
-
-    if trig == "ia-btn-cancel-target":
-        return (
-            no_update,
-            None,
-            len(targets) + 1,
-            "",
-            None,
-            "$",
-            WriteAction.UPSERT.value,
-            "",
-            "",
-            "",
-            "",
-            "",
-            "Thêm bảng đích",
-            no_update,
-        )
-
-    can_edit = bool(has_role(ctx, "ADMIN", "TEMPLATE_OWNER"))
-    flags = compute_api_lock_flags(current_detail, can_edit=can_edit)
-    if flags["form_locked"]:
-        arr: list[Any] = [no_update] * total_out
-        arr[13] = [toast_warning("Cấu hình đang bị khóa hoặc bạn không có quyền chỉnh sửa bảng đích.")]
-        return tuple(arr)
-
-    if isinstance(trig, dict):
-        idx = _int_or_default(trig.get("idx"), -1)
-        if not (0 <= idx < len(targets)):
-            return (no_update,) * total_out
-
-        if trig.get("type") == "ia-tgt-edit-btn":
-            tgt = targets[idx]
-            return (
-                no_update,
-                idx,
-                _int_or_default(tgt.get("step_order"), idx + 1),
-                str(tgt.get("target_name") or ""),
-                str(tgt.get("target_dataset_id")) if tgt.get("target_dataset_id") else None,
-                str(tgt.get("records_path") or "$"),
-                str(tgt.get("write_action_default") or WriteAction.UPSERT.value),
-                ", ".join(str(c) for c in (tgt.get("business_key_cols") or [])),
-                ", ".join(str(c) for c in (tgt.get("parent_key_cols") or [])),
-                _format_kv_lines(tgt.get("parent_key_inherit")),
-                str(tgt.get("event_version_source") or ""),
-                _format_kv_lines(tgt.get("field_mapping")),
-                "Cập nhật bảng đích",
-                no_update,
-            )
-
-        if trig.get("type") == "ia-tgt-del-btn":
-            removed = targets.pop(idx)
-            next_edit = None if edit_idx == idx else (edit_idx - 1 if edit_idx is not None and edit_idx > idx else edit_idx)
-            return (
-                targets,
-                next_edit,
-                len(targets) + 1 if next_edit is None else no_update,
-                "" if next_edit is None else no_update,
-                None if next_edit is None else no_update,
-                "$" if next_edit is None else no_update,
-                WriteAction.UPSERT.value if next_edit is None else no_update,
-                "" if next_edit is None else no_update,
-                "" if next_edit is None else no_update,
-                "" if next_edit is None else no_update,
-                "" if next_edit is None else no_update,
-                "" if next_edit is None else no_update,
-                "Thêm bảng đích" if next_edit is None else no_update,
-                [toast_success(f"Đã xóa bảng đích {removed.get('target_name', '')}.")],
-            )
-
-    if trig == "ia-btn-save-target":
-        name_clean = str(t_name or "").strip()
-        ds_id = _int_or_default(t_dataset_id, 0)
-        fmap = _parse_kv_lines(t_mapping_text)
-        if not name_clean or ds_id <= 0 or not fmap:
-            arr = [no_update] * total_out
-            arr[13] = [toast_warning("Vui lòng nhập tên bảng đích, chọn Dataset và khai báo ít nhất 1 dòng ánh xạ cột.")]
-            return tuple(arr)
-
-        ds_map = _dataset_map_from_meta(meta)
-        ds_meta = ds_map.get(ds_id)
-        existing_tgt: Mapping[str, Any] | None = (
-            targets[edit_idx] if edit_idx is not None and 0 <= edit_idx < len(targets) else None
-        )
-        new_tgt: dict[str, Any] = {
-            "step_order": max(1, _int_or_default(step_order, len(targets) + 1)),
-            "target_name": name_clean,
-            "target_dataset_id": ds_id,
-            "dataset_code": str(ds_meta["code"]) if ds_meta else None,
-            "table_name": str(ds_meta["table_name"]) if ds_meta else None,
-            "records_path": str(t_records_path or "$").strip() or "$",
-            "write_action_default": str(t_write_action or WriteAction.UPSERT.value).upper(),
-            "business_key_cols": _parse_csv_cols(t_biz_keys),
-            "parent_key_cols": _parse_csv_cols(t_parent_keys),
-            "parent_key_inherit": _parse_kv_lines(t_parent_inherit),
-            "event_version_source": str(t_event_ver or "").strip() or None,
-            "field_mapping": fmap,
-            "dedup_policy": (
-                str(existing_tgt.get("dedup_policy") or "LAST_WINS").upper()
-                if existing_tgt is not None
-                else "LAST_WINS"
-            ),
-            "is_enabled": (
-                bool(existing_tgt.get("is_enabled", True))
-                if existing_tgt is not None
-                else True
-            ),
-        }
-        if existing_tgt is not None and existing_tgt.get("delete_policy_override"):
-            new_tgt["delete_policy_override"] = str(existing_tgt["delete_policy_override"]).upper()
-
-        if existing_tgt is not None and edit_idx is not None:
-            targets[edit_idx] = new_tgt
-            msg = f"Đã cập nhật bảng đích {name_clean}."
-        else:
-            targets.append(new_tgt)
-            msg = f"Đã thêm bảng đích {name_clean}."
-
-        return (
-            targets,
-            None,
-            len(targets) + 1,
-            "",
-            None,
-            "$",
-            WriteAction.UPSERT.value,
-            "",
-            "",
-            "",
-            "",
-            "",
-            "Thêm bảng đích",
-            [toast_success(msg)],
-        )
-
-    return (no_update,) * total_out
-
-
-@callback(
-    Output("ia-target-edit-idx-store", "data", allow_duplicate=True),
-    Output("ia-t-step-order", "value", allow_duplicate=True),
-    Output("ia-t-name", "value", allow_duplicate=True),
-    Output("ia-t-dataset-id", "value", allow_duplicate=True),
-    Output("ia-t-records-path", "value", allow_duplicate=True),
-    Output("ia-t-write-action", "value", allow_duplicate=True),
-    Output("ia-t-biz-keys", "value", allow_duplicate=True),
-    Output("ia-t-parent-keys", "value", allow_duplicate=True),
-    Output("ia-t-parent-inherit", "value", allow_duplicate=True),
-    Output("ia-t-event-ver", "value", allow_duplicate=True),
-    Output("ia-t-mapping-text", "value", allow_duplicate=True),
-    Output("ia-btn-save-target", "children", allow_duplicate=True),
-    Output("ia-sample-json-input", "value"),
-    Output("ia-sample-tree-store", "data", allow_duplicate=True),
-    Output("ia-sample-tree-slot", "children", allow_duplicate=True),
-    Input("ia-selected-api-store", "data"),
-    prevent_initial_call=True,
-)
-def cb_reset_target_editor_on_api_change(detail: Mapping[str, Any] | None) -> tuple[Any, ...]:
-    """Đặt lại biểu mẫu bảng đích và cây JSON mẫu mỗi khi đổi Inbound API đang chọn."""
-    targets = list((detail or {}).get("targets") or []) if isinstance(detail, Mapping) else []
-    return (
-        None,
-        len(targets) + 1,
-        "",
-        None,
-        "$",
-        WriteAction.UPSERT.value,
-        "",
-        "",
-        "",
-        "",
-        "",
-        "Thêm bảng đích",
-        "",
-        None,
-        render_sample_field_tree(None),
-    )
-
-
-@callback(
-    Output("ia-targets-list-slot", "children"),
     Input("ia-targets-store", "data"),
+    Input("ia-post-action-store", "data"),
     Input("ia-selected-api-store", "data"),
     State("ia-meta-store", "data"),
     State("ia-perms-store", "data"),
     prevent_initial_call=True,
 )
-def cb_render_targets_list(
+def cb_render_mapping_validate_summary(
+    rules: Mapping[str, Any] | None,
     targets: Sequence[Mapping[str, Any]] | None,
+    post_action: Mapping[str, Any] | None,
     detail: Mapping[str, Any] | None,
     meta: Mapping[str, Any] | None,
     perms: Mapping[str, Any] | None,
 ) -> Any:
     can_edit = bool((perms or {}).get("can_edit", False))
     flags = compute_api_lock_flags(detail, can_edit=can_edit)
-    return render_targets_list(
+    return render_mapping_validate_summary(
+        rules,
         list(targets or []),
+        post_action,
         dataset_map=_dataset_map_from_meta(meta),
         disabled=flags["form_locked"],
     )
@@ -3833,9 +2594,6 @@ def cb_render_targets_list(
     Output("ia-blueprint-modal", "opened"),
     Output("ia-bp-feedback", "children"),
     Output("ia-meta-store", "data", allow_duplicate=True),
-    Output("ia-t-dataset-id", "data", allow_duplicate=True),
-    Output("ia-r-ref-dataset", "data", allow_duplicate=True),
-    Output("ia-r-lookup-type", "data", allow_duplicate=True),
     Output("ia-apis-grid-store", "data", allow_duplicate=True),
     Output("ia-dr-api-select", "data", allow_duplicate=True),
     Output("ia-dr-api-select", "value", allow_duplicate=True),
@@ -3843,8 +2601,8 @@ def cb_render_targets_list(
     Output("ia-selected-api-store", "data", allow_duplicate=True),
     Output("ia-detail-status-slot", "children", allow_duplicate=True),
     Output("ia-rules-store", "data", allow_duplicate=True),
-    Output("ia-rule-records-path", "value", allow_duplicate=True),
     Output("ia-targets-store", "data", allow_duplicate=True),
+    Output("ia-post-action-store", "data", allow_duplicate=True),
     Output("ia-refresh-nonce", "data", allow_duplicate=True),
     Output("ia-toast-slot", "sendNotifications", allow_duplicate=True),
     *[
@@ -3867,7 +2625,7 @@ def cb_blueprint_modal_actions(
     activate_apis: bool | None,
     nonce: int | None,
 ) -> tuple[Any, ...]:
-    total_out = 17 + len(_API_FORM_FIELD_IDS)
+    total_out = 14 + len(_API_FORM_FIELD_IDS)
     trig = dash_ctx.triggered_id
     ctx = get_current_ctx()
     if ctx is None or not trig:
@@ -3884,7 +2642,7 @@ def cb_blueprint_modal_actions(
     if trig == "ia-btn-open-blueprint" and open_clicks:
         if not can_edit:
             arr = [no_update] * total_out
-            arr[16] = [toast_error("Chỉ Quản trị viên hoặc Chủ mẫu mới được cài bộ mẫu Blueprint.")]
+            arr[13] = [toast_error("Chỉ Quản trị viên hoặc Chủ mẫu mới được cài bộ mẫu Blueprint.")]
             return tuple(arr)
         arr = [no_update] * total_out
         arr[0] = True
@@ -3894,7 +2652,7 @@ def cb_blueprint_modal_actions(
     if trig == "ia-btn-confirm-blueprint" and confirm_clicks:
         if not can_edit:
             arr = [no_update] * total_out
-            arr[16] = [toast_error("Chỉ Quản trị viên hoặc Chủ mẫu mới được cài bộ mẫu Blueprint.")]
+            arr[13] = [toast_error("Chỉ Quản trị viên hoặc Chủ mẫu mới được cài bộ mẫu Blueprint.")]
             return tuple(arr)
         codes = list(selected_bps or [])
         if not codes:
@@ -3907,7 +2665,7 @@ def cb_blueprint_modal_actions(
             msg = _format_service_error(res, "Không thể cài đặt bộ mẫu Blueprint.")
             arr = [no_update] * total_out
             arr[1] = alert_box(message=msg, tone="crit")
-            arr[16] = [toast_error(msg)]
+            arr[13] = [toast_error(msg)]
             return tuple(arr)
 
         counts = res.data.get("counts") or {}
@@ -3915,7 +2673,7 @@ def cb_blueprint_modal_actions(
         meta_data = (
             dict(meta_res.data)
             if meta_res.ok and isinstance(meta_res.data, Mapping)
-            else {"datasets": [], "lookup_types": []}
+            else {"datasets": [], "lookup_types": [], "hooks": []}
         )
         apis_res = list_inbound_apis(ctx)
         apis_raw = list(apis_res.data or []) if apis_res.ok and isinstance(apis_res.data, list) else []
@@ -3926,6 +2684,7 @@ def cb_blueprint_modal_actions(
             if fd_res.ok and isinstance(fd_res.data, Mapping):
                 first_detail = _strip_api_secrets(fd_res.data) or _blank_api_detail()
         first_rules = _normalize_rules_dict(first_detail.get("validation_rules"))
+        first_pa = _normalize_post_action_dict(first_detail.get("post_action_config"))
         summary_msg = (
             f"Đã cài {', '.join(codes)}: tạo mới {int(counts.get('datasets_created') or 0)} Dataset, "
             f"{int(counts.get('apis_created') or 0)} API và {int(counts.get('lookups_created') or 0)} danh mục."
@@ -3934,9 +2693,6 @@ def cb_blueprint_modal_actions(
             False,
             None,
             meta_data,
-            _build_dataset_options(meta_data),
-            _build_dataset_code_options(meta_data),
-            _build_lookup_options(meta_data),
             {"rows": _normalize_api_grid_rows(apis_raw), "can_edit": can_edit, "selected_id": first_id},
             _build_api_select_options(apis_raw, include_all=False),
             str(first_id) if first_id is not None else None,
@@ -3944,8 +2700,8 @@ def cb_blueprint_modal_actions(
             first_detail,
             _render_detail_status_header(first_detail),
             first_rules,
-            first_rules["records_path"],
             list(first_detail.get("targets") or []),
+            first_pa,
             int(nonce or 0) + 1,
             [toast_success(summary_msg, title="Cài bộ mẫu thành công")],
             *_extract_api_form_values(first_detail),
@@ -3956,9 +2712,6 @@ def cb_blueprint_modal_actions(
 
 @callback(
     Output("ia-meta-store", "data", allow_duplicate=True),
-    Output("ia-t-dataset-id", "data", allow_duplicate=True),
-    Output("ia-r-ref-dataset", "data", allow_duplicate=True),
-    Output("ia-r-lookup-type", "data", allow_duplicate=True),
     Output("ia-apis-grid-store", "data", allow_duplicate=True),
     Output("ia-dr-api-select", "data", allow_duplicate=True),
     Output("ia-log-filter-api", "data", allow_duplicate=True),
@@ -3974,26 +2727,23 @@ def cb_global_refresh(
     nonce: int | None,
 ) -> tuple[Any, ...]:
     if not n_clicks:
-        return (no_update,) * 8
+        return (no_update,) * 5
     ctx = get_current_ctx()
     if ctx is None:
-        return (no_update,) * 8
+        return (no_update,) * 5
     can_edit = bool(has_role(ctx, "ADMIN", "TEMPLATE_OWNER"))
 
     meta_res = list_inbound_studio_metadata(ctx)
     meta_data = (
         dict(meta_res.data)
         if meta_res.ok and isinstance(meta_res.data, Mapping)
-        else {"datasets": [], "lookup_types": []}
+        else {"datasets": [], "lookup_types": [], "hooks": []}
     )
     apis_res = list_inbound_apis(ctx)
     apis_raw = list(apis_res.data or []) if apis_res.ok and isinstance(apis_res.data, list) else []
     sel_id = selected_detail.get("id") if isinstance(selected_detail, Mapping) else None
     return (
         meta_data,
-        _build_dataset_options(meta_data),
-        _build_dataset_code_options(meta_data),
-        _build_lookup_options(meta_data),
         {"rows": _normalize_api_grid_rows(apis_raw), "can_edit": can_edit, "selected_id": sel_id},
         _build_api_select_options(apis_raw, include_all=False),
         _build_api_select_options(apis_raw, include_all=True),
@@ -4123,14 +2873,20 @@ def cb_run_dryrun(
         return alert_box(message=err_msg, tone="crit"), [toast_error(err_msg)]
 
     valid = bool(res.data.get("valid", False))
-    toast = (
-        toast_success("Dry-Run hợp lệ (HTTP 200). Không có dữ liệu nào bị ghi vào CSDL.", title="Dry-Run 200")
-        if valid
-        else toast_warning(
-            f"Dry-Run phát hiện {len(res.data.get('validation_errors') or [])} lỗi dữ liệu (HTTP 422).",
+    val_errs_cnt = len(res.data.get("validation_errors") or [])
+    conflict_cnt = int(res.data.get("total_would_conflict") or 0)
+    if valid:
+        toast = toast_success("Dry-Run hợp lệ (HTTP 200). Không có dữ liệu nào bị ghi vào CSDL.", title="Dry-Run 200")
+    elif val_errs_cnt == 0 and conflict_cnt > 0:
+        toast = toast_warning(
+            f"Dry-Run phát hiện {conflict_cnt} xung đột trùng khóa INSERT (HTTP 409).",
+            title="Dry-Run 409",
+        )
+    else:
+        toast = toast_warning(
+            f"Dry-Run phát hiện {val_errs_cnt} lỗi dữ liệu (HTTP 422).",
             title="Dry-Run 422",
         )
-    )
     return render_dry_run_result_panel(res.data), [toast]
 
 

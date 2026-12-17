@@ -14,11 +14,11 @@ from __future__ import annotations
 
 import ast
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal, DivisionByZero, InvalidOperation, Overflow
-from typing import Any
+from typing import Any, cast
 
 from sqlalchemy import Connection, Date, DateTime, Float, Integer, Numeric, select, text
 from sqlalchemy import inspect as sa_inspect
@@ -30,7 +30,10 @@ from app.engine.json_extract import extract_json_path, extract_records
 from app.engine.sql_dialect import quote_identifier
 from app.schemas.dataset import validate_dataset_col_name, validate_dataset_table_name
 from app.schemas.inbound_api import (
+    ALLOWED_ACTIONS,
     VALID_CONDITION_OPS,
+    ActionLiteral,
+    ActionModeConfig,
     CrossFieldRule,
     FieldDataType,
     FieldValidationRule,
@@ -1444,8 +1447,46 @@ def _validate_cross_field_rule(
 
 
 # ---------------------------------------------------------------------------
-# Entry point chính: ``validate_payload``
+# Entry point chính: ``validate_payload`` & phân giải hành động
 # ---------------------------------------------------------------------------
+
+
+def resolve_record_action(
+    record: Mapping[str, Any],
+    *,
+    action_cfg: ActionModeConfig,
+    http_method: str = "POST",
+) -> ActionLiteral:
+    """Phân giải hành động nghiệp vụ (INSERT/UPDATE/UPSERT/DELETE) cho 1 bản ghi JSON."""
+    method_key = (http_method or "POST").strip().upper()
+    if action_cfg.mode == "HTTP_METHOD":
+        return action_cfg.method_map.get(method_key, action_cfg.default_action)
+    if action_cfg.mode == "FIXED":
+        return action_cfg.default_action
+
+    # PAYLOAD_FIELD
+    raw_val = _resolve_field_value(record, action_cfg.action_field)
+    if raw_val is not None and str(raw_val).strip():
+        key = str(raw_val).strip().upper()
+        mapped_val = action_cfg.value_map.get(key)
+        if mapped_val is not None:
+            return mapped_val
+        if key in ALLOWED_ACTIONS:
+            return cast(ActionLiteral, key)
+    return action_cfg.method_map.get(method_key, action_cfg.default_action)
+
+
+def _action_matches(current_action: str | None, apply_on_actions: Sequence[str] | None) -> bool:
+    """Kiểm tra hành động hiện tại có nằm trong phạm vi áp dụng của rule hay không."""
+    if not apply_on_actions or current_action is None:
+        return True
+    act = current_action.strip().upper()
+    allowed = {str(a).strip().upper() for a in apply_on_actions}
+    if act in allowed:
+        return True
+    if act == "UPSERT" and "INSERT" in allowed and "UPDATE" in allowed:
+        return True
+    return False
 
 
 def validate_payload(
@@ -1455,6 +1496,9 @@ def validate_payload(
     conn: Connection | None = None,
     lookup_provider: Callable[[set[str]], Mapping[str, set[str]]] | None = None,
     referential_provider: Callable[[str, str, set[str], bool], set[str]] | None = None,
+    action_config: ActionModeConfig | Mapping[str, Any] | None = None,
+    http_method: str | None = None,
+    row_actions: Sequence[str] | None = None,
 ) -> list[PayloadValidationError]:
     """Validate payload JSON theo 4 tầng cấu hình (Field, Conditional, Cross-field/Sum, Referential)."""
     if config is None:
@@ -1465,19 +1509,78 @@ def validate_payload(
     if not root_records:
         return errors
 
+    eff_action_cfg: ActionModeConfig | None = None
+    if action_config is not None:
+        eff_action_cfg = (
+            action_config
+            if isinstance(action_config, ActionModeConfig)
+            else ActionModeConfig.model_validate(action_config)
+        )
+    elif http_method is not None and row_actions is None:
+        eff_action_cfg = ActionModeConfig(mode="HTTP_METHOD")
+
+    root_action_by_row: dict[int, str] = {}
+    if row_actions is not None:
+        for idx, rec in enumerate(root_records):
+            if idx < len(row_actions) and row_actions[idx]:
+                root_action_by_row[rec.row_index] = str(row_actions[idx]).strip().upper()
+    elif eff_action_cfg is not None:
+        eff_method = http_method or "POST"
+        for rec in root_records:
+            root_action_by_row[rec.row_index] = resolve_record_action(
+                rec.data,
+                action_cfg=eff_action_cfg,
+                http_method=eff_method,
+            )
+
+    def _record_action(rec: _ScopedRecord, *, is_root: bool) -> str | None:
+        if not root_action_by_row:
+            return None
+        if not is_root and eff_action_cfg is not None and eff_action_cfg.mode == "PAYLOAD_FIELD":
+            child_raw = _resolve_field_value(rec.data, eff_action_cfg.action_field)
+            if child_raw is not None and str(child_raw).strip():
+                key = str(child_raw).strip().upper()
+                mapped = eff_action_cfg.value_map.get(key)
+                if mapped is not None:
+                    return mapped
+                if key in ALLOWED_ACTIONS:
+                    return key
+        return root_action_by_row.get(rec.row_index)
+
     compiled_regex_cache: dict[str, re.Pattern[str]] = {}
     compiled_expr_cache: dict[str, _ExprCacheEntry] = {}
-    scoped_cache: dict[str | None, list[_ScopedRecord]] = {None: root_records}
+    scoped_cache: dict[str | None, tuple[list[_ScopedRecord], list[PayloadValidationError]]] = {
+        None: (root_records, [])
+    }
+    emitted_scope_err_keys: set[tuple[str | None, int, str, str]] = set()
 
-    def _get_scoped(records_path: str | None) -> list[_ScopedRecord]:
+    def _get_scoped(
+        records_path: str | None,
+        apply_on_actions: Sequence[str] | None = None,
+    ) -> tuple[list[_ScopedRecord], bool]:
         norm_path = records_path.strip() if records_path else None
         if norm_path in ("", "$"):
             norm_path = None
+        if norm_path is None:
+            return root_records, True
+        if root_action_by_row and apply_on_actions:
+            if not any(
+                _action_matches(root_action_by_row.get(r.row_index), apply_on_actions)
+                for r in root_records
+            ):
+                return [], False
         if norm_path not in scoped_cache:
-            scoped, scope_errs = _extract_scoped_records(root_records, norm_path)
-            errors.extend(scope_errs)
-            scoped_cache[norm_path] = scoped
-        return scoped_cache[norm_path]
+            scoped_cache[norm_path] = _extract_scoped_records(root_records, norm_path)
+        scoped, scope_errs = scoped_cache[norm_path]
+        for s_err in scope_errs:
+            if root_action_by_row and apply_on_actions:
+                if not _action_matches(root_action_by_row.get(s_err.row_index), apply_on_actions):
+                    continue
+            err_key = (norm_path, s_err.row_index, s_err.path, s_err.rule_code)
+            if err_key not in emitted_scope_err_keys:
+                emitted_scope_err_keys.add(err_key)
+                errors.append(s_err)
+        return scoped, False
 
     # Nạp lô toàn bộ Lookup types cần dùng trong 1 truy vấn duy nhất (0 N+1)
     needed_lookup_types = _collect_needed_lookup_types(cfg)
@@ -1489,9 +1592,14 @@ def validate_payload(
         elif conn is not None:
             lookup_map = _load_lookup_map_from_db(conn, needed_lookup_types)
 
-    # Tầng 1: Field-level rules
+    # Tầng 1: Field-level rules (hỗ trợ nhiều rule độc lập cùng field + when + apply_on_actions)
     for f_rule in cfg.fields:
-        for rec in _get_scoped(f_rule.records_path):
+        scoped_recs, is_root = _get_scoped(f_rule.records_path, f_rule.apply_on_actions)
+        for rec in scoped_recs:
+            if not _action_matches(_record_action(rec, is_root=is_root), f_rule.apply_on_actions):
+                continue
+            if f_rule.when is not None and not eval_condition(f_rule.when, rec.data):
+                continue
             errors.extend(
                 _validate_single_field_rule(
                     f_rule,
@@ -1503,7 +1611,11 @@ def validate_payload(
 
     # Tầng 2: Conditional rules (when -> then_required & then_rules)
     for c_rule in cfg.conditional:
-        for rec in _get_scoped(c_rule.records_path):
+        scoped_recs, is_root = _get_scoped(c_rule.records_path, c_rule.apply_on_actions)
+        for rec in scoped_recs:
+            rec_act = _record_action(rec, is_root=is_root)
+            if not _action_matches(rec_act, c_rule.apply_on_actions):
+                continue
             if not eval_condition(c_rule.when, rec.data):
                 continue
             for req_field in c_rule.then_required:
@@ -1523,9 +1635,17 @@ def validate_payload(
                 if sub_rule.records_path:
                     sub_targets, sub_scope_errs = _extract_scoped_records([rec], sub_rule.records_path)
                     errors.extend(sub_scope_errs)
+                    sub_is_root = False
                 else:
                     sub_targets = [rec]
+                    sub_is_root = is_root
                 for target_rec in sub_targets:
+                    if not _action_matches(
+                        _record_action(target_rec, is_root=sub_is_root), sub_rule.apply_on_actions
+                    ):
+                        continue
+                    if sub_rule.when is not None and not eval_condition(sub_rule.when, target_rec.data):
+                        continue
                     errors.extend(
                         _validate_single_field_rule(
                             sub_rule,
@@ -1537,7 +1657,10 @@ def validate_payload(
 
     # Tầng 3: Cross-field & Aggregate rules
     for cf_rule in cfg.cross_field:
-        for rec in _get_scoped(cf_rule.records_path):
+        scoped_recs, is_root = _get_scoped(cf_rule.records_path, cf_rule.apply_on_actions)
+        for rec in scoped_recs:
+            if not _action_matches(_record_action(rec, is_root=is_root), cf_rule.apply_on_actions):
+                continue
             cf_err = _validate_cross_field_rule(
                 cf_rule,
                 rec,
@@ -1555,7 +1678,10 @@ def validate_payload(
             safe_table = validate_dataset_table_name(ref_rule.target_table_name)
             safe_col = validate_dataset_col_name(ref_rule.key_col)
 
-            for rec in _get_scoped(ref_rule.records_path):
+            scoped_recs, is_root = _get_scoped(ref_rule.records_path, ref_rule.apply_on_actions)
+            for rec in scoped_recs:
+                if not _action_matches(_record_action(rec, is_root=is_root), ref_rule.apply_on_actions):
+                    continue
                 if ref_rule.when is not None and not eval_condition(ref_rule.when, rec.data):
                     continue
                 raw_val = _resolve_field_value(rec.data, ref_rule.field)

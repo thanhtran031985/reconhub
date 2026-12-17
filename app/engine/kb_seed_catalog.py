@@ -3356,15 +3356,18 @@ def _blueprint_specs() -> list[dict[str, Any]]:
                 ),
             ],
         },
-        # 31. Inbound Data API Studio — Configurable Data Ingestion & O2C/P2P Blueprints (Tasks 1015, 1016)
+        # 31. Inbound Data API Studio — Configurable Data Ingestion, Visual Mapper & Master–Detail Auto-ID (Tasks 1015, 1016, 1017)
         {
             "code": "SCR_INBOUND_APIS",
-            "title": "Inbound Data API Studio — Cấu hình API Nhận Dữ liệu, Validate Động và Mapping Cha–Con",
+            "title": "Inbound Data API Studio — Cấu hình API Nhận Dữ liệu, Trình thiết kế Mapping & Validate 3 cột và Khóa tự sinh Cha–Con",
             "archetype_code": "INBOUND_API_STUDIO",
-            "ux_pattern": "3-Tab Master-Detail Studio (Cấu hình API & Mapping 4 sub-tab | Chạy thử Dry-Run & Mô phỏng | Nhật ký & Hàng đợi)",
+            "ux_pattern": "3-Tab Master-Detail Studio (Cấu hình API & Mapping 3 sub-tab kèm Modal 3 cột kéo-thả | Chạy thử Dry-Run & Mô phỏng | Nhật ký & Hàng đợi)",
             "routes": ["/inbound-apis"],
             "page_files": ["app/ui/pages/inbound_apis.py"],
-            "ui_components": ["app/ui/components/inbound_api_builders.py"],
+            "ui_components": [
+                "app/ui/components/inbound_api_builders.py",
+                "app/ui/components/inbound_visual_mapper.py",
+            ],
             "menu_codes": ["inbound_apis"],
             "roles": ["ADMIN", "TEMPLATE_OWNER", "OPERATOR", "VIEWER"],
             "tables": [
@@ -3379,6 +3382,8 @@ def _blueprint_specs() -> list[dict[str, Any]]:
             ],
             "engines": [
                 "app.engine.payload_validator",
+                "app.engine.inbound_mapping",
+                "app.engine.inbound_hooks",
                 "app.engine.dataset_writer",
                 "app.engine.json_extract",
             ],
@@ -3400,19 +3405,21 @@ def _blueprint_specs() -> list[dict[str, Any]]:
             ],
             "summary": (
                 "Studio cấu hình endpoint nhận dữ liệu Inbound API không cần viết code mới: hỗ trợ 4 cơ chế xác thực "
-                "(HMAC, Bearer, API Key, OAuth2 Client Credentials), luật kiểm tra động đa tầng, ánh xạ đa bảng Cha–Con, "
-                "cài nhanh bộ mẫu O2C và P2P, mô phỏng Dry-Run 422/DML và theo dõi nhật ký kèm Replay."
+                "(HMAC, Bearer, API Key, OAuth2 Client Credentials), Trình thiết kế Mapping & Validate kéo-thả 3 cột "
+                "kèm xem trước trực tiếp, đa luật Validate theo hành động CRUD, động cơ Mapping 6 nguồn nghiệp vụ "
+                "(0 eval), lan truyền khóa tự sinh Master–Detail ($parent.__ID / AUTO_KEY), cài bộ mẫu O2C và P2P, "
+                "mô phỏng Dry-Run 422/409/DML và nhật ký kèm Replay."
             ),
-            "goal": "Cho phép đội vận hành và chủ mẫu khai báo API nhận dữ liệu ERP/đối tác trực tiếp vào bảng Dataset RECON_DS_* có kiểm tra dữ liệu chặt chẽ, ghi nguyên tử Cha–Con và mô phỏng kiểm thử an toàn trước khi đưa vào vận hành.",
+            "goal": "Cho phép đội vận hành và chủ mẫu khai báo API nhận dữ liệu ERP/đối tác trực tiếp vào bảng Dataset RECON_DS_* bằng giao diện kéo-thả 3 cột, hỗ trợ đầy đủ 6 nguồn nghiệp vụ, đa luật Validate theo trường và hành động, ghi nguyên tử Master–Detail nối bằng ID tự sinh và mô phỏng trực tiếp trước khi đưa vào vận hành.",
             "capabilities": [
-                "Tab Cấu hình API và Mapping: quản trị danh sách Inbound API bằng Tabulator có Saved Views, Ẩn/hiện cột và menu nổi 3 chấm; khung chi tiết hiển thị sơ đồ Pipeline 4 chặng cùng 4 sub-tab (Tổng quan và Auth đủ 4 cơ chế, Luật Validate 4 nhóm, Mapping Cha–Con kèm phân tích JSON mẫu và gợi ý ánh xạ, cURL tích hợp kể cả luồng OAuth2 2 bước).",
-                "Bộ cài mẫu Blueprint idempotent cho hai quy trình ERP chuẩn Order-to-Cash (O2C) và Procure-to-Pay (P2P) gồm Danh mục Lookup, Dataset vật lý và 8 Inbound API phủ đủ 4 cơ chế xác thực.",
-                "Tab Chạy thử Dry-Run và Mô phỏng: nạp bộ dữ liệu mẫu hợp lệ hoặc lỗi 422 theo từng API, chạy thử Dry-Run không ghi DB để xem dự báo INSERT/UPDATE/DELETE/SKIPPED_STALE từng bảng Cha–Con, và nút Gửi thật qua FastAPI dành riêng cho ADMIN.",
-                "Tab Nhật ký và Hàng đợi: lọc theo API, trạng thái và khoảng ngày giờ, xem chi tiết payload/header đã che bí mật cùng danh sách lỗi kiểm tra, phát lại (Replay) bản ghi lỗi và xóa chủ động log cũ (ADMIN).",
+                "Tab Cấu hình API và Mapping: quản trị danh sách Inbound API bằng Tabulator có Saved Views, Ẩn/hiện cột và menu nổi 3 chấm; khung chi tiết hiển thị sơ đồ Pipeline 4 chặng cùng 3 sub-tab gọn (Tổng quan và Auth đủ 4 cơ chế, Mapping và Validate kèm bảng tóm tắt Cha–Con và nút mở Modal kéo-thả 3 cột toàn khung, cURL tích hợp kể cả luồng OAuth2 2 bước).",
+                "Modal Trình thiết kế Mapping và Validate 3 cột (size 95%): Cột trái hiển thị cây Payload JSON có tìm kiếm, thu gọn, badge số luật theo từng trường và panel thêm/sửa/xóa nhiều FieldValidationRule độc lập theo hành động (INSERT/UPDATE/DELETE); Cột giữa chuyển bước Master–Detail, nạp cột vật lý RECON_DATASET_COL, kéo-thả hoặc gán nhanh 6 nguồn (PAYLOAD, CONSTANT, SYSTEM, EXPR, LOOKUP_DERIVE, AUTO_KEY/PARENT_REF), cờ write_on (ALWAYS/INSERT_ONLY/UPDATE_ONLY/IGNORE), Hook whitelist và luật cấp bản ghi; Cột phải chạy Live Preview server-side hiển thị HỢP LỆ / N LỖI 422 / XUNG ĐỘT 409 cùng bản ghi mô phỏng.",
+                "Bộ cài mẫu Blueprint idempotent cho hai quy trình ERP chuẩn Order-to-Cash (O2C minh họa đầy đủ Master–Detail nối bằng $parent.__ID, AUTO_KEY UUIDv7, EXPR, SYSTEM, INSERT_ONLY và đa luật theo action) và Procure-to-Pay (P2P).",
+                "Tab Chạy thử Dry-Run và Mô phỏng và Tab Nhật ký và Hàng đợi: mô phỏng 422/409/DML không ghi DB, Gửi thật qua FastAPI (ADMIN), lọc nhật ký, xem payload/header đã che bí mật, Replay bản ghi lỗi và xóa log cũ theo yêu cầu (ADMIN).",
             ],
             "data_contract": [
-                "Bộ kiểm tra payload động chạy hoàn toàn bằng DSL whitelist thuần Python (không eval), kiểm tra kiểu dữ liệu Decimal cho tiền tệ, danh mục Lookup, điều kiện When/Then, tổng dòng con và khóa cha trong bảng RECON_DS_*.",
-                "Mọi thao tác ghi đa bảng Cha–Con chạy nguyên tử trong một giao dịch duy nhất, chỉ ghi vào bảng RECON_DS_* hợp lệ, hỗ trợ khóa chống trùng Idempotency-Key và chặn ghi đè sự kiện cũ theo EVENT_VERSION.",
+                "Bộ kiểm tra payload động và động cơ Mapping 6 nguồn chạy hoàn toàn bằng DSL/AST whitelist thuần Python (0 eval), hỗ trợ nhiều luật độc lập trên cùng trường JSON, lọc luật theo apply_on_actions và nạp tra cứu LOOKUP_DERIVE theo lô tối đa 500 khóa (0 N+1).",
+                "Mọi thao tác ghi Master–Detail chạy tuần tự trong một giao dịch nguyên tử: ghi Master rồi truy vấn lô không dùng lastrowid (tương thích SQLite và Oracle) để lấy __ID/AUTO_KEY bơm xuống Detail qua $parent.__ID; INSERT trùng khóa trả 409 Conflict; Partial UPDATE phân biệt field vắng mặt (KEEP_OLD) với null tường minh (SET_NULL) và giữ nguyên dòng con nếu không gửi mảng con; DELETE hỗ trợ Cascade xuống Detail.",
             ],
             "security_rules": [
                 "Khóa sửa, xóa và thêm/xóa luật hoặc bảng đích khi API đang bật (IS_ACTIVE='Y') ở cả giao diện lẫn Service theo SEC-001, kèm kiểm tra optimistic lock expected_row_version.",

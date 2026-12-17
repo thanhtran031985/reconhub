@@ -978,71 +978,12 @@ def test_02_auth_crud_rules_mapping_and_curl_studio(
         page.locator("#ia-f-oauth-client-id").fill("e2e-studio-oauth-client")
         page.locator("#ia-f-oauth-scope").fill("e2e:studio:write")
 
-        # --- TC-UI-04: Sub-tab Luật Validate — thêm đủ 4 loại luật & xóa 1 luật (click-only) ---
-        _switch_detail_subtab(page, "Luật Validate")
+        # --- TC-UI-04 & TC-UI-05: Sub-tab gộp Mapping & Validate + Modal 3 cột (Luật 4 nhóm & Mapping Cha–Con) ---
+        _switch_detail_subtab(page, "Mapping & Validate")
+        page.locator("#ia-btn-open-visual-mapper").click()
+        page.locator("#ivm-main-tabs").wait_for(state="visible", timeout=10000)
+        _assert_settled(page, "tc-ui-04:open-visual-mapper")
 
-        # 1) Field rule
-        page.locator("#ia-r-field").fill("order_no")
-        page.locator("#ia-btn-add-rule").click()
-        page.wait_for_function(
-            "() => (document.getElementById('ia-rules-list-slot')?.textContent || '').includes('order_no')",
-            timeout=8000,
-        )
-        _assert_settled(page, "tc-ui-04:add-rule-field")
-
-        # 2) Conditional rule
-        _select_dmc_option(page, "#ia-rule-kind", "Điều kiện rẽ nhánh")
-        page.locator("#ia-rule-wrap-conditional").wait_for(state="visible", timeout=6000)
-        page.locator("#ia-r-cond-name").fill("e2e_cancel_reason")
-        page.locator("#ia-r-cond-field").fill("status")
-        page.locator("#ia-r-cond-val").fill("CANCELLED")
-        page.locator("#ia-r-cond-then-req").fill("cancel_reason")
-        page.locator("#ia-btn-add-rule").click()
-        page.wait_for_function(
-            "() => (document.getElementById('ia-rules-list-slot')?.textContent || '').includes('e2e_cancel_reason')",
-            timeout=8000,
-        )
-        _assert_settled(page, "tc-ui-04:add-rule-conditional")
-
-        # 3) Cross-field rule
-        _select_dmc_option(page, "#ia-rule-kind", "So sánh chéo và Tổng dòng con")
-        page.locator("#ia-rule-wrap-cross").wait_for(state="visible", timeout=6000)
-        page.locator("#ia-r-cross-name").fill("e2e_total_check")
-        page.locator("#ia-r-cross-left").fill("total_amount")
-        page.locator("#ia-r-cross-right").fill("sum(lines.qty * lines.unit_price)")
-        page.locator("#ia-btn-add-rule").click()
-        page.wait_for_function(
-            "() => (document.getElementById('ia-rules-list-slot')?.textContent || '').includes('e2e_total_check')",
-            timeout=8000,
-        )
-        _assert_settled(page, "tc-ui-04:add-rule-cross")
-
-        # 4) Referential rule
-        _select_dmc_option(page, "#ia-rule-kind", "Đối chiếu khóa cha Dataset")
-        page.locator("#ia-rule-wrap-ref").wait_for(state="visible", timeout=6000)
-        page.locator("#ia-r-ref-field").fill("order_no")
-        _select_dmc_option(page, "#ia-r-ref-dataset", "O2C_ORDER", searchable=True)
-        page.locator("#ia-r-ref-keycol").fill("ORDER_NO")
-        page.locator("#ia-btn-add-rule").click()
-        page.wait_for_function(
-            "() => (document.getElementById('ia-rules-list-slot')?.textContent || '').includes('RECON_DS_O2C_ORDER.ORDER_NO')",
-            timeout=8000,
-        )
-        _assert_settled(page, "tc-ui-04:add-rule-referential")
-
-        # Xóa 1 luật (referential) để kiểm chứng không vòng lặp ALL
-        del_rule_btns = page.locator("#ia-rules-list-slot button[id*='ia-rule-del-btn']")
-        before_del_cnt = del_rule_btns.count()
-        assert before_del_cnt == 4
-        del_rule_btns.last.click()
-        page.wait_for_function(
-            "() => document.querySelectorAll(\"#ia-rules-list-slot button[id*='ia-rule-del-btn']\").length === 3",
-            timeout=8000,
-        )
-        _assert_settled(page, "tc-ui-04:delete-rule-click-only")
-
-        # --- TC-UI-05: Sub-tab Mapping Cha–Con (phân tích JSON mẫu, autofill, thêm/sửa/hủy/xóa bảng đích) ---
-        _switch_detail_subtab(page, "Mapping Cha–Con")
         sample_o2c = {
             "order_no": "SO-TREE-01",
             "customer_code": "CUST-01",
@@ -1052,69 +993,86 @@ def test_02_auth_crud_rules_mapping_and_curl_studio(
             "total_amount": "1000000.00",
             "lines": [{"line_no": 1, "sku": "SKU-01", "qty": 2, "unit_price": "500000.00"}],
         }
-        page.locator("#ia-sample-json-input").fill(json.dumps(sample_o2c, ensure_ascii=False, indent=2))
-        page.locator("#ia-btn-parse-sample").click()
+        page.locator("#ivm-tab-btn-json").click()
+        page.locator("#ivm-sample-textarea").wait_for(state="visible", timeout=6000)
+        page.locator("#ivm-sample-textarea").fill(json.dumps(sample_o2c, ensure_ascii=False, indent=2))
+        page.locator("#ivm-btn-parse-sample").click()
+        page.locator("#ivm-btn-goto-mapping").click()
         page.wait_for_function(
             """() => {
-                const txt = document.getElementById('ia-sample-tree-slot')?.textContent || '';
+                const txt = document.getElementById('ivm-src-tree-wrap')?.textContent || '';
                 return txt.includes('$.lines[*]') && txt.includes('order_no');
             }""",
             timeout=8000,
         )
         _assert_settled(page, "tc-ui-05:parse-sample-json")
 
-        # Chọn Dataset O2C_ORDER -> Gợi ý ánh xạ -> Lưu bảng đích -> Sửa -> Hủy sửa -> Xóa
-        page.locator("#ia-t-name").fill("E2E Header Target")
-        _select_dmc_option(page, "#ia-t-dataset-id", "O2C_ORDER", searchable=True)
-        page.locator("#ia-btn-autofill-mapping").click()
-        page.wait_for_function(
-            "() => (document.getElementById('ia-t-mapping-text')?.value || '').includes('ORDER_NO=')",
-            timeout=8000,
-        )
-        _assert_settled(page, "tc-ui-05:autofill-mapping")
+        # 1) Thêm Field rule trực tiếp trên trường order_no qua Popup Master–Detail
+        page.locator("#ivm-src-tree-wrap [data-field-rule-btn='$::order_no']").first.click()
+        page.locator("#ivm-fr-save").wait_for(state="visible", timeout=6000)
+        page.locator("#ivm-fr-message").fill("Thiếu mã đơn hàng")
+        page.locator("#ivm-fr-save").click()
+        page.locator("#ivm-rules-close").click()
+        page.locator("#ivm-rules-overlay.ivm-rules-open").wait_for(state="hidden", timeout=6000)
+        page.wait_for_timeout(150)
 
-        page.locator("#ia-btn-save-target").click()
-        page.wait_for_function(
-            "() => (document.getElementById('ia-targets-list-slot')?.textContent || '').includes('E2E Header Target')",
-            timeout=8000,
-        )
-        _assert_settled(page, "tc-ui-05:save-target")
+        # 2) Thêm Target Header (O2C_ORDER) & gán ánh xạ + thêm rồi xóa Target con tạm
+        page.locator("#ivm-t-name").fill("E2E Header Target")
+        o2c_order_opt = page.locator("#ivm-t-dataset option", has_text="O2C_ORDER —").first.get_attribute("value")
+        assert o2c_order_opt
+        page.locator("#ivm-t-dataset").select_option(o2c_order_opt)
+        page.wait_for_selector("[data-col-name='ORDER_NO']", timeout=6000)
+        page.locator("[data-col-name='ORDER_NO']").click()
+        page.locator("[data-quick-map='order_no']").first.click()
+        page.wait_for_timeout(120)
 
-        # Bấm Sửa trên thẻ bảng đích -> rồi bấm Hủy sửa đích
-        page.locator("#ia-targets-list-slot button[id*='ia-tgt-edit-btn']").first.click()
-        page.wait_for_function(
-            "() => (document.getElementById('ia-t-name')?.value || '') === 'E2E Header Target'",
-            timeout=8000,
-        )
-        _assert_settled(page, "tc-ui-05:edit-target")
+        page.locator("#ivm-btn-add-target").click()
+        page.locator("#ivm-t-name").fill("E2E Temp Child Target")
+        o2c_line_opt = page.locator("#ivm-t-dataset option", has_text="O2C_ORDER_LINE").first.get_attribute("value")
+        assert o2c_line_opt
+        page.locator("#ivm-t-dataset").select_option(o2c_line_opt)
+        page.locator("#ivm-t-rpath").fill("$.lines[*]")
+        page.locator("#ivm-btn-del-target").click()
+        page.wait_for_timeout(120)
 
-        page.locator("#ia-btn-cancel-target").click()
-        page.wait_for_function(
-            "() => (document.getElementById('ia-t-name')?.value || '') === ''",
-            timeout=8000,
-        )
-        _assert_settled(page, "tc-ui-05:cancel-edit-target")
+        # 3) Thêm 3 loại luật cấp bản ghi (Conditional, Cross-field, Referential) rồi xóa Referential qua Popup Master–Detail
+        page.locator("#ivm-btn-open-rules-popup").click()
+        page.locator("#ivm-rules-overlay.ivm-rules-open").wait_for(state="visible", timeout=6000)
+        page.locator("[data-recrule-kind='conditional']").click()
+        page.locator("#ivm-rr-cond-name").wait_for(state="visible", timeout=6000)
+        page.locator("#ivm-rr-cond-name").fill("e2e_cancel_reason")
+        page.locator("#ivm-rr-cond-field").fill("status")
+        page.locator("#ivm-rr-cond-val").fill("CANCELLED")
+        page.locator("#ivm-rr-cond-then").fill("cancel_reason")
+        page.locator("#ivm-rr-add").click()
 
-        # Thêm bảng đích thứ 2 rồi xóa bảng đích thứ 2 để giữ lại 1 bảng đích hợp lệ khi bật API
-        page.locator("#ia-t-name").fill("E2E Temp Child Target")
-        _select_dmc_option(page, "#ia-t-dataset-id", "O2C_ORDER_LINE", searchable=True)
-        page.locator("#ia-t-records-path").fill("$.lines[*]")
-        page.locator("#ia-t-parent-inherit").fill("ORDER_NO=order_no")
-        page.locator("#ia-btn-autofill-mapping").click()
-        _assert_settled(page, "tc-ui-05:autofill-child")
-        page.locator("#ia-btn-save-target").click()
-        page.wait_for_function(
-            "() => (document.getElementById('ia-targets-list-slot')?.textContent || '').includes('E2E Temp Child Target')",
-            timeout=8000,
-        )
-        _assert_settled(page, "tc-ui-05:save-child-target")
+        page.locator("[data-recrule-kind='cross_field']").click()
+        page.locator("#ivm-rr-cross-name").fill("e2e_total_check")
+        page.locator("#ivm-rr-cross-left").fill("total_amount")
+        page.locator("#ivm-rr-cross-right").fill("sum(lines.qty * lines.unit_price)")
+        page.locator("#ivm-rr-add").click()
 
-        page.locator("#ia-targets-list-slot button[id*='ia-tgt-del-btn']").last.click()
+        page.locator("[data-recrule-kind='referential']").click()
+        page.locator("#ivm-rr-ref-field").fill("order_no")
+        page.locator("#ivm-rr-ref-ds").select_option("O2C_ORDER")
+        page.locator("#ivm-rr-ref-key").fill("ORDER_NO")
+        page.locator("#ivm-rr-add").click()
+        page.wait_for_timeout(120)
+
+        # Xóa luật referential đang chọn
+        page.locator("#ivm-rule-btn-delete").click()
+        page.locator("#ivm-rules-close").click()
+        page.locator("#ivm-rules-overlay.ivm-rules-open").wait_for(state="hidden", timeout=6000)
+        page.wait_for_timeout(150)
+
+        # Áp dụng từ Modal 3 cột về sub-tab tóm tắt
+        page.locator("#ivm-btn-apply").click()
+        page.locator("#ivm-btn-apply").wait_for(state="hidden", timeout=8000)
         page.wait_for_function(
-            "() => !(document.getElementById('ia-targets-list-slot')?.textContent || '').includes('E2E Temp Child Target')",
+            "() => (document.getElementById('ia-mv-summary-slot')?.textContent || '').includes('E2E Header Target')",
             timeout=8000,
         )
-        _assert_settled(page, "tc-ui-05:delete-child-target")
+        _assert_settled(page, "tc-ui-05:apply-visual-mapper")
 
         # Quay lại sub-tab Tổng quan & Lưu API mới -> mở Secret Modal 1 lần
         _switch_detail_subtab(page, "Tổng quan & Auth")

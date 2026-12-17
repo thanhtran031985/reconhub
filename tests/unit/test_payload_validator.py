@@ -998,3 +998,181 @@ class TestAstSecurity:
         assert validate_payload(batch, cfg) == []
         # 25 rows x 2 expressions -> must parse each unique expression ONCE (2 calls total, not 50)
         assert len(parse_calls) == 2
+
+
+class TestTask1017MultiRuleAndActionFiltering:
+    def test_multiple_rules_same_field_with_distinct_messages_and_when(self) -> None:
+        cfg = PayloadValidationConfig(
+            fields=[
+                FieldValidationRule(
+                    rule_id="r1",
+                    field="order_no",
+                    required=True,
+                    message="Mã đơn không được rỗng",
+                ),
+                FieldValidationRule(
+                    rule_id="r2",
+                    field="order_no",
+                    min_length=6,
+                    message="Mã đơn tối thiểu 6 ký tự",
+                ),
+                FieldValidationRule(
+                    rule_id="r3",
+                    field="order_no",
+                    regex=r"^SO-\d+$",
+                    when={"field": "order_type", "op": "eq", "value": "STANDARD"},
+                    message="Đơn chuẩn phải có định dạng SO-<số>",
+                ),
+            ]
+        )
+
+        # Violates both r2 (length < 6) and r3 (regex, since order_type == STANDARD)
+        errs = validate_payload({"order_no": "X1", "order_type": "STANDARD"}, cfg)
+        assert len(errs) == 2
+        assert {e.message for e in errs} == {
+            "Mã đơn tối thiểu 6 ký tự",
+            "Đơn chuẩn phải có định dạng SO-<số>",
+        }
+
+        # When order_type != STANDARD, r3 is skipped -> only r2 fires
+        errs_draft = validate_payload({"order_no": "X1", "order_type": "INTERNAL"}, cfg)
+        assert len(errs_draft) == 1
+        assert errs_draft[0].message == "Mã đơn tối thiểu 6 ký tự"
+
+    def test_apply_on_actions_skips_insert_update_rules_on_delete(self) -> None:
+        from app.schemas.inbound_api import ActionModeConfig
+
+        cfg = PayloadValidationConfig(
+            fields=[
+                FieldValidationRule(
+                    field="order_no",
+                    required=True,
+                    apply_on_actions=["INSERT", "UPDATE", "DELETE"],
+                    message="Luôn bắt buộc mã đơn",
+                ),
+                FieldValidationRule(
+                    field="customer_code",
+                    required=True,
+                    apply_on_actions=["INSERT", "UPDATE"],
+                    message="Thiếu mã khách hàng",
+                ),
+                FieldValidationRule(
+                    records_path="$.lines[*]",
+                    field="qty",
+                    required=True,
+                    min_value=Decimal("1"),
+                    apply_on_actions=["INSERT", "UPDATE"],
+                    message="Số lượng phải >= 1",
+                ),
+            ],
+            conditional=[
+                ConditionalRule(
+                    name="vip_note",
+                    when={"field": "tier", "op": "eq", "value": "VIP"},
+                    then_required=["vip_note"],
+                    apply_on_actions=["INSERT", "UPDATE"],
+                )
+            ],
+            cross_field=[
+                CrossFieldRule(
+                    name="sum_check",
+                    left="total_amount",
+                    op="eq",
+                    right="sum(lines.qty * lines.unit_price)",
+                    apply_on_actions=["INSERT", "UPDATE"],
+                )
+            ],
+            referential=[
+                ReferentialCheckRule(
+                    field="customer_code",
+                    dataset_code="O2C_CUST",
+                    key_col="CUST_CODE",
+                    skip_if_null=False,
+                    apply_on_actions=["INSERT", "UPDATE"],
+                )
+            ],
+        )
+
+        action_cfg = ActionModeConfig(mode="PAYLOAD_FIELD", action_field="action")
+
+        # 1. DELETE payload only sends business key (even with non-list lines ignored) -> 0 errors!
+        delete_payload = {"action": "DELETE", "order_no": "SO-001", "tier": "VIP", "lines": "ignored"}
+        ref_calls: list[tuple[str, str]] = []
+
+        def _fake_ref(tbl: str, col: str, keys: set[str], excl: bool) -> set[str]:
+            ref_calls.append((tbl, col))
+            return set()
+
+        errs_del = validate_payload(
+            delete_payload,
+            cfg,
+            action_config=action_cfg,
+            http_method="POST",
+            referential_provider=_fake_ref,
+        )
+        assert errs_del == []
+        assert ref_calls == []  # Referential check wasn't even queried on DELETE
+
+        # 2. DELETE missing order_no still fails because order_no applies to DELETE
+        errs_del_missing = validate_payload(
+            {"action": "DELETE"},
+            cfg,
+            action_config=action_cfg,
+            http_method="POST",
+        )
+        assert len(errs_del_missing) == 1
+        assert errs_del_missing[0].field == "order_no"
+
+        # 3. INSERT missing customer_code & bad line qty fails properly
+        errs_ins = validate_payload(
+            {
+                "action": "INSERT",
+                "order_no": "SO-002",
+                "total_amount": "100",
+                "lines": [{"qty": 0, "unit_price": "10"}],
+            },
+            cfg,
+            action_config=action_cfg,
+            http_method="POST",
+            referential_provider=_fake_ref,
+        )
+        assert {e.field for e in errs_ins} >= {"customer_code", "qty", "total_amount"}
+
+        # 4. UPSERT matches rules configured with ["INSERT", "UPDATE"]
+        errs_ups = validate_payload(
+            {"action": "UPSERT", "order_no": "SO-003"},
+            cfg,
+            action_config=action_cfg,
+            http_method="POST",
+            referential_provider=_fake_ref,
+        )
+        assert any(e.field == "customer_code" for e in errs_ups)
+
+        # 5. HTTP_METHOD DELETE also resolves action = DELETE
+        http_action_cfg = ActionModeConfig(mode="HTTP_METHOD")
+        errs_http_del = validate_payload(
+            {"order_no": "SO-004"},
+            cfg,
+            action_config=http_action_cfg,
+            http_method="DELETE",
+            referential_provider=_fake_ref,
+        )
+        assert errs_http_del == []
+
+    def test_insert_only_rule_skipped_on_update_and_upsert(self) -> None:
+        from app.schemas.inbound_api import ActionModeConfig
+
+        cfg = PayloadValidationConfig(
+            fields=[
+                FieldValidationRule(
+                    field="initial_channel",
+                    required=True,
+                    apply_on_actions=["INSERT"],
+                    message="Kênh khởi tạo bắt buộc khi tạo mới",
+                )
+            ]
+        )
+        action_cfg = ActionModeConfig(mode="PAYLOAD_FIELD", action_field="action")
+        assert len(validate_payload({"action": "INSERT"}, cfg, action_config=action_cfg)) == 1
+        assert validate_payload({"action": "UPDATE"}, cfg, action_config=action_cfg) == []
+        assert validate_payload({"action": "UPSERT"}, cfg, action_config=action_cfg) == []

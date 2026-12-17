@@ -15,10 +15,10 @@ from urllib.parse import parse_qs
 
 from fastapi import APIRouter, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 
 from app.schemas.errors import ErrorCode
-from app.services.inbound_api import ingest_inbound_api_request, issue_inbound_oauth2_token
+from app.services.inbound_api import ingest_inbound_api_request_with_headers, issue_inbound_oauth2_token
 from relay_api.http_utils import TRANSPORT_MAX_BODY_BYTES, read_bounded_body, resolve_engine
 
 router = APIRouter(tags=["Inbound Data API"])
@@ -103,7 +103,7 @@ async def inbound_oauth_token(request: Request) -> JSONResponse:
     return JSONResponse(status_code=status_code, content=payload, headers=_NO_STORE_HEADERS)
 
 
-async def _handle_ingest(api_code: str, http_method: str, request: Request) -> JSONResponse:
+async def _handle_ingest(api_code: str, http_method: str, request: Request) -> Response:
     raw_body = await read_bounded_body(
         request,
         TRANSPORT_MAX_BODY_BYTES,
@@ -112,8 +112,8 @@ async def _handle_ingest(api_code: str, http_method: str, request: Request) -> J
     eng = resolve_engine(request)
     headers = dict(request.headers)
     client_ip: str | None = request.client.host if request.client is not None else None
-    status_code, payload = await run_in_threadpool(
-        ingest_inbound_api_request,
+    status_code, payload, custom_headers = await run_in_threadpool(
+        ingest_inbound_api_request_with_headers,
         eng,
         api_code,
         http_method,
@@ -121,22 +121,27 @@ async def _handle_ingest(api_code: str, http_method: str, request: Request) -> J
         headers,
         client_ip=client_ip,
     )
-    return JSONResponse(status_code=status_code, content=payload, headers=_NO_STORE_HEADERS)
+    no_store_lower = {k.lower() for k in _NO_STORE_HEADERS}
+    safe_custom = {k: v for k, v in custom_headers.items() if k.lower() not in no_store_lower}
+    resp_headers = {**safe_custom, **_NO_STORE_HEADERS}
+    if status_code in (204, 304):
+        return Response(status_code=status_code, headers=resp_headers)
+    return JSONResponse(status_code=status_code, content=payload, headers=resp_headers)
 
 
 @router.post("/api/v1/ingest/{api_code}")
-async def ingest_post(api_code: str, request: Request) -> JSONResponse:
+async def ingest_post(api_code: str, request: Request) -> Response:
     """Tiếp nhận dữ liệu Inbound Data API qua HTTP POST (SYNC 200/422 hoặc ASYNC 202)."""
     return await _handle_ingest(api_code, "POST", request)
 
 
 @router.put("/api/v1/ingest/{api_code}")
-async def ingest_put(api_code: str, request: Request) -> JSONResponse:
+async def ingest_put(api_code: str, request: Request) -> Response:
     """Cập nhật / Upsert dữ liệu Inbound Data API qua HTTP PUT."""
     return await _handle_ingest(api_code, "PUT", request)
 
 
 @router.delete("/api/v1/ingest/{api_code}")
-async def ingest_delete(api_code: str, request: Request) -> JSONResponse:
+async def ingest_delete(api_code: str, request: Request) -> Response:
     """Xóa mềm / Xóa cứng bản ghi Inbound Data API theo khóa nghiệp vụ qua HTTP DELETE."""
     return await _handle_ingest(api_code, "DELETE", request)

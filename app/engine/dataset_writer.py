@@ -602,6 +602,17 @@ def canonical_key_tuple(row: Mapping[str, Any], key_specs: Sequence[DatasetColSp
     return tuple(_canonical_key_value(row.get(spec.col_name), spec.data_type) for spec in key_specs)
 
 
+def normalize_canonical_key_tuple(row: Mapping[str, Any], key_specs: Sequence[DatasetColSpec]) -> tuple[Any, ...]:
+    """Chuẩn hóa giá trị ô theo kiểu cột vật lý (trim chuỗi, parse ngày DD/MM/YYYY, Decimal) trước khi tạo khóa chuẩn."""
+    parts: list[Any] = []
+    for spec in key_specs:
+        raw_val = row.get(spec.col_name)
+        norm_val, err_code, _ = _normalize_dataset_cell(raw_val, spec)
+        eff_val = norm_val if err_code is None else raw_val
+        parts.append(_canonical_key_value(eff_val, spec.data_type))
+    return tuple(parts)
+
+
 _canonical_key_tuple = canonical_key_tuple
 
 
@@ -691,9 +702,17 @@ def _insert_rows_chunked(
     dialect: str,
     chunk_size: int,
     include_lifecycle: bool = False,
+    col_write_on: Mapping[str, str] | None = None,
 ) -> int:
     if not rows:
         return 0
+
+    insert_cols = [
+        c
+        for c in safe_cols
+        if col_write_on is None
+        or str(col_write_on.get(c.col_name, "ALWAYS")).upper() not in ("UPDATE_ONLY", "IGNORE")
+    ]
 
     sys_cols = [
         quote_identifier("__BATCH_ID", dialect),
@@ -712,9 +731,9 @@ def _insert_rows_chunked(
         )
         bind_placeholders.extend([":si_del", ":sd_at", ":sev"])
 
-    biz_cols = [quote_identifier(c.col_name, dialect) for c in safe_cols]
+    biz_cols = [quote_identifier(c.col_name, dialect) for c in insert_cols]
     all_cols_sql = ", ".join(sys_cols + biz_cols)
-    vals_sql = ", ".join(bind_placeholders + [f":b{i}" for i in range(len(safe_cols))])
+    vals_sql = ", ".join(bind_placeholders + [f":b{i}" for i in range(len(insert_cols))])
     insert_stmt = text(f"INSERT INTO {quoted_table} ({all_cols_sql}) VALUES ({vals_sql})")
 
     inserted = 0
@@ -732,7 +751,7 @@ def _insert_rows_chunked(
                 params["si_del"] = "N"
                 params["sd_at"] = None
                 params["sev"] = _normalize_event_version(r.get("__event_version"))
-            for idx, col in enumerate(safe_cols):
+            for idx, col in enumerate(insert_cols):
                 params[f"b{idx}"] = adapt_dataset_bind_value(r.get(col.col_name), str(col.data_type), dialect)
             payload.append(params)
         conn.execute(insert_stmt, payload)
@@ -902,6 +921,119 @@ def fetch_existing_key_states(
     return existing
 
 
+def fetch_rows_by_business_keys(
+    conn: Connection,
+    table_name: str,
+    key_specs: Sequence[DatasetColSpec],
+    key_tuples: Sequence[tuple[Any, ...]],
+    *,
+    select_cols: Sequence[str] = (),
+    active_only: bool = True,
+    chunk_size: int = _ORACLE_IN_CHUNK_LIMIT,
+) -> dict[tuple[Any, ...], dict[str, Any]]:
+    """Truy vấn lô (<= 500 khóa, không dùng lastrowid, tương thích SQLite & Oracle) lấy ``__ID`` & các cột tham chiếu.
+
+    Trả về ánh xạ ``canonical_key_tuple -> {"__ID": int, <COL>: value, ...}``.
+    """
+    safe_table = _safe_table_name(table_name)
+    if not key_specs or not key_tuples:
+        return {}
+    for kspec in key_specs:
+        validate_dataset_col_name(kspec.col_name)
+
+    norm_tuples = _normalize_unique_key_tuples(key_specs, key_tuples)
+    if not norm_tuples:
+        return {}
+
+    dialect = resolve_conn_dialect_name(conn)
+    quoted_table = quote_identifier(safe_table, dialect)
+    include_lifecycle = _table_has_lifecycle_columns(conn, safe_table, dialect)
+    physical_cols = _inspect_physical_table_columns(conn, safe_table, dialect)
+
+    extra_cols: list[str] = []
+    seen_extra: set[str] = {"__ID"} | {k.col_name.upper() for k in key_specs}
+    for raw_c in select_cols:
+        cu = str(raw_c or "").strip().upper()
+        if not cu or cu in seen_extra:
+            continue
+        safe_c = validate_dataset_col_name(cu)
+        if physical_cols is None or safe_c.upper() in physical_cols:
+            seen_extra.add(safe_c.upper())
+            extra_cols.append(safe_c)
+
+    key_col_names = [k.col_name for k in key_specs]
+    select_list = ["__ID"] + key_col_names + extra_cols
+    select_sql = ", ".join(quote_identifier(c, dialect) for c in select_list)
+    q_id = quote_identifier("__ID", dialect)
+    del_filter = (
+        f" AND ({quote_identifier('__IS_DELETED', dialect)} IS NULL "
+        f"OR {quote_identifier('__IS_DELETED', dialect)} <> 'Y')"
+        if (active_only and include_lifecycle)
+        else ""
+    )
+
+    eff_chunk = min(max(1, int(chunk_size)), _ORACLE_IN_CHUNK_LIMIT)
+    out: dict[tuple[Any, ...], dict[str, Any]] = {}
+    for offset in range(0, len(norm_tuples), eff_chunk):
+        chunk_tuples = norm_tuples[offset : offset + eff_chunk]
+        where_clause, params = _build_key_in_clause(key_specs, chunk_tuples, dialect)
+        sql = text(f"SELECT {select_sql} FROM {quoted_table} WHERE {where_clause}{del_filter} ORDER BY {q_id} ASC")
+        for row in conn.execute(sql, params).fetchall():
+            row_dict: dict[str, Any] = {"__ID": int(row[0]) if row[0] is not None else None}
+            key_vals: list[Any] = []
+            for idx, kspec in enumerate(key_specs):
+                raw_kv = row[1 + idx]
+                norm_kv, err_c, _ = _normalize_dataset_cell(raw_kv, kspec)
+                val_kv = norm_kv if err_c is None else raw_kv
+                row_dict[kspec.col_name] = val_kv
+                key_vals.append(_canonical_key_value(val_kv, kspec.data_type))
+            base_extra = 1 + len(key_specs)
+            for e_idx, ecol in enumerate(extra_cols):
+                row_dict[ecol] = row[base_extra + e_idx]
+            out[tuple(key_vals)] = row_dict
+    return out
+
+
+def delete_rows_by_parent_keys(
+    conn: Connection,
+    table_name: str,
+    parent_key_specs: Sequence[DatasetColSpec],
+    parent_key_tuples: Sequence[tuple[Any, ...]],
+    *,
+    batch_id: int,
+    delete_policy: Literal["SOFT_DELETE", "HARD_DELETE"] = "SOFT_DELETE",
+    deleted_at: datetime | None = None,
+    chunk_size: int = _ORACLE_IN_CHUNK_LIMIT,
+) -> int:
+    """Xóa (SOFT/HARD) các dòng bảng con khớp danh sách khóa cha theo lô <= 500 trên cùng Connection/transaction."""
+    safe_table = _safe_table_name(table_name)
+    if not parent_key_specs or not parent_key_tuples:
+        return 0
+    for pspec in parent_key_specs:
+        validate_dataset_col_name(pspec.col_name)
+    norm_tuples = _normalize_unique_key_tuples(parent_key_specs, parent_key_tuples)
+    if not norm_tuples:
+        return 0
+
+    dialect = resolve_conn_dialect_name(conn)
+    quoted_table = quote_identifier(safe_table, dialect)
+    include_lifecycle = _table_has_lifecycle_columns(conn, safe_table, dialect)
+    now_dt = deleted_at if deleted_at is not None else utc_now_naive()
+    now_bind = adapt_dataset_bind_value(now_dt, "DATETIME", dialect)
+    return _delete_rows_by_parent_keys(
+        conn,
+        quoted_table,
+        parent_key_specs,
+        norm_tuples,
+        batch_id=batch_id,
+        deleted_at_bind=now_bind,
+        dialect=dialect,
+        delete_policy=_normalize_delete_policy(delete_policy),
+        include_lifecycle=include_lifecycle,
+        chunk_size=chunk_size,
+    )
+
+
 def count_active_rows_for_keys(
     conn: Connection,
     table_name: str,
@@ -972,61 +1104,94 @@ def _update_rows_by_keys(
     dialect: str,
     include_lifecycle: bool = False,
     update_col_names: set[str] | None = None,
+    col_write_on: Mapping[str, str] | None = None,
+    active_only: bool = False,
 ) -> int:
     if not rows_to_update:
         return 0
 
     key_names = {k.col_name for k in key_specs}
-    non_key_specs = [
+    base_non_key_specs = [
         c
         for c in safe_cols
-        if c.col_name not in key_names and (update_col_names is None or c.col_name in update_col_names)
-    ]
-
-    set_parts: list[str] = [
-        f"{quote_identifier('__BATCH_ID', dialect)} = :sb_id",
-        f"{quote_identifier('__ROW_NO', dialect)} = :sr_no",
-        f"{quote_identifier('__UPDATED_AT', dialect)} = :su_at",
-    ]
-    if include_lifecycle:
-        q_ev = quote_identifier("__EVENT_VERSION", dialect)
-        set_parts.extend(
-            [
-                f"{quote_identifier('__IS_DELETED', dialect)} = 'N'",
-                f"{quote_identifier('__DELETED_AT', dialect)} = NULL",
-                f"{q_ev} = COALESCE(:sev, {q_ev})",
-            ]
+        if c.col_name not in key_names
+        and (update_col_names is None or c.col_name in update_col_names)
+        and (
+            col_write_on is None
+            or str(col_write_on.get(c.col_name, "ALWAYS")).upper() not in ("INSERT_ONLY", "IGNORE")
         )
+    ]
 
-    for idx, col in enumerate(non_key_specs):
-        q_col = quote_identifier(col.col_name, dialect)
-        if col.is_required and update_col_names is not None:
-            set_parts.append(f"{q_col} = COALESCE(:u{idx}, {q_col})")
-        else:
-            set_parts.append(f"{q_col} = :u{idx}")
+    has_per_row_presence = any(r.get("__present_cols") is not None for r in rows_to_update)
+    if not has_per_row_presence:
+        groups: list[tuple[list[DatasetColSpec], list[dict[str, Any]], bool]] = [
+            (base_non_key_specs, list(rows_to_update), update_col_names is not None)
+        ]
+    else:
+        grouped_map: dict[tuple[str, ...], tuple[list[DatasetColSpec], list[dict[str, Any]]]] = {}
+        for r in rows_to_update:
+            p_cols = r.get("__present_cols")
+            if p_cols is None:
+                eff_specs = base_non_key_specs
+            else:
+                eff_specs = [c for c in base_non_key_specs if c.col_name in p_cols]
+            sig = tuple(c.col_name for c in eff_specs)
+            if sig not in grouped_map:
+                grouped_map[sig] = (eff_specs, [])
+            grouped_map[sig][1].append(r)
+        groups = [(specs_g, rows_g, False) for specs_g, rows_g in grouped_map.values()]
 
     where_parts = [f"{quote_identifier(k.col_name, dialect)} = :wk{idx}" for idx, k in enumerate(key_specs)]
-    set_clause = ", ".join(set_parts)
+    if include_lifecycle and active_only:
+        q_del = quote_identifier("__IS_DELETED", dialect)
+        where_parts.append(f"({q_del} IS NULL OR {q_del} <> 'Y')")
     where_clause = " AND ".join(where_parts)
-    update_stmt = text(f"UPDATE {quoted_table} SET {set_clause} WHERE {where_clause}")
 
-    payload: list[dict[str, Any]] = []
-    for r in rows_to_update:
-        params: dict[str, Any] = {
-            "sb_id": int(batch_id),
-            "sr_no": int(r.get("__row_no", 1)),
-            "su_at": updated_at_bind,
-        }
+    total_updated = 0
+    for non_key_specs, grp_rows, legacy_coalesce_req in groups:
+        set_parts: list[str] = [
+            f"{quote_identifier('__BATCH_ID', dialect)} = :sb_id",
+            f"{quote_identifier('__ROW_NO', dialect)} = :sr_no",
+            f"{quote_identifier('__UPDATED_AT', dialect)} = :su_at",
+        ]
         if include_lifecycle:
-            params["sev"] = _normalize_event_version(r.get("__event_version"))
-        for idx, col in enumerate(non_key_specs):
-            params[f"u{idx}"] = adapt_dataset_bind_value(r.get(col.col_name), str(col.data_type), dialect)
-        for idx, kspec in enumerate(key_specs):
-            params[f"wk{idx}"] = adapt_dataset_bind_value(r.get(kspec.col_name), str(kspec.data_type), dialect)
-        payload.append(params)
+            q_ev = quote_identifier("__EVENT_VERSION", dialect)
+            set_parts.extend(
+                [
+                    f"{quote_identifier('__IS_DELETED', dialect)} = 'N'",
+                    f"{quote_identifier('__DELETED_AT', dialect)} = NULL",
+                    f"{q_ev} = COALESCE(:sev, {q_ev})",
+                ]
+            )
 
-    conn.execute(update_stmt, payload)
-    return len(rows_to_update)
+        for idx, col in enumerate(non_key_specs):
+            q_col = quote_identifier(col.col_name, dialect)
+            if col.is_required and (legacy_coalesce_req or has_per_row_presence):
+                set_parts.append(f"{q_col} = COALESCE(:u{idx}, {q_col})")
+            else:
+                set_parts.append(f"{q_col} = :u{idx}")
+
+        set_clause = ", ".join(set_parts)
+        update_stmt = text(f"UPDATE {quoted_table} SET {set_clause} WHERE {where_clause}")
+
+        payload: list[dict[str, Any]] = []
+        for r in grp_rows:
+            params: dict[str, Any] = {
+                "sb_id": int(batch_id),
+                "sr_no": int(r.get("__row_no", 1)),
+                "su_at": updated_at_bind,
+            }
+            if include_lifecycle:
+                params["sev"] = _normalize_event_version(r.get("__event_version"))
+            for idx, col in enumerate(non_key_specs):
+                params[f"u{idx}"] = adapt_dataset_bind_value(r.get(col.col_name), str(col.data_type), dialect)
+            for idx, kspec in enumerate(key_specs):
+                params[f"wk{idx}"] = adapt_dataset_bind_value(r.get(kspec.col_name), str(kspec.data_type), dialect)
+            payload.append(params)
+
+        conn.execute(update_stmt, payload)
+        total_updated += len(grp_rows)
+    return total_updated
 
 
 def _delete_rows_by_keys(
@@ -1621,12 +1786,15 @@ def _execute_action_driven_wave(
     include_lifecycle: bool,
     present_col_names: set[str],
     key_outcomes: _StepKeyOutcomes | None = None,
+    col_write_on: Mapping[str, str] | None = None,
+    strict_insert_conflict: bool = False,
 ) -> tuple[int, int, int, int]:
     """Thực thi 1 wave các dòng ACTION_DRIVEN có khóa phân biệt (<= 500 dòng, 1 SELECT kiểm tra tồn tại)."""
     if not wave_rows:
         return 0, 0, 0, 0
 
-    lookup_rows = [r for r in wave_rows if r.get("__action") in ("UPDATE", "UPSERT", "DELETE")]
+    lookup_actions = ("INSERT", "UPDATE", "UPSERT", "DELETE") if (strict_insert_conflict and key_specs) else ("UPDATE", "UPSERT", "DELETE")
+    lookup_rows = [r for r in wave_rows if r.get("__action") in lookup_actions]
     existing_map = (
         _fetch_existing_state_for_chunk(
             conn,
@@ -1636,19 +1804,29 @@ def _execute_action_driven_wave(
             dialect,
             include_lifecycle=include_lifecycle,
         )
-        if lookup_rows
+        if lookup_rows and key_specs
         else {}
     )
 
     to_insert: list[dict[str, Any]] = []
-    to_update_full: list[dict[str, Any]] = []
+    to_update_full_active: list[dict[str, Any]] = []
+    to_update_full_resurrect: list[dict[str, Any]] = []
     to_update_partial: list[dict[str, Any]] = []
     to_delete: list[dict[str, Any]] = []
+    conflict_keys: list[tuple[Any, ...]] = []
+    seen_insert_keys: set[tuple[Any, ...]] = set()
     skipped_stale = 0
 
     for r in wave_rows:
         act = str(r.get("__action"))
         if act == "INSERT":
+            if strict_insert_conflict and key_specs:
+                kt_ins = _canonical_key_tuple(r, key_specs)
+                ex_ins = existing_map.get(kt_ins)
+                if (ex_ins is not None and ex_ins[1] != "Y") or kt_ins in seen_insert_keys:
+                    conflict_keys.append(kt_ins)
+                    continue
+                seen_insert_keys.add(kt_ins)
             to_insert.append(r)
             if key_outcomes is not None and key_specs:
                 key_outcomes.mark_applied(_canonical_key_tuple(r, key_specs))
@@ -1663,17 +1841,20 @@ def _execute_action_driven_wave(
                 if key_outcomes is not None:
                     key_outcomes.mark_applied(kt)
             else:
-                existing_ev, _ = existing
+                existing_ev, existing_del = existing
                 if compare_event_version(r.get("__event_version"), existing_ev) < 0:
                     skipped_stale += 1
                     if key_outcomes is not None:
                         key_outcomes.mark_skipped_stale(kt)
                 else:
-                    to_update_full.append(r)
+                    if existing_del == "Y":
+                        to_update_full_resurrect.append(r)
+                    else:
+                        to_update_full_active.append(r)
                     if key_outcomes is not None:
                         key_outcomes.mark_applied(kt)
         elif act == "UPDATE":
-            if existing is None:
+            if existing is None or existing[1] == "Y":
                 continue
             existing_ev, _ = existing
             if compare_event_version(r.get("__event_version"), existing_ev) < 0:
@@ -1699,6 +1880,14 @@ def _execute_action_driven_wave(
                 if key_outcomes is not None:
                     key_outcomes.mark_deleted(kt, raw_kt)
 
+    if conflict_keys:
+        preview = ", ".join(str(k) for k in conflict_keys[:10])
+        raise ServiceError(
+            ErrorCode.INGEST_API_CONFLICT,
+            f"Trùng khóa nghiệp vụ khi INSERT ({len(conflict_keys)} khóa đã tồn tại): {preview}",
+            details={"conflicts": [list(k) for k in conflict_keys[:50]]},
+        )
+
     ins_cnt = 0
     upd_cnt = 0
     del_cnt = 0
@@ -1714,18 +1903,35 @@ def _execute_action_driven_wave(
             dialect=dialect,
             chunk_size=_ORACLE_IN_CHUNK_LIMIT,
             include_lifecycle=include_lifecycle,
+            col_write_on=col_write_on,
         )
-    if to_update_full:
+    if to_update_full_active:
         upd_cnt += _update_rows_by_keys(
             conn,
             quoted_table,
             safe_cols,
             key_specs,
-            to_update_full,
+            to_update_full_active,
             batch_id=batch_id,
             updated_at_bind=now_bind,
             dialect=dialect,
             include_lifecycle=include_lifecycle,
+            col_write_on=col_write_on,
+            active_only=True,
+        )
+    if to_update_full_resurrect:
+        upd_cnt += _update_rows_by_keys(
+            conn,
+            quoted_table,
+            safe_cols,
+            key_specs,
+            to_update_full_resurrect,
+            batch_id=batch_id,
+            updated_at_bind=now_bind,
+            dialect=dialect,
+            include_lifecycle=include_lifecycle,
+            col_write_on=col_write_on,
+            active_only=False,
         )
     if to_update_partial:
         upd_cnt += _update_rows_by_keys(
@@ -1739,6 +1945,8 @@ def _execute_action_driven_wave(
             dialect=dialect,
             include_lifecycle=include_lifecycle,
             update_col_names=present_col_names,
+            col_write_on=col_write_on,
+            active_only=True,
         )
     if to_delete:
         del_cnt += _delete_rows_by_keys(
@@ -1779,6 +1987,9 @@ def _write_dataframe_on_conn(
     row_actions: Sequence[str] | None = None,
     event_versions: Sequence[str | None] | None = None,
     delete_policy: Literal["SOFT_DELETE", "HARD_DELETE"] = "SOFT_DELETE",
+    row_present_cols: Sequence[set[str]] | None = None,
+    col_write_on: Mapping[str, str] | None = None,
+    strict_insert_conflict: bool = False,
     _skip_parent_key_tuples: set[tuple[Any, ...]] | None = None,
     _cascade_delete_parent_keys: Mapping[tuple[Any, ...], tuple[Any, ...]] | None = None,
     _key_outcomes: _StepKeyOutcomes | None = None,
@@ -1814,8 +2025,8 @@ def _write_dataframe_on_conn(
             label="khóa nghiệp vụ (business_keys)",
             table_name=safe_table,
         )
-    elif internal_mode == "ACTION_DRIVEN" and eff_bks:
-        # Nếu lô ACTION_DRIVEN toàn INSERT nhưng có khai báo business_keys hợp lệ, vẫn giữ để hỗ trợ REJECT_DUPLICATE
+    elif internal_mode in ("ACTION_DRIVEN", "APPEND") and eff_bks:
+        # Giữ key_specs cho ACTION_DRIVEN toàn INSERT hoặc APPEND strict_insert_conflict
         key_specs = [col_map[k] for k in eff_bks if k in col_map]
 
     eff_pks = list(parent_keys) if parent_keys is not None else []
@@ -1880,6 +2091,9 @@ def _write_dataframe_on_conn(
     if norm_evs is not None:
         for row, ev in zip(all_rows, norm_evs, strict=True):
             row["__event_version"] = ev
+    if row_present_cols is not None and len(row_present_cols) == len(all_rows):
+        for row, pset in zip(all_rows, row_present_cols, strict=True):
+            row["__present_cols"] = set(pset)
 
     total_incoming = len(all_rows)
     now_dt = ingested_at if ingested_at is not None else utc_now_naive()
@@ -1986,6 +2200,33 @@ def _write_dataframe_on_conn(
     eff_in_chunk = min(chunk_size, _ORACLE_IN_CHUNK_LIMIT)
 
     if internal_mode == "APPEND":
+        if strict_insert_conflict and key_specs and all_rows:
+            seen_batch_keys: set[tuple[Any, ...]] = set()
+            conflicts: list[tuple[Any, ...]] = []
+            for offset in range(0, len(all_rows), eff_in_chunk):
+                chunk = all_rows[offset : offset + eff_in_chunk]
+                existing_active = _fetch_existing_state_for_chunk(
+                    conn,
+                    quoted_table,
+                    key_specs,
+                    chunk,
+                    dialect,
+                    include_lifecycle=include_lifecycle,
+                    active_only=True,
+                )
+                for r in chunk:
+                    kt = _canonical_key_tuple(r, key_specs)
+                    if kt in existing_active or kt in seen_batch_keys:
+                        conflicts.append(kt)
+                    else:
+                        seen_batch_keys.add(kt)
+            if conflicts:
+                preview = ", ".join(str(k) for k in conflicts[:10])
+                raise ServiceError(
+                    ErrorCode.INGEST_API_CONFLICT,
+                    f"Trùng khóa nghiệp vụ khi INSERT ({len(conflicts)} khóa đã tồn tại): {preview}",
+                    details={"conflicts": [list(k) for k in conflicts[:50]]},
+                )
         inserted_rows = _insert_rows_chunked(
             conn,
             quoted_table,
@@ -1996,7 +2237,11 @@ def _write_dataframe_on_conn(
             dialect=dialect,
             chunk_size=chunk_size,
             include_lifecycle=include_lifecycle,
+            col_write_on=col_write_on,
         )
+        if _key_outcomes is not None and key_specs:
+            for r in all_rows:
+                _key_outcomes.mark_applied(_canonical_key_tuple(r, key_specs))
 
     elif internal_mode == "UPSERT":
         deduped_rows, intra_stale = (
@@ -2017,18 +2262,22 @@ def _write_dataframe_on_conn(
             )
 
             to_insert: list[dict[str, Any]] = []
-            to_update: list[dict[str, Any]] = []
+            to_update_active: list[dict[str, Any]] = []
+            to_update_resurrect: list[dict[str, Any]] = []
             for r in chunk:
                 kt = _canonical_key_tuple(r, key_specs)
                 existing = existing_map.get(kt)
                 if existing is not None:
-                    existing_ev, _ = existing
+                    existing_ev, existing_del = existing
                     if compare_event_version(r.get("__event_version"), existing_ev) < 0:
                         skipped_stale += 1
                         if _key_outcomes is not None:
                             _key_outcomes.mark_skipped_stale(kt)
                     else:
-                        to_update.append(r)
+                        if existing_del == "Y":
+                            to_update_resurrect.append(r)
+                        else:
+                            to_update_active.append(r)
                         if _key_outcomes is not None:
                             _key_outcomes.mark_applied(kt)
                 else:
@@ -2047,18 +2296,35 @@ def _write_dataframe_on_conn(
                     dialect=dialect,
                     chunk_size=eff_in_chunk,
                     include_lifecycle=include_lifecycle,
+                    col_write_on=col_write_on,
                 )
-            if to_update:
+            if to_update_active:
                 updated_rows += _update_rows_by_keys(
                     conn,
                     quoted_table,
                     safe_cols,
                     key_specs,
-                    to_update,
+                    to_update_active,
                     batch_id=batch_id,
                     updated_at_bind=now_bind,
                     dialect=dialect,
                     include_lifecycle=include_lifecycle,
+                    col_write_on=col_write_on,
+                    active_only=True,
+                )
+            if to_update_resurrect:
+                updated_rows += _update_rows_by_keys(
+                    conn,
+                    quoted_table,
+                    safe_cols,
+                    key_specs,
+                    to_update_resurrect,
+                    batch_id=batch_id,
+                    updated_at_bind=now_bind,
+                    dialect=dialect,
+                    include_lifecycle=include_lifecycle,
+                    col_write_on=col_write_on,
+                    active_only=False,
                 )
 
     elif internal_mode == "UPDATE":
@@ -2082,7 +2348,7 @@ def _write_dataframe_on_conn(
             for r in chunk:
                 kt = _canonical_key_tuple(r, key_specs)
                 existing = existing_map.get(kt)
-                if existing is None:
+                if existing is None or existing[1] == "Y":
                     continue
                 existing_ev, _ = existing
                 if compare_event_version(r.get("__event_version"), existing_ev) < 0:
@@ -2105,6 +2371,8 @@ def _write_dataframe_on_conn(
                     dialect=dialect,
                     include_lifecycle=include_lifecycle,
                     update_col_names=present_col_names,
+                    col_write_on=col_write_on,
+                    active_only=True,
                 )
 
     elif internal_mode == "DELETE":
@@ -2179,6 +2447,8 @@ def _write_dataframe_on_conn(
                     include_lifecycle=include_lifecycle,
                     present_col_names=present_col_names,
                     key_outcomes=_key_outcomes,
+                    col_write_on=col_write_on,
+                    strict_insert_conflict=strict_insert_conflict,
                 )
                 inserted_rows += w_ins
                 updated_rows += w_upd
@@ -2204,6 +2474,8 @@ def _write_dataframe_on_conn(
                 include_lifecycle=include_lifecycle,
                 present_col_names=present_col_names,
                 key_outcomes=_key_outcomes,
+                col_write_on=col_write_on,
+                strict_insert_conflict=strict_insert_conflict,
             )
             inserted_rows += w_ins
             updated_rows += w_upd
@@ -2312,6 +2584,7 @@ def _write_dataframe_on_conn(
                 dialect=dialect,
                 chunk_size=chunk_size,
                 include_lifecycle=include_lifecycle,
+                col_write_on=col_write_on,
             )
 
     elif internal_mode == "REPLACE_RANGE":
@@ -2399,6 +2672,9 @@ def write_dataframe_to_dataset(
     row_actions: Sequence[str] | None = None,
     event_versions: Sequence[str | None] | None = None,
     delete_policy: Literal["SOFT_DELETE", "HARD_DELETE"] = "SOFT_DELETE",
+    row_present_cols: Sequence[set[str]] | None = None,
+    col_write_on: Mapping[str, str] | None = None,
+    strict_insert_conflict: bool = False,
 ) -> IngestWriteSummary:
     """Ghi DataFrame vào bảng vật lý RECON_DS_<CODE> trong 1 DB transaction nguyên tử."""
     safe_table = _safe_table_name(table_name)
@@ -2433,6 +2709,9 @@ def write_dataframe_to_dataset(
             row_actions=row_actions,
             event_versions=event_versions,
             delete_policy=delete_policy,
+            row_present_cols=row_present_cols,
+            col_write_on=col_write_on,
+            strict_insert_conflict=strict_insert_conflict,
         )
 
 

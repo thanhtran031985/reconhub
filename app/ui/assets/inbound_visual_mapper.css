@@ -1,0 +1,1187 @@
+/* ReconHub — Oracle Integration Cloud (OIC) Style 3-Tab Visual Mapper & Master–Detail Validator
+   100% design tokens verified against app/ui/assets/tokens.css (Light & Dark, zero hardcoded hex). */
+
+.ivm-modal-root {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  height: calc(100vh - 156px);
+  max-height: calc(100vh - 156px);
+  min-height: 460px;
+  overflow: hidden;
+  gap: var(--space-8);
+  box-sizing: border-box;
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: var(--type-body-sm-size);
+}
+
+/* Top 3-Tab Navigation Bar */
+.ivm-tabs-bar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  padding: 0 var(--space-4);
+  border-bottom: 1px solid var(--line);
+}
+
+.ivm-tabs-list {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.ivm-tab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  height: 34px;
+  padding: 0 var(--space-12);
+  border: none;
+  border-bottom: 2px solid transparent;
+  background-color: transparent;
+  color: var(--ink-soft);
+  font-family: var(--font-ui);
+  font-size: var(--type-body-sm-size);
+  font-weight: var(--type-label-weight);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color var(--motion-fast) ease, border-color var(--motion-fast) ease, background-color var(--motion-fast) ease;
+}
+
+.ivm-tab-btn:hover {
+  color: var(--ink);
+  background-color: var(--surface-2);
+}
+
+.ivm-tab-btn-active {
+  color: var(--primary);
+  border-bottom-color: var(--primary);
+}
+
+.ivm-tabs-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  padding-bottom: var(--space-4);
+}
+
+/* Tab Panels Stage */
+.ivm-tabs-stage {
+  flex: 1 1 0%;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ivm-tab-panel {
+  display: none;
+  flex: 1 1 0%;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.ivm-tab-panel-active {
+  display: flex;
+  flex-direction: column;
+}
+
+/* Tab 1: Chọn / Dán JSON mẫu (2-column spacious editor + parsed schema preview) */
+.ivm-json-tab-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 56%) minmax(0, 44%);
+  grid-template-rows: minmax(0, 1fr);
+  gap: var(--space-10);
+  flex: 1 1 0%;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.ivm-json-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background-color: var(--surface);
+}
+
+.ivm-json-editor-body {
+  flex: 1 1 0%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  padding: var(--space-10);
+  overflow: hidden;
+}
+
+.ivm-json-editor-ta {
+  flex: 1 1 0%;
+  min-height: 220px;
+  height: 100%;
+  resize: none;
+  line-height: 1.5;
+  padding: var(--space-8);
+}
+
+/* Tab 4: Tùy biến Response Template theo (Method × Outcome) dạng Master–Detail */
+.ivm-resp-tab-grid {
+  display: grid;
+  grid-template-columns: minmax(250px, 34%) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  gap: var(--space-10);
+  flex: 1 1 0%;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+.ivm-resp-body-ta {
+  min-height: 185px;
+  height: 210px;
+  line-height: 1.5;
+  padding: var(--space-8);
+  resize: vertical;
+}
+
+.ivm-resp-headers-ta {
+  min-height: 58px;
+  height: 68px;
+  line-height: 1.45;
+  padding: var(--space-6) var(--space-8);
+  resize: vertical;
+}
+
+.ivm-empty-hint {
+  font-size: var(--type-body-sm-size);
+  color: var(--ink-soft);
+  line-height: 1.5;
+}
+
+/* Tab 2: Mapping JSON & Dataset — 3 Cards (Source Tree | SVG | Target DB | Cột đích đang chọn) */
+.ivm-workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(275px, 28%);
+  grid-template-rows: minmax(0, 1fr);
+  gap: var(--space-8);
+  flex: 1 1 0%;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+@media (max-width: 1390px) {
+  .ivm-workspace {
+    grid-template-columns: minmax(0, 1fr) minmax(250px, 27%);
+    gap: var(--space-6);
+  }
+}
+
+.ivm-oic-stage {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(225px, 42%) 52px minmax(280px, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+}
+
+@media (max-width: 1390px) {
+  .ivm-oic-stage {
+    grid-template-columns: minmax(200px, 41%) 40px minmax(245px, 1fr);
+  }
+}
+
+/* Live SVG Bezier Connector Layer spanning the OIC stage */
+.ivm-svg-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 5;
+  overflow: visible;
+}
+
+.ivm-svg-gutter {
+  position: relative;
+  background-color: var(--surface-2);
+  border-left: 1px solid var(--line);
+  border-right: 1px solid var(--line);
+  min-width: 0;
+  min-height: 0;
+}
+
+.ivm-conn-path {
+  fill: none;
+  stroke: var(--primary);
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  opacity: 0.72;
+  transition: stroke-width var(--motion-fast) ease, opacity var(--motion-fast) ease, stroke var(--motion-fast) ease;
+}
+
+.ivm-conn-path.ivm-conn-active {
+  stroke: var(--primary);
+  stroke-width: 2.75;
+  opacity: 1;
+}
+
+.ivm-conn-path.ivm-conn-dimmed {
+  opacity: 0.16;
+}
+
+.ivm-conn-path.ivm-conn-clipped {
+  stroke-dasharray: 4 3;
+  opacity: 0.4;
+}
+
+.ivm-conn-dot {
+  fill: var(--primary);
+  stroke: var(--surface);
+  stroke-width: 1.5;
+}
+
+.ivm-conn-dot.ivm-conn-dimmed {
+  opacity: 0.2;
+}
+
+/* Shared Card Chrome */
+.ivm-col-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  max-height: 100%;
+  overflow: hidden;
+  background-color: var(--surface);
+}
+
+.ivm-inspector-card,
+.ivm-preview-tab-card {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+}
+
+.ivm-col-header {
+  flex-shrink: 0;
+  padding: var(--space-6) var(--space-10);
+  border-bottom: 1px solid var(--line);
+  background-color: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.ivm-col-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-6);
+  min-height: 26px;
+}
+
+.ivm-col-title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-6);
+  font-size: var(--type-body-size);
+  font-weight: var(--type-label-weight);
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ivm-col-scroll {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: var(--space-8) var(--space-8) var(--space-18) var(--space-8);
+  scrollbar-gutter: stable;
+}
+
+.ivm-col-scroll::-webkit-scrollbar {
+  width: 7px;
+}
+
+.ivm-col-scroll::-webkit-scrollbar-track {
+  background-color: var(--surface-2);
+}
+
+.ivm-col-scroll::-webkit-scrollbar-thumb {
+  background-color: var(--line);
+  border-radius: var(--radius-pill);
+  border: 2px solid var(--surface-2);
+}
+
+.ivm-col-scroll::-webkit-scrollbar-thumb:hover {
+  background-color: var(--ink-soft);
+}
+
+/* Card 3: Cột đích đang chọn (OIC Property & Expression Inspector) */
+.ivm-inspector-summary {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  padding: var(--space-8);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background-color: var(--surface-2);
+  margin-bottom: var(--space-10);
+}
+
+.ivm-inspector-section {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.ivm-inspector-expr-ta {
+  height: 76px;
+  padding: var(--space-6) var(--space-8);
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.ivm-footer {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  padding-top: var(--space-6);
+  border-top: 1px solid var(--line);
+}
+
+.ivm-mono {
+  font-family: var(--font-mono);
+}
+
+/* Fluent Compact Controls (100% real tokens.css variables) */
+.ivm-input,
+.ivm-select,
+.ivm-textarea {
+  width: 100%;
+  box-sizing: border-box;
+  height: var(--size-control-sm);
+  padding: 0 var(--space-8);
+  font-size: var(--type-body-sm-size);
+  line-height: var(--type-body-sm-line);
+  font-family: var(--font-ui);
+  color: var(--ink);
+  background-color: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  outline: none;
+  transition: border-color var(--motion-fast) ease, box-shadow var(--motion-fast) ease;
+}
+
+.ivm-select {
+  cursor: pointer;
+  padding-right: var(--space-16);
+}
+
+.ivm-input::placeholder,
+.ivm-textarea::placeholder {
+  color: var(--ink-soft);
+  opacity: 0.78;
+}
+
+.ivm-input:hover:not(:disabled),
+.ivm-select:hover:not(:disabled),
+.ivm-textarea:hover:not(:disabled) {
+  border-color: var(--line-strong);
+}
+
+.ivm-input:focus,
+.ivm-select:focus,
+.ivm-textarea:focus {
+  border-color: var(--focus);
+  box-shadow: 0 0 0 2px var(--primary-soft);
+}
+
+.ivm-input:disabled,
+.ivm-select:disabled,
+.ivm-textarea:disabled {
+  background-color: var(--surface-2);
+  color: var(--ink-soft);
+  cursor: not-allowed;
+  opacity: 0.85;
+}
+
+.ivm-textarea {
+  height: 76px;
+  padding: var(--space-6) var(--space-8);
+  resize: vertical;
+  line-height: 1.45;
+}
+
+/* Buttons (Fluent Compact — styled crisp across Light & Dark) */
+.ivm-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-4);
+  height: var(--size-control-sm);
+  padding: 0 var(--space-10);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--line);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: var(--type-body-sm-size);
+  font-weight: var(--type-label-weight);
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+  transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease, color var(--motion-fast) ease;
+}
+
+.ivm-btn:hover:not(:disabled) {
+  background-color: var(--surface-2);
+  border-color: var(--line-strong);
+}
+
+.ivm-btn:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.ivm-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ivm-btn-primary {
+  background-color: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-primary);
+}
+
+.ivm-btn-primary:hover:not(:disabled) {
+  background-color: var(--primary-hover);
+  border-color: var(--primary-hover);
+  color: var(--on-primary);
+}
+
+.ivm-btn-soft {
+  background-color: var(--primary-soft);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.ivm-btn-soft:hover:not(:disabled) {
+  background-color: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-primary);
+}
+
+.ivm-btn-danger {
+  background-color: var(--crit-soft);
+  border-color: var(--crit);
+  color: var(--crit);
+}
+
+.ivm-btn-danger:hover:not(:disabled) {
+  background-color: var(--crit);
+  border-color: var(--crit);
+  color: var(--on-primary);
+}
+
+.ivm-btn-xs {
+  height: 22px;
+  padding: 0 var(--space-8);
+  font-size: var(--type-chip-size);
+  border-radius: var(--radius-chip);
+}
+
+.ivm-btn-icon {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: var(--radius-chip);
+}
+
+.ivm-btn-quick-map {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  font-weight: 700;
+  color: var(--primary);
+  background-color: var(--primary-soft);
+  border-color: var(--primary);
+  border-radius: var(--radius-chip);
+}
+
+.ivm-btn-quick-map:hover:not(:disabled) {
+  background-color: var(--primary);
+  color: var(--on-primary);
+  border-color: var(--primary);
+}
+
+.ivm-row-flex {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  flex-wrap: wrap;
+}
+
+.ivm-row-between {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-6);
+  flex-wrap: wrap;
+}
+
+.ivm-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-6);
+}
+
+.ivm-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-6);
+}
+
+.ivm-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--space-6);
+  align-items: end;
+}
+
+.ivm-grid-4 > div,
+.ivm-grid-3 > div,
+.ivm-grid-2 > div {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.ivm-field-lbl {
+  display: block;
+  font-size: var(--type-caption-size);
+  font-weight: var(--type-label-weight);
+  color: var(--ink-soft);
+  margin-bottom: var(--space-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Semantic Badges & Chips (Fluent Compact + OIC color-coded types & sources) */
+.ivm-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  height: 19px;
+  padding: 0 var(--space-6);
+  border-radius: var(--radius-chip);
+  font-size: var(--type-chip-size);
+  font-weight: var(--type-chip-weight);
+  line-height: 1;
+  border: 1px solid var(--line);
+  background-color: var(--off-soft);
+  color: var(--off);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ivm-badge-pill {
+  border-radius: var(--radius-pill);
+}
+
+.ivm-badge-primary {
+  background-color: var(--primary-soft);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.ivm-badge-ok {
+  background-color: var(--ok-soft);
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.ivm-badge-warn {
+  background-color: var(--warn-soft);
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.ivm-badge-crit {
+  background-color: var(--crit-soft);
+  border-color: var(--crit);
+  color: var(--crit);
+}
+
+.ivm-badge-purple {
+  background-color: var(--purple-soft);
+  border-color: var(--purple);
+  color: var(--purple);
+}
+
+.ivm-badge-info {
+  background-color: var(--info-soft);
+  border-color: var(--info);
+  color: var(--info);
+}
+
+/* OIC Connector Port Dots */
+.ivm-port {
+  width: 10px;
+  height: 10px;
+  border-radius: var(--radius-pill);
+  border: 2px solid var(--line-strong);
+  background-color: var(--surface);
+  flex-shrink: 0;
+  box-sizing: border-box;
+  transition: transform var(--motion-fast) ease, background-color var(--motion-fast) ease, border-color var(--motion-fast) ease;
+}
+
+.ivm-port-linked {
+  border-color: var(--primary);
+  background-color: var(--primary);
+}
+
+.ivm-port-parent {
+  border-color: var(--purple);
+  background-color: var(--purple);
+}
+
+.ivm-port-logic {
+  border-color: var(--ok);
+  background-color: var(--ok-soft);
+}
+
+/* Card 1: Source JSON Tree */
+.ivm-src-toolbar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  margin-bottom: var(--space-8);
+}
+
+.ivm-branch {
+  margin-top: var(--space-8);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background-color: var(--surface);
+  overflow: hidden;
+}
+
+.ivm-branch:first-child {
+  margin-top: 0;
+}
+
+.ivm-branch-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: var(--space-6) var(--space-8);
+  background-color: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+  cursor: pointer;
+  user-select: none;
+}
+
+.ivm-branch-title {
+  font-size: var(--type-body-sm-size);
+  font-weight: var(--type-label-weight);
+  color: var(--ink);
+}
+
+.ivm-src-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.ivm-src-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-6);
+  min-height: 31px;
+  padding: var(--space-4) var(--space-6) var(--space-4) var(--space-8);
+  border-bottom: 1px solid var(--line);
+  background-color: var(--surface);
+  cursor: grab;
+  transition: background-color var(--motion-fast) ease;
+}
+
+.ivm-src-row:last-child {
+  border-bottom: none;
+}
+
+.ivm-src-row:hover {
+  background-color: var(--primary-soft);
+}
+
+.ivm-src-main {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  min-width: 0;
+  flex: 1 1 0%;
+  cursor: pointer;
+}
+
+.ivm-src-name {
+  font-family: var(--font-mono);
+  font-size: var(--type-code-size);
+  font-weight: var(--type-label-weight);
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.ivm-src-sample {
+  font-size: var(--type-caption-size);
+  color: var(--ink-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.ivm-src-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  flex-shrink: 0;
+}
+
+/* Card 2: Target Stepper, Metadata & Compact 1-Line DB Column Tree */
+.ivm-stepper {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  flex-wrap: wrap;
+  padding-bottom: var(--space-8);
+  margin-bottom: var(--space-8);
+  border-bottom: 1px solid var(--line);
+}
+
+.ivm-step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  height: 26px;
+  padding: 0 var(--space-10);
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--line);
+  background-color: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: var(--type-body-sm-size);
+  font-weight: var(--type-label-weight);
+  cursor: pointer;
+  transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease, color var(--motion-fast) ease;
+}
+
+.ivm-step-pill:hover {
+  background-color: var(--surface-2);
+  border-color: var(--line-strong);
+}
+
+.ivm-step-pill-active {
+  background-color: var(--primary-soft);
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.ivm-target-meta-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  padding: var(--space-8);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background-color: var(--surface-2);
+  margin-bottom: var(--space-8);
+}
+
+.ivm-col-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-6);
+  margin-bottom: var(--space-6);
+}
+
+.ivm-col-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  overflow: hidden;
+  background-color: var(--surface);
+}
+
+.ivm-col-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-6);
+  min-height: 33px;
+  padding: var(--space-4) var(--space-8) var(--space-4) var(--space-6);
+  border-bottom: 1px solid var(--line);
+  background-color: var(--surface);
+  cursor: pointer;
+  transition: background-color var(--motion-fast) ease, box-shadow var(--motion-fast) ease;
+}
+
+.ivm-col-row:last-child {
+  border-bottom: none;
+}
+
+.ivm-col-row:hover {
+  background-color: var(--surface-2);
+}
+
+.ivm-col-row-mapped {
+  box-shadow: inset 3px 0 0 var(--ok);
+}
+
+.ivm-col-row-active {
+  background-color: var(--primary-soft);
+  box-shadow: inset 3px 0 0 var(--primary);
+}
+
+.ivm-col-row-dropover {
+  background-color: var(--primary-soft);
+  outline: 2px dashed var(--primary);
+  outline-offset: -2px;
+}
+
+.ivm-col-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.ivm-col-name {
+  font-family: var(--font-mono);
+  font-size: var(--type-code-size);
+  font-weight: var(--type-label-weight);
+  color: var(--ink);
+  white-space: nowrap;
+}
+
+.ivm-col-expr-pill {
+  flex: 1 1 0%;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-4);
+  overflow: hidden;
+}
+
+.ivm-col-expr-text {
+  font-family: var(--font-mono);
+  font-size: var(--type-caption-size);
+  color: var(--ink);
+  background-color: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-chip);
+  padding: 2px var(--space-6);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 100%;
+}
+
+.ivm-col-unmapped-hint {
+  font-size: var(--type-caption-size);
+  color: var(--ink-soft);
+  font-style: italic;
+  white-space: nowrap;
+}
+
+.ivm-fn-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 21px;
+  padding: 0 var(--space-6);
+  border-radius: var(--radius-chip);
+  border: 1px solid var(--line);
+  background-color: var(--surface-2);
+  color: var(--primary);
+  font-family: var(--font-mono);
+  font-size: var(--type-chip-size);
+  cursor: pointer;
+}
+
+.ivm-fn-chip:hover:not(:disabled) {
+  background-color: var(--primary-soft);
+  border-color: var(--primary);
+}
+
+.ivm-check-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  font-size: var(--type-chip-size);
+  color: var(--ink);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ivm-check-inline input[type="checkbox"] {
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+
+/* Tab 3: Live Preview */
+.ivm-preview-targets-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+  gap: var(--space-10);
+}
+
+.ivm-preview-card {
+  padding: var(--space-10);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background-color: var(--surface);
+  margin-bottom: var(--space-8);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.ivm-preview-pre {
+  margin: 0;
+  padding: var(--space-8);
+  background-color: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  font-family: var(--font-mono);
+  font-size: var(--type-caption-size);
+  line-height: 1.45;
+  color: var(--ink);
+  overflow-x: auto;
+  max-height: 360px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Master–Detail Validate Rule Popup Overlay */
+.ivm-rules-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-14);
+  background-color: color-mix(in srgb, var(--ink) 38%, transparent);
+  border-radius: var(--radius-card);
+}
+
+.ivm-rules-overlay.ivm-rules-open {
+  display: flex;
+}
+
+.ivm-rules-dialog {
+  width: 94%;
+  max-width: 1080px;
+  height: 90%;
+  background-color: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-card);
+  box-shadow: var(--shadow-popover);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.ivm-rules-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-8);
+  padding: var(--space-8) var(--space-12);
+  background-color: var(--surface-2);
+  border-bottom: 1px solid var(--line);
+}
+
+.ivm-rules-split {
+  flex: 1 1 0%;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(250px, 34%) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  overflow: hidden;
+}
+
+.ivm-rules-master {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-right: 1px solid var(--line);
+  background-color: var(--surface-2);
+  overflow: hidden;
+}
+
+.ivm-rules-master-head {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-6);
+  padding: var(--space-8) var(--space-10);
+  border-bottom: 1px solid var(--line);
+}
+
+.ivm-rules-master-list {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-8);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.ivm-rules-mitem {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-4);
+  padding: var(--space-8) var(--space-10);
+  border-radius: var(--radius-control);
+  border: 1px solid var(--line);
+  background-color: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+  text-align: left;
+  font-family: var(--font-ui);
+  font-size: var(--type-body-sm-size);
+  transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease;
+}
+
+.ivm-rules-mitem:hover {
+  border-color: var(--line-strong);
+  background-color: var(--surface);
+}
+
+.ivm-rules-mitem-active {
+  background-color: var(--primary-soft);
+  border-color: var(--primary);
+}
+
+.ivm-rules-mitem-title {
+  font-weight: var(--type-label-weight);
+  color: var(--ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ivm-rules-detail {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-10) var(--space-12);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  background-color: var(--surface);
+}
+
+.ivm-rule-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+  padding: var(--space-10);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background-color: var(--surface-2);
+}
+
+.ivm-resp-var-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+}
+
+.ivm-resp-var-groups {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-6);
+  padding: var(--space-8);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background-color: var(--surface);
+  max-height: 196px;
+  overflow-y: auto;
+}
+
+.ivm-resp-var-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.ivm-resp-var-group-title {
+  font-size: var(--type-caption-size);
+  font-weight: var(--type-label-weight);
+  color: var(--ink-soft);
+}
+
+/* Sub-tab tóm tắt Mapping & Validate trên /inbound-apis */
+.ia-mv-summary-card {
+  border: 1px solid var(--line);
+  border-radius: var(--radius-card);
+  background-color: var(--surface);
+  padding: var(--space-10);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-8);
+}
+
+.ia-mv-flow-strip {
+  display: flex;
+  align-items: center;
+  gap: var(--space-8);
+  flex-wrap: wrap;
+}
+
+.ia-mv-target-box {
+  padding: var(--space-8) var(--space-10);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background-color: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 190px;
+}

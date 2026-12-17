@@ -222,10 +222,17 @@ class TestRegistrationRBACAndLayoutInvariants:
 
         # CAND-UI-004: zero modal child IDs ending with -body
         modals = [n for n in _walk(tree) if isinstance(n, dmc.Modal)]
-        assert len(modals) >= 6  # blueprint, secret, delete, purge, 2 saved-view
+        assert len(modals) >= 7  # blueprint, secret, delete, purge, 2 saved-view, visual-mapper
         for modal in modals:
             bad_ids = [cid for cid in _all_ids(modal) if isinstance(cid, str) and cid.endswith("-body")]
             assert not bad_ids, f"Modal {modal.id} chứa ID hậu tố -body: {bad_ids}"
+
+        # Sub-tab gộp Mapping & Validate (không còn 2 sub-tab tách rời cũ)
+        assert _find_by_id(tree, "ia-btn-open-visual-mapper") is not None
+        assert _find_by_id(tree, "ia-mv-summary-slot") is not None
+        assert _find_by_id(tree, "ivm-modal") is not None
+        assert _find_by_id(tree, "ia-btn-add-rule") is None
+        assert _find_by_id(tree, "ia-btn-save-target") is None
 
         # UI-007: Không chứa 'VD:' trong thuộc tính label
         for node in _walk(tree):
@@ -277,14 +284,16 @@ class TestRegistrationRBACAndLayoutInvariants:
             "ia-btn-toggle-active",
             "ia-btn-rotate-secret",
             "ia-btn-delete-api",
-            "ia-btn-add-rule",
-            "ia-btn-save-target",
             "ia-btn-run-dryrun",
             "ia-btn-replay-log",
         ):
             btn = _find_by_id(viewer_tree, btn_id)
             assert btn is not None, f"Thiếu nút {btn_id}"
             assert getattr(btn, "disabled", False) is True, f"Viewer phải thấy nút {btn_id} bị khóa"
+        # Nút mở Visual Mapper vẫn cho VIEWER mở ở chế độ chỉ đọc
+        vm_btn = _find_by_id(viewer_tree, "ia-btn-open-visual-mapper")
+        assert vm_btn is not None
+        assert getattr(vm_btn, "disabled", False) is False
 
 
 class TestSecretHygieneAndSEC001Lock:
@@ -375,7 +384,7 @@ class TestSecretHygieneAndSEC001Lock:
         assert "SECRET_ENC" not in dumped
         assert "gAAAAA" not in dumped
 
-        # SEC-001 lock sync: API đang active -> khóa form, Lưu, Xóa, Thêm luật, Thêm đích; giữ Tạm ngưng mở
+        # SEC-001 lock sync: API đang active -> khóa form, Lưu, Xóa; giữ Tạm ngưng mở
         active_detail = {"id": 10, "code": "O2C_ORDER_API", "is_active": True}
         perms = {"can_edit": True, "can_operate": True, "is_admin": True}
         res_active = page.cb_sync_api_lock_states(active_detail, perms, None)
@@ -383,9 +392,7 @@ class TestSecretHygieneAndSEC001Lock:
         assert res_active[2] is False  # toggle_disabled
         assert res_active[3] == "Tạm ngưng"
         assert res_active[6] is True  # delete_disabled
-        assert res_active[8] is True  # add_rule disabled
-        assert res_active[9] is True  # save_target disabled
-        assert all(val is True for val in res_active[11:])
+        assert all(val is True for val in res_active[7:])
 
         # UI-015 short-circuit: gọi lại với prev == next -> toàn bộ trả no_update
         res_same = page.cb_sync_api_lock_states(active_detail, perms, res_active[0])
@@ -397,8 +404,8 @@ class TestSecretHygieneAndSEC001Lock:
         assert res_inactive[1] is False  # save_disabled
         assert res_inactive[3] == "Bật API"
         assert res_inactive[6] is False  # delete_disabled
-        assert res_inactive[11] is True  # ia-f-code disabled on persisted API
-        assert all(val is False for val in res_inactive[12:])
+        assert res_inactive[7] is True  # ia-f-code disabled on persisted API
+        assert all(val is False for val in res_inactive[8:])
 
 
 class TestCallbacksEndToEndOnSQLite:
@@ -418,167 +425,120 @@ class TestCallbacksEndToEndOnSQLite:
         monkeypatch.setattr(page, "dash_ctx", SimpleNamespace(triggered_id="ia-btn-confirm-blueprint", triggered=[{"value": 1}]))
         bp_out = page.cb_blueprint_modal_actions(0, 0, 1, ["O2C", "P2P"], True, 0)
         assert bp_out[0] is False  # đóng modal
-        assert len(bp_out[6]["rows"]) == 8  # 4 O2C + 4 P2P
+        assert len(bp_out[3]["rows"]) == 8  # 4 O2C + 4 P2P
         meta_data = bp_out[2]
         assert len(meta_data["datasets"]) == 12
         assert len(meta_data["lookup_types"]) == 6
+        assert "hooks" in meta_data
         o2c_order_ds = next(d for d in meta_data["datasets"] if d["code"] == "O2C_ORDER")
         o2c_line_ds = next(d for d in meta_data["datasets"] if d["code"] == "O2C_ORDER_LINE")
 
-        # 2. Phân tích JSON mẫu & gợi ý ánh xạ & thêm/sửa/xóa Target Cha–Con
-        sample_json = json.dumps(
-            {
-                "order_no": "SO-100",
-                "customer_code": "KH01",
-                "order_date": "2026-12-15",
-                "currency": "VND",
-                "status": "NEW",
-                "total_amount": "500000",
-                "lines": [{"line_no": 1, "sku": "SKU-1", "qty": 2, "unit_price": "250000"}],
-            }
-        )
-        tree_data, tree_ui, tree_toast = page.cb_parse_sample_json(1, sample_json)
-        assert tree_data["root_records_path"] == "$"
-        assert len(tree_data["array_targets"]) == 1
-        assert tree_ui is not no_update and tree_toast[0]["color"] == "teal"
-
-        mapping_txt, bkeys_txt, auto_toast = page.cb_autofill_target_mapping(
-            1, str(o2c_order_ds["id"]), "$", "", meta_data, tree_data
-        )
-        assert "ORDER_NO=order_no" in mapping_txt
-        assert "ORDER_NO" in bkeys_txt
-        assert auto_toast[0]["color"] == "teal"
+        # 2. Cấu hình Mapping 6 nguồn & Đa luật Validate qua Visual Mapper Apply
+        from app.ui.components import inbound_visual_mapper as vm
 
         draft_detail = page._blank_api_detail()
-        monkeypatch.setattr(page, "dash_ctx", SimpleNamespace(triggered_id="ia-btn-save-target", triggered=[{"value": 1}]))
-        tgt_out1 = page.cb_manage_targets(
-            1,
-            0,
-            None,
-            None,
-            [],
-            None,
-            draft_detail,
-            meta_data,
-            1,
-            "Order Header",
-            str(o2c_order_ds["id"]),
-            "$",
-            "UPSERT",
-            "ORDER_NO",
-            "",
-            "",
-            "",
-            "ORDER_NO=order_no\nCUSTOMER_CODE=customer_code\nORDER_DATE=order_date\nCURRENCY=currency\nSTATUS=status\nTOTAL_AMOUNT=total_amount",
+        monkeypatch.setattr(vm, "get_current_ctx", lambda: admin_ctx)
+        monkeypatch.setattr(vm.dash, "ctx", SimpleNamespace(triggered_id="ivm-btn-apply", triggered=[{"value": 1}]))
+        vm_draft = {
+            "rules": {
+                "records_path": "$",
+                "fields": [
+                    {
+                        "field": "order_no",
+                        "required": True,
+                        "data_type": "STRING",
+                        "apply_on_actions": ["INSERT", "UPDATE", "DELETE"],
+                        "message": "Thiếu số đơn",
+                    }
+                ],
+                "conditional": [
+                    {
+                        "name": "cancel_chk",
+                        "when": {"field": "status", "op": "eq", "value": "CANCELLED"},
+                        "then_required": ["cancel_reason"],
+                        "apply_on_actions": ["INSERT", "UPDATE"],
+                    }
+                ],
+                "cross_field": [
+                    {
+                        "name": "sum_chk",
+                        "left": "total_amount",
+                        "op": "eq",
+                        "right": "sum(lines.qty * lines.unit_price)",
+                        "tolerance": "0",
+                        "compare_as": "AUTO",
+                    }
+                ],
+                "referential": [],
+            },
+            "targets": [
+                {
+                    "step_order": 1,
+                    "target_name": "Order Header",
+                    "target_dataset_id": int(o2c_order_ds["id"]),
+                    "records_path": "$",
+                    "write_action_default": "UPSERT",
+                    "business_key_cols": ["ORDER_NO"],
+                    "parent_key_cols": [],
+                    "parent_key_inherit": {},
+                    "field_mapping": {
+                        "ORDER_NO": {"source": "PAYLOAD", "path": "order_no"},
+                        "CUSTOMER_CODE": {"source": "PAYLOAD", "path": "customer_code"},
+                        "ORDER_DATE": {"source": "PAYLOAD", "path": "order_date"},
+                        "CURRENCY": {"source": "PAYLOAD", "path": "currency"},
+                        "STATUS": {"source": "CONSTANT", "value": "NEW", "write_on": "INSERT_ONLY"},
+                        "TOTAL_AMOUNT": {"source": "PAYLOAD", "path": "total_amount"},
+                    },
+                },
+                {
+                    "step_order": 2,
+                    "target_name": "Order Lines",
+                    "target_dataset_id": int(o2c_line_ds["id"]),
+                    "records_path": "$.lines[*]",
+                    "write_action_default": "REPLACE_BY_PARENT_KEY",
+                    "business_key_cols": ["ORDER_NO", "LINE_NO"],
+                    "parent_key_cols": ["ORDER_NO"],
+                    "parent_key_inherit": {"ORDER_NO": "order_no"},
+                    "field_mapping": {
+                        "ORDER_ID": {"source": "PARENT_REF", "parent_ref": "$parent.__ID"},
+                        "LINE_NO": {"source": "PAYLOAD", "path": "line_no"},
+                        "SKU": {"source": "PAYLOAD", "path": "sku"},
+                        "QTY": {"source": "PAYLOAD", "path": "qty"},
+                        "UNIT_PRICE": {"source": "PAYLOAD", "path": "unit_price"},
+                        "LINE_AMOUNT": {"source": "EXPR", "expr": "round(qty * unit_price, 2)"},
+                    },
+                },
+            ],
+            "post_action": {
+                "emit_outbound_event": True,
+                "event_type": "INBOUND_API_APPLIED",
+                "pre_write_hook_code": "TRIM_UPPER_STRINGS",
+                "target_hooks": {},
+            },
+        }
+        closed, rules_state, targets_list, post_action_state, _sel_out, vm_toast = vm.cb_apply_or_cancel_visual_mapper(
+            1, 0, vm_draft, draft_detail, {"can_edit": True}
         )
-        targets_list = tgt_out1[0]
-        assert len(targets_list) == 1
-        assert targets_list[0]["target_name"] == "Order Header"
-
-        # Thêm target con
-        tgt_out2 = page.cb_manage_targets(
-            2,
-            0,
-            None,
-            None,
-            targets_list,
-            None,
-            draft_detail,
-            meta_data,
-            2,
-            "Order Lines",
-            str(o2c_line_ds["id"]),
-            "$.lines[*]",
-            "REPLACE_BY_PARENT_KEY",
-            "ORDER_NO, LINE_NO",
-            "ORDER_NO",
-            "ORDER_NO=order_no",
-            "",
-            "LINE_NO=line_no\nSKU=sku\nQTY=qty\nUNIT_PRICE=unit_price",
-        )
-        targets_list = tgt_out2[0]
+        assert closed is False
         assert len(targets_list) == 2
+        assert len(rules_state["fields"]) == 1
+        assert post_action_state["pre_write_hook_code"] == "TRIM_UPPER_STRINGS"
+        assert vm_toast[0]["color"] == "teal"
 
-        # Sửa target index 0 -> load vào form -> xóa target index 1
-        monkeypatch.setattr(
-            page,
-            "dash_ctx",
-            SimpleNamespace(triggered_id={"type": "ia-tgt-edit-btn", "idx": 0}, triggered=[{"value": 1}]),
+        # Kiểm tra tóm tắt Mapping & Validate cập nhật 0ms
+        summary_node = page.cb_render_mapping_validate_summary(
+            rules_state, targets_list, post_action_state, draft_detail, meta_data, {"can_edit": True}
         )
-        edit_out = page.cb_manage_targets(
-            0, 0, [1, 0], [0, 0], targets_list, None, draft_detail, meta_data,
-            1, "", None, "$", "UPSERT", "", "", "", "", "",
-        )
-        assert edit_out[1] == 0
-        assert edit_out[3] == "Order Header"
-        assert edit_out[12] == "Cập nhật bảng đích"
-
-        monkeypatch.setattr(
-            page,
-            "dash_ctx",
-            SimpleNamespace(triggered_id={"type": "ia-tgt-del-btn", "idx": 1}, triggered=[{"value": 1}]),
-        )
-        del_tgt_out = page.cb_manage_targets(
-            0, 0, [0, 0], [0, 1], targets_list, None, draft_detail, meta_data,
-            1, "", None, "$", "UPSERT", "", "", "", "", "",
-        )
-        assert len(del_tgt_out[0]) == 1
-
-        # 3. Thêm & xóa luật Validate (Field, Conditional, Cross-field, Referential)
-        rules_state = page._empty_rules_dict()
-        monkeypatch.setattr(page, "dash_ctx", SimpleNamespace(triggered_id="ia-btn-add-rule", triggered=[{"value": 1}]))
-        rules_state, t1 = page.cb_manage_validation_rules(
-            1, None, rules_state, draft_detail, "field",
-            "order_no", "", "STRING", True, "", "", "", "", "",
-            "", "", "eq", "", "", "", "", "eq", "", "0", "", None, "", "Thiếu số đơn",
-        )
-        assert len(rules_state["fields"]) == 1 and t1[0]["color"] == "teal"
-
-        rules_state, _ = page.cb_manage_validation_rules(
-            2, None, rules_state, draft_detail, "conditional",
-            "", "", "", False, "", "", "", "", "",
-            "cancel_chk", "status", "eq", "CANCELLED", "cancel_reason",
-            "", "", "eq", "", "0", "", None, "", "",
-        )
-        assert len(rules_state["conditional"]) == 1
-
-        rules_state, _ = page.cb_manage_validation_rules(
-            3, None, rules_state, draft_detail, "cross_field",
-            "", "", "", False, "", "", "", "", "",
-            "", "", "eq", "", "",
-            "sum_chk", "total_amount", "eq", "sum(lines.qty * lines.unit_price)", "0",
-            "", None, "", "",
-        )
-        assert len(rules_state["cross_field"]) == 1
-
-        rules_state, _ = page.cb_manage_validation_rules(
-            4, None, rules_state, draft_detail, "referential",
-            "", "", "", False, "", "", "", "", "",
-            "", "", "eq", "", "", "", "", "eq", "", "0",
-            "order_no", "O2C_ORDER", "ORDER_NO", "",
-        )
-        assert len(rules_state["referential"]) == 1
-
-        # Xóa luật referential
-        monkeypatch.setattr(
-            page,
-            "dash_ctx",
-            SimpleNamespace(
-                triggered_id={"type": "ia-rule-del-btn", "group": "referential", "idx": 0},
-                triggered=[{"value": 1}],
-            ),
-        )
-        rules_state, _ = page.cb_manage_validation_rules(
-            0, [1], rules_state, draft_detail, "field",
-            "", "", "", False, "", "", "", "", "",
-            "", "", "eq", "", "", "", "", "eq", "", "0", "", None, "", "",
-        )
-        assert len(rules_state["referential"]) == 0
+        summary_dump = _serialize_tree(summary_node)
+        assert "Order Header" in summary_dump
+        assert "Order Lines" in summary_dump
+        assert "$parent" in summary_dump
+        assert "TRIM_UPPER_STRINGS" in summary_dump
 
         # 4. Tạo API mới -> hiển thị Secret modal 1 lần -> Update -> Toggle Active -> Rotate -> Deactivate -> Delete
         monkeypatch.setattr(page, "dash_ctx", SimpleNamespace(triggered_id="ia-btn-save-api", triggered=[{"value": 1}]))
         save_new = page.cb_api_save_and_lifecycle(
-            1, 0, 0, draft_detail, rules_state, "$", targets_list, 0,
+            1, 0, 0, draft_detail, rules_state, targets_list, post_action_state, 0,
             "CUSTOM_O2C_API", "API Đơn hàng tùy chỉnh", "Mô tả kiểm thử",
             "SYNC", ["POST", "PUT"], "SOFT_DELETE", "HMAC_SHA256",
             "X-ReconHub-Signature", "X-ReconHub-Timestamp", "X-API-Key",
@@ -593,7 +553,7 @@ class TestCallbacksEndToEndOnSQLite:
 
         # Update API (inactive) với expected_row_version
         upd_out = page.cb_api_save_and_lifecycle(
-            2, 0, 0, created_detail, rules_state, "$", targets_list, 1,
+            2, 0, 0, created_detail, rules_state, targets_list, post_action_state, 1,
             "CUSTOM_O2C_API", "API Đơn hàng đã sửa", "Mô tả mới",
             "SYNC", ["POST", "PUT", "DELETE"], "SOFT_DELETE", "HMAC_SHA256",
             "X-ReconHub-Signature", "X-ReconHub-Timestamp", "X-API-Key",
@@ -607,7 +567,7 @@ class TestCallbacksEndToEndOnSQLite:
         # Toggle Active = True
         monkeypatch.setattr(page, "dash_ctx", SimpleNamespace(triggered_id="ia-btn-toggle-active", triggered=[{"value": 1}]))
         act_out = page.cb_api_save_and_lifecycle(
-            0, 1, 0, updated_detail, rules_state, "$", targets_list, 2, *([None] * len(page._API_FORM_FIELD_IDS))
+            0, 1, 0, updated_detail, rules_state, targets_list, post_action_state, 2, *([None] * len(page._API_FORM_FIELD_IDS))
         )
         active_detail = act_out[0]
         assert active_detail["is_active"] is True
@@ -615,7 +575,7 @@ class TestCallbacksEndToEndOnSQLite:
         # Rotate Secret -> mở modal secret 1 lần
         monkeypatch.setattr(page, "dash_ctx", SimpleNamespace(triggered_id="ia-btn-rotate-secret", triggered=[{"value": 1}]))
         rot_out = page.cb_api_save_and_lifecycle(
-            0, 0, 1, active_detail, rules_state, "$", targets_list, 3, *([None] * len(page._API_FORM_FIELD_IDS))
+            0, 0, 1, active_detail, rules_state, targets_list, post_action_state, 3, *([None] * len(page._API_FORM_FIELD_IDS))
         )
         assert rot_out[5] is True
         assert str(rot_out[6]).startswith("inbsec_")
@@ -639,7 +599,7 @@ class TestCallbacksEndToEndOnSQLite:
         # Tạm ngưng rồi xóa thành công
         monkeypatch.setattr(page, "dash_ctx", SimpleNamespace(triggered_id="ia-btn-toggle-active", triggered=[{"value": 1}]))
         deact_out = page.cb_api_save_and_lifecycle(
-            0, 2, 0, rotated_detail, rules_state, "$", targets_list, 4, *([None] * len(page._API_FORM_FIELD_IDS))
+            0, 2, 0, rotated_detail, rules_state, targets_list, post_action_state, 4, *([None] * len(page._API_FORM_FIELD_IDS))
         )
         assert deact_out[0]["is_active"] is False
 
@@ -765,194 +725,65 @@ class TestCallbacksEndToEndOnSQLite:
 
 
 class TestPonytailReviewRegressions:
-    def test_no_fake_warning_toast_on_dynamic_all_button_mount_when_locked(
+    def test_no_fake_open_on_dynamic_target_summary_button_mount(
         self, ia_ui_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from app.ui.pages import inbound_apis as page
+        from app.ui.components import inbound_visual_mapper as vm
 
-        admin_ctx = ia_ui_env["ctxs"]["ADMIN"]
-        monkeypatch.setattr(page, "get_current_ctx", lambda: admin_ctx)
         locked_detail = {"id": 99, "code": "LOCKED_API", "is_active": True}
-
-        # Dynamic ALL rule delete button mounts with value=None while form_locked=True
         monkeypatch.setattr(
-            page,
-            "dash_ctx",
+            vm.dash,
+            "ctx",
             SimpleNamespace(
-                triggered_id={"type": "ia-rule-del-btn", "group": "fields", "idx": 0},
-                triggered=[{"prop_id": '{"group":"fields","idx":0,"type":"ia-rule-del-btn"}.n_clicks', "value": None}],
+                triggered_id={"type": "ia-mv-open-target-btn", "idx": 1},
+                triggered=[{"prop_id": '{"idx":1,"type":"ia-mv-open-target-btn"}.n_clicks', "value": None}],
             ),
         )
-        r_out = page.cb_manage_validation_rules(
-            None, [None], page._empty_rules_dict(), locked_detail, "field",
-            "", "", "", False, "", "", "", "", "",
-            "", "", "eq", "", "", "", "", "eq", "", "0", "", None, "", "",
+        out = vm.cb_open_visual_mapper_modal(
+            None, [None, None], locked_detail, {}, [], {}, {}, {"can_edit": True},
+            "LOCKED_API", "SOFT_DELETE", "", "PAYLOAD_FIELD", "action", "UPSERT",
         )
-        assert r_out == (no_update, no_update)
+        assert out == (no_update, no_update, no_update, no_update)
 
-        # Static add-rule button with falsy click count while form_locked=True
-        monkeypatch.setattr(
-            page,
-            "dash_ctx",
-            SimpleNamespace(
-                triggered_id="ia-btn-add-rule",
-                triggered=[{"prop_id": "ia-btn-add-rule.n_clicks", "value": None}],
-            ),
-        )
-        r_out2 = page.cb_manage_validation_rules(
-            None, [], page._empty_rules_dict(), locked_detail, "field",
-            "", "", "", False, "", "", "", "", "",
-            "", "", "eq", "", "", "", "", "eq", "", "0", "", None, "", "",
-        )
-        assert r_out2 == (no_update, no_update)
-
-        # Dynamic ALL target edit/del buttons mount with value=None while form_locked=True
-        for btn_type in ("ia-tgt-edit-btn", "ia-tgt-del-btn"):
-            monkeypatch.setattr(
-                page,
-                "dash_ctx",
-                SimpleNamespace(
-                    triggered_id={"type": btn_type, "idx": 0},
-                    triggered=[{"prop_id": f'{{"idx":0,"type":"{btn_type}"}}.n_clicks', "value": None}],
-                ),
-            )
-            t_out = page.cb_manage_targets(
-                None, None, [None], [None], [{"target_name": "T1"}], None, locked_detail, {},
-                1, "", None, "$", "UPSERT", "", "", "", "", "",
-            )
-            assert all(item is no_update for item in t_out)
-
-    def test_rules_compare_as_auto_and_pydantic_validation_rejection(
+    def test_visual_mapper_pydantic_validation_rejection_on_apply(
         self, ia_ui_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from app.ui.pages import inbound_apis as page
+        from app.ui.components import inbound_visual_mapper as vm
 
         admin_ctx = ia_ui_env["ctxs"]["ADMIN"]
-        monkeypatch.setattr(page, "get_current_ctx", lambda: admin_ctx)
-        draft_detail = page._blank_api_detail()
-        rules_state = page._empty_rules_dict()
-        monkeypatch.setattr(page, "dash_ctx", SimpleNamespace(triggered_id="ia-btn-add-rule", triggered=[{"value": 1}]))
+        monkeypatch.setattr(vm, "get_current_ctx", lambda: admin_ctx)
+        monkeypatch.setattr(vm.dash, "ctx", SimpleNamespace(triggered_id="ivm-btn-apply", triggered=[{"value": 1}]))
+        draft_detail = {"id": None, "is_active": False}
 
-        # #11: Cross-field rule uses compare_as="AUTO"
-        rules_state, toast_ok = page.cb_manage_validation_rules(
-            1, None, rules_state, draft_detail, "cross_field",
-            "", "", "", False, "", "", "", "", "",
-            "", "", "eq", "", "",
-            "date_order_chk", "ship_date", "gte", "order_date", "0",
-            "", None, "", "",
-        )
-        assert len(rules_state["cross_field"]) == 1
-        assert rules_state["cross_field"][0]["compare_as"] == "AUTO"
-        assert toast_ok[0]["color"] == "teal"
+        # Invalid regex rejected by FieldValidationRule with toast_error
+        bad_regex_draft = {
+            "rules": {"records_path": "$", "fields": [{"field": "order_no", "regex": "[unclosed("}]},
+            "targets": [],
+            "post_action": {},
+        }
+        out = vm.cb_apply_or_cancel_visual_mapper(1, 0, bad_regex_draft, draft_detail, {"can_edit": True})
+        assert out[0] is no_update and out[5][0]["color"] == "red"
 
-        # #12: Invalid regex rejected by FieldValidationRule with toast_warning
-        bad_regex_out, bad_regex_toast = page.cb_manage_validation_rules(
-            2, None, rules_state, draft_detail, "field",
-            "order_no", "", "STRING", True, "", "", "[unclosed(", "", "",
-            "", "", "eq", "", "", "", "", "eq", "", "0", "", None, "", "",
-        )
-        assert bad_regex_out is no_update
-        assert bad_regex_toast[0]["color"] == "orange"
+        # Invalid min_value > max_value rejected
+        bad_bounds_draft = {
+            "rules": {"records_path": "$", "fields": [{"field": "amount", "min_value": "100", "max_value": "10"}]},
+            "targets": [],
+            "post_action": {},
+        }
+        out2 = vm.cb_apply_or_cancel_visual_mapper(2, 0, bad_bounds_draft, draft_detail, {"can_edit": True})
+        assert out2[0] is no_update and out2[5][0]["color"] == "red"
 
-        # #12: Invalid min_value (non-numeric) rejected by FieldValidationRule
-        bad_min_out, bad_min_toast = page.cb_manage_validation_rules(
-            3, None, rules_state, draft_detail, "field",
-            "amount", "", "DECIMAL", False, "not-a-number", "", "", "", "",
-            "", "", "eq", "", "", "", "", "eq", "", "0", "", None, "", "",
-        )
-        assert bad_min_out is no_update
-        assert bad_min_toast[0]["color"] == "orange"
-
-        # #12: min_value > max_value rejected
-        bad_bounds_out, bad_bounds_toast = page.cb_manage_validation_rules(
-            4, None, rules_state, draft_detail, "field",
-            "amount", "", "DECIMAL", False, "100", "10", "", "", "",
-            "", "", "eq", "", "", "", "", "eq", "", "0", "", None, "", "",
-        )
-        assert bad_bounds_out is no_update
-        assert bad_bounds_toast[0]["color"] == "orange"
-
-        # #12: Invalid negative tolerance on cross_field rejected
-        bad_tol_out, bad_tol_toast = page.cb_manage_validation_rules(
-            5, None, rules_state, draft_detail, "cross_field",
-            "", "", "", False, "", "", "", "", "",
-            "", "", "eq", "", "",
-            "neg_tol", "a", "eq", "b", "-1",
-            "", None, "", "",
-        )
-        assert bad_tol_out is no_update
-        assert bad_tol_toast[0]["color"] == "orange"
-
-        # #12: System table in referential rule rejected
-        bad_ref_out, bad_ref_toast = page.cb_manage_validation_rules(
-            6, None, rules_state, draft_detail, "referential",
-            "", "", "", False, "", "", "", "", "",
-            "", "", "eq", "", "", "", "", "eq", "", "0",
-            "user_id", "RECON_USER", "ID", "",
-        )
-        assert bad_ref_out is no_update
-        assert bad_ref_toast[0]["color"] == "orange"
-
-    def test_target_edit_preserves_hidden_fields_and_api_change_resets_editor(
-        self, ia_ui_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        from app.ui.pages import inbound_apis as page
-
-        admin_ctx = ia_ui_env["ctxs"]["ADMIN"]
-        monkeypatch.setattr(page, "get_current_ctx", lambda: admin_ctx)
-        draft_detail = page._blank_api_detail()
-        meta_data = {"datasets": [{"id": 5, "code": "DS_TEST", "table_name": "RECON_DS_DS_TEST"}]}
-        existing_targets = [
-            {
-                "step_order": 1,
-                "target_name": "Header Cũ",
-                "target_dataset_id": 5,
-                "dataset_code": "DS_TEST",
-                "table_name": "RECON_DS_DS_TEST",
+        # System table in referential rule rejected
+        bad_ref_draft = {
+            "rules": {
                 "records_path": "$",
-                "write_action_default": "UPSERT",
-                "business_key_cols": ["ORDER_NO"],
-                "parent_key_cols": [],
-                "parent_key_inherit": {},
-                "event_version_source": None,
-                "field_mapping": {"ORDER_NO": "order_no"},
-                "delete_policy_override": "HARD_DELETE",
-                "dedup_policy": "FIRST_WINS",
-                "is_enabled": False,
-            }
-        ]
-
-        # #10: Save edit on index 0 preserves delete_policy_override, dedup_policy, is_enabled
-        monkeypatch.setattr(page, "dash_ctx", SimpleNamespace(triggered_id="ia-btn-save-target", triggered=[{"value": 1}]))
-        out = page.cb_manage_targets(
-            1, 0, None, None, existing_targets, 0, draft_detail, meta_data,
-            1, "Header Mới", "5", "$", "UPSERT", "ORDER_NO", "", "", "", "ORDER_NO=order_no",
-        )
-        updated_tgt = out[0][0]
-        assert updated_tgt["target_name"] == "Header Mới"
-        assert updated_tgt["delete_policy_override"] == "HARD_DELETE"
-        assert updated_tgt["dedup_policy"] == "FIRST_WINS"
-        assert updated_tgt["is_enabled"] is False
-
-        # #7: Reset target editor & sample tree whenever selected API changes (including switching/deleting)
-        reset_two = page.cb_reset_target_editor_on_api_change({"id": 2, "targets": [{"step_order": 1}, {"step_order": 2}]})
-        assert reset_two[0] is None  # ia-target-edit-idx-store
-        assert reset_two[1] == 3  # ia-t-step-order = len(targets) + 1
-        assert reset_two[2] == ""  # ia-t-name
-        assert reset_two[3] is None  # ia-t-dataset-id
-        assert reset_two[4] == "$"  # ia-t-records-path
-        assert reset_two[5] == "UPSERT"  # ia-t-write-action
-        assert reset_two[6:11] == ("", "", "", "", "")  # keys, inherit, event_ver, mapping
-        assert reset_two[11] == "Thêm bảng đích"  # ia-btn-save-target label
-        assert reset_two[12] == ""  # ia-sample-json-input
-        assert reset_two[13] is None  # ia-sample-tree-store
-        assert "Phân tích cây trường" in _serialize_tree(reset_two[14])  # ia-sample-tree-slot cleared
-
-        reset_blank = page.cb_reset_target_editor_on_api_change(page._blank_api_detail())
-        assert reset_blank[0] is None
-        assert reset_blank[1] == 1
-        assert reset_blank[11] == "Thêm bảng đích"
-        assert reset_blank[13] is None
+                "referential": [{"field": "user_id", "dataset_code": "RECON_USER", "key_col": "ID"}],
+            },
+            "targets": [],
+            "post_action": {},
+        }
+        out3 = vm.cb_apply_or_cancel_visual_mapper(3, 0, bad_ref_draft, draft_detail, {"can_edit": True})
+        assert out3[0] is no_update and out3[5][0]["color"] == "red"
 
     def test_clear_optional_fields_on_update_toggle_dropdowns_purge_refresh_and_duplicate_truncation(
         self, ia_ui_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
@@ -994,7 +825,7 @@ class TestPonytailReviewRegressions:
         # #5-UI: Emptying optional fields on update clears them in DB (switching away from OAuth2 so client_id can clear)
         monkeypatch.setattr(page, "dash_ctx", SimpleNamespace(triggered_id="ia-btn-save-api", triggered=[{"value": 1}]))
         upd_out = page.cb_api_save_and_lifecycle(
-            1, 0, 0, api_detail, page._empty_rules_dict(), "$", [], 0,
+            1, 0, 0, api_detail, page._empty_rules_dict(), [], {}, 0,
             "OPT_CLEAR_API", "API Đã xóa trường tùy chọn", "",
             "SYNC", ["POST"], "SOFT_DELETE", "HMAC_SHA256",
             "X-ReconHub-Signature", "X-ReconHub-Timestamp", "X-API-Key",
@@ -1015,9 +846,9 @@ class TestPonytailReviewRegressions:
         monkeypatch.setattr(page, "dash_ctx", SimpleNamespace(triggered_id="ia-api-row-action-trigger", triggered=[{"value": 1}]))
         tog_out = page.cb_api_select_or_row_action(0, {"action": "toggle", "id": o2c_id}, 7)
         assert tog_out[0]["is_active"] is True
-        assert isinstance(tog_out[11], list) and any(opt["value"] == str(o2c_id) for opt in tog_out[11])
-        assert isinstance(tog_out[12], list) and tog_out[12][0]["value"] == ""
-        assert tog_out[13] == 8
+        assert isinstance(tog_out[10], list) and any(opt["value"] == str(o2c_id) for opt in tog_out[10])
+        assert isinstance(tog_out[11], list) and tog_out[11][0]["value"] == ""
+        assert tog_out[12] == 8
 
         # #9: Opening Purge Logs modal refreshes ia-purge-api-select options
         monkeypatch.setattr(page, "dash_ctx", SimpleNamespace(triggered_id="ia-btn-open-purge", triggered=[{"value": 1}]))

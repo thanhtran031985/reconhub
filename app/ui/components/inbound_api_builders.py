@@ -1185,8 +1185,10 @@ def render_dry_run_result_panel(
 
     if result:
         is_valid = _is_truthy(result.get("valid"), default=False)
-        outcome_badge = (
-            dmc.Badge(
+        val_errs_top = list(result.get("validation_errors") or [])
+        tot_conflicts = _safe_int(result.get("total_would_conflict"), 0)
+        if is_valid:
+            outcome_badge = dmc.Badge(
                 "200 Hợp lệ",
                 color="ok",
                 variant="light",
@@ -1194,8 +1196,17 @@ def render_dry_run_result_panel(
                 leftSection=DashIconify(icon="lucide:check-circle-2", width=13),
                 className="ia-status-badge",
             )
-            if is_valid
-            else dmc.Badge(
+        elif not val_errs_top and tot_conflicts > 0:
+            outcome_badge = dmc.Badge(
+                f"409 Xung đột ({tot_conflicts})",
+                color="warn",
+                variant="light",
+                size="sm",
+                leftSection=DashIconify(icon="lucide:shield-alert", width=13),
+                className="ia-status-badge",
+            )
+        else:
+            outcome_badge = dmc.Badge(
                 "422 Lỗi dữ liệu",
                 color="crit",
                 variant="light",
@@ -1203,7 +1214,6 @@ def render_dry_run_result_panel(
                 leftSection=DashIconify(icon="lucide:alert-octagon", width=13),
                 className="ia-status-badge",
             )
-        )
 
         sections.append(
             html.Div(
@@ -1559,3 +1569,188 @@ def render_log_detail_panel(log_detail: Mapping[str, Any] | None) -> Any:
     )
 
     return html.Div(sections, className="ia-log-detail-wrap")
+
+
+# ---------------------------------------------------------------------------
+# 10. Tóm tắt gọn cho Sub-tab hợp nhất "Mapping & Validate" (Task 1017)
+# ---------------------------------------------------------------------------
+
+
+def _count_validation_rules(rules: Mapping[str, Any] | None) -> tuple[int, int, int, int, int]:
+    r = rules if isinstance(rules, Mapping) else {}
+    n_fields = len(list(r.get("fields") or []))
+    n_cond = len(list(r.get("conditional") or []))
+    n_cross = len(list(r.get("cross_field") or []))
+    n_ref = len(list(r.get("referential") or []))
+    return n_fields + n_cond + n_cross + n_ref, n_fields, n_cond, n_cross, n_ref
+
+
+def render_mapping_validate_summary(
+    rules: Mapping[str, Any] | None,
+    targets: Sequence[Mapping[str, Any]] | None,
+    post_action: Mapping[str, Any] | None = None,
+    *,
+    dataset_map: Mapping[Any, Mapping[str, Any]] | None = None,
+    disabled: bool = False,
+) -> html.Div:
+    """Hiển thị tóm tắt sơ đồ Master–Detail, số cột ánh xạ/tổng cột DB, Hook và số luật Validate."""
+    tot_rules, n_fields, n_cond, n_cross, n_ref = _count_validation_rules(rules)
+    t_list = sorted(
+        [t for t in (targets or []) if isinstance(t, Mapping)],
+        key=lambda x: _safe_int(x.get("step_order"), 1),
+    )
+    pa: Mapping[str, Any] = post_action if isinstance(post_action, Mapping) else {}
+    raw_th = pa.get("target_hooks")
+    target_hooks: Mapping[str, Any] = raw_th if isinstance(raw_th, Mapping) else {}
+    pre_hook = _clean_text(pa.get("pre_write_hook_code"))
+
+    total_mapped_cols = 0
+    total_db_cols = 0
+    flow_nodes: list[Any] = []
+    ds_lookup: Mapping[Any, Mapping[str, Any]] = dataset_map or {}
+
+    for idx, tgt in enumerate(t_list):
+        step_order = _safe_int(tgt.get("step_order"), idx + 1)
+        t_name = _clean_text(tgt.get("target_name") or f"Target {step_order}")
+        ds_id = tgt.get("target_dataset_id")
+        ds_info: Mapping[str, Any] = (
+            ds_lookup.get(ds_id) or ds_lookup.get(str(ds_id)) or {}
+            if isinstance(ds_id, (int, str))
+            else {}
+        )
+        ds_code = _clean_text(ds_info.get("code") or tgt.get("dataset_code") or "")
+        ds_cols = list(ds_info.get("columns") or [])
+        raw_fm = tgt.get("field_mapping")
+        fm: Mapping[str, Any] = raw_fm if isinstance(raw_fm, Mapping) else {}
+        mapped_cnt = len(fm)
+        db_cnt = len(ds_cols)
+        total_mapped_cols += mapped_cnt
+        total_db_cols += db_cnt
+
+        wa = str(tgt.get("write_action_default") or "UPSERT").upper()
+        wa_tone = _WRITE_ACTION_TONES.get(wa, "info")
+        role_lbl = "Master" if idx == 0 else "Detail"
+        rpath = _clean_text(tgt.get("records_path") or "$")
+        step_hook = _clean_text(target_hooks.get(str(step_order)))
+
+        src_tags: set[str] = set()
+        for raw_sp in fm.values():
+            if isinstance(raw_sp, Mapping) and raw_sp.get("source"):
+                src_tags.add(str(raw_sp["source"]).upper())
+            elif isinstance(raw_sp, str) and raw_sp.strip().startswith("$parent."):
+                src_tags.add("PARENT_REF")
+            else:
+                src_tags.add("PAYLOAD")
+
+        chips: list[Any] = [
+            dmc.Badge(role_lbl, color="primary" if idx == 0 else "purple", variant="light", size="xs"),
+            dmc.Badge(wa, color=wa_tone, variant="outline", size="xs", className="ia-mono"),
+            dmc.Badge(
+                f"{mapped_cnt}/{db_cnt} cột" if db_cnt > 0 else f"{mapped_cnt} cột",
+                color="ok" if mapped_cnt > 0 else "off",
+                variant="light",
+                size="xs",
+            ),
+        ]
+        if "PARENT_REF" in src_tags:
+            chips.append(dmc.Badge("$parent", color="purple", variant="light", size="xs", className="ia-mono"))
+        if "AUTO_KEY" in src_tags:
+            chips.append(dmc.Badge("AUTO_KEY", color="info", variant="light", size="xs", className="ia-mono"))
+        if "EXPR" in src_tags:
+            chips.append(dmc.Badge("EXPR", color="warn", variant="light", size="xs", className="ia-mono"))
+        if step_hook:
+            chips.append(dmc.Badge(f"Hook: {step_hook}", color="info", variant="outline", size="xs", className="ia-mono"))
+
+        if idx > 0:
+            flow_nodes.append(DashIconify(icon="lucide:arrow-right", width=16))
+
+        flow_nodes.append(
+            html.Div(
+                className="ia-mv-target-box",
+                children=[
+                    dmc.Group(
+                        [
+                            dmc.Text(f"Bước {step_order}: {t_name}", size="xs", fw=600),
+                            dmc.Button(
+                                "Xem" if disabled else "Thiết kế",
+                                id={"type": "ia-mv-open-target-btn", "idx": idx},
+                                size="compact-xs",
+                                variant="subtle",
+                                color="primary",
+                                leftSection=DashIconify(
+                                    icon="lucide:eye" if disabled else "lucide:sliders-horizontal",
+                                    width=12,
+                                ),
+                            ),
+                        ],
+                        justify="space-between",
+                        gap="xs",
+                    ),
+                    dmc.Text(
+                        f"{ds_code or 'Chưa chọn Dataset'} · {rpath}",
+                        size="xs",
+                        c="dimmed",
+                        className="ia-mono",
+                    ),
+                    dmc.Group(chips, gap="xs", wrap="wrap"),
+                ],
+            )
+        )
+
+    raw_rt = pa.get("response_templates")
+    n_resp_tpls = len(raw_rt) if isinstance(raw_rt, Mapping) else 0
+
+    kpi_strip = _render_kpi_strip(
+        [
+            ("Bảng đích", len(t_list), "primary"),
+            ("Cột ánh xạ", total_mapped_cols, "ok" if total_mapped_cols > 0 else "off"),
+            ("Tổng cột DB", total_db_cols, "info"),
+            ("Luật trường", n_fields, "info"),
+            ("When/Then", n_cond, "purple"),
+            ("Chéo / Tổng", n_cross, "warn"),
+            ("Khóa cha", n_ref, "ok"),
+            ("Mẫu Response", n_resp_tpls, "primary" if n_resp_tpls > 0 else "off"),
+        ]
+    )
+
+    body_children: list[Any] = [kpi_strip]
+    if pre_hook:
+        body_children.append(
+            dmc.Group(
+                [
+                    dmc.Text("Hook tiền xử lý cấp API:", size="xs", c="dimmed"),
+                    dmc.Badge(pre_hook, color="info", variant="light", size="xs", className="ia-mono"),
+                ],
+                gap="xs",
+            )
+        )
+
+    if flow_nodes:
+        body_children.append(
+            html.Div(
+                [
+                    dmc.Text("Sơ đồ ghi Cha–Con nguyên tử", size="xs", fw=600, mb="xs"),
+                    html.Div(flow_nodes, className="ia-mv-flow-strip"),
+                ]
+            )
+        )
+    else:
+        body_children.append(
+            dmc.Text(
+                "Chưa cấu hình bảng đích Dataset. Nhấn Mở Trình thiết kế Mapping & Validate để kéo-thả ánh xạ và khai báo luật kiểm tra.",
+                size="xs",
+                c="dimmed",
+            )
+        )
+
+    if tot_rules > 0:
+        body_children.append(
+            dmc.Text(
+                f"Đang áp dụng {tot_rules} luật Validate ({n_fields} luật trường, {n_cond} điều kiện, {n_cross} chéo/tổng, {n_ref} khóa cha). "
+                + ("Mở Trình thiết kế để xem ở chế độ chỉ đọc." if disabled else "Mở Trình thiết kế để thêm/sửa nhiều luật trên từng trường JSON."),
+                size="xs",
+                c="dimmed",
+            )
+        )
+
+    return html.Div(className="ia-mv-summary-card", children=body_children)

@@ -16,11 +16,12 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import time
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -48,22 +49,32 @@ from app.db.metadata import (
     recon_ingest_batch,
     recon_lookup_type,
 )
+from app.engine.dataset_ddl import ensure_dataset_lifecycle_columns
 from app.engine.dataset_writer import (
-    MultiTargetWriteSpec,
-    canonical_key_tuple,
+    _atomic_tx,
+    _StepKeyOutcomes,
+    _write_dataframe_on_conn,
     compare_event_version,
     count_active_rows_for_keys,
-    execute_multi_target_write,
+    delete_rows_by_parent_keys,
     fetch_existing_key_states,
+    fetch_rows_by_business_keys,
+    normalize_canonical_key_tuple,
 )
+from app.engine.inbound_hooks import InboundHookContext, list_inbound_hooks, run_inbound_hook
+from app.engine.inbound_mapping import (
+    evaluate_target_mapping,
+    is_json_path_present,
+    normalize_field_mapping,
+)
+from app.engine.inbound_response import render_inbound_response, resolve_response_template
 from app.engine.json_extract import (
-    apply_field_mapping,
     extract_json_path,
     extract_records,
     parse_json_safe,
     records_to_polars_df,
 )
-from app.engine.payload_validator import validate_payload
+from app.engine.payload_validator import resolve_record_action, validate_payload
 from app.engine.webhook_sig import (
     compute_outbox_backoff_seconds,
     issue_oauth2_access_token,
@@ -86,15 +97,18 @@ from app.schemas.inbound_api import (
     AuthType,
     DeletePolicy,
     ExecutionMode,
+    FieldMappingSpec,
     InboundApiCreate,
     InboundApiTargetIn,
     InboundApiUpdate,
     InboundDryRunResult,
     InboundLogStatus,
+    MappingSourceType,
     PayloadValidationError,
     PostActionConfig,
     TargetDryRunPreview,
     WriteAction,
+    WriteOnPolicy,
 )
 from app.services import service
 from app.services.dataset import _col_row_to_spec
@@ -1084,6 +1098,27 @@ def verify_inbound_api_auth(
     return (False, f"Cơ chế xác thực không được hỗ trợ: {auth_type}.")
 
 
+_PARENT_REF_EXPR_RE = re.compile(r"\$parent\.([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def _parse_action_cfg(api_row: Mapping[Any, Any]) -> ActionModeConfig:
+    raw = _json_loads_opt(api_row.get("ACTION_MODE_CONFIG_JSON"))
+    if isinstance(raw, ActionModeConfig):
+        return raw
+    if isinstance(raw, Mapping):
+        return ActionModeConfig.model_validate(raw)
+    return ActionModeConfig()
+
+
+def _parse_post_action_cfg(api_row: Mapping[Any, Any]) -> PostActionConfig:
+    raw = _json_loads_opt(api_row.get("POST_ACTION_CONFIG_JSON"))
+    if isinstance(raw, PostActionConfig):
+        return raw
+    if isinstance(raw, Mapping):
+        return PostActionConfig.model_validate(raw)
+    return PostActionConfig()
+
+
 def _resolve_row_action(
     raw_record: Mapping[str, Any],
     *,
@@ -1092,29 +1127,12 @@ def _resolve_row_action(
     target_default: str,
 ) -> str:
     if target_default in ("INSERT", "UPDATE", "UPSERT", "DELETE"):
-        # Nếu API ở chế độ HTTP_METHOD và target_default là UPSERT/ACTION_DRIVEN, cho phép HTTP method điều khiển DELETE/PUT
         if action_cfg.mode == "HTTP_METHOD":
             mapped = action_cfg.method_map.get(http_method.upper())
             if mapped:
                 return mapped
         return target_default
-
-    if action_cfg.mode == "HTTP_METHOD":
-        return action_cfg.method_map.get(http_method.upper(), action_cfg.default_action)
-
-    if action_cfg.mode == "FIXED":
-        return action_cfg.default_action
-
-    # PAYLOAD_FIELD
-    raw_val = extract_json_path(raw_record, action_cfg.action_field)
-    if raw_val is not None and str(raw_val).strip():
-        key = str(raw_val).strip().upper()
-        mapped_val = action_cfg.value_map.get(key)
-        if mapped_val is not None:
-            return mapped_val
-        if key in _VALID_ROW_ACTIONS:
-            return key
-    return action_cfg.method_map.get(http_method.upper(), action_cfg.default_action)
+    return resolve_record_action(raw_record, action_cfg=action_cfg, http_method=http_method)
 
 
 def _extract_records_flex(payload: Any, path: str) -> list[dict[str, Any]]:
@@ -1130,73 +1148,13 @@ def _extract_records_flex(payload: Any, path: str) -> list[dict[str, Any]]:
     return extract_records(payload, clean_path)
 
 
-def _extract_target_records_and_parent_keys(
-    payload: Any,
-    *,
-    records_path: str,
-    parent_key_inherit: Mapping[str, str],
-    parent_key_cols: Sequence[str],
-    root_records_path: str = "$",
-    parent_event_version_col: str | None = None,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[tuple[Any, ...]], list[Any]]:
-    """Trích xuất bản ghi cho 1 target, hỗ trợ kế thừa khóa cha & event_version xuống dòng con (Cha–Con).
-
-    Trả về:
-    - raw_records: danh sách bản ghi gốc (dùng để đọc action / event_version).
-    - inherited_extras: danh sách dict giá trị khóa cha kế thừa theo từng bản ghi con.
-    - parent_key_tuples: danh sách khóa cha duy nhất (kể cả khi mảng con rỗng) cho REPLACE_BY_PARENT_KEY.
-    - inherited_event_versions: danh sách event_version kế thừa từ bản ghi cha (dùng khi dòng con không tự có).
-    """
-    path = (records_path or "$").strip() or "$"
-    if not parent_key_inherit:
-        recs = _extract_records_flex(payload, path)
-        return recs, [{} for _ in recs], [], [None for _ in recs]
-
-    # Có parent_key_inherit -> duyệt từng bản ghi cha để ghép khóa cha + event_version vào từng dòng con
-    parent_records = _extract_records_flex(payload, root_records_path)
-    out_raw: list[dict[str, Any]] = []
-    out_inherit: list[dict[str, Any]] = []
-    out_parent_ev: list[Any] = []
-    parent_tuples: list[tuple[Any, ...]] = []
-    seen_pt: set[tuple[Any, ...]] = set()
-
-    for parent in parent_records:
-        inherited_vals: dict[str, Any] = {}
-        for child_col, parent_src in parent_key_inherit.items():
-            inherited_vals[child_col] = extract_json_path(parent, parent_src)
-
-        parent_ev = extract_json_path(parent, parent_event_version_col) if parent_event_version_col else None
-
-        if parent_key_cols:
-            pt = tuple(inherited_vals.get(col) for col in parent_key_cols)
-            if all(v is not None and str(v).strip() != "" for v in pt) and pt not in seen_pt:
-                seen_pt.add(pt)
-                parent_tuples.append(pt)
-
-        children = _extract_records_flex(parent, path)
-        for ch in children:
-            out_raw.append(ch)
-            out_inherit.append(dict(inherited_vals))
-            out_parent_ev.append(parent_ev)
-
-    return out_raw, out_inherit, parent_tuples, out_parent_ev
-
-
-def _prepare_target_plan(
+def _load_target_meta(
     conn: Connection,
     api_row: Mapping[Any, Any],
     target_row: Mapping[Any, Any],
-    payload: Any,
-    *,
-    http_method: str,
-    fallback_root_path: str = "$",
 ) -> dict[str, Any]:
     ds_id = int(target_row["TARGET_DATASET_ID"])
-    ds = (
-        conn.execute(select(recon_dataset).where(recon_dataset.c.ID == ds_id))
-        .mappings()
-        .first()
-    )
+    ds = conn.execute(select(recon_dataset).where(recon_dataset.c.ID == ds_id)).mappings().first()
     if ds is None:
         raise ServiceError(
             ErrorCode.INGEST_API_INVALID_TARGET,
@@ -1213,118 +1171,34 @@ def _prepare_target_plan(
         .all()
     )
     col_specs: list[DatasetColSpec] = [_col_row_to_spec(r) for r in col_rows]
-    col_names = [c.col_name for c in col_specs]
 
-    val_cfg_raw = _json_loads_opt(api_row.get("VALIDATION_RULES_JSON"))
-    if isinstance(val_cfg_raw, Mapping) and val_cfg_raw.get("records_path"):
-        root_path = str(val_cfg_raw["records_path"])
-    else:
-        root_path = fallback_root_path or "$"
-
-    parent_inherit = _json_loads_opt(target_row.get("PARENT_KEY_INHERIT_JSON")) or {}
-    business_keys = [str(c).upper() for c in (_json_loads_opt(target_row.get("BUSINESS_KEY_COLS_JSON")) or [])]
-    parent_keys = [str(c).upper() for c in (_json_loads_opt(target_row.get("PARENT_KEY_COLS_JSON")) or [])]
-    field_mapping = _json_loads_opt(target_row.get("FIELD_MAPPING_JSON")) or {}
-
-    api_ev_col = str(api_row.get("EVENT_VERSION_COL") or "").strip() or None
-    raw_records, inherited_extras, parent_tuples, inherited_evs = _extract_target_records_and_parent_keys(
-        payload,
-        records_path=str(target_row["RECORDS_PATH"] or "$"),
-        parent_key_inherit=parent_inherit,
-        parent_key_cols=parent_keys,
-        root_records_path=root_path,
-        parent_event_version_col=api_ev_col,
+    parent_inherit_raw = target_row.get("PARENT_KEY_INHERIT_JSON")
+    parent_inherit = (
+        dict(parent_inherit_raw)
+        if isinstance(parent_inherit_raw, Mapping)
+        else (_json_loads_opt(parent_inherit_raw) or {})
     )
+    bks_raw = target_row.get("BUSINESS_KEY_COLS_JSON")
+    business_keys = [
+        str(c).upper() for c in (bks_raw if isinstance(bks_raw, list) else (_json_loads_opt(bks_raw) or []))
+    ]
+    pks_raw = target_row.get("PARENT_KEY_COLS_JSON")
+    parent_keys = [
+        str(c).upper() for c in (pks_raw if isinstance(pks_raw, list) else (_json_loads_opt(pks_raw) or []))
+    ]
+    fm_raw = target_row.get("FIELD_MAPPING_JSON")
+    field_mapping = dict(fm_raw) if isinstance(fm_raw, Mapping) else (_json_loads_opt(fm_raw) or {})
+    field_specs = normalize_field_mapping(field_mapping)
 
-    mapped_records = apply_field_mapping(raw_records, field_mapping)
-    for rec, inh in zip(mapped_records, inherited_extras, strict=True):
-        for col_k, col_v in inh.items():
-            if col_k not in rec or rec[col_k] is None:
-                rec[col_k] = col_v
-
-    action_cfg_raw = _json_loads_opt(api_row.get("ACTION_MODE_CONFIG_JSON"))
-    action_cfg = ActionModeConfig.model_validate(action_cfg_raw) if isinstance(action_cfg_raw, Mapping) else ActionModeConfig()
-    write_action_default = str(target_row["WRITE_ACTION_DEFAULT"] or WriteAction.UPSERT.value).upper()
+    write_action_default = str(target_row.get("WRITE_ACTION_DEFAULT") or WriteAction.UPSERT.value).upper()
     delete_policy = cast(
         Literal["SOFT_DELETE", "HARD_DELETE"],
-        str(target_row.get("DELETE_POLICY_OVERRIDE") or api_row.get("DELETE_POLICY") or DeletePolicy.SOFT_DELETE.value).upper(),
+        str(
+            target_row.get("DELETE_POLICY_OVERRIDE") or api_row.get("DELETE_POLICY") or DeletePolicy.SOFT_DELETE.value
+        ).upper(),
     )
-
+    api_ev_col = str(api_row.get("EVENT_VERSION_COL") or "").strip() or None
     ev_source = str(target_row.get("EVENT_VERSION_SOURCE") or "").strip() or api_ev_col
-    event_versions: list[str | None] | None = None
-    if ev_source:
-        event_versions = []
-        for raw_rec, mapped_rec, p_ev in zip(raw_records, mapped_records, inherited_evs, strict=True):
-            ev = extract_json_path(raw_rec, ev_source)
-            if ev is None:
-                ev = mapped_rec.get(ev_source.upper())
-            if ev is None:
-                ev = p_ev
-            if ev is None:
-                event_versions.append(None)
-            elif isinstance(ev, Decimal):
-                event_versions.append(format(ev, "f"))
-            else:
-                s = str(ev).strip()
-                event_versions.append(s if s else None)
-
-    # Xác định write_mode thực tế & row_actions
-    row_actions: list[str] | None = None
-    effective_write_mode: WriteMode | str
-    if write_action_default == WriteAction.REPLACE_BY_PARENT_KEY.value:
-        effective_write_mode = WriteMode.REPLACE_BY_PARENT_KEY
-        if not parent_tuples and parent_keys and mapped_records:
-            seen_pt: set[tuple[Any, ...]] = set()
-            for mr in mapped_records:
-                pt = tuple(mr.get(pk) for pk in parent_keys)
-                if all(v is not None and str(v).strip() != "" for v in pt) and pt not in seen_pt:
-                    seen_pt.add(pt)
-                    parent_tuples.append(pt)
-    elif write_action_default == WriteAction.ACTION_DRIVEN.value:
-        effective_write_mode = WriteMode.ACTION_DRIVEN
-        row_actions = [
-            _resolve_row_action(
-                raw_rec,
-                action_cfg=action_cfg,
-                http_method=http_method,
-                target_default=WriteAction.ACTION_DRIVEN.value,
-            )
-            for raw_rec in raw_records
-        ]
-    elif write_action_default == WriteAction.INSERT.value:
-        effective_write_mode = WriteMode.APPEND
-    elif write_action_default == WriteAction.UPDATE.value:
-        effective_write_mode = WriteMode.ACTION_DRIVEN
-        row_actions = ["UPDATE"] * len(mapped_records)
-    elif write_action_default == WriteAction.DELETE.value:
-        effective_write_mode = WriteMode.DELETE
-    else:
-        if action_cfg.mode == "HTTP_METHOD":
-            method_act = action_cfg.method_map.get(http_method.upper(), action_cfg.default_action)
-            if method_act == "DELETE":
-                effective_write_mode = WriteMode.DELETE
-            elif method_act == "UPDATE":
-                effective_write_mode = WriteMode.ACTION_DRIVEN
-                row_actions = ["UPDATE"] * len(mapped_records)
-            elif method_act == "INSERT":
-                effective_write_mode = WriteMode.APPEND
-            else:
-                effective_write_mode = WriteMode.UPSERT
-        else:
-            effective_write_mode = WriteMode.UPSERT
-
-    # Chỉ đưa các cột thuộc field_mapping + parent_key_inherit (+ business/parent keys) vào DataFrame
-    # để lệnh UPDATE bán phần (partial UPDATE) KHÔNG ghi đè NULL lên các cột không ánh xạ!
-    mapped_target_cols = {str(k).upper() for k in field_mapping} | {str(k).upper() for k in parent_inherit}
-    selected_col_names = [c for c in col_names if c.upper() in mapped_target_cols]
-    if not selected_col_names:
-        selected_col_names = col_names
-
-    df = (
-        records_to_polars_df(mapped_records, columns=selected_col_names)
-        if mapped_records
-        else pl.DataFrame(schema={c: pl.String for c in selected_col_names})
-    )
 
     return {
         "step_order": int(target_row["STEP_ORDER"]),
@@ -1333,17 +1207,246 @@ def _prepare_target_plan(
         "dataset_code": str(ds["CODE"]),
         "table_name": table_name,
         "col_specs": col_specs,
-        "df": df,
-        "mapped_records": mapped_records,
-        "write_mode": effective_write_mode,
+        "col_by_name": {c.col_name.upper(): c for c in col_specs},
+        "records_path": str(target_row.get("RECORDS_PATH") or "$").strip() or "$",
+        "parent_inherit": parent_inherit,
         "business_keys": business_keys,
         "parent_keys": parent_keys,
-        "parent_key_tuples": parent_tuples,
-        "row_actions": row_actions,
-        "event_versions": event_versions,
+        "field_mapping": field_mapping,
+        "field_specs": field_specs,
+        "write_action_default": write_action_default,
         "delete_policy": delete_policy,
+        "ev_source": ev_source,
         "dedup_policy": DedupPolicy(str(target_row.get("DEDUP_POLICY") or DedupPolicy.LAST_WINS.value)),
     }
+
+
+def _collect_referenced_parent_cols(target_metas: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Thu thập danh sách cột bảng Master được các bước con tham chiếu qua $parent.* hoặc parent_key_inherit."""
+    cols: list[str] = []
+    seen: set[str] = {"__ID"}
+    for tmeta in target_metas[1:]:
+        fspecs: Mapping[str, FieldMappingSpec] = tmeta["field_specs"]
+        for sp in fspecs.values():
+            if sp.source == MappingSourceType.PARENT_REF and sp.parent_ref:
+                suffix = sp.parent_ref[len("$parent.") :].upper()
+                if suffix and suffix not in seen:
+                    seen.add(suffix)
+                    cols.append(suffix)
+            elif sp.source == MappingSourceType.EXPR and sp.expr:
+                for m in _PARENT_REF_EXPR_RE.finditer(sp.expr):
+                    suffix = m.group(1).upper()
+                    if suffix and suffix not in seen:
+                        seen.add(suffix)
+                        cols.append(suffix)
+        for p_src in (tmeta.get("parent_inherit") or {}).values():
+            s = str(p_src or "").strip()
+            if s.startswith("$parent."):
+                suffix = s[len("$parent.") :].upper()
+            elif s.isidentifier() and not s.startswith("__"):
+                suffix = s.upper()
+            else:
+                continue
+            if suffix and suffix not in seen:
+                seen.add(suffix)
+                cols.append(suffix)
+    # Luôn kèm toàn bộ AUTO_KEY / business key của Master (nếu có) để cập nhật tái sử dụng đúng khóa
+    if target_metas:
+        m_specs: Mapping[str, FieldMappingSpec] = target_metas[0]["field_specs"]
+        for col_n, sp in m_specs.items():
+            if sp.source == MappingSourceType.AUTO_KEY and col_n.upper() not in seen:
+                seen.add(col_n.upper())
+                cols.append(col_n.upper())
+    return cols
+
+
+def _is_child_target(t_idx: int, tmeta: Mapping[str, Any], root_path: str) -> bool:
+    if t_idx == 0:
+        return False
+    if tmeta["parent_inherit"] or tmeta["parent_keys"]:
+        return True
+    fspecs: Mapping[str, FieldMappingSpec] = tmeta["field_specs"]
+    if any(sp.source == MappingSourceType.PARENT_REF for sp in fspecs.values()):
+        return True
+    return str(tmeta["records_path"] or "$") != root_path
+
+
+def _resolve_target_mode_and_actions(
+    tmeta: Mapping[str, Any],
+    *,
+    action_cfg: ActionModeConfig,
+    http_method: str,
+    raw_records: Sequence[Mapping[str, Any]],
+) -> tuple[WriteMode | str, list[str] | None]:
+    wa = str(tmeta["write_action_default"])
+    if wa == WriteAction.REPLACE_BY_PARENT_KEY.value:
+        return WriteMode.REPLACE_BY_PARENT_KEY, None
+    if wa == WriteAction.ACTION_DRIVEN.value:
+        return WriteMode.ACTION_DRIVEN, [
+            _resolve_row_action(
+                r,
+                action_cfg=action_cfg,
+                http_method=http_method,
+                target_default=WriteAction.ACTION_DRIVEN.value,
+            )
+            for r in raw_records
+        ]
+    if wa == WriteAction.INSERT.value:
+        return WriteMode.APPEND, ["INSERT"] * len(raw_records)
+    if wa == WriteAction.UPDATE.value:
+        return WriteMode.ACTION_DRIVEN, ["UPDATE"] * len(raw_records)
+    if wa == WriteAction.DELETE.value:
+        return WriteMode.DELETE, ["DELETE"] * len(raw_records)
+
+    # UPSERT default
+    if action_cfg.mode == "HTTP_METHOD":
+        method_act = action_cfg.method_map.get(http_method.upper(), action_cfg.default_action)
+        if method_act == "DELETE":
+            return WriteMode.DELETE, ["DELETE"] * len(raw_records)
+        if method_act == "UPDATE":
+            return WriteMode.ACTION_DRIVEN, ["UPDATE"] * len(raw_records)
+        if method_act == "INSERT":
+            return WriteMode.APPEND, ["INSERT"] * len(raw_records)
+        return WriteMode.UPSERT, ["UPSERT"] * len(raw_records)
+    return WriteMode.UPSERT, ["UPSERT"] * len(raw_records)
+
+
+def _extract_event_versions(
+    raw_records: Sequence[Mapping[str, Any]],
+    mapped_records: Sequence[Mapping[str, Any]],
+    *,
+    ev_source: str | None,
+    inherited_evs: Sequence[Any] | None = None,
+) -> list[str | None] | None:
+    if not ev_source:
+        return None
+    out: list[str | None] = []
+    for idx, (raw_rec, mapped_rec) in enumerate(zip(raw_records, mapped_records, strict=True)):
+        ev = extract_json_path(raw_rec, ev_source)
+        if ev is None:
+            ev = mapped_rec.get(ev_source.upper())
+        if ev is None and inherited_evs is not None and idx < len(inherited_evs):
+            ev = inherited_evs[idx]
+        if ev is None:
+            out.append(None)
+        elif isinstance(ev, Decimal):
+            out.append(format(ev, "f"))
+        else:
+            s = str(ev).strip()
+            out.append(s if s else None)
+    return out
+
+
+def _resolve_parent_fk_for_child(
+    tmeta: Mapping[str, Any],
+    *,
+    parent_ctx: Mapping[str, Any],
+    parent_raw: Mapping[str, Any],
+) -> tuple[dict[str, Any], tuple[Any, ...] | None]:
+    """Tính giá trị kế thừa cho 1 bản ghi cha và bộ khóa ``parent_key_cols`` đã phân giải (hỗ trợ ``$parent.__ID``)."""
+    inherited_vals: dict[str, Any] = {}
+    fspecs: Mapping[str, FieldMappingSpec] = tmeta["field_specs"]
+    for col_name, sp in fspecs.items():
+        if sp.source == MappingSourceType.PARENT_REF and sp.parent_ref:
+            suffix = sp.parent_ref[len("$parent.") :]
+            val = parent_ctx.get(suffix) if suffix in parent_ctx else parent_ctx.get(suffix.upper())
+            inherited_vals[col_name.upper()] = val
+
+    for child_col, parent_src in (tmeta.get("parent_inherit") or {}).items():
+        cu = str(child_col).upper()
+        if cu in inherited_vals and inherited_vals[cu] is not None:
+            continue
+        src_s = str(parent_src or "").strip()
+        if src_s.startswith("$parent."):
+            suffix = src_s[len("$parent.") :]
+            val = parent_ctx.get(suffix) if suffix in parent_ctx else parent_ctx.get(suffix.upper())
+        elif src_s.upper() in parent_ctx and parent_ctx.get(src_s.upper()) is not None:
+            val = parent_ctx.get(src_s.upper())
+        else:
+            val = extract_json_path(parent_raw, src_s)
+        inherited_vals[cu] = val
+
+    pkeys: list[str] = tmeta["parent_keys"]
+    if not pkeys:
+        return inherited_vals, None
+    fk_vals: list[Any] = []
+    for pk in pkeys:
+        v = inherited_vals.get(pk)
+        if v is None:
+            v = parent_ctx.get(pk)
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return inherited_vals, None
+        fk_vals.append(v)
+    return inherited_vals, tuple(fk_vals)
+
+
+def _build_selected_df(
+    tmeta: Mapping[str, Any],
+    mapped_records: Sequence[Mapping[str, Any]],
+    *,
+    db_identity_cols: set[str],
+    col_write_on: Mapping[str, WriteOnPolicy],
+) -> pl.DataFrame:
+    col_names = [c.col_name for c in tmeta["col_specs"]]
+    mapped_cols = (
+        {str(k).upper() for k in tmeta["field_mapping"]}
+        | {str(k).upper() for k in tmeta["parent_inherit"]}
+        | {str(k).upper() for k in tmeta["business_keys"]}
+        | {str(k).upper() for k in tmeta["parent_keys"]}
+    )
+    for rec in mapped_records:
+        for k in rec:
+            mapped_cols.add(str(k).upper())
+    selected = [
+        c
+        for c in col_names
+        if c.upper() in mapped_cols
+        and c.upper() not in db_identity_cols
+        and col_write_on.get(c.upper(), WriteOnPolicy.ALWAYS) != WriteOnPolicy.IGNORE
+    ]
+    if not selected:
+        selected = col_names
+    return (
+        records_to_polars_df(list(mapped_records), columns=selected)
+        if mapped_records
+        else pl.DataFrame(schema={c: pl.String for c in selected})
+    )
+
+
+def _apply_hooks_if_configured(
+    mapped_records: list[dict[str, Any]],
+    row_present_cols: list[set[str]],
+    *,
+    hook_codes: Sequence[str | None],
+    api_code: str,
+    step_order: int,
+    target_name: str,
+    http_method: str,
+    raw_records: Sequence[Mapping[str, Any]],
+    parent_contexts: Sequence[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    cur = mapped_records
+    for hc in hook_codes:
+        if not hc:
+            continue
+        before = [dict(r) for r in cur]
+        hctx = InboundHookContext(
+            api_code=api_code,
+            step_order=step_order,
+            target_name=target_name,
+            http_method=http_method,
+            records=cur,
+            raw_records=raw_records,
+            parent_contexts=parent_contexts,
+        )
+        cur = run_inbound_hook(hc, hctx)
+        for idx, row in enumerate(cur):
+            if idx < len(row_present_cols):
+                prev_row = before[idx] if idx < len(before) else {}
+                for k, v in row.items():
+                    if k not in prev_row or prev_row[k] != v:
+                        row_present_cols[idx].add(str(k).upper())
+    return cur
 
 
 def _execute_targets_atomic(
@@ -1356,38 +1459,62 @@ def _execute_targets_atomic(
     actor: str,
     source_ref: str,
     now: datetime,
+    idempotency_key: str | None = None,
 ) -> tuple[int | None, dict[str, Any]]:
-    """Thực thi ghi toàn bộ Target (Cha–Con) trong 1 giao dịch nguyên tử duy nhất."""
-    fallback_root = str(target_rows[0]["RECORDS_PATH"] or "$") if target_rows else "$"
-    with eng.connect() as conn:
-        plans = [
-            _prepare_target_plan(
-                conn,
-                api_row,
-                trow,
-                payload,
-                http_method=http_method,
-                fallback_root_path=fallback_root,
-            )
-            for trow in target_rows
-        ]
+    """Thực thi Pipeline tuần tự Master -> Detail trong DUY NHẤT 1 giao dịch nguyên tử (_atomic_tx).
 
-    if not plans:
+    - Không dùng ``lastrowid``: sau bước Master, truy vấn 1 lượt theo lô (<= 500) lấy ``{business_key -> {__ID, AUTO_KEY, cols}}``
+      (và pre-lookup trước ``DELETE`` để Cascade Delete Detail hoạt động cả khi ``HARD_DELETE``).
+    - Tương thích ngược 100% O2C/P2P cũ; hỗ trợ đủ 6 nguồn mapping, ``write_on``, ``missing_policy``,
+      xung đột ``409`` khi ``INSERT``, giữ nguyên Detail khi ``UPDATE`` Master không gửi key mảng con.
+    """
+    ordered_rows = sorted(target_rows, key=lambda r: int(r["STEP_ORDER"]))
+    if not ordered_rows:
         raise ServiceError(ErrorCode.INGEST_API_INVALID_TARGET, "API chưa có bảng đích Dataset nào đang bật.")
 
-    # Tạo RECON_INGEST_BATCH cho từng target (lấy batch đầu làm đại diện log)
+    with eng.connect() as conn:
+        target_metas = [_load_target_meta(conn, api_row, trow) for trow in ordered_rows]
+
+    # DB-002: chạy DDL ensure_dataset_lifecycle_columns TRƯỚC khi mở transaction (an toàn Oracle)
+    seen_tables: set[str] = set()
+    for tm in target_metas:
+        tbl = str(tm["table_name"])
+        if tbl not in seen_tables:
+            seen_tables.add(tbl)
+            ensure_dataset_lifecycle_columns(eng, tbl)
+
+    val_cfg_raw = _json_loads_opt(api_row.get("VALIDATION_RULES_JSON"))
+    fallback_root = str(target_metas[0]["records_path"] or "$")
+    root_path = (
+        str(val_cfg_raw["records_path"])
+        if isinstance(val_cfg_raw, Mapping) and val_cfg_raw.get("records_path")
+        else fallback_root
+    )
+    action_cfg = _parse_action_cfg(api_row)
+    post_cfg = _parse_post_action_cfg(api_row)
+    api_code = str(api_row.get("CODE") or "")
+    api_ev_col = str(api_row.get("EVENT_VERSION_COL") or "").strip() or None
+    needed_parent_cols = _collect_referenced_parent_cols(target_metas)
+
+    # Tạo RECON_INGEST_BATCH cho từng target trước giao dịch dữ liệu
     batch_ids: list[int] = []
     with eng.begin() as conn:
-        for p in plans:
-            wm_str = p["write_mode"].value if isinstance(p["write_mode"], WriteMode) else str(p["write_mode"])
+        for tm in target_metas:
+            batch_wm, _ = _resolve_target_mode_and_actions(
+                tm,
+                action_cfg=action_cfg,
+                http_method=http_method,
+                raw_records=[],
+            )
+            batch_wm_str = batch_wm.value if isinstance(batch_wm, WriteMode) else str(batch_wm)
             bres = conn.execute(
                 recon_ingest_batch.insert().values(
-                    DATASET_ID=int(p["dataset_id"]),
+                    DATASET_ID=int(tm["dataset_id"]),
                     SOURCE_TYPE="INBOUND_API",
                     SOURCE_REF=source_ref[:500],
-                    WRITE_MODE=wm_str,
+                    WRITE_MODE=batch_wm_str,
                     STATUS="PROCESSING",
-                    TOTAL_ROWS=int(p["df"].height),
+                    TOTAL_ROWS=0,
                     CREATED_BY=actor,
                     CREATED_AT=now,
                     STARTED_AT=now,
@@ -1395,31 +1522,332 @@ def _execute_targets_atomic(
             )
             batch_ids.append(pk_from_insert(bres))
 
-    specs: list[MultiTargetWriteSpec] = []
-    for p, bid in zip(plans, batch_ids, strict=True):
-        specs.append(
-            MultiTargetWriteSpec(
-                step_order=int(p["step_order"]),
-                target_name=str(p["target_name"]),
-                table_name=str(p["table_name"]),
-                columns=p["col_specs"],
-                df=p["df"],
-                batch_id=bid,
-                write_mode=p["write_mode"],
-                business_keys=p["business_keys"],
-                parent_keys=p["parent_keys"],
-                parent_key_tuples=p["parent_key_tuples"],
-                row_actions=p["row_actions"],
-                event_versions=p["event_versions"],
-                delete_policy=p["delete_policy"],
-                dedup_policy=p["dedup_policy"],
-            )
-        )
+    per_target_summaries: list[tuple[dict[str, Any], int, Any]] = []
+    total_received = total_inserted = total_updated = total_deleted = total_skipped_stale = 0
 
     try:
-        write_res = execute_multi_target_write(eng, specs, ingested_at=now, chunk_size=500)
+        with _atomic_tx(eng) as conn:
+            root_raw_records: list[dict[str, Any]] = []
+            parent_ctx_by_idx: dict[int, dict[str, Any]] = {}
+            parent_action_by_idx: dict[int, str] = {}
+            parent_outcome_by_idx: dict[int, str] = {}
+
+            for t_idx, (tm, bid) in enumerate(zip(target_metas, batch_ids, strict=True)):
+                col_by_name: dict[str, DatasetColSpec] = tm["col_by_name"]
+                bkeys: list[str] = tm["business_keys"]
+                bkey_specs = [col_by_name[k] for k in bkeys if k in col_by_name]
+                pkeys: list[str] = tm["parent_keys"]
+                pkey_specs = [col_by_name[k] for k in pkeys if k in col_by_name]
+                sys_ctx = {
+                    "api_code": api_code,
+                    "idempotency_key": idempotency_key,
+                    "batch_id": bid,
+                    "http_method": http_method,
+                    "now_utc": now,
+                }
+                step_hook = post_cfg.target_hooks.get(str(tm["step_order"]))
+                step_outcomes = _StepKeyOutcomes()
+
+                if not _is_child_target(t_idx, tm, root_path):
+                    raw_recs = _extract_records_flex(payload, str(tm["records_path"]))
+                    if t_idx == 0:
+                        root_raw_records = raw_recs
+
+                    eff_mode, row_actions = _resolve_target_mode_and_actions(
+                        tm,
+                        action_cfg=action_cfg,
+                        http_method=http_method,
+                        raw_records=raw_recs,
+                    )
+                    eval_res = evaluate_target_mapping(
+                        raw_recs,
+                        tm["field_mapping"],
+                        conn=conn,
+                        system_context=sys_ctx,
+                    )
+                    if eval_res.errors:
+                        raise ServiceError(
+                            ErrorCode.INGEST_API_VALIDATION_FAILED,
+                            f"Lỗi đánh giá công thức ánh xạ trên '{tm['target_name']}': {eval_res.errors[0]}",
+                            details={"mapping_errors": eval_res.errors[:50]},
+                        )
+
+                    hooks_to_run = [post_cfg.pre_write_hook_code if t_idx == 0 else None, step_hook]
+                    mapped_recs = _apply_hooks_if_configured(
+                        eval_res.records,
+                        eval_res.row_present_cols,
+                        hook_codes=hooks_to_run,
+                        api_code=api_code,
+                        step_order=int(tm["step_order"]),
+                        target_name=str(tm["target_name"]),
+                        http_method=http_method,
+                        raw_records=raw_recs,
+                    )
+                    ev_list = _extract_event_versions(raw_recs, mapped_recs, ev_source=tm["ev_source"])
+
+                    # Pre-lookup Master rows trước DELETE (cần cho Cascade HARD_DELETE/SOFT_DELETE & Response Template $master.*)
+                    has_resp_tpls = bool(post_cfg.response_templates)
+                    master_lookup_cols = list(
+                        dict.fromkeys(
+                            list(needed_parent_cols)
+                            + (
+                                [str(c.col_name).upper() for c in tm["col_specs"]]
+                                if has_resp_tpls
+                                else []
+                            )
+                        )
+                    )
+                    pre_del_db_map: dict[tuple[Any, ...], dict[str, Any]] = {}
+                    if t_idx == 0 and (len(target_metas) > 1 or has_resp_tpls) and bkey_specs and mapped_recs:
+                        del_tuples: list[tuple[Any, ...]] = []
+                        for r_idx, mr in enumerate(mapped_recs):
+                            act_r = row_actions[r_idx] if row_actions is not None else str(eff_mode)
+                            if act_r == "DELETE" or eff_mode == WriteMode.DELETE:
+                                kt_raw = tuple(mr.get(k) for k in bkeys)
+                                if all(v is not None and str(v).strip() != "" for v in kt_raw):
+                                    del_tuples.append(kt_raw)
+                        if del_tuples:
+                            pre_del_db_map = fetch_rows_by_business_keys(
+                                conn,
+                                str(tm["table_name"]),
+                                bkey_specs,
+                                del_tuples,
+                                select_cols=master_lookup_cols,
+                                active_only=False,
+                            )
+
+                    df = _build_selected_df(
+                        tm,
+                        mapped_recs,
+                        db_identity_cols=eval_res.db_identity_cols,
+                        col_write_on=eval_res.col_write_on,
+                    )
+                    col_write_on_str = {k: v.value for k, v in eval_res.col_write_on.items()}
+                    writer_row_actions = row_actions if eff_mode == WriteMode.ACTION_DRIVEN else None
+
+                    summary = _write_dataframe_on_conn(
+                        conn,
+                        str(tm["table_name"]),
+                        tm["col_specs"],
+                        df,
+                        batch_id=bid,
+                        write_mode=eff_mode,
+                        business_keys=bkeys,
+                        dedup_policy=tm["dedup_policy"],
+                        ingested_at=now,
+                        chunk_size=500,
+                        row_actions=writer_row_actions,
+                        event_versions=ev_list,
+                        delete_policy=tm["delete_policy"],
+                        row_present_cols=eval_res.row_present_cols if mapped_recs else None,
+                        col_write_on=col_write_on_str,
+                        strict_insert_conflict=True,
+                        _key_outcomes=step_outcomes,
+                    )
+
+                    # Post-lookup Master rows theo lô <= 500 (KHÔNG lastrowid) để lấy __ID & AUTO_KEY thực trong DB
+                    if t_idx == 0:
+                        need_post_lookup = (len(target_metas) > 1 or has_resp_tpls) and bool(bkey_specs) and bool(mapped_recs)
+                        post_db_map: dict[tuple[Any, ...], dict[str, Any]] = {}
+                        if need_post_lookup:
+                            applied_tuples: list[tuple[Any, ...]] = []
+                            for r_idx, mr in enumerate(mapped_recs):
+                                act_r = row_actions[r_idx] if row_actions is not None else str(eff_mode)
+                                if act_r == "DELETE" or eff_mode == WriteMode.DELETE:
+                                    continue
+                                kt_raw = tuple(mr.get(k) for k in bkeys)
+                                if all(v is not None and str(v).strip() != "" for v in kt_raw):
+                                    applied_tuples.append(kt_raw)
+                            if applied_tuples:
+                                post_db_map = fetch_rows_by_business_keys(
+                                    conn,
+                                    str(tm["table_name"]),
+                                    bkey_specs,
+                                    applied_tuples,
+                                    select_cols=master_lookup_cols,
+                                    active_only=True,
+                                )
+
+                        for r_idx, mr in enumerate(mapped_recs):
+                            act_r = row_actions[r_idx] if row_actions is not None else "UPSERT"
+                            parent_action_by_idx[r_idx] = act_r
+                            merged_ctx = dict(mr)
+                            outcome = "APPLIED"
+                            if bkey_specs:
+                                try:
+                                    c_kt = normalize_canonical_key_tuple(mr, bkey_specs)
+                                except (ValueError, InvalidOperation):
+                                    c_kt = None
+                                if c_kt is not None:
+                                    if c_kt in step_outcomes.skipped_stale_keys:
+                                        outcome = "SKIPPED_STALE"
+                                    elif c_kt in step_outcomes.deleted_keys or act_r == "DELETE":
+                                        outcome = "DELETED"
+                                        if c_kt in pre_del_db_map:
+                                            merged_ctx.update(pre_del_db_map[c_kt])
+                                    elif act_r == "UPDATE" and c_kt not in step_outcomes.applied_keys:
+                                        outcome = "NOT_FOUND"
+                                    else:
+                                        if c_kt in post_db_map:
+                                            merged_ctx.update(post_db_map[c_kt])
+                            elif act_r == "DELETE":
+                                outcome = "DELETED"
+                            parent_ctx_by_idx[r_idx] = merged_ctx
+                            parent_outcome_by_idx[r_idx] = outcome
+                else:
+                    # Target con (Detail): bơm $parent.__ID / $parent.<COL> từ bước Master trong cùng transaction
+                    child_raws: list[dict[str, Any]] = []
+                    child_p_ctxs: list[dict[str, Any]] = []
+                    child_inhs: list[dict[str, Any]] = []
+                    child_p_evs: list[Any] = []
+                    parent_key_tuples: list[tuple[Any, ...]] = []
+                    seen_pk: set[tuple[Any, ...]] = set()
+                    parent_delete_only_tuples: list[tuple[Any, ...]] = []
+                    seen_del_pk: set[tuple[Any, ...]] = set()
+                    stale_children_skipped = 0
+                    is_replace_mode = tm["write_action_default"] == WriteAction.REPLACE_BY_PARENT_KEY.value
+
+                    for p_idx, p_raw in enumerate(root_raw_records):
+                        p_outcome = parent_outcome_by_idx.get(p_idx, "APPLIED")
+                        p_ctx = parent_ctx_by_idx.get(p_idx, {})
+                        p_act = parent_action_by_idx.get(p_idx, "UPSERT")
+                        if p_outcome == "SKIPPED_STALE":
+                            stale_children_skipped += len(_extract_records_flex(p_raw, str(tm["records_path"])))
+                            continue
+                        if p_outcome == "NOT_FOUND":
+                            continue
+
+                        inh_vals, fk_tuple = _resolve_parent_fk_for_child(
+                            tm,
+                            parent_ctx=p_ctx,
+                            parent_raw=p_raw,
+                        )
+                        if p_outcome == "DELETED":
+                            if fk_tuple is not None and fk_tuple not in seen_del_pk:
+                                seen_del_pk.add(fk_tuple)
+                                parent_delete_only_tuples.append(fk_tuple)
+                            continue
+
+                        # Partial UPDATE: nếu payload UPDATE không gửi key mảng con -> giữ nguyên dòng con
+                        if is_replace_mode and p_act == "UPDATE" and not is_json_path_present(p_raw, str(tm["records_path"])):
+                            continue
+
+                        if is_replace_mode and fk_tuple is not None and fk_tuple not in seen_pk:
+                            seen_pk.add(fk_tuple)
+                            parent_key_tuples.append(fk_tuple)
+
+                        p_ev = extract_json_path(p_raw, api_ev_col) if api_ev_col else None
+                        children = _extract_records_flex(p_raw, str(tm["records_path"]))
+                        for ch in children:
+                            child_raws.append(ch)
+                            child_p_ctxs.append(dict(p_ctx))
+                            child_inhs.append(dict(inh_vals))
+                            child_p_evs.append(p_ev)
+
+                    eff_mode, row_actions = _resolve_target_mode_and_actions(
+                        tm,
+                        action_cfg=action_cfg,
+                        http_method=http_method,
+                        raw_records=child_raws,
+                    )
+                    eval_res = evaluate_target_mapping(
+                        child_raws,
+                        tm["field_mapping"],
+                        conn=conn,
+                        parent_contexts=child_p_ctxs,
+                        inherited_extras=child_inhs,
+                        system_context=sys_ctx,
+                    )
+                    if eval_res.errors:
+                        raise ServiceError(
+                            ErrorCode.INGEST_API_VALIDATION_FAILED,
+                            f"Lỗi đánh giá công thức ánh xạ trên '{tm['target_name']}': {eval_res.errors[0]}",
+                            details={"mapping_errors": eval_res.errors[:50]},
+                        )
+
+                    mapped_recs = _apply_hooks_if_configured(
+                        eval_res.records,
+                        eval_res.row_present_cols,
+                        hook_codes=[step_hook],
+                        api_code=api_code,
+                        step_order=int(tm["step_order"]),
+                        target_name=str(tm["target_name"]),
+                        http_method=http_method,
+                        raw_records=child_raws,
+                        parent_contexts=child_p_ctxs,
+                    )
+                    ev_list = _extract_event_versions(
+                        child_raws,
+                        mapped_recs,
+                        ev_source=tm["ev_source"],
+                        inherited_evs=child_p_evs,
+                    )
+                    df = _build_selected_df(
+                        tm,
+                        mapped_recs,
+                        db_identity_cols=eval_res.db_identity_cols,
+                        col_write_on=eval_res.col_write_on,
+                    )
+                    col_write_on_str = {k: v.value for k, v in eval_res.col_write_on.items()}
+                    writer_row_actions = row_actions if eff_mode == WriteMode.ACTION_DRIVEN else None
+
+                    summary = _write_dataframe_on_conn(
+                        conn,
+                        str(tm["table_name"]),
+                        tm["col_specs"],
+                        df,
+                        batch_id=bid,
+                        write_mode=eff_mode,
+                        business_keys=bkeys,
+                        dedup_policy=tm["dedup_policy"],
+                        ingested_at=now,
+                        chunk_size=500,
+                        parent_keys=pkeys,
+                        parent_key_tuples=parent_key_tuples,
+                        parent_delete_only_tuples=parent_delete_only_tuples,
+                        row_actions=writer_row_actions,
+                        event_versions=ev_list,
+                        delete_policy=tm["delete_policy"],
+                        row_present_cols=eval_res.row_present_cols if mapped_recs else None,
+                        col_write_on=col_write_on_str,
+                        strict_insert_conflict=True,
+                        _key_outcomes=step_outcomes,
+                    )
+
+                    # Cascade DELETE cho Detail không dùng REPLACE_BY_PARENT_KEY (vd UPSERT / ACTION_DRIVEN có parent_key_cols)
+                    if eff_mode != WriteMode.REPLACE_BY_PARENT_KEY and parent_delete_only_tuples and pkey_specs:
+                        extra_del = delete_rows_by_parent_keys(
+                            conn,
+                            str(tm["table_name"]),
+                            pkey_specs,
+                            parent_delete_only_tuples,
+                            batch_id=bid,
+                            delete_policy=tm["delete_policy"],
+                            deleted_at=now,
+                            chunk_size=500,
+                        )
+                        summary = summary.model_copy(update={"deleted_rows": int(summary.deleted_rows) + extra_del})
+                    if stale_children_skipped > 0:
+                        summary = summary.model_copy(
+                            update={
+                                "total_rows": int(summary.total_rows) + stale_children_skipped,
+                                "skipped_stale": int(summary.skipped_stale) + stale_children_skipped,
+                            }
+                        )
+
+                per_target_summaries.append((tm, bid, summary))
+                total_received += int(summary.total_rows)
+                total_inserted += int(summary.inserted_rows)
+                total_updated += int(summary.updated_rows)
+                total_deleted += int(summary.deleted_rows)
+                total_skipped_stale += int(summary.skipped_stale)
     except Exception as exc:
         fin = utc_now_naive()
+        err_code_str = (
+            exc.code.value
+            if isinstance(exc, ServiceError) and isinstance(exc.code, ErrorCode)
+            else (str(exc.code) if isinstance(exc, ServiceError) else "WRITE_FAILED")
+        )
         with eng.begin() as conn:
             for bid in batch_ids:
                 conn.execute(
@@ -1427,7 +1855,7 @@ def _execute_targets_atomic(
                     .where(recon_ingest_batch.c.ID == bid)
                     .values(
                         STATUS="FAILED",
-                        ERROR_CODE="WRITE_FAILED",
+                        ERROR_CODE=err_code_str[:64],
                         ERROR_MESSAGE=str(exc)[:1000],
                         FINISHED_AT=fin,
                     )
@@ -1437,7 +1865,7 @@ def _execute_targets_atomic(
     fin = utc_now_naive()
     target_summaries: list[dict[str, Any]] = []
     with eng.begin() as conn:
-        for p, bid, (tname, summ) in zip(plans, batch_ids, write_res.per_target, strict=True):
+        for tm, bid, summ in per_target_summaries:
             conn.execute(
                 update(recon_ingest_batch)
                 .where(recon_ingest_batch.c.ID == bid)
@@ -1451,12 +1879,11 @@ def _execute_targets_atomic(
                     FINISHED_AT=fin,
                 )
             )
-            # Cập nhật ROW_COUNT_CACHED tăng/giảm theo delta (không full-table SELECT COUNT(*) mỗi request)
             delta = int(summ.inserted_rows) - int(summ.deleted_rows)
             next_cnt_expr = func.coalesce(recon_dataset.c.ROW_COUNT_CACHED, 0) + delta
             conn.execute(
                 update(recon_dataset)
-                .where(recon_dataset.c.ID == int(p["dataset_id"]))
+                .where(recon_dataset.c.ID == int(tm["dataset_id"]))
                 .values(
                     ROW_COUNT_CACHED=case((next_cnt_expr < 0, 0), else_=next_cnt_expr),
                     LAST_INGESTED_AT=fin,
@@ -1464,10 +1891,10 @@ def _execute_targets_atomic(
             )
             target_summaries.append(
                 {
-                    "step_order": int(p["step_order"]),
-                    "target_name": tname,
-                    "dataset_code": str(p["dataset_code"]),
-                    "table_name": str(p["table_name"]),
+                    "step_order": int(tm["step_order"]),
+                    "target_name": str(tm["target_name"]),
+                    "dataset_code": str(tm["dataset_code"]),
+                    "table_name": str(tm["table_name"]),
                     "batch_id": bid,
                     "received": summ.total_rows,
                     "inserted": summ.inserted_rows,
@@ -1477,14 +1904,18 @@ def _execute_targets_atomic(
                 }
             )
 
+    master_rows_out = [
+        dict(parent_ctx_by_idx[i]) for i in sorted(parent_ctx_by_idx.keys())[:50]
+    ]
     summary_payload = {
-        "received": write_res.total_received,
-        "inserted": write_res.total_inserted,
-        "updated": write_res.total_updated,
-        "deleted": write_res.total_deleted,
-        "skipped_stale": write_res.total_skipped_stale,
+        "received": total_received,
+        "inserted": total_inserted,
+        "updated": total_updated,
+        "deleted": total_deleted,
+        "skipped_stale": total_skipped_stale,
         "targets": target_summaries,
-        "primary_dataset_id": int(plans[0]["dataset_id"]),
+        "master_rows": master_rows_out,
+        "primary_dataset_id": int(target_metas[0]["dataset_id"]),
     }
     return batch_ids[0] if batch_ids else None, summary_payload
 
@@ -1501,6 +1932,27 @@ def _run_post_actions_after_commit(
     """Thực thi Post-Action sau khi giao dịch ghi chính đã commit xong (DB-002)."""
     raw_pa = _json_loads_opt(api_row.get("POST_ACTION_CONFIG_JSON"))
     pa = PostActionConfig.model_validate(raw_pa) if isinstance(raw_pa, Mapping) else PostActionConfig()
+    if pa.post_write_hook_code:
+        try:
+            run_inbound_hook(
+                pa.post_write_hook_code,
+                InboundHookContext(
+                    api_code=str(api_row["CODE"]),
+                    step_order=0,
+                    target_name="POST_WRITE",
+                    http_method="POST",
+                    records=[dict(summary)],
+                    raw_records=(),
+                    extra={"log_id": int(log_id), "batch_id": batch_id, "actor": actor},
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "inbound_api_post_write_hook_failed",
+                api_code=api_row["CODE"],
+                hook_code=pa.post_write_hook_code,
+                error=str(exc),
+            )
     if pa.emit_outbound_event:
         try:
             emit_outbound_event(
@@ -1557,9 +2009,117 @@ def _load_api_and_enabled_targets(
     return api_row, list(trows)
 
 
-def _format_idempotent_response(existing_log: Mapping[Any, Any], api_code: str) -> tuple[int, dict[str, Any]]:
+def _build_response_context(
+    *,
+    api_code: str,
+    http_method: str,
+    result_dict: Mapping[str, Any],
+    request_payload: Any = None,
+    master_rows: list[dict[str, Any]] | None = None,
+    targets: list[dict[str, Any]] | None = None,
+    error_info: Mapping[str, Any] | None = None,
+    idempotency_key: str | None = None,
+    duration_ms: int | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    eff_now = now if now is not None else utc_now_naive()
+    vn_dt = eff_now.replace(tzinfo=UTC).astimezone(timezone(timedelta(hours=7)))
+    res_map = dict(result_dict)
+    res_map.setdefault("api_code", api_code)
+    res_map.setdefault("http_method", http_method)
+    return {
+        "$result": res_map,
+        "$master": list(master_rows or []),
+        "$targets": list(targets if targets is not None else res_map.get("targets") or []),
+        "$request": request_payload if isinstance(request_payload, (dict, list)) else {},
+        "$error": dict(error_info or {}),
+        "$system": {
+            "now_vn": vn_dt.isoformat(),
+            "now_utc": eff_now.replace(tzinfo=UTC).isoformat(),
+            "today_vn": vn_dt.strftime("%Y-%m-%d"),
+            "api_code": api_code,
+            "http_method": http_method,
+            "idempotency_key": idempotency_key or "",
+            "duration_ms": duration_ms if duration_ms is not None else 0,
+        },
+    }
+
+
+def _resolve_custom_http_status(
+    api_row: Mapping[Any, Any],
+    *,
+    http_method: str,
+    outcome: str,
+    default_status: int,
+) -> int:
+    raw_post = api_row.get("POST_ACTION_CONFIG_JSON")
+    post_cfg = _json_loads_opt(raw_post) if isinstance(raw_post, str) else raw_post
+    if not isinstance(post_cfg, Mapping) or not post_cfg.get("response_templates"):
+        return default_status
+    try:
+        _, spec = resolve_response_template(post_cfg, http_method=http_method, outcome=outcome)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("inbound_response_template_invalid", api_code=api_row.get("CODE"), error=str(exc))
+        return default_status
+    if spec is not None and spec.http_status is not None:
+        return int(spec.http_status)
+    return default_status
+
+
+def _apply_custom_response(
+    api_row: Mapping[Any, Any],
+    *,
+    http_method: str,
+    outcome: str,
+    default_status: int,
+    default_body: Any,
+    request_payload: Any = None,
+    master_rows: list[dict[str, Any]] | None = None,
+    targets: list[dict[str, Any]] | None = None,
+    error_info: Mapping[str, Any] | None = None,
+    idempotency_key: str | None = None,
+    duration_ms: int | None = None,
+    now: datetime | None = None,
+) -> tuple[int, Any, dict[str, str], str | None]:
+    raw_post = api_row.get("POST_ACTION_CONFIG_JSON")
+    post_cfg = _json_loads_opt(raw_post) if isinstance(raw_post, str) else raw_post
+    if not isinstance(post_cfg, Mapping) or not post_cfg.get("response_templates"):
+        return default_status, default_body, {}, None
+    ctx = _build_response_context(
+        api_code=str(api_row.get("CODE") or ""),
+        http_method=http_method,
+        result_dict=default_body if isinstance(default_body, Mapping) else {"ok": default_status < 400},
+        request_payload=request_payload,
+        master_rows=master_rows,
+        targets=targets,
+        error_info=error_info,
+        idempotency_key=idempotency_key,
+        duration_ms=duration_ms,
+        now=now,
+    )
+    try:
+        return render_inbound_response(
+            post_cfg,
+            http_method=http_method,
+            outcome=outcome,
+            default_status=default_status,
+            default_body=default_body,
+            context=ctx,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("inbound_response_render_failed", api_code=api_row.get("CODE"), outcome=outcome, error=str(exc))
+        return default_status, default_body, {}, None
+
+
+def _format_idempotent_response(
+    existing_log: Mapping[Any, Any],
+    api_code: str,
+    *,
+    api_row: Mapping[Any, Any] | None = None,
+) -> tuple[int, Any, dict[str, str]]:
     status = str(existing_log["STATUS"])
     http_status = int(existing_log["HTTP_STATUS"] or (202 if status == "ACCEPTED" else 200))
+    target_summary = _json_loads_opt(existing_log.get("TARGET_SUMMARY_JSON")) or []
     resp: dict[str, Any] = {
         "ok": status in ("ACCEPTED", "PROCESSING", "VALIDATED", "APPLIED"),
         "duplicate": True,
@@ -1573,14 +2133,41 @@ def _format_idempotent_response(existing_log: Mapping[Any, Any], api_code: str) 
         "updated": int(existing_log["ROWS_UPDATED"] or 0),
         "deleted": int(existing_log["ROWS_DELETED"] or 0),
         "skipped_stale": int(existing_log["ROWS_SKIPPED_STALE"] or 0),
+        "targets": target_summary,
     }
+    err_info: dict[str, Any] = {}
     if existing_log["VALIDATION_ERRORS_JSON"]:
+        val_errs = _json_loads_opt(existing_log["VALIDATION_ERRORS_JSON"]) or []
         resp["code"] = ErrorCode.INGEST_API_VALIDATION_FAILED.value
-        resp["errors"] = _json_loads_opt(existing_log["VALIDATION_ERRORS_JSON"]) or []
+        resp["errors"] = val_errs
+        err_info = {
+            "code": ErrorCode.INGEST_API_VALIDATION_FAILED.value,
+            "message": str(existing_log.get("ERROR_MESSAGE") or ""),
+            "errors": val_errs,
+        }
     elif existing_log["ERROR_CODE"]:
         resp["code"] = str(existing_log["ERROR_CODE"])
         resp["message"] = str(existing_log["ERROR_MESSAGE"] or "")
-    return (200 if http_status in (200, 202) else http_status), resp
+        err_info = {"code": resp["code"], "message": resp["message"], "errors": []}
+
+    default_status = 200 if http_status in (200, 201, 202) else http_status
+    if api_row is not None:
+        req_obj = _json_loads_opt(existing_log.get("PAYLOAD_TEXT")) if existing_log.get("PAYLOAD_TEXT") else None
+        st, body, hdrs, matched = _apply_custom_response(
+            api_row,
+            http_method=str(existing_log.get("HTTP_METHOD") or "POST"),
+            outcome="DUPLICATE",
+            default_status=default_status,
+            default_body=resp,
+            request_payload=req_obj,
+            targets=target_summary,
+            error_info=err_info,
+            idempotency_key=str(existing_log.get("IDEMPOTENCY_KEY") or ""),
+            duration_ms=int(existing_log["DURATION_MS"]) if existing_log.get("DURATION_MS") is not None else 0,
+        )
+        if matched is not None:
+            return st, body, hdrs
+    return default_status, resp, {}
 
 
 def _insert_inbound_log_or_duplicate(
@@ -1590,7 +2177,8 @@ def _insert_inbound_log_or_duplicate(
     api_code: str,
     idemp_key: str,
     values: dict[str, Any],
-) -> tuple[int | None, tuple[int, dict[str, Any]] | None]:
+    api_row: Mapping[Any, Any] | None = None,
+) -> tuple[int | None, tuple[int, Any, dict[str, str]] | None]:
     """Chèn bản ghi log mới hoặc trả về phản hồi idempotent nếu có tranh chấp khóa trùng đồng thời."""
     try:
         with eng.begin() as conn:
@@ -1609,7 +2197,7 @@ def _insert_inbound_log_or_duplicate(
                 .first()
             )
         if dup_log is not None:
-            return None, _format_idempotent_response(dup_log, api_code)
+            return None, _format_idempotent_response(dup_log, api_code, api_row=api_row)
         raise
 
 
@@ -1623,8 +2211,33 @@ def ingest_inbound_api_request(
     client_ip: str | None = None,
     now: datetime | None = None,
     now_ts: int | None = None,
-) -> tuple[int, dict[str, Any]]:
-    """Điểm tiếp nhận runtime cho `/api/v1/ingest/{api_code}` (SYNC & ASYNC)."""
+) -> tuple[int, Any]:
+    """Điểm tiếp nhận runtime cho `/api/v1/ingest/{api_code}` (trả `(status, body)` tương thích ngược)."""
+    st, body, _hdrs = ingest_inbound_api_request_with_headers(
+        eng,
+        api_code,
+        http_method,
+        raw_body,
+        headers,
+        client_ip=client_ip,
+        now=now,
+        now_ts=now_ts,
+    )
+    return st, body
+
+
+def ingest_inbound_api_request_with_headers(
+    eng: Engine,
+    api_code: str,
+    http_method: str,
+    raw_body: bytes,
+    headers: Mapping[str, str],
+    *,
+    client_ip: str | None = None,
+    now: datetime | None = None,
+    now_ts: int | None = None,
+) -> tuple[int, Any, dict[str, str]]:
+    """Điểm tiếp nhận runtime cho `/api/v1/ingest/{api_code}` (SYNC & ASYNC, trả kèm custom response headers)."""
     t0 = time.monotonic()
     eff_now = now if now is not None else utc_now_naive()
     method_up = http_method.strip().upper()
@@ -1641,6 +2254,7 @@ def ingest_inbound_api_request(
                 "code": ErrorCode.INGEST_API_NOT_FOUND.value,
                 "message": f"Không tìm thấy Inbound Data API '{code_up}'.",
             },
+            {},
         )
     if str(api_row["IS_ACTIVE"]).upper() != "Y":
         return (
@@ -1650,6 +2264,7 @@ def ingest_inbound_api_request(
                 "code": ErrorCode.INGEST_API_INACTIVE.value,
                 "message": f"Inbound Data API '{code_up}' đang tạm ngưng hoạt động.",
             },
+            {},
         )
 
     allowed_methods = {m.strip().upper() for m in str(api_row["ALLOWED_METHODS"] or "POST").split(",") if m.strip()}
@@ -1661,6 +2276,7 @@ def ingest_inbound_api_request(
                 "code": ErrorCode.INGEST_API_METHOD_NOT_ALLOWED.value,
                 "message": f"Phương thức HTTP {method_up} không được bật cho API '{code_up}'.",
             },
+            {},
         )
 
     auth_ok, auth_err = verify_inbound_api_auth(api_row, raw_body, headers, now_ts=now_ts)
@@ -1672,6 +2288,7 @@ def ingest_inbound_api_request(
                 "code": ErrorCode.INGEST_API_AUTH_INVALID.value,
                 "message": auth_err or "Xác thực yêu cầu thất bại.",
             },
+            {},
         )
 
     max_bytes = int(api_row["MAX_PAYLOAD_BYTES"] or 5242880)
@@ -1683,6 +2300,7 @@ def ingest_inbound_api_request(
                 "code": ErrorCode.INGEST_API_PAYLOAD_TOO_LARGE.value,
                 "message": f"Kích thước payload vượt quá giới hạn tối đa ({max_bytes} bytes).",
             },
+            {},
         )
 
     api_id = int(api_row["ID"])
@@ -1709,7 +2327,7 @@ def ingest_inbound_api_request(
             .first()
         )
     if existing_log is not None:
-        return _format_idempotent_response(existing_log, code_up)
+        return _format_idempotent_response(existing_log, code_up, api_row=api_row)
 
     # Parse JSON an toàn (Decimal-safe) TRƯỚC khi tràn file > 256 KB (tránh rò file mồ côi khi JSON hỏng)
     try:
@@ -1722,15 +2340,28 @@ def ingest_inbound_api_request(
             rule_code="INVALID_JSON",
             message=f"Payload JSON không hợp lệ: {exc}",
         )
-        return (
-            422,
-            {
-                "ok": False,
+        default_bad_json = {
+            "ok": False,
+            "code": ErrorCode.INGEST_API_VALIDATION_FAILED.value,
+            "message": "Payload JSON không hợp lệ.",
+            "errors": [err_item.model_dump()],
+        }
+        st_j, body_j, hdrs_j, _ = _apply_custom_response(
+            api_row,
+            http_method=method_up,
+            outcome="VALIDATION_FAILED",
+            default_status=422,
+            default_body=default_bad_json,
+            error_info={
                 "code": ErrorCode.INGEST_API_VALIDATION_FAILED.value,
                 "message": "Payload JSON không hợp lệ.",
                 "errors": [err_item.model_dump()],
             },
+            idempotency_key=idemp_key,
+            duration_ms=int((time.monotonic() - t0) * 1000),
+            now=eff_now,
         )
+        return st_j, body_j, hdrs_j
 
     payload_text, storage_path, payload_sha, payload_bytes = _persist_payload(raw_body)
     redacted_headers = _json_dumps(redact_webhook_headers(headers))
@@ -1754,20 +2385,40 @@ def ingest_inbound_api_request(
     }
 
     if should_validate_now and val_rules_raw:
+        action_cfg_val = _parse_action_cfg(api_row)
         with eng.connect() as conn:
-            val_errors = validate_payload(payload_obj, val_rules_raw, conn=conn)
+            val_errors = validate_payload(
+                payload_obj,
+                val_rules_raw,
+                conn=conn,
+                action_config=action_cfg_val,
+                http_method=method_up,
+            )
         if val_errors:
             err_dicts = [e.model_dump() for e in val_errors]
             dur_ms = int((time.monotonic() - t0) * 1000)
+            default_val_body: dict[str, Any] = {
+                "ok": False,
+                "code": ErrorCode.INGEST_API_VALIDATION_FAILED.value,
+                "message": f"Dữ liệu không hợp lệ ({len(err_dicts)} lỗi).",
+                "errors": err_dicts,
+            }
+            st_v_pre = _resolve_custom_http_status(
+                api_row,
+                http_method=method_up,
+                outcome="VALIDATION_FAILED",
+                default_status=422,
+            )
             log_id, dup_resp = _insert_inbound_log_or_duplicate(
                 eng,
                 api_id=api_id,
                 api_code=code_up,
                 idemp_key=idemp_key,
+                api_row=api_row,
                 values={
                     **base_log_values,
                     "STATUS": InboundLogStatus.VALIDATION_FAILED.value,
-                    "HTTP_STATUS": 422,
+                    "HTTP_STATUS": st_v_pre,
                     "VALIDATION_ERRORS_JSON": _json_dumps(err_dicts),
                     "ERROR_CODE": ErrorCode.INGEST_API_VALIDATION_FAILED.value,
                     "ERROR_MESSAGE": f"Có {len(err_dicts)} lỗi kiểm tra hợp lệ dữ liệu.",
@@ -1777,43 +2428,67 @@ def ingest_inbound_api_request(
             )
             if dup_resp is not None:
                 return dup_resp
-            return (
-                422,
-                {
-                    "ok": False,
+            default_val_body["log_id"] = log_id
+            st_v, body_v, hdrs_v, _ = _apply_custom_response(
+                api_row,
+                http_method=method_up,
+                outcome="VALIDATION_FAILED",
+                default_status=422,
+                default_body=default_val_body,
+                request_payload=payload_obj,
+                error_info={
                     "code": ErrorCode.INGEST_API_VALIDATION_FAILED.value,
-                    "message": f"Dữ liệu không hợp lệ ({len(err_dicts)} lỗi).",
-                    "log_id": log_id,
+                    "message": default_val_body["message"],
                     "errors": err_dicts,
                 },
+                idempotency_key=idemp_key,
+                duration_ms=dur_ms,
+                now=eff_now,
             )
+            return st_v, body_v, hdrs_v
 
-    # ASYNC mode -> lưu hàng đợi ACCEPTED và trả 202 ngay
+    # ASYNC mode -> lưu hàng đợi ACCEPTED và trả 202 (hoặc mẫu ASYNC_ACCEPTED tùy biến) ngay
     if exec_mode == ExecutionMode.ASYNC.value:
+        default_async_pre = {
+            "ok": True,
+            "duplicate": False,
+            "api_code": code_up,
+            "status": InboundLogStatus.ACCEPTED.value,
+            "execution_mode": ExecutionMode.ASYNC.value,
+        }
+        st_a_pre = _resolve_custom_http_status(
+            api_row,
+            http_method=method_up,
+            outcome="ASYNC_ACCEPTED",
+            default_status=202,
+        )
         log_id, dup_resp = _insert_inbound_log_or_duplicate(
             eng,
             api_id=api_id,
             api_code=code_up,
             idemp_key=idemp_key,
+            api_row=api_row,
             values={
                 **base_log_values,
                 "STATUS": InboundLogStatus.ACCEPTED.value,
-                "HTTP_STATUS": 202,
+                "HTTP_STATUS": st_a_pre,
             },
         )
         if dup_resp is not None:
             return dup_resp
-        return (
-            202,
-            {
-                "ok": True,
-                "duplicate": False,
-                "log_id": log_id,
-                "api_code": code_up,
-                "status": InboundLogStatus.ACCEPTED.value,
-                "execution_mode": ExecutionMode.ASYNC.value,
-            },
+        default_async_body = {**default_async_pre, "log_id": log_id}
+        st_a, body_a, hdrs_a, _ = _apply_custom_response(
+            api_row,
+            http_method=method_up,
+            outcome="ASYNC_ACCEPTED",
+            default_status=202,
+            default_body=default_async_body,
+            request_payload=payload_obj,
+            idempotency_key=idemp_key,
+            duration_ms=int((time.monotonic() - t0) * 1000),
+            now=eff_now,
         )
+        return st_a, body_a, hdrs_a
 
     # SYNC mode -> chèn log PROCESSING trước để khóa Idempotency-Key, rồi thực thi ghi nguyên tử
     log_id, dup_resp = _insert_inbound_log_or_duplicate(
@@ -1821,6 +2496,7 @@ def ingest_inbound_api_request(
         api_id=api_id,
         api_code=code_up,
         idemp_key=idemp_key,
+        api_row=api_row,
         values={
             **base_log_values,
             "STATUS": InboundLogStatus.PROCESSING.value,
@@ -1840,6 +2516,7 @@ def ingest_inbound_api_request(
             actor=f"api:{code_up}",
             source_ref=f"/api/v1/ingest/{code_up}#{log_id}",
             now=eff_now,
+            idempotency_key=idemp_key,
         )
     except (ValueError, ServiceError) as exc:
         dur_ms = int((time.monotonic() - t0) * 1000)
@@ -1849,28 +2526,40 @@ def ingest_inbound_api_request(
             else (str(exc.code) if isinstance(exc, ServiceError) else ErrorCode.INGEST_API_VALIDATION_FAILED.value)
         )
         err_msg = exc.message if isinstance(exc, ServiceError) else str(exc)
+        http_status_err = 409 if err_code == ErrorCode.INGEST_API_CONFLICT.value else 422
+        err_outcome = "CONFLICT" if http_status_err == 409 else "VALIDATION_FAILED"
+        default_err_body = {
+            "ok": False,
+            "code": err_code,
+            "message": err_msg,
+            "log_id": log_id,
+        }
+        st_e, body_e, hdrs_e, _ = _apply_custom_response(
+            api_row,
+            http_method=method_up,
+            outcome=err_outcome,
+            default_status=http_status_err,
+            default_body=default_err_body,
+            request_payload=payload_obj,
+            error_info={"code": err_code, "message": err_msg, "errors": []},
+            idempotency_key=idemp_key,
+            duration_ms=dur_ms,
+            now=eff_now,
+        )
         with eng.begin() as conn:
             conn.execute(
                 update(recon_inbound_api_log)
                 .where(recon_inbound_api_log.c.ID == log_id)
                 .values(
                     STATUS=InboundLogStatus.FAILED.value,
-                    HTTP_STATUS=422,
+                    HTTP_STATUS=st_e,
                     ERROR_CODE=err_code[:64],
                     ERROR_MESSAGE=err_msg[:1000],
                     DURATION_MS=dur_ms,
                     PROCESSED_AT=utc_now_naive(),
                 )
             )
-        return (
-            422,
-            {
-                "ok": False,
-                "code": err_code,
-                "message": err_msg,
-                "log_id": log_id,
-            },
-        )
+        return st_e, body_e, hdrs_e
     except Exception as exc:  # noqa: BLE001
         dur_ms = int((time.monotonic() - t0) * 1000)
         logger.exception("inbound_api_sync_failed", api_code=code_up, log_id=log_id, error=str(exc))
@@ -1895,16 +2584,45 @@ def ingest_inbound_api_request(
                 "message": "Lỗi hệ thống khi thực thi ghi dữ liệu Inbound API.",
                 "log_id": log_id,
             },
+            {},
         )
 
     dur_ms = int((time.monotonic() - t0) * 1000)
+    default_ok_body: dict[str, Any] = {
+        "ok": True,
+        "duplicate": False,
+        "log_id": log_id,
+        "api_code": code_up,
+        "batch_id": batch_id,
+        "status": InboundLogStatus.APPLIED.value,
+        "execution_mode": ExecutionMode.SYNC.value,
+        "received": int(summary["received"]),
+        "inserted": int(summary["inserted"]),
+        "updated": int(summary["updated"]),
+        "deleted": int(summary["deleted"]),
+        "skipped_stale": int(summary["skipped_stale"]),
+        "targets": summary["targets"],
+    }
+    st_ok, body_ok, hdrs_ok, _ = _apply_custom_response(
+        api_row,
+        http_method=method_up,
+        outcome="SUCCESS",
+        default_status=200,
+        default_body=default_ok_body,
+        request_payload=payload_obj,
+        master_rows=list(summary.get("master_rows") or []),
+        targets=list(summary.get("targets") or []),
+        idempotency_key=idemp_key,
+        duration_ms=dur_ms,
+        now=eff_now,
+    )
     with eng.begin() as conn:
         conn.execute(
             update(recon_inbound_api_log)
             .where(recon_inbound_api_log.c.ID == log_id)
             .values(
                 STATUS=InboundLogStatus.APPLIED.value,
-                HTTP_STATUS=200,
+                HTTP_STATUS=st_ok,
                 BATCH_ID=batch_id,
                 ROWS_RECEIVED=int(summary["received"]),
                 ROWS_INSERTED=int(summary["inserted"]),
@@ -1927,24 +2645,7 @@ def ingest_inbound_api_request(
         actor=f"api:{code_up}",
     )
 
-    return (
-        200,
-        {
-            "ok": True,
-            "duplicate": False,
-            "log_id": log_id,
-            "api_code": code_up,
-            "batch_id": batch_id,
-            "status": InboundLogStatus.APPLIED.value,
-            "execution_mode": ExecutionMode.SYNC.value,
-            "received": int(summary["received"]),
-            "inserted": int(summary["inserted"]),
-            "updated": int(summary["updated"]),
-            "deleted": int(summary["deleted"]),
-            "skipped_stale": int(summary["skipped_stale"]),
-            "targets": summary["targets"],
-        },
-    )
+    return st_ok, body_ok, hdrs_ok
 
 
 # ---------------------------------------------------------------------------
@@ -2012,8 +2713,15 @@ def process_inbound_api_log(
     # Chạy validate đầy đủ trước khi ghi
     val_rules_raw = _json_loads_opt(api_row.get("VALIDATION_RULES_JSON"))
     if val_rules_raw:
+        action_cfg_async = _parse_action_cfg(api_row)
         with eng.connect() as conn:
-            val_errors = validate_payload(payload_obj, val_rules_raw, conn=conn)
+            val_errors = validate_payload(
+                payload_obj,
+                val_rules_raw,
+                conn=conn,
+                action_config=action_cfg_async,
+                http_method=str(log_row["HTTP_METHOD"] or "POST"),
+            )
         if val_errors:
             err_dicts = [e.model_dump() for e in val_errors]
             dur_ms = int((time.monotonic() - t0) * 1000)
@@ -2058,6 +2766,7 @@ def process_inbound_api_log(
             actor=f"worker:{worker_id}",
             source_ref=f"/api/v1/ingest/{code_up}#{log_id}",
             now=eff_now,
+            idempotency_key=str(log_row.get("IDEMPOTENCY_KEY") or "") or None,
         )
     except Exception as exc:  # noqa: BLE001
         dur_ms = int((time.monotonic() - t0) * 1000)
@@ -2143,6 +2852,454 @@ def process_inbound_api_log(
 # ---------------------------------------------------------------------------
 
 
+def _simulate_targets_dry_run(
+    conn: Connection,
+    *,
+    api_row: Mapping[Any, Any],
+    target_rows: Sequence[Mapping[Any, Any]],
+    parsed_payload: Any,
+    http_method: str,
+) -> dict[str, Any]:
+    """Mô phỏng toàn bộ validate + 6 nguồn mapping + lan truyền $parent.__ID + dự báo CRUD/409 (ZERO commit DB)."""
+    action_cfg = _parse_action_cfg(api_row)
+    post_cfg = _parse_post_action_cfg(api_row)
+    val_rules_raw = _json_loads_opt(api_row.get("VALIDATION_RULES_JSON"))
+    val_errors = (
+        validate_payload(
+            parsed_payload,
+            val_rules_raw,
+            conn=conn,
+            action_config=action_cfg,
+            http_method=http_method,
+        )
+        if val_rules_raw
+        else []
+    )
+
+    ordered_rows = sorted(target_rows, key=lambda r: int(r["STEP_ORDER"]))
+    target_metas = [_load_target_meta(conn, api_row, trow) for trow in ordered_rows]
+    needed_parent_cols = _collect_referenced_parent_cols(target_metas)
+    fallback_root = str(target_metas[0]["records_path"] or "$") if target_metas else "$"
+    root_path = (
+        str(val_cfg_raw["records_path"])
+        if isinstance(val_cfg_raw := val_rules_raw, Mapping) and val_cfg_raw.get("records_path")
+        else fallback_root
+    )
+    api_code = str(api_row.get("CODE") or "PREVIEW")
+    now_utc = utc_now_naive()
+
+    previews: list[TargetDryRunPreview] = []
+    tot_recv = tot_ins = tot_upd = tot_del = tot_stale = tot_conflict = 0
+
+    root_raw_records: list[dict[str, Any]] = []
+    parent_ctx_by_idx: dict[int, dict[str, Any]] = {}
+    parent_action_by_idx: dict[int, str] = {}
+    parent_outcome_by_idx: dict[int, str] = {}
+
+    for t_idx, tm in enumerate(target_metas):
+        col_by_name: dict[str, DatasetColSpec] = tm["col_by_name"]
+        bkeys: list[str] = tm["business_keys"]
+        bkey_specs = [col_by_name[k] for k in bkeys if k in col_by_name]
+        pkeys: list[str] = tm["parent_keys"]
+        pkey_specs = [col_by_name[k] for k in pkeys if k in col_by_name]
+        sys_ctx = {
+            "api_code": api_code,
+            "idempotency_key": "DRY-RUN-PREVIEW",
+            "batch_id": 0,
+            "http_method": http_method,
+            "now_utc": now_utc,
+        }
+        step_hook = post_cfg.target_hooks.get(str(tm["step_order"]))
+        delete_policy = str(tm["delete_policy"])
+
+        would_ins = would_upd = would_del = would_stale = would_conflict = 0
+        conflicts_list: list[str] = []
+        row_notes: list[dict[str, Any]] = []
+        mapped_recs: list[dict[str, Any]] = []
+
+        if not _is_child_target(t_idx, tm, root_path):
+            raw_recs = _extract_records_flex(parsed_payload, str(tm["records_path"]))
+            if t_idx == 0:
+                root_raw_records = raw_recs
+            eff_mode, row_actions = _resolve_target_mode_and_actions(
+                tm,
+                action_cfg=action_cfg,
+                http_method=http_method,
+                raw_records=raw_recs,
+            )
+            eval_res = evaluate_target_mapping(
+                raw_recs,
+                tm["field_mapping"],
+                conn=conn,
+                system_context=sys_ctx,
+            )
+            for m_err in eval_res.errors:
+                val_errors.append(
+                    PayloadValidationError(
+                        path="$",
+                        row_index=0,
+                        field=str(tm["target_name"]),
+                        rule_code="MAPPING_EXPR_ERROR",
+                        message=m_err,
+                    )
+                )
+            hooks_to_run = [post_cfg.pre_write_hook_code if t_idx == 0 else None, step_hook]
+            try:
+                mapped_recs = _apply_hooks_if_configured(
+                    eval_res.records,
+                    eval_res.row_present_cols,
+                    hook_codes=hooks_to_run,
+                    api_code=api_code,
+                    step_order=int(tm["step_order"]),
+                    target_name=str(tm["target_name"]),
+                    http_method=http_method,
+                    raw_records=raw_recs,
+                )
+            except ServiceError as exc:
+                val_errors.append(
+                    PayloadValidationError(
+                        path="$",
+                        row_index=0,
+                        field="hook_code",
+                        rule_code="HOOK_INVALID",
+                        message=exc.message,
+                    )
+                )
+                mapped_recs = eval_res.records
+            ev_list = _extract_event_versions(raw_recs, mapped_recs, ev_source=tm["ev_source"])
+
+            raw_key_tuples = [
+                tuple(r.get(k) for k in bkeys)
+                for r in mapped_recs
+                if bkeys and all(r.get(k) is not None and str(r.get(k)).strip() != "" for k in bkeys)
+            ]
+            existing_states = (
+                fetch_existing_key_states(conn, str(tm["table_name"]), bkey_specs, raw_key_tuples, active_only=False)
+                if bkey_specs and raw_key_tuples
+                else {}
+            )
+            existing_rows_full = (
+                fetch_rows_by_business_keys(
+                    conn,
+                    str(tm["table_name"]),
+                    bkey_specs,
+                    raw_key_tuples,
+                    select_cols=needed_parent_cols,
+                    active_only=False,
+                )
+                if bkey_specs and raw_key_tuples
+                else {}
+            )
+
+            wm_str = eff_mode.value if isinstance(eff_mode, WriteMode) else str(eff_mode)
+            seen_ins_keys: set[tuple[Any, ...]] = set()
+            for r_idx, rec in enumerate(mapped_recs):
+                act = row_actions[r_idx] if row_actions is not None else wm_str
+                try:
+                    k_tuple = normalize_canonical_key_tuple(rec, bkey_specs) if bkey_specs else None
+                except (ValueError, InvalidOperation):
+                    k_tuple = None
+
+                in_ev = ev_list[r_idx] if ev_list is not None else None
+                ex_state = existing_states.get(k_tuple) if k_tuple is not None else None
+                exists = ex_state is not None
+                ex_ev = ex_state[0] if ex_state is not None else None
+                ex_del = ex_state[1] if ex_state is not None else "N"
+                db_full = existing_rows_full.get(k_tuple) if k_tuple is not None else None
+
+                outcome = "APPLIED"
+                eff_op = act
+                if act == "INSERT" or wm_str == WriteMode.APPEND.value:
+                    if k_tuple is not None and ((exists and ex_del != "Y") or k_tuple in seen_ins_keys):
+                        would_conflict += 1
+                        conflicts_list.append(f"Dòng {r_idx + 1}: trùng khóa {k_tuple}")
+                        outcome = "CONFLICT"
+                        eff_op = "CONFLICT"
+                    else:
+                        if k_tuple is not None:
+                            seen_ins_keys.add(k_tuple)
+                        would_ins += 1
+                        eff_op = "INSERT"
+                elif exists and in_ev is not None and ex_ev is not None and compare_event_version(in_ev, ex_ev) < 0:
+                    would_stale += 1
+                    outcome = "SKIPPED_STALE"
+                    eff_op = "SKIPPED_STALE"
+                elif act == "UPDATE":
+                    if exists and ex_del != "Y":
+                        would_upd += 1
+                    else:
+                        outcome = "NOT_FOUND"
+                    eff_op = "UPDATE"
+                elif act == "DELETE":
+                    outcome = "DELETED"
+                    if exists and (delete_policy == "HARD_DELETE" or ex_del != "Y"):
+                        would_del += 1
+                    eff_op = "DELETE"
+                else:  # UPSERT
+                    if exists:
+                        would_upd += 1
+                        eff_op = "UPDATE"
+                    else:
+                        would_ins += 1
+                        eff_op = "INSERT"
+
+                skipped_cols: list[str] = []
+                p_set = eval_res.row_present_cols[r_idx] if r_idx < len(eval_res.row_present_cols) else set()
+                if eff_op == "UPDATE":
+                    for col_n, w_pol in eval_res.col_write_on.items():
+                        if w_pol in (WriteOnPolicy.INSERT_ONLY, WriteOnPolicy.IGNORE):
+                            skipped_cols.append(f"{col_n} ({w_pol.value})")
+                        elif col_n not in p_set and col_n not in bkeys:
+                            skipped_cols.append(f"{col_n} (KEEP_OLD)")
+                row_notes.append({"row_index": r_idx, "action": eff_op, "skipped_cols": skipped_cols})
+
+                if t_idx == 0:
+                    if db_full is not None and (eff_op in ("UPDATE", "DELETE") or outcome == "DELETED"):
+                        if outcome == "DELETED" or eff_op == "DELETE":
+                            sim_ctx = dict(rec)
+                            sim_ctx.update(db_full)
+                        else:
+                            # UPDATE: giữ __ID & cột INSERT_ONLY/untouched từ DB, giữ giá trị mới cho cột được cập nhật
+                            sim_ctx = dict(db_full)
+                            for col_k, col_v in rec.items():
+                                cu = str(col_k).upper()
+                                w_pol = eval_res.col_write_on.get(cu, WriteOnPolicy.ALWAYS)
+                                if w_pol in (WriteOnPolicy.INSERT_ONLY, WriteOnPolicy.IGNORE):
+                                    continue
+                                if cu in p_set or cu in bkeys:
+                                    sim_ctx[col_k] = col_v
+                        rec["__ID"] = db_full.get("__ID")
+                    else:
+                        sim_ctx = dict(rec)
+                        sim_id = f"[Tự sinh #{r_idx + 1}]"
+                        sim_ctx["__ID"] = sim_id
+                        rec["__ID"] = sim_id
+                    parent_ctx_by_idx[r_idx] = sim_ctx
+                    parent_action_by_idx[r_idx] = act
+                    parent_outcome_by_idx[r_idx] = outcome
+        else:
+            child_raws: list[dict[str, Any]] = []
+            child_p_ctxs: list[dict[str, Any]] = []
+            child_inhs: list[dict[str, Any]] = []
+            pt_tuples: list[tuple[Any, ...]] = []
+            seen_pt: set[tuple[Any, ...]] = set()
+            del_only_tuples: list[tuple[Any, ...]] = []
+            is_replace_mode = tm["write_action_default"] == WriteAction.REPLACE_BY_PARENT_KEY.value
+
+            for p_idx, p_raw in enumerate(root_raw_records):
+                p_outcome = parent_outcome_by_idx.get(p_idx, "APPLIED")
+                p_ctx = parent_ctx_by_idx.get(p_idx, {})
+                p_act = parent_action_by_idx.get(p_idx, "UPSERT")
+                if p_outcome in ("SKIPPED_STALE", "CONFLICT", "NOT_FOUND"):
+                    continue
+                inh_vals, fk_tuple = _resolve_parent_fk_for_child(tm, parent_ctx=p_ctx, parent_raw=p_raw)
+                if p_outcome == "DELETED":
+                    if fk_tuple is not None:
+                        del_only_tuples.append(fk_tuple)
+                    continue
+                if is_replace_mode and p_act == "UPDATE" and not is_json_path_present(p_raw, str(tm["records_path"])):
+                    row_notes.append(
+                        {
+                            "row_index": p_idx,
+                            "action": "KEEP_DETAIL",
+                            "skipped_cols": ["Giữ nguyên dòng con (không gửi mảng con khi UPDATE)"],
+                        }
+                    )
+                    continue
+                if is_replace_mode and fk_tuple is not None and fk_tuple not in seen_pt:
+                    seen_pt.add(fk_tuple)
+                    pt_tuples.append(fk_tuple)
+                for ch in _extract_records_flex(p_raw, str(tm["records_path"])):
+                    child_raws.append(ch)
+                    child_p_ctxs.append(dict(p_ctx))
+                    child_inhs.append(dict(inh_vals))
+
+            eff_mode, row_actions = _resolve_target_mode_and_actions(
+                tm,
+                action_cfg=action_cfg,
+                http_method=http_method,
+                raw_records=child_raws,
+            )
+            eval_res = evaluate_target_mapping(
+                child_raws,
+                tm["field_mapping"],
+                conn=conn,
+                parent_contexts=child_p_ctxs,
+                inherited_extras=child_inhs,
+                system_context=sys_ctx,
+            )
+            for m_err in eval_res.errors:
+                val_errors.append(
+                    PayloadValidationError(
+                        path=str(tm["records_path"]),
+                        row_index=0,
+                        field=str(tm["target_name"]),
+                        rule_code="MAPPING_EXPR_ERROR",
+                        message=m_err,
+                    )
+                )
+            try:
+                mapped_recs = _apply_hooks_if_configured(
+                    eval_res.records,
+                    eval_res.row_present_cols,
+                    hook_codes=[step_hook],
+                    api_code=api_code,
+                    step_order=int(tm["step_order"]),
+                    target_name=str(tm["target_name"]),
+                    http_method=http_method,
+                    raw_records=child_raws,
+                    parent_contexts=child_p_ctxs,
+                )
+            except ServiceError as exc:
+                val_errors.append(
+                    PayloadValidationError(
+                        path=str(tm["records_path"]),
+                        row_index=0,
+                        field=str(tm["target_name"]),
+                        rule_code="HOOK_INVALID",
+                        message=exc.message,
+                    )
+                )
+                mapped_recs = eval_res.records
+            wm_str = eff_mode.value if isinstance(eff_mode, WriteMode) else str(eff_mode)
+
+            real_pt_tuples = [t for t in (pt_tuples + del_only_tuples) if not any(isinstance(x, str) and x.startswith("[Tự sinh") for x in t)]
+            if is_replace_mode:
+                would_del = (
+                    count_active_rows_for_keys(conn, str(tm["table_name"]), pkey_specs, real_pt_tuples)
+                    if pkey_specs and real_pt_tuples
+                    else 0
+                )
+                would_ins = len(mapped_recs)
+            else:
+                if del_only_tuples and pkey_specs:
+                    real_del_t = [t for t in del_only_tuples if not any(isinstance(x, str) and x.startswith("[Tự sinh") for x in t)]
+                    if real_del_t:
+                        would_del += count_active_rows_for_keys(conn, str(tm["table_name"]), pkey_specs, real_del_t)
+                would_ins += len(mapped_recs)
+
+        tot_recv += len(mapped_recs)
+        tot_ins += would_ins
+        tot_upd += would_upd
+        tot_del += would_del
+        tot_stale += would_stale
+        tot_conflict += would_conflict
+
+        previews.append(
+            TargetDryRunPreview(
+                step_order=int(tm["step_order"]),
+                target_name=str(tm["target_name"]),
+                table_name=str(tm["table_name"]),
+                write_action=wm_str,
+                rows_received=len(mapped_recs),
+                would_insert=would_ins,
+                would_update=would_upd,
+                would_delete=would_del,
+                would_skip_stale=would_stale,
+                would_conflict=would_conflict,
+                conflicts=conflicts_list,
+                row_notes=row_notes,
+                sample_rows=mapped_recs,
+            )
+        )
+
+    sim_targets_summary = [
+        {
+            "step_order": p.step_order,
+            "target_name": p.target_name,
+            "table_name": p.table_name,
+            "received": p.rows_received,
+            "inserted": p.would_insert,
+            "updated": p.would_update,
+            "deleted": p.would_delete,
+            "skipped_stale": p.would_skip_stale,
+        }
+        for p in previews
+    ]
+    sim_master_rows = [dict(parent_ctx_by_idx[i]) for i in sorted(parent_ctx_by_idx.keys())[:50]]
+    is_valid_now = len(val_errors) == 0 and tot_conflict == 0
+    if not is_valid_now and val_errors:
+        sim_outcome = "VALIDATION_FAILED"
+        sim_def_status = 422
+        sim_err_dicts = [e.model_dump() for e in val_errors]
+        sim_def_body: dict[str, Any] = {
+            "ok": False,
+            "code": ErrorCode.INGEST_API_VALIDATION_FAILED.value,
+            "message": f"Dữ liệu không hợp lệ ({len(sim_err_dicts)} lỗi).",
+            "log_id": 0,
+            "errors": sim_err_dicts,
+        }
+        sim_err_info: dict[str, Any] = {
+            "code": ErrorCode.INGEST_API_VALIDATION_FAILED.value,
+            "message": sim_def_body["message"],
+            "errors": sim_err_dicts,
+        }
+    elif not is_valid_now:
+        sim_outcome = "CONFLICT"
+        sim_def_status = 409
+        first_conf = next((c for p in previews for c in p.conflicts), "Xung đột khóa nghiệp vụ.")
+        sim_def_body = {
+            "ok": False,
+            "code": ErrorCode.INGEST_API_CONFLICT.value,
+            "message": first_conf,
+            "log_id": 0,
+        }
+        sim_err_info = {"code": ErrorCode.INGEST_API_CONFLICT.value, "message": first_conf, "errors": []}
+    else:
+        sim_outcome = "SUCCESS"
+        sim_def_status = 200
+        sim_def_body = {
+            "ok": True,
+            "duplicate": False,
+            "log_id": 0,
+            "api_code": api_code,
+            "batch_id": 0,
+            "status": InboundLogStatus.APPLIED.value,
+            "execution_mode": str(api_row.get("EXECUTION_MODE") or ExecutionMode.SYNC.value),
+            "received": tot_recv,
+            "inserted": tot_ins,
+            "updated": tot_upd,
+            "deleted": tot_del,
+            "skipped_stale": tot_stale,
+            "targets": sim_targets_summary,
+        }
+        sim_err_info = {}
+
+    sim_st, sim_body, sim_hdrs, sim_matched = _apply_custom_response(
+        api_row,
+        http_method=http_method.strip().upper(),
+        outcome=sim_outcome,
+        default_status=sim_def_status,
+        default_body=sim_def_body,
+        request_payload=parsed_payload,
+        master_rows=sim_master_rows,
+        targets=sim_targets_summary,
+        error_info=sim_err_info,
+        idempotency_key="preview-idem-key",
+        duration_ms=0,
+    )
+
+    result = InboundDryRunResult(
+        valid=is_valid_now,
+        validation_errors=val_errors,
+        targets=previews,
+        total_received=tot_recv,
+        total_would_insert=tot_ins,
+        total_would_update=tot_upd,
+        total_would_delete=tot_del,
+        total_would_skip_stale=tot_stale,
+        total_would_conflict=tot_conflict,
+        simulated_response={
+            "http_status": sim_st,
+            "headers": sim_hdrs,
+            "body": sim_body,
+            "matched_key": sim_matched,
+            "outcome": sim_outcome,
+        },
+    )
+    return result.model_dump(mode="json")
+
+
 @service
 def dry_run_inbound_api(
     ctx: Ctx,
@@ -2152,7 +3309,7 @@ def dry_run_inbound_api(
     http_method: str = "POST",
     engine: Engine | None = None,
 ) -> dict[str, Any]:
-    """Chạy thử validate + ánh xạ + dự báo INSERT/UPDATE/DELETE/SKIPPED_STALE mà KHÔNG ghi DB (API-001)."""
+    """Chạy thử validate + ánh xạ + dự báo INSERT/UPDATE/DELETE/SKIPPED_STALE/CONFLICT mà KHÔNG ghi DB (API-001)."""
     eng = engine if engine is not None else get_recon_engine()
     _require_api_operator(ctx, eng)
 
@@ -2168,118 +3325,81 @@ def dry_run_inbound_api(
         api_row, target_rows = _load_api_and_enabled_targets(conn, api_id=int(api_id))
         if api_row is None:
             raise ServiceError(ErrorCode.INGEST_API_NOT_FOUND, f"Không tìm thấy Inbound API id={api_id}.")
+        return _simulate_targets_dry_run(
+            conn,
+            api_row=api_row,
+            target_rows=target_rows,
+            parsed_payload=parsed_payload,
+            http_method=http_method,
+        )
 
-        val_rules_raw = _json_loads_opt(api_row.get("VALIDATION_RULES_JSON"))
-        val_errors = validate_payload(parsed_payload, val_rules_raw, conn=conn) if val_rules_raw else []
 
-        previews: list[TargetDryRunPreview] = []
-        tot_recv = tot_ins = tot_upd = tot_del = tot_stale = 0
-        fallback_root = str(target_rows[0]["RECORDS_PATH"] or "$") if target_rows else "$"
+@service
+def preview_inbound_visual_mapper(
+    ctx: Ctx,
+    *,
+    payload: Any,
+    validation_rules: Mapping[str, Any] | None = None,
+    targets: Sequence[Mapping[str, Any]] = (),
+    action_mode_config: Mapping[str, Any] | None = None,
+    delete_policy: str = "SOFT_DELETE",
+    event_version_col: str | None = None,
+    post_action_config: Mapping[str, Any] | None = None,
+    http_method: str = "POST",
+    api_code: str = "PREVIEW",
+    engine: Engine | None = None,
+) -> dict[str, Any]:
+    """Xem trước trực tiếp (Live Preview) cho Trình thiết kế Mapping & Validate 3 cột (ZERO commit DB)."""
+    eng = engine if engine is not None else get_recon_engine()
+    _require_inbound_menu(ctx, eng)
 
-        for trow in target_rows:
-            plan = _prepare_target_plan(
-                conn,
-                api_row,
-                trow,
-                parsed_payload,
-                http_method=http_method,
-                fallback_root_path=fallback_root,
-            )
-            mapped_records: list[dict[str, Any]] = plan["mapped_records"]
-            col_specs: list[DatasetColSpec] = plan["col_specs"]
-            col_by_name = {c.col_name.upper(): c for c in col_specs}
-            bkeys: list[str] = plan["business_keys"]
-            pkeys: list[str] = plan["parent_keys"]
-            pt_tuples: list[tuple[Any, ...]] = plan["parent_key_tuples"]
-            wm = plan["write_mode"]
-            wm_str = wm.value if isinstance(wm, WriteMode) else str(wm)
-            row_actions: list[str] | None = plan["row_actions"]
-            ev_list: list[str | None] | None = plan["event_versions"]
-            delete_policy: str = str(plan["delete_policy"])
+    try:
+        parsed_payload = parse_json_safe(payload) if isinstance(payload, (str, bytes)) else payload
+    except ValueError as exc:
+        raise ServiceError(
+            ErrorCode.VALIDATION_ERROR,
+            f"Payload JSON mẫu không hợp lệ: {exc}",
+        ) from exc
 
-            would_ins = would_upd = would_del = would_stale = 0
-            if wm_str == WriteMode.APPEND.value:
-                would_ins = len(mapped_records)
-            elif wm_str == WriteMode.REPLACE_BY_PARENT_KEY.value:
-                pkey_specs = [col_by_name[k] for k in pkeys if k in col_by_name]
-                would_del = count_active_rows_for_keys(
-                    conn, str(plan["table_name"]), pkey_specs, pt_tuples
-                )
-                would_ins = len(mapped_records)
-            else:
-                bkey_specs = [col_by_name[k] for k in bkeys if k in col_by_name]
-                raw_key_tuples = [
-                    tuple(r.get(k) for k in bkeys)
-                    for r in mapped_records
-                    if bkeys and all(r.get(k) is not None and str(r.get(k)).strip() != "" for k in bkeys)
-                ]
-                existing_map = fetch_existing_key_states(
-                    conn,
-                    str(plan["table_name"]),
-                    bkey_specs,
-                    raw_key_tuples,
-                    active_only=False,
-                )
-                for idx, rec in enumerate(mapped_records):
-                    act = row_actions[idx] if row_actions is not None else wm_str
-                    try:
-                        k_tuple = canonical_key_tuple(rec, bkey_specs) if bkey_specs else ()
-                    except (ValueError, InvalidOperation):
-                        continue
-                    in_ev = ev_list[idx] if ev_list is not None else None
-                    ex_state = existing_map.get(k_tuple)
-                    exists = ex_state is not None
-                    ex_ev = ex_state[0] if ex_state is not None else None
-                    ex_del = ex_state[1] if ex_state is not None else "N"
-                    if exists and in_ev is not None and ex_ev is not None and compare_event_version(in_ev, ex_ev) < 0:
-                        would_stale += 1
-                        continue
-                    if act == "INSERT":
-                        would_ins += 1
-                    elif act == "UPDATE":
-                        if exists:
-                            would_upd += 1
-                    elif act == "DELETE":
-                        if exists and (delete_policy == "HARD_DELETE" or ex_del != "Y"):
-                            would_del += 1
-                    else:  # UPSERT
-                        if exists:
-                            would_upd += 1
-                        else:
-                            would_ins += 1
+    synth_api_row: dict[str, Any] = {
+        "CODE": str(api_code or "PREVIEW").strip().upper() or "PREVIEW",
+        "DELETE_POLICY": str(delete_policy or "SOFT_DELETE").upper(),
+        "EVENT_VERSION_COL": event_version_col,
+        "ACTION_MODE_CONFIG_JSON": dict(action_mode_config) if isinstance(action_mode_config, Mapping) else None,
+        "VALIDATION_RULES_JSON": dict(validation_rules) if isinstance(validation_rules, Mapping) else None,
+        "POST_ACTION_CONFIG_JSON": dict(post_action_config) if isinstance(post_action_config, Mapping) else None,
+    }
+    synth_targets: list[dict[str, Any]] = []
+    for idx, t in enumerate(targets, start=1):
+        if not isinstance(t, Mapping):
+            continue
+        if t.get("is_enabled") is False or not t.get("target_dataset_id"):
+            continue
+        synth_targets.append(
+            {
+                "STEP_ORDER": int(t.get("step_order") or idx),
+                "TARGET_NAME": str(t.get("target_name") or f"Target {idx}"),
+                "TARGET_DATASET_ID": int(t["target_dataset_id"]),
+                "RECORDS_PATH": str(t.get("records_path") or "$"),
+                "PARENT_KEY_INHERIT_JSON": t.get("parent_key_inherit") or {},
+                "WRITE_ACTION_DEFAULT": str(t.get("write_action_default") or WriteAction.UPSERT.value),
+                "DELETE_POLICY_OVERRIDE": t.get("delete_policy_override"),
+                "BUSINESS_KEY_COLS_JSON": list(t.get("business_key_cols") or []),
+                "PARENT_KEY_COLS_JSON": list(t.get("parent_key_cols") or []),
+                "FIELD_MAPPING_JSON": dict(t.get("field_mapping") or {}),
+                "EVENT_VERSION_SOURCE": t.get("event_version_source"),
+                "DEDUP_POLICY": str(t.get("dedup_policy") or DedupPolicy.LAST_WINS.value),
+            }
+        )
 
-            tot_recv += len(mapped_records)
-            tot_ins += would_ins
-            tot_upd += would_upd
-            tot_del += would_del
-            tot_stale += would_stale
-
-            previews.append(
-                TargetDryRunPreview(
-                    step_order=int(plan["step_order"]),
-                    target_name=str(plan["target_name"]),
-                    table_name=str(plan["table_name"]),
-                    write_action=wm_str,
-                    rows_received=len(mapped_records),
-                    would_insert=would_ins,
-                    would_update=would_upd,
-                    would_delete=would_del,
-                    would_skip_stale=would_stale,
-                    sample_rows=mapped_records,  # API-001: không cắt ngắn ngầm payload dry-run
-                )
-            )
-
-    result = InboundDryRunResult(
-        valid=len(val_errors) == 0,
-        validation_errors=val_errors,
-        targets=previews,
-        total_received=tot_recv,
-        total_would_insert=tot_ins,
-        total_would_update=tot_upd,
-        total_would_delete=tot_del,
-        total_would_skip_stale=tot_stale,
-    )
-    return result.model_dump(mode="json")
+    with eng.connect() as conn:
+        return _simulate_targets_dry_run(
+            conn,
+            api_row=synth_api_row,
+            target_rows=synth_targets,
+            parsed_payload=parsed_payload,
+            http_method=http_method,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2393,6 +3513,7 @@ def list_inbound_studio_metadata(
     return {
         "datasets": datasets_out,
         "lookup_types": lookup_types_out,
+        "hooks": list_inbound_hooks(),
     }
 
 

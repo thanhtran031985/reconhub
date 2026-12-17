@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -17,11 +18,46 @@ from app.schemas.dataset import (
 )
 
 API_CODE_REGEX = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+HOOK_CODE_REGEX = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
 OAUTH_CLIENT_ID_REGEX = re.compile(r"^[A-Za-z0-9._-]{3,120}$")
 ALLOWED_HTTP_METHODS = frozenset({"POST", "PUT", "DELETE"})
 MAX_INBOUND_PAYLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 VALID_CONDITION_OPS = frozenset({"eq", "neq", "in", "empty", "not_empty", "gt", "gte", "lt", "lte"})
 VALID_COMPARE_OPS = frozenset({"eq", "neq", "gt", "gte", "lt", "lte"})
+ActionLiteral = Literal["INSERT", "UPDATE", "UPSERT", "DELETE"]
+ALLOWED_ACTIONS = frozenset({"INSERT", "UPDATE", "UPSERT", "DELETE"})
+ALLOWED_SYSTEM_VARS = frozenset(
+    {
+        "$now_vn",
+        "$now_utc",
+        "$today_vn",
+        "$uuid4",
+        "$ulid",
+        "$api_code",
+        "$idempotency_key",
+        "$batch_id",
+        "$http_method",
+    }
+)
+
+
+def _normalize_apply_on_actions(v: Any) -> list[ActionLiteral] | None:
+    """Chuẩn hóa danh sách hành động áp dụng rule (None/rỗng = áp dụng cho mọi hành động)."""
+    if v is None:
+        return None
+    if isinstance(v, str):
+        raw_items = [part.strip().upper() for part in v.split(",") if part.strip()]
+    elif isinstance(v, (list, tuple, set)):
+        raw_items = [str(item).strip().upper() for item in v if item is not None and str(item).strip()]
+    else:
+        raise ValueError("apply_on_actions phải là danh sách hành động hợp lệ (INSERT/UPDATE/UPSERT/DELETE)")
+    if not raw_items:
+        return None
+    invalid = [a for a in raw_items if a not in ALLOWED_ACTIONS]
+    if invalid:
+        raise ValueError(f"Hành động không hợp lệ trong apply_on_actions: {invalid}")
+    deduped = list(dict.fromkeys(raw_items))
+    return cast(list[ActionLiteral], deduped)
 
 
 class ExecutionMode(StrEnum):
@@ -93,6 +129,8 @@ class LookupRule(BaseModel):
 class FieldValidationRule(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    rule_id: str | None = Field(default=None, max_length=64)
+    name: str | None = Field(default=None, max_length=120)
     field: str = Field(min_length=1, max_length=160)
     records_path: str | None = Field(
         default=None,
@@ -109,7 +147,21 @@ class FieldValidationRule(BaseModel):
     enum: list[str] | None = None
     date_format: str | None = Field(default=None, max_length=60)
     lookup: LookupRule | None = None
+    when: dict[str, Any] | None = None
+    apply_on_actions: list[ActionLiteral] | None = None
     message: str | None = Field(default=None, max_length=300)
+
+    @field_validator("when")
+    @classmethod
+    def _validate_when(cls, v: dict[str, Any] | None) -> dict[str, Any] | None:
+        if v is not None:
+            _validate_condition_node(v, 0)
+        return v
+
+    @field_validator("apply_on_actions", mode="before")
+    @classmethod
+    def _validate_apply_on_actions(cls, v: Any) -> list[ActionLiteral] | None:
+        return _normalize_apply_on_actions(v)
 
     @model_validator(mode="after")
     def _check_bounds(self) -> FieldValidationRule:
@@ -159,6 +211,7 @@ class ConditionalRule(BaseModel):
     when: dict[str, Any]
     then_required: list[str] = Field(default_factory=list)
     then_rules: list[FieldValidationRule] = Field(default_factory=list)
+    apply_on_actions: list[ActionLiteral] | None = None
     message: str | None = Field(default=None, max_length=300)
 
     @field_validator("when")
@@ -166,6 +219,11 @@ class ConditionalRule(BaseModel):
     def _check_when(cls, v: dict[str, Any]) -> dict[str, Any]:
         _validate_condition_node(v, 0)
         return v
+
+    @field_validator("apply_on_actions", mode="before")
+    @classmethod
+    def _validate_apply_on_actions(cls, v: Any) -> list[ActionLiteral] | None:
+        return _normalize_apply_on_actions(v)
 
     @model_validator(mode="after")
     def _check_then_present(self) -> ConditionalRule:
@@ -191,7 +249,13 @@ class CrossFieldRule(BaseModel):
     tolerance: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
     compare_as: Literal["AUTO", "DECIMAL", "DATE", "DATETIME", "STRING"] = "AUTO"
     skip_if_null: bool = True
+    apply_on_actions: list[ActionLiteral] | None = None
     message: str | None = Field(default=None, max_length=300)
+
+    @field_validator("apply_on_actions", mode="before")
+    @classmethod
+    def _validate_apply_on_actions(cls, v: Any) -> list[ActionLiteral] | None:
+        return _normalize_apply_on_actions(v)
 
 
 class ReferentialCheckRule(BaseModel):
@@ -206,7 +270,13 @@ class ReferentialCheckRule(BaseModel):
     exclude_deleted: bool = True
     skip_if_null: bool = True
     when: dict[str, Any] | None = None
+    apply_on_actions: list[ActionLiteral] | None = None
     message: str | None = Field(default=None, max_length=300)
+
+    @field_validator("apply_on_actions", mode="before")
+    @classmethod
+    def _validate_apply_on_actions(cls, v: Any) -> list[ActionLiteral] | None:
+        return _normalize_apply_on_actions(v)
 
     @field_validator("dataset_code")
     @classmethod
@@ -259,11 +329,188 @@ class PayloadValidationError(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Action Mode, Post-Action & Target Mapping DTOs
+# Action Mode, Field Mapping (6 nguồn an toàn), Post-Action & Target DTOs
 # ---------------------------------------------------------------------------
 
 
-ActionLiteral = Literal["INSERT", "UPDATE", "UPSERT", "DELETE"]
+class MappingSourceType(StrEnum):
+    PAYLOAD = "PAYLOAD"
+    CONSTANT = "CONSTANT"
+    SYSTEM = "SYSTEM"
+    EXPR = "EXPR"
+    LOOKUP_DERIVE = "LOOKUP_DERIVE"
+    AUTO_KEY = "AUTO_KEY"
+    PARENT_REF = "PARENT_REF"
+
+
+class WriteOnPolicy(StrEnum):
+    ALWAYS = "ALWAYS"
+    INSERT_ONLY = "INSERT_ONLY"
+    UPDATE_ONLY = "UPDATE_ONLY"
+    IGNORE = "IGNORE"
+
+
+class MissingPolicy(StrEnum):
+    KEEP_OLD = "KEEP_OLD"
+    SET_NULL = "SET_NULL"
+    USE_DEFAULT = "USE_DEFAULT"
+
+
+class AutoKeyKind(StrEnum):
+    UUIDV7 = "UUIDV7"
+    ULID = "ULID"
+    DB_IDENTITY = "DB_IDENTITY"
+
+
+class LookupDeriveConfig(BaseModel):
+    """Cấu hình tra cứu bổ sung theo lô (<= 500) từ RECON_LOOKUP_CODE hoặc RECON_DS_*."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_kind: Literal["LOOKUP_CODE", "DATASET"] = "LOOKUP_CODE"
+    source_field: str = Field(min_length=1, max_length=200)
+    lookup_type: str | None = Field(default=None, max_length=50)
+    match_by: Literal["CODE", "LABEL"] = "CODE"
+    return_field: Literal["LABEL", "CODE", "DESCRIPTION", "EXTRA_JSON"] = "LABEL"
+    dataset_code: str | None = Field(default=None, max_length=30)
+    key_col: str | None = Field(default=None, max_length=30)
+    return_col: str | None = Field(default=None, max_length=30)
+    exclude_deleted: bool = True
+    default: Any = None
+
+    @model_validator(mode="after")
+    def _validate_by_kind(self) -> LookupDeriveConfig:
+        if self.source_kind == "LOOKUP_CODE":
+            lt = (self.lookup_type or "").strip().upper()
+            if not lt:
+                raise ValueError("LOOKUP_DERIVE kiểu LOOKUP_CODE bắt buộc khai báo lookup_type")
+            self.lookup_type = lt
+        else:
+            ds_raw = (self.dataset_code or "").strip().upper()
+            if not ds_raw:
+                raise ValueError("LOOKUP_DERIVE kiểu DATASET bắt buộc khai báo dataset_code")
+            if ds_raw.startswith("RECON_DS_"):
+                validate_dataset_table_name(ds_raw)
+                self.dataset_code = ds_raw[len("RECON_DS_") :]
+            elif ds_raw.startswith("RECON_"):
+                raise ValueError("Chỉ cho phép tra cứu bảng Dataset (RECON_DS_*), không cho phép bảng hệ thống")
+            else:
+                dataset_table_name(ds_raw)
+                self.dataset_code = ds_raw
+            if not self.key_col or not self.key_col.strip():
+                raise ValueError("LOOKUP_DERIVE kiểu DATASET bắt buộc khai báo key_col")
+            if not self.return_col or not self.return_col.strip():
+                raise ValueError("LOOKUP_DERIVE kiểu DATASET bắt buộc khai báo return_col")
+            self.key_col = validate_dataset_col_name(self.key_col)
+            self.return_col = validate_dataset_col_name(self.return_col)
+        return self
+
+    @property
+    def target_table_name(self) -> str:
+        if not self.dataset_code:
+            raise ValueError("dataset_code chưa được khai báo")
+        return dataset_table_name(self.dataset_code)
+
+
+class FieldMappingSpec(BaseModel):
+    """Đặc tả ánh xạ chuẩn hóa cho 1 cột DB (hỗ trợ 6 nguồn an toàn, write_on & missing_policy)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    source: MappingSourceType = MappingSourceType.PAYLOAD
+    path: str | None = Field(default=None, max_length=200)
+    norm: list[str | dict[str, Any]] = Field(default_factory=list)
+    default: Any = None
+    missing_policy: MissingPolicy | None = None
+    value: Any = None
+    system_var: str | None = Field(default=None, max_length=60)
+    expr: str | None = Field(default=None, max_length=500)
+    lookup_derive: LookupDeriveConfig | None = None
+    auto_key_kind: AutoKeyKind | None = None
+    parent_ref: str | None = Field(default=None, max_length=160)
+    write_on: WriteOnPolicy = WriteOnPolicy.ALWAYS
+
+    @model_validator(mode="after")
+    def _validate_by_source(self) -> FieldMappingSpec:
+        if self.source == MappingSourceType.PAYLOAD:
+            p = (self.path or "").strip()
+            if not p:
+                raise ValueError("Nguồn PAYLOAD bắt buộc khai báo path")
+            self.path = p
+        elif self.source == MappingSourceType.SYSTEM:
+            sv = (self.system_var or "").strip()
+            if sv not in ALLOWED_SYSTEM_VARS:
+                raise ValueError(
+                    f"Biến hệ thống không hợp lệ: {sv!r}. Chỉ hỗ trợ {sorted(ALLOWED_SYSTEM_VARS)}"
+                )
+            self.system_var = sv
+        elif self.source == MappingSourceType.EXPR:
+            ex = (self.expr or "").strip()
+            if not ex:
+                raise ValueError("Nguồn EXPR bắt buộc khai báo biểu thức expr")
+            self.expr = ex
+        elif self.source == MappingSourceType.LOOKUP_DERIVE:
+            if self.lookup_derive is None:
+                raise ValueError("Nguồn LOOKUP_DERIVE bắt buộc khai báo lookup_derive")
+        elif self.source == MappingSourceType.AUTO_KEY:
+            if self.auto_key_kind is None:
+                raise ValueError("Nguồn AUTO_KEY bắt buộc khai báo auto_key_kind (UUIDV7/ULID/DB_IDENTITY)")
+        elif self.source == MappingSourceType.PARENT_REF:
+            pr = (self.parent_ref or "").strip()
+            if not pr.startswith("$parent."):
+                raise ValueError("Nguồn PARENT_REF phải có dạng '$parent.__ID' hoặc '$parent.<COL>'")
+            suffix = pr[len("$parent.") :].strip()
+            if not suffix:
+                raise ValueError("Nguồn PARENT_REF thiếu tên cột tham chiếu sau '$parent.'")
+            if suffix.upper() == "__ID":
+                self.parent_ref = "$parent.__ID"
+            else:
+                self.parent_ref = f"$parent.{validate_dataset_col_name(suffix)}"
+        return self
+
+
+def parse_field_mapping_spec(raw: Any) -> FieldMappingSpec:
+    """Chuẩn hóa định nghĩa ánh xạ cột (tương thích ngược dạng chuỗi & dict cũ của Task 1015/1016)."""
+    if isinstance(raw, FieldMappingSpec):
+        return raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            raise ValueError("Đường dẫn ánh xạ không được rỗng")
+        if s.startswith("$parent."):
+            return FieldMappingSpec(source=MappingSourceType.PARENT_REF, parent_ref=s)
+        if s in ALLOWED_SYSTEM_VARS:
+            return FieldMappingSpec(source=MappingSourceType.SYSTEM, system_var=s)
+        return FieldMappingSpec(source=MappingSourceType.PAYLOAD, path=s)
+    if isinstance(raw, Mapping):
+        if "source" in raw:
+            return FieldMappingSpec.model_validate(dict(raw))
+        # Tương thích ngược dạng dict cũ: {"path"|"source_path": ..., "default": ..., "norm"|"norm_rules": ...}
+        path_val = raw.get("path") if raw.get("path") is not None else raw.get("source_path")
+        norm_val = raw.get("norm") if raw.get("norm") is not None else raw.get("norm_rules")
+        legacy_payload: dict[str, Any] = {
+            "source": MappingSourceType.PAYLOAD,
+            "path": str(path_val).strip() if path_val is not None else "",
+            "default": raw.get("default"),
+            "norm": list(norm_val) if isinstance(norm_val, list) else [],
+        }
+        if raw.get("write_on") is not None:
+            legacy_payload["write_on"] = raw["write_on"]
+        if raw.get("missing_policy") is not None:
+            legacy_payload["missing_policy"] = raw["missing_policy"]
+        return FieldMappingSpec.model_validate(legacy_payload)
+    raise ValueError(f"Định dạng ánh xạ cột không hợp lệ: {type(raw).__name__}")
+
+
+def _validate_optional_hook_code(v: str | None) -> str | None:
+    if v is None:
+        return None
+    s = v.strip().upper()
+    if not s:
+        return None
+    if not HOOK_CODE_REGEX.match(s):
+        raise ValueError("Mã hook phải bắt đầu bằng chữ cái và chỉ gồm A-Z, 0-9, _ (2..64 ký tự)")
+    return s
 
 
 def _default_method_map() -> dict[str, ActionLiteral]:
@@ -301,11 +548,157 @@ class ActionModeConfig(BaseModel):
     value_map: dict[str, ActionLiteral] = Field(default_factory=_default_value_map)
 
 
+RESPONSE_TEMPLATE_METHODS = frozenset({"*", "POST", "PUT", "PATCH", "DELETE"})
+RESPONSE_TEMPLATE_OUTCOMES = frozenset(
+    {"SUCCESS", "ASYNC_ACCEPTED", "VALIDATION_FAILED", "CONFLICT", "DUPLICATE"}
+)
+RESPONSE_HEADER_NAME_REGEX = re.compile(r"^[A-Za-z][A-Za-z0-9-]{1,63}$")
+FORBIDDEN_RESPONSE_HEADERS = frozenset(
+    {
+        "access-control-allow-credentials",
+        "access-control-allow-headers",
+        "access-control-allow-methods",
+        "access-control-allow-origin",
+        "access-control-expose-headers",
+        "authorization",
+        "cache-control",
+        "connection",
+        "content-length",
+        "content-security-policy",
+        "content-type",
+        "host",
+        "keep-alive",
+        "location",
+        "pragma",
+        "proxy-authenticate",
+        "refresh",
+        "set-cookie",
+        "strict-transport-security",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "www-authenticate",
+        "x-content-type-options",
+        "x-frame-options",
+    }
+)
+_RESPONSE_TEMPLATE_MAX_DEPTH = 10
+_RESPONSE_TEMPLATE_MAX_NODES = 200
+
+
+def _validate_template_tree(node: Any, *, depth: int = 0, counter: list[int] | None = None) -> None:
+    if counter is None:
+        counter = [0]
+    if depth > _RESPONSE_TEMPLATE_MAX_DEPTH:
+        raise ValueError(f"Mẫu body_template lồng sâu vượt quá {_RESPONSE_TEMPLATE_MAX_DEPTH} cấp.")
+    counter[0] += 1
+    if counter[0] > _RESPONSE_TEMPLATE_MAX_NODES:
+        raise ValueError(f"Mẫu body_template vượt quá {_RESPONSE_TEMPLATE_MAX_NODES} phần tử.")
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if not isinstance(k, str):
+                raise ValueError("Khóa JSON trong body_template phải là chuỗi.")
+            _validate_template_tree(v, depth=depth + 1, counter=counter)
+    elif isinstance(node, list):
+        for item in node:
+            _validate_template_tree(item, depth=depth + 1, counter=counter)
+    elif node is not None and not isinstance(node, (str, int, float, bool)):
+        raise ValueError(f"Kiểu giá trị không hợp lệ trong body_template: {type(node).__name__}")
+
+
+def normalize_response_template_key(raw_key: str) -> str:
+    cleaned = str(raw_key or "").strip().upper()
+    if ":" not in cleaned:
+        raise ValueError(f"Khóa response_templates phải có dạng 'METHOD:OUTCOME' (vd 'POST:SUCCESS'), nhận: {raw_key!r}")
+    method_part, outcome_part = cleaned.split(":", 1)
+    method_part = method_part.strip()
+    outcome_part = outcome_part.strip()
+    if method_part not in RESPONSE_TEMPLATE_METHODS:
+        raise ValueError(f"Phương thức '{method_part}' không hợp lệ trong response_templates (chỉ hỗ trợ *, POST, PUT, PATCH, DELETE).")
+    if outcome_part not in RESPONSE_TEMPLATE_OUTCOMES:
+        raise ValueError(
+            f"Trạng thái '{outcome_part}' không hợp lệ trong response_templates "
+            f"(chỉ hỗ trợ {', '.join(sorted(RESPONSE_TEMPLATE_OUTCOMES))})."
+        )
+    return f"{method_part}:{outcome_part}"
+
+
+class ResponseTemplateSpec(BaseModel):
+    """Cấu hình tùy biến phản hồi HTTP theo (Method × Outcome) của từng Inbound API."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    http_status: int | None = Field(default=None, ge=200, le=599)
+    headers: dict[str, str] = Field(default_factory=dict)
+    body_template: dict[str, Any] | list[Any] | None = None
+
+    @field_validator("headers")
+    @classmethod
+    def _validate_headers(cls, hdrs: dict[str, str]) -> dict[str, str]:
+        if len(hdrs) > 20:
+            raise ValueError("Tối đa 20 HTTP response header tùy biến cho mỗi mẫu phản hồi.")
+        out: dict[str, str] = {}
+        for k, v in hdrs.items():
+            hk = str(k).strip()
+            hv = str(v)
+            if not RESPONSE_HEADER_NAME_REGEX.match(hk):
+                raise ValueError(f"Tên response header không hợp lệ: {hk!r}")
+            if hk.lower() in FORBIDDEN_RESPONSE_HEADERS:
+                raise ValueError(f"Không được ghi đè header hệ thống '{hk}'.")
+            if "\r" in hv or "\n" in hv or "\x00" in hv:
+                raise ValueError(f"Giá trị header '{hk}' chứa ký tự xuống dòng không hợp lệ.")
+            if len(hv) > 512:
+                raise ValueError(f"Giá trị header '{hk}' vượt quá 512 ký tự.")
+            out[hk] = hv
+        return out
+
+    @field_validator("body_template")
+    @classmethod
+    def _validate_body_template(cls, val: dict[str, Any] | list[Any] | None) -> dict[str, Any] | list[Any] | None:
+        if val is not None:
+            _validate_template_tree(val)
+        return val
+
+
 class PostActionConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     emit_outbound_event: bool = True
     event_type: str = Field(default="INBOUND_API_APPLIED", max_length=60)
+    pre_write_hook_code: str | None = Field(default=None, max_length=64)
+    post_write_hook_code: str | None = Field(default=None, max_length=64)
+    target_hooks: dict[str, str] = Field(default_factory=dict)
+    response_templates: dict[str, ResponseTemplateSpec] = Field(default_factory=dict)
+
+    @field_validator("pre_write_hook_code", "post_write_hook_code")
+    @classmethod
+    def _validate_hook_code(cls, v: str | None) -> str | None:
+        return _validate_optional_hook_code(v)
+
+    @field_validator("target_hooks")
+    @classmethod
+    def _validate_target_hooks(cls, hooks: dict[str, str]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for step_k, hook_v in hooks.items():
+            step_str = str(step_k).strip()
+            if not step_str.isdigit() or int(step_str) < 1:
+                raise ValueError(f"Khóa step_order trong target_hooks không hợp lệ: {step_k!r}")
+            norm_hook = _validate_optional_hook_code(hook_v)
+            if norm_hook is not None:
+                out[step_str] = norm_hook
+        return out
+
+    @field_validator("response_templates")
+    @classmethod
+    def _validate_response_templates(cls, raw_map: dict[str, ResponseTemplateSpec]) -> dict[str, ResponseTemplateSpec]:
+        if len(raw_map) > 30:
+            raise ValueError("Tối đa 30 mẫu phản hồi (response_templates) trên mỗi Inbound API.")
+        out: dict[str, ResponseTemplateSpec] = {}
+        for k, spec in raw_map.items():
+            norm_k = normalize_response_template_key(k)
+            out[norm_k] = spec
+        return out
 
 
 class InboundApiTargetIn(BaseModel):
@@ -343,7 +736,9 @@ class InboundApiTargetIn(BaseModel):
     def _validate_field_mapping(cls, mapping: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         for k, v in mapping.items():
-            out[validate_dataset_col_name(k)] = v
+            col_name = validate_dataset_col_name(k)
+            parse_field_mapping_spec(v)
+            out[col_name] = v
         return out
 
     @model_validator(mode="after")
@@ -503,6 +898,9 @@ class TargetDryRunPreview(BaseModel):
     would_update: int = 0
     would_delete: int = 0
     would_skip_stale: int = 0
+    would_conflict: int = 0
+    conflicts: list[str] = Field(default_factory=list)
+    row_notes: list[dict[str, Any]] = Field(default_factory=list)
     sample_rows: list[dict[str, Any]] = Field(default_factory=list)
 
 
@@ -515,3 +913,5 @@ class InboundDryRunResult(BaseModel):
     total_would_update: int = 0
     total_would_delete: int = 0
     total_would_skip_stale: int = 0
+    total_would_conflict: int = 0
+    simulated_response: dict[str, Any] | None = None
