@@ -592,3 +592,109 @@ def test_ollama_runtime_inspect_unload_and_two_tier_extraction(ocr_env: tuple[An
     assert res_del_pv.ok
     detail_after = get_ocr_doc_detail(admin_ctx, doc_id, engine=engine).data
     assert detail_after is not None and detail_after["review_status"] == "AUTO_OK"
+
+
+def test_ocr_provider_fallback_models_on_429_and_cooldown(ocr_env: tuple[Any, Ctx, Ctx], tmp_path: Path) -> None:
+    """Khi model chính và fallback 1 dính HTTP 429, OCR Studio tự nhảy sang fallback 2 và nhớ cooldown."""
+    import json
+    from unittest.mock import patch
+
+    import docx
+    import httpx
+
+    from app.engine.ocr_llm import clear_model_cooldowns
+
+    clear_model_cooldowns()
+    engine, admin_ctx, _op_ctx = ocr_env
+    # Đảm bảo đã seed default doc types
+    assert list_ocr_doc_types(admin_ctx, engine=engine).ok
+
+    pv_res = create_ocr_provider(
+        admin_ctx,
+        OcrProviderCreateDTO(
+            code="GEMINI_OCR_FB",
+            name="Gemini Multi Model",
+            provider_type="GEMINI",
+            base_url="https://generativelanguage.googleapis.com/v1beta",
+            model_name="gemini-2.5-flash",
+            fallback_models=["gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.5-flash"],
+            api_key="test-key",
+        ),
+        engine=engine,
+    )
+    assert pv_res.ok and isinstance(pv_res.data, dict)
+    assert pv_res.data["fallback_models"] == ["gemini-2.5-flash-lite", "gemini-2.0-flash"]
+    pv_id = int(pv_res.data["id"])
+
+    upd = update_ocr_provider(
+        admin_ctx,
+        pv_id,
+        OcrProviderUpdateDTO(
+            fallback_models=["gemini-2.5-flash-lite", "gemini-2.0-flash"],
+            row_version=int(pv_res.data["row_version"]),
+        ),
+        engine=engine,
+    )
+    assert upd.ok and isinstance(upd.data, dict)
+    assert upd.data["fallback_models"] == ["gemini-2.5-flash-lite", "gemini-2.0-flash"]
+
+    called_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        called_urls.append(url)
+        if "gemini-2.5-flash:" in url or "gemini-2.5-flash-lite:" in url:
+            return httpx.Response(429, json={"error": {"message": "RESOURCE_EXHAUSTED"}})
+        payload = {
+            "doc_type_code": "INVOICE",
+            "header": {"doc_no": "FB-0099", "total_amount": "150000"},
+            "lines": [{"line_no": 1, "item_name": "Dich vu", "line_amount": "150000"}],
+            "confidence_score": "0.95",
+        }
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": json.dumps(payload, ensure_ascii=False)}]}}]},
+        )
+
+    transport = httpx.MockTransport(handler)
+    docx_path = tmp_path / "sample.docx"
+    d = docx.Document()
+    d.add_paragraph("HOA DON GTGT\nSo hoa don: FB-0099\nTong tien: 150000")
+    d.save(str(docx_path))
+    docx_bytes = docx_path.read_bytes()
+
+    with patch("app.engine.ocr_llm.validate_url", return_value="https://generativelanguage.googleapis.com"):
+        res_batch_1 = create_ocr_upload_batch(
+            admin_ctx,
+            files=[("inv1.docx", docx_bytes)],
+            doc_type_code="INVOICE",
+            provider_id=pv_id,
+            process_immediately=True,
+            transport=transport,
+            engine=engine,
+        )
+        assert res_batch_1.ok and isinstance(res_batch_1.data, dict)
+        doc1_id = int(res_batch_1.data["docs"][0]["id"])
+        det1 = get_ocr_doc_detail(admin_ctx, doc1_id, engine=engine).data
+        assert det1 is not None
+        assert det1["header"]["doc_no"] == "FB-0099"
+        trace1 = (det1.get("raw_ocr") or {}).get("processing_trace") or {}
+        step_codes1 = [s["code"] for s in trace1.get("steps") or []]
+        assert "LLM_MODEL_FALLBACK" in step_codes1
+        assert any("gemini-2.0-flash" in str(s.get("label") or "") for s in trace1.get("steps") or [])
+
+        calls_before = len(called_urls)
+        res_batch_2 = create_ocr_upload_batch(
+            admin_ctx,
+            files=[("inv2.docx", docx_bytes)],
+            doc_type_code="INVOICE",
+            provider_id=pv_id,
+            process_immediately=True,
+            transport=transport,
+            engine=engine,
+        )
+        assert res_batch_2.ok
+        new_calls = called_urls[calls_before:]
+        assert new_calls and all("gemini-2.0-flash:generateContent" in u for u in new_calls)
+    clear_model_cooldowns()
+

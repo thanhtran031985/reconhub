@@ -1705,3 +1705,436 @@ def test_timeout_400s_retry_503_thinking_auto_extra_config_and_clean_history() -
     assert "rank_spec" not in caps_simple
     caps_rank = _detect_needed_capabilities("top 3 khách hàng doanh thu cao nhất mỗi chi nhánh", None)
     assert "rank_spec" in caps_rank
+
+
+def test_provider_sql_reviewer_option_default_false_and_pipeline_revision(
+    analyst_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Option enable_sql_reviewer mac dinh False trong dang ky LLM; khi bat se chay Planner + SQL Reviewer."""
+    import json
+
+    from app.engine.ocr_llm import BaseLLMProvider, LlmPingResult, LlmProviderConfig
+    from app.schemas.ocr import OcrProviderCreateDTO, OcrProviderUpdateDTO
+    from app.services import ai_analyst as analyst_svc
+    from app.services import perm as perm_svc
+    from app.services.ocr_studio import create_ocr_provider, update_ocr_provider
+
+    monkeypatch.setattr(
+        perm_svc,
+        "effective_menus",
+        lambda ctx, engine=None: {"ai_analyst", "report_center", "ocr_documents"},
+    )
+    perm_svc.clear_perm_cache()
+    eng = analyst_env["engine"]
+    admin_ctx = Ctx(user_id=99001, username="admin", full_name="Admin", roles=("ADMIN",), is_admin=True)
+
+    # 1) Dang ky LLM Provider moi -> enable_sql_reviewer mac dinh False.
+    res_new = create_ocr_provider(
+        admin_ctx,
+        OcrProviderCreateDTO(
+            code="OPENAI_REVIEW_TEST",
+            name="OpenAI Test",
+            provider_type="OPENAI_COMPATIBLE",
+            base_url="https://api.example.com/v1",
+            model_name="gpt-4o-mini",
+        ),
+        engine=eng,
+    )
+    assert res_new.ok and isinstance(res_new.data, dict)
+    pv_id = int(res_new.data["id"])
+    assert res_new.data["enable_sql_reviewer"] is False
+
+    # Cap nhat bat enable_sql_reviewer = True.
+    res_upd = update_ocr_provider(
+        admin_ctx,
+        pv_id,
+        OcrProviderUpdateDTO(enable_sql_reviewer=True),
+        engine=eng,
+    )
+    assert res_upd.ok and isinstance(res_upd.data, dict)
+    assert res_upd.data["enable_sql_reviewer"] is True
+
+    # list_ollama_models_for_analyst phai tra co enable_sql_reviewer=True.
+    res_list = analyst_svc.list_ollama_models_for_analyst(admin_ctx, ollama_client=_FakeOllamaClient("{}"))  # type: ignore[arg-type]
+    assert res_list.ok and isinstance(res_list.data, dict)
+    choice = next(c for c in res_list.data["choices"] if c["value"] == f"provider:{pv_id}")
+    assert choice["enable_sql_reviewer"] is True
+
+    # Them du lieu nhieu dong cho Ha Noi: 100 + 80 = 180 (> 150 nhung moi dong <= 150).
+    with eng.begin() as conn:
+        conn.exec_driver_sql("INSERT INTO FACT_SALES_DEMO (ID, BRANCH_NAME, AMOUNT) VALUES (3, 'Hà Nội', 80)")
+
+    class _SeqFakeProvider(BaseLLMProvider):
+        def __init__(self, replies: list[str], *, enable_reviewer: bool) -> None:
+            super().__init__(
+                LlmProviderConfig(
+                    code="SEQ_TEST",
+                    name="Seq Test",
+                    provider_type="OPENAI_COMPATIBLE",
+                    base_url="https://api.example.com/v1",
+                    model_name="seq-model",
+                    extra_config={"enable_sql_reviewer": enable_reviewer},
+                )
+            )
+            self._replies = list(replies)
+            self.call_count = 0
+
+        def extract(self, prompt: Any, *, images_b64: list[str] | None = None) -> dict[str, Any]:
+            return {}
+
+        def ping(self) -> LlmPingResult:
+            return LlmPingResult(ok=True, latency_ms=1, message="ok")
+
+        def chat_completion(
+            self,
+            messages: list[dict[str, str]],
+            *,
+            temperature: float = 0.1,
+            max_tokens: int = 800,
+            think_level: Any = None,
+        ) -> tuple[str, dict[str, Any]]:
+            self.call_count += 1
+            return self._replies.pop(0), {"prompt_tokens": 100, "eval_tokens": 40}
+
+    sess = analyst_svc.create_session(
+        admin_ctx,
+        {"title": "Test SQL Reviewer", "model_id": 10, "model_version_id": 100, "ollama_model": f"provider:{pv_id}"},
+    )
+    assert sess.ok and isinstance(sess.data, dict)
+    sess_id = int(sess.data["id"])
+
+    # Planner ban dau dat nham AMOUNT > 150 vao WHERE (bo sot Ha Noi 100+80=180).
+    planner_wrong_where = json.dumps(
+        {
+            "intent_status": "READY",
+            "intent": {
+                "dimensions": [{"field_id": 11}],
+                "measures": [{"field_id": 12, "aggregation": "SUM"}],
+                "filters": [{"field_id": 12, "operator": ">", "value": 150}],
+                "visual_type": "TABLE",
+            },
+            "chart_spec": {"chart_type": "table", "title": "Chi nhánh > 150"},
+            "summary": "Chi nhánh có tổng > 150.",
+        },
+        ensure_ascii=False,
+    )
+    reviewer_fix_having = json.dumps(
+        {
+            "approved": False,
+            "reason": "Chuyển lọc tổng tiền > 150 từ WHERE sang HAVING SUM.",
+            "issues": ["Lọc WHERE AMOUNT > 150 bỏ sót nhóm có nhiều dòng cộng lại > 150"],
+            "revised_intent": {
+                "dimensions": [{"field_id": 11}],
+                "measures": [{"field_id": 12, "aggregation": "SUM"}],
+                "filters": [],
+                "having": [{"field_id": 12, "aggregation": "SUM", "operator": ">", "value": 150}],
+                "sorts": [{"target_type": "MEASURE", "id": 12, "direction": "DESC"}],
+                "visual_type": "TABLE",
+            },
+        },
+        ensure_ascii=False,
+    )
+
+    # 2a) Khi enable_sql_reviewer=False: chi goi 1 lan LLM, khong co buoc sql_expert_review.
+    prov_off = _SeqFakeProvider([planner_wrong_where], enable_reviewer=False)
+    monkeypatch.setattr(
+        analyst_svc,
+        "_build_llm_client_with_fallback",
+        lambda sel, timeout_override=None: (prov_off, "Seq Test", False, None),
+    )
+    res_off = analyst_svc.ask_question(admin_ctx, {"session_id": sess_id, "question": "Chi nhánh có tiền > 150"})
+    assert res_off.ok and isinstance(res_off.data, dict)
+    assert prov_off.call_count == 1
+    assert "HAVING" not in str(res_off.data["assistant_message"]["compiled_sql"])
+    assert not any(st.get("key") == "sql_expert_review" for st in (res_off.data["assistant_message"]["trace"] or {}).get("steps") or [])
+
+    # 2b) Khi enable_sql_reviewer=True: goi 2 lan LLM (Planner + SQL Reviewer), sua sang HAVING SUM va tra du 2 chi nhanh (Da Nang 250, Ha Noi 180).
+    prov_on = _SeqFakeProvider([planner_wrong_where, reviewer_fix_having], enable_reviewer=True)
+    monkeypatch.setattr(
+        analyst_svc,
+        "_build_llm_client_with_fallback",
+        lambda sel, timeout_override=None: (prov_on, "Seq Test", False, None),
+    )
+    res_on = analyst_svc.ask_question(admin_ctx, {"session_id": sess_id, "question": "Chi nhánh có tiền > 150"})
+    assert res_on.ok and isinstance(res_on.data, dict)
+    assert prov_on.call_count == 2
+    assert "HAVING SUM(" in str(res_on.data["assistant_message"]["compiled_sql"])
+    steps_on = (res_on.data["assistant_message"]["trace"] or {}).get("steps") or []
+    assert any(st.get("key") == "sql_expert_review" and st.get("status") == "OK" for st in steps_on)
+    rows_on = res_on.data["query_result"]["rows"]
+    assert [(r["BRANCH_NAME"], r["AMOUNT"]) for r in rows_on] == [("Đà Nẵng", 250), ("Hà Nội", 180)]
+
+
+def test_huong_b_skips_pre_llm_sample_scan_and_preserves_chart_prefetch_cache(
+    analyst_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Huong B: ask_question khong quet sample_dimension_values; cache chart_prefetch_rows duoc giu khi chuyen trang/chart."""
+    import json
+
+    from app.services import ai_analyst as analyst_svc
+
+    admin_ctx = analyst_env["admin"]
+    sample_calls: list[Any] = []
+    monkeypatch.setattr(analyst_svc, "sample_dimension_values", lambda *a, **kw: sample_calls.append(1) or {})
+
+    reply = json.dumps(
+        {
+            "intent_status": "READY",
+            "intent": {
+                "dimensions": [{"field_id": 11}],
+                "measures": [{"field_id": 12, "aggregation": "SUM"}],
+                "visual_type": "TABLE",
+            },
+            "chart_spec": {"chart_type": "table", "title": "Doanh thu"},
+            "summary": "OK",
+        },
+        ensure_ascii=False,
+    )
+    sess = analyst_svc.create_session(
+        admin_ctx,
+        {"title": "Test Huong B", "model_id": 10, "model_version_id": 100, "ollama_model": "qwen2.5:7b"},
+    )
+    assert sess.ok and isinstance(sess.data, dict)
+    ask_res = analyst_svc.ask_question(
+        admin_ctx,
+        {"session_id": int(sess.data["id"]), "question": "Doanh thu theo chi nhánh"},
+        ollama_client=_FakeOllamaClient(reply),  # type: ignore[arg-type]
+    )
+    assert ask_res.ok and isinstance(ask_res.data, dict)
+    assert sample_calls == []
+    prompt_sent = (ask_res.data["assistant_message"]["trace"] or {}).get("llm_input_preview") or ""
+    assert "samples:" not in prompt_sent
+
+    mid = int(ask_res.data["assistant_message"]["id"])
+    analyst_svc._cache_live_query_result(
+        mid,
+        admin_ctx.username,
+        {"columns": [], "rows": [{"BRANCH_NAME": "A"}], "chart_prefetch_rows": [{"BRANCH_NAME": "A"}, {"BRANCH_NAME": "B"}]},
+    )
+    # Ghi de bang ket qua phan trang (khong co chart_prefetch_rows) -> van phai giu nguyen chart_prefetch_rows.
+    analyst_svc._cache_live_query_result(mid, admin_ctx.username, {"columns": [], "rows": [{"BRANCH_NAME": "B"}], "page": 2})
+    cached = analyst_svc.get_cached_query_result(mid, admin_ctx.username)
+    assert cached is not None
+    assert cached["page"] == 2
+    assert len(cached["chart_prefetch_rows"]) == 2
+
+
+def test_model_sample_questions_crud_audit_and_preserves_field_cfg(analyst_env: dict[str, Any]) -> None:
+    """Khai báo câu hỏi mẫu theo model_id: lưu/đọc/dedup/audit log và không ghi đè mất allowed_field_codes."""
+    from sqlalchemy import select
+
+    from app.db.metadata import recon_audit_log
+    from app.schemas.ai_analyst import DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS
+    from app.services import ai_analyst as analyst_svc
+
+    admin_ctx = analyst_env["admin"]
+
+    # 1. Mặc định trả về danh sách gợi ý chuẩn và is_custom=False
+    r_init = analyst_svc.get_model_sample_questions_cfg(admin_ctx, 10)
+    assert r_init.ok and isinstance(r_init.data, dict)
+    assert r_init.data["is_custom"] is False
+    assert r_init.data["questions"] == list(DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS)
+
+    # 2. Lưu câu hỏi mẫu tùy chỉnh (khử trùng lặp không phân biệt hoa thường & bỏ khoảng trắng thừa)
+    r_save = analyst_svc.save_model_sample_questions_cfg(
+        admin_ctx,
+        {
+            "model_id": 10,
+            "questions": [
+                "  Tổng doanh thu theo chi nhánh Q4  ",
+                "tổng doanh thu theo chi nhánh q4",
+                "",
+                "Top 10 hóa đơn vượt 200 triệu",
+            ],
+        },
+    )
+    assert r_save.ok and isinstance(r_save.data, dict)
+    assert r_save.data["is_custom"] is True
+    assert r_save.data["questions"] == [
+        "Tổng doanh thu theo chi nhánh Q4",
+        "Top 10 hóa đơn vượt 200 triệu",
+    ]
+
+    # Kiểm tra audit log
+    with analyst_env["engine"].connect() as conn:
+        audit_actions = [
+            str(row[0])
+            for row in conn.execute(
+                select(recon_audit_log.c.ACTION).where(recon_audit_log.c.ENTITY_ID == "10")
+            ).fetchall()
+        ]
+    assert "AI_ANALYST_SAVE_SAMPLE_QUESTIONS" in audit_actions
+
+    # 3. Lưu rồi xóa cấu hình trường LLM -> KHÔNG được làm mất câu hỏi mẫu đã lưu
+    f_set = analyst_svc.save_model_ai_fields_config(
+        admin_ctx, {"model_id": 10, "field_codes": ["BRANCH_NAME"]}
+    )
+    assert f_set.ok
+    f_clear = analyst_svc.save_model_ai_fields_config(
+        admin_ctx, {"model_id": 10, "field_codes": []}
+    )
+    assert f_clear.ok
+    r_after_fields_clear = analyst_svc.get_model_sample_questions_cfg(admin_ctx, 10)
+    assert r_after_fields_clear.ok and isinstance(r_after_fields_clear.data, dict)
+    assert r_after_fields_clear.data["is_custom"] is True
+    assert r_after_fields_clear.data["questions"] == [
+        "Tổng doanh thu theo chi nhánh Q4",
+        "Top 10 hóa đơn vượt 200 triệu",
+    ]
+
+    # 4. Đặt lại trường LLM rồi khôi phục mặc định câu hỏi mẫu -> KHÔNG làm mất trường LLM đã chọn
+    f_set2 = analyst_svc.save_model_ai_fields_config(
+        admin_ctx, {"model_id": 10, "field_codes": ["BRANCH_NAME"]}
+    )
+    assert f_set2.ok
+    r_reset = analyst_svc.save_model_sample_questions_cfg(admin_ctx, {"model_id": 10, "questions": []})
+    assert r_reset.ok and isinstance(r_reset.data, dict)
+    assert r_reset.data["is_custom"] is False
+    assert r_reset.data["questions"] == list(DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS)
+
+    f_after_reset = analyst_svc.get_model_ai_fields_config(admin_ctx, 10, 100)
+    assert f_after_reset.ok and isinstance(f_after_reset.data, dict)
+    assert f_after_reset.data["selected_codes"] == ["BRANCH_NAME"]
+
+
+def test_ai_analyst_provider_fallback_models_in_planner_and_sql_reviewer(
+    analyst_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Provider cấu hình fallback_models: hết limit 429 ở Planner và SQL Reviewer đều nhảy tuần tự + giữ cooldown."""
+    import json
+    from unittest.mock import patch
+
+    import httpx
+
+    from app.core.crypto import encrypt_secret
+    from app.core.time import utc_now_naive
+    from app.db.metadata import recon_ocr_provider
+    from app.engine.ocr_llm import clear_model_cooldowns, is_model_rate_limited
+    from app.services import ai_analyst as analyst_svc
+
+    clear_model_cooldowns()
+    eng = analyst_env["engine"]
+    admin_ctx = analyst_env["admin"]
+    now = utc_now_naive()
+
+    with eng.begin() as conn:
+        r_pv = conn.execute(
+            recon_ocr_provider.insert().values(
+                CODE="GEM_AI_FB",
+                NAME="Gemini AI Analyst",
+                PROVIDER_TYPE="GEMINI",
+                BASE_URL="https://generativelanguage.googleapis.com/v1beta",
+                MODEL_NAME="gemini-2.5-flash",
+                EXEC_MODE="TEXT_ONLY",
+                API_KEY_ENC=encrypt_secret("secret-gem-key"),
+                TIMEOUT_SEC=60,
+                PRIORITY=1,
+                ALLOW_PRIVATE_NET="N",
+                EXTRA_CONFIG_JSON={
+                    "thinking_level": "auto",
+                    "enable_sql_reviewer": True,
+                    "fallback_models": ["gemini-2.5-flash-lite", "gemini-2.0-flash"],
+                },
+                IS_DEFAULT="N",
+                IS_ACTIVE="Y",
+                CREATED_BY="admin",
+                CREATED_AT=now,
+                UPDATED_BY="admin",
+                UPDATED_AT=now,
+                ROW_VERSION=1,
+            )
+        )
+        pv_id = int(r_pv.inserted_primary_key[0])
+
+    # Tạo phiên dùng provider:<id>
+    sess = analyst_svc.create_session(
+        admin_ctx,
+        {"title": "Test Fallback Models", "model_id": 10, "model_version_id": 100, "ollama_model": f"provider:{pv_id}"},
+    )
+    assert sess.ok and isinstance(sess.data, dict)
+    sess_id = int(sess.data["id"])
+
+    planner_json = json.dumps(
+        {
+            "intent_status": "READY",
+            "intent": {
+                "dimensions": [{"field_id": 11}],
+                "measures": [{"field_id": 12, "aggregation": "SUM"}],
+                "visual_type": "TABLE",
+            },
+            "chart_spec": {"chart_type": "table", "title": "Doanh thu"},
+            "summary": "OK",
+        },
+        ensure_ascii=False,
+    )
+    reviewer_json = json.dumps(
+        {"approved": True, "issues": [], "reason": "SQL hợp lệ"},
+        ensure_ascii=False,
+    )
+
+    # Kịch bản:
+    # - Planner call 1 (gemini-2.5-flash) -> 429
+    # - Planner call 2 (gemini-2.5-flash-lite) -> 200 OK
+    # - SQL Reviewer call 1 (tiếp tục trên gemini-2.5-flash-lite) -> 429
+    # - SQL Reviewer call 2 (nhảy tiếp sang gemini-2.0-flash) -> 200 OK
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        body_str = request.content.decode("utf-8", errors="ignore")
+        is_reviewer_req = "Chuyên gia SQL Reviewer" in body_str
+        calls.append(url)
+        if "gemini-2.5-flash:" in url:
+            return httpx.Response(429, json={"error": {"message": "Quota exceeded"}})
+        if "gemini-2.5-flash-lite:" in url:
+            if not is_reviewer_req:
+                return httpx.Response(
+                    200,
+                    json={"candidates": [{"content": {"parts": [{"text": planner_json}]}}]},
+                )
+            return httpx.Response(429, json={"error": {"message": "Rate limit exceeded"}})
+        reply_txt = reviewer_json if is_reviewer_req else planner_json
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": reply_txt}]}}]},
+        )
+
+    transport = httpx.MockTransport(handler)
+    orig_build = analyst_svc.build_llm_provider
+    monkeypatch.setattr(
+        analyst_svc,
+        "build_llm_provider",
+        lambda cfg, **kw: orig_build(cfg, transport=transport, **{k: v for k, v in kw.items() if k != "transport"}),
+    )
+
+    with patch("app.engine.ocr_llm.validate_url", return_value="https://generativelanguage.googleapis.com"):
+        res = analyst_svc.ask_question(admin_ctx, {"session_id": sess_id, "question": "Doanh thu theo chi nhánh"})
+
+    assert res.ok and isinstance(res.data, dict)
+    assert len(calls) == 4
+    assert "gemini-2.5-flash:" in calls[0]
+    assert "gemini-2.5-flash-lite:" in calls[1]
+    assert "gemini-2.5-flash-lite:" in calls[2]
+    assert "gemini-2.0-flash:" in calls[3]
+    assert is_model_rate_limited("GEM_AI_FB", "gemini-2.5-flash") is True
+    assert is_model_rate_limited("GEM_AI_FB", "gemini-2.5-flash-lite") is True
+
+    asst = res.data["assistant_message"]
+    trace = asst["trace"] or {}
+    assert "gemini-2.0-flash" in str(trace.get("llm_model") or "")
+    assert any(st.get("key") == "fallback_provider" for st in trace.get("steps") or [])
+    assert any("gemini-2.0-flash" in w for w in trace.get("warnings") or [])
+
+    # Câu hỏi tiếp theo: bỏ qua luôn 2 model đang cooldown, gọi thẳng gemini-2.0-flash (chỉ 2 HTTP calls cho Planner + Reviewer)!
+    calls_before = len(calls)
+    with patch("app.engine.ocr_llm.validate_url", return_value="https://generativelanguage.googleapis.com"):
+        res2 = analyst_svc.ask_question(admin_ctx, {"session_id": sess_id, "question": "Doanh thu theo chi nhánh lần 2"})
+    assert res2.ok
+    new_calls = calls[calls_before:]
+    assert len(new_calls) == 2
+    assert all("gemini-2.0-flash:" in u for u in new_calls)
+    clear_model_cooldowns()
+
+
+
+

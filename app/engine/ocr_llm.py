@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -40,6 +41,7 @@ from app.schemas.ocr import (
     OcrProviderType,
     OcrValidationRules,
     ThinkingLevel,
+    normalize_fallback_models,
     normalize_thinking_level,
 )
 
@@ -52,6 +54,143 @@ _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORE
 _DATA_URI_RE = re.compile(r"^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", re.DOTALL)
 _RETRYABLE_HTTP_STATUSES: tuple[int, ...] = (429, 502, 503, 504)
 _RETRY_BACKOFF_SECONDS: tuple[float, ...] = (1.0, 2.2)
+DEFAULT_RATE_LIMIT_COOLDOWN_SEC = 60.0
+_LIMIT_OR_OVERLOAD_CUES: tuple[str, ...] = (
+    "429",
+    "503",
+    "rate limit",
+    "rate_limit",
+    "ratelimit",
+    "too many requests",
+    "quota",
+    "resource_exhausted",
+    "per day",
+    "per_day",
+    "overloaded",
+    "capacity",
+    "exceeded",
+)
+
+_MODEL_COOLDOWN_LOCK = threading.Lock()
+_MODEL_COOLDOWN_UNTIL: dict[tuple[str, str], float] = {}
+
+
+def clear_model_cooldowns() -> None:
+    """Xóa toàn bộ bộ nhớ cooldown 429 của các model (dùng khi cập nhật Provider hoặc chạy test)."""
+    with _MODEL_COOLDOWN_LOCK:
+        _MODEL_COOLDOWN_UNTIL.clear()
+
+
+def mark_model_rate_limited(
+    provider_key: str,
+    model_name: str,
+    *,
+    cooldown_sec: float = DEFAULT_RATE_LIMIT_COOLDOWN_SEC,
+) -> None:
+    """Đánh dấu model vừa chạm ngưỡng limit để bỏ qua tạm thời trong ~60s ở các lần gọi kế tiếp."""
+    p_key = (provider_key or "DEFAULT").strip().upper()
+    m_key = (model_name or "").strip().casefold()
+    if not m_key or cooldown_sec <= 0:
+        return
+    until = time.monotonic() + float(cooldown_sec)
+    with _MODEL_COOLDOWN_LOCK:
+        _MODEL_COOLDOWN_UNTIL[(p_key, m_key)] = until
+
+
+def is_model_rate_limited(provider_key: str, model_name: str) -> bool:
+    """Kiểm tra model có đang trong cửa sổ cooldown sau khi hết limit hay không."""
+    p_key = (provider_key or "DEFAULT").strip().upper()
+    m_key = (model_name or "").strip().casefold()
+    if not m_key:
+        return False
+    now = time.monotonic()
+    with _MODEL_COOLDOWN_LOCK:
+        expired = [k for k, ts in _MODEL_COOLDOWN_UNTIL.items() if ts <= now]
+        for k in expired:
+            _MODEL_COOLDOWN_UNTIL.pop(k, None)
+        return _MODEL_COOLDOWN_UNTIL.get((p_key, m_key), 0.0) > now
+
+
+def order_candidates_with_cooldown(
+    candidates: list[Any],
+    *,
+    key_fn: Callable[[Any], tuple[str, str]],
+) -> list[Any]:
+    """Đưa các model đang trong cooldown xuống cuối danh sách (giữ nguyên thứ tự ưu tiên phần còn lại)."""
+    if len(candidates) <= 1:
+        return list(candidates)
+    ready: list[Any] = []
+    cooled: list[Any] = []
+    for item in candidates:
+        p_key, m_key = key_fn(item)
+        if is_model_rate_limited(p_key, m_key):
+            cooled.append(item)
+        else:
+            ready.append(item)
+    return [*ready, *cooled]
+
+
+def is_limit_or_overload_error(exc: BaseException) -> bool:
+    """Nhận diện lỗi hết limit/quota (HTTP 429) hoặc quá tải tạm thời (503) để chuyển model fallback."""
+    details = getattr(exc, "details", None)
+    if isinstance(details, dict) and details.get("status_code") in (429, 503):
+        return True
+    raw_code = getattr(exc, "code", None)
+    code_str = str(getattr(raw_code, "value", raw_code) or "")
+    if code_str == ErrorCode.SSRF_BLOCKED.value:
+        return False
+    chunks = [str(getattr(exc, "message", "") or exc)]
+    if isinstance(details, dict) and details.get("error_preview"):
+        chunks.append(str(details["error_preview"]))
+    hay = " ".join(chunks).lower()
+    if "401" in hay or "unauthorized" in hay or "invalid api key" in hay or "api key not valid" in hay:
+        return False
+    return any(cue in hay for cue in _LIMIT_OR_OVERLOAD_CUES)
+
+
+def extract_fallback_models(extra_config: dict[str, Any] | None, *, primary_model: str | None = None) -> list[str]:
+    """Đọc và chuẩn hóa danh sách model fallback từ extra_config của Provider."""
+    if not isinstance(extra_config, dict):
+        return []
+    return normalize_fallback_models(extra_config.get("fallback_models"), primary_model=primary_model)
+
+
+def expand_provider_model_configs(
+    primary_cfg: LlmProviderConfig,
+    *,
+    fallback_provider_cfgs: list[LlmProviderConfig] | None = None,
+) -> list[LlmProviderConfig]:
+    """Trải phẳng chuỗi LlmProviderConfig theo thứ tự: model chính -> fallback_models -> fallback providers."""
+    raw_list: list[LlmProviderConfig] = []
+    seen: set[tuple[str, str]] = set()
+    for base_cfg in [primary_cfg, *(fallback_provider_cfgs or [])]:
+        p_model = (base_cfg.model_name or "").strip()
+        models_for_cfg: list[str] = []
+        if p_model:
+            models_for_cfg.append(p_model)
+        for fb_m in extract_fallback_models(base_cfg.extra_config, primary_model=p_model):
+            models_for_cfg.append(fb_m)
+        if not models_for_cfg:
+            models_for_cfg.append("")
+        for m_name in models_for_cfg:
+            dedup_key = (base_cfg.code.strip().upper(), m_name.strip().casefold())
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            extra_clean = dict(base_cfg.extra_config or {})
+            extra_clean.pop("_has_fallback_models", None)
+            raw_list.append(replace(base_cfg, model_name=m_name, extra_config=extra_clean))
+
+    total = len(raw_list)
+    out: list[LlmProviderConfig] = []
+    for idx, item in enumerate(raw_list):
+        if idx + 1 < total:
+            extra_flag = dict(item.extra_config or {})
+            extra_flag["_has_fallback_models"] = True
+            out.append(replace(item, extra_config=extra_flag))
+        else:
+            out.append(item)
+    return out
 
 
 def _retry_sleep(delay_sec: float) -> None:
@@ -140,6 +279,22 @@ class BaseLLMProvider(ABC):
     @abstractmethod
     def ping(self) -> LlmPingResult:
         """Kiểm tra kết nối và xác thực tới LLM Provider."""
+
+    def with_model(self, model_name: str, *, has_more_fallbacks: bool = False) -> BaseLLMProvider:
+        """Nhân bản provider hiện tại với model khác (giữ nguyên transport, resolver, api_key và headers)."""
+        clean_model = model_name.strip()
+        cur_flag = bool((self.config.extra_config or {}).get("_has_fallback_models"))
+        if clean_model == self.config.model_name.strip() and cur_flag == has_more_fallbacks:
+            return self
+        extra = dict(self.config.extra_config or {})
+        if has_more_fallbacks:
+            extra["_has_fallback_models"] = True
+        else:
+            extra.pop("_has_fallback_models", None)
+        new_cfg = replace(self.config, model_name=clean_model, extra_config=extra)
+        if type(self) in (OpenAICompatibleProvider, GeminiNativeProvider, AnthropicProvider, OllamaLocalProvider):
+            return type(self)(new_cfg, transport=self._transport, resolver=self._resolver)
+        return build_llm_provider(new_cfg, transport=self._transport, resolver=self._resolver)
 
     def chat_completion(
         self,
@@ -256,10 +411,16 @@ class BaseLLMProvider(ABC):
                     ) from exc
 
                 if response.status_code in _RETRYABLE_HTTP_STATUSES and attempt_idx + 1 < max_attempts:
-                    # Nếu HTTP 429 là lỗi hết quota ngày/tháng (RESOURCE_EXHAUSTED / per day), không retry vô ích để chuyển nhanh sang fallback provider.
+                    # Nếu HTTP 429 là lỗi hết quota ngày/tháng hoặc đang có model fallback phía sau,
+                    # dừng retry sleep ngay để chuyển tức thì sang model dự phòng kế tiếp.
                     if response.status_code == 429:
                         low_body = response.text[:600].lower()
-                        if "per day" in low_body or "per_day" in low_body or "exceeded your current quota" in low_body:
+                        if (
+                            bool((self.config.extra_config or {}).get("_has_fallback_models"))
+                            or "per day" in low_body
+                            or "per_day" in low_body
+                            or "exceeded your current quota" in low_body
+                        ):
                             break
                     _retry_sleep(self._compute_retry_delay(attempt_idx, response))
                     continue

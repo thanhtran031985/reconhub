@@ -14,6 +14,7 @@ import re
 import time
 import unicodedata
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -142,7 +143,6 @@ def select_relevant_fields_for_question(
 def _compact_field_entry(
     f: dict[str, Any],
     table_label: str,
-    sample_values: list[str] | None = None,
 ) -> dict[str, Any]:
     out: dict[str, Any] = {
         "field_id": int(f["id"]),
@@ -160,8 +160,6 @@ def _compact_field_entry(
     if syn:
         out["synonyms"] = syn
         out["ai_preferred"] = True
-    if sample_values:
-        out["samples"] = [str(v) for v in sample_values[:15] if str(v).strip()]
     return out
 
 
@@ -176,7 +174,7 @@ def summarize_semantic_model_for_ai(
     """Rút gọn metadata Semantic Model ACTIVE cho prompt LLM, loại bỏ hoàn toàn trường HIDDEN."""
     model = bundle.get("model") or {}
     version = bundle.get("version") or {}
-    samples = sample_values_map or {}
+    _ = sample_values_map
     fields_out: list[dict[str, Any]] = []
     for table in bundle.get("tables") or []:
         if table.get("is_visible") is False or table.get("is_hidden"):
@@ -186,8 +184,7 @@ def summarize_semantic_model_for_ai(
             role = str(f.get("field_role") or "").upper()
             if role == "HIDDEN" or f.get("is_visible") is False:
                 continue
-            fid = int(f["id"])
-            fields_out.append(_compact_field_entry(f, table_label, samples.get(fid)))
+            fields_out.append(_compact_field_entry(f, table_label))
 
     total_visible_fields = len(fields_out)
     selection_mode = "auto_all"
@@ -232,8 +229,8 @@ def summarize_semantic_model_for_ai(
     }
 
 
-def _parse_ollama_json(raw_text: str) -> dict[str, Any]:
-    """Trích xuất JSON object từ phản hồi của LLM (hỗ trợ bỏ code fence)."""
+def _extract_json_dict(raw_text: str, *, err_hint: str) -> dict[str, Any]:
+    """Trích xuất JSON object từ phản hồi LLM (bỏ code fence nếu có)."""
     text = (raw_text or "").strip()
     if not text:
         raise ServiceError(ErrorCode.VALIDATION_ERROR, "LLM trả về nội dung rỗng.")
@@ -248,10 +245,7 @@ def _parse_ollama_json(raw_text: str) -> dict[str, Any]:
         start = text.find("{")
         end = text.rfind("}")
         if start == -1 or end <= start:
-            raise ServiceError(
-                ErrorCode.VALIDATION_ERROR,
-                "Phản hồi của AI không đúng định dạng JSON SemanticQueryIntent.",
-            ) from None
+            raise ServiceError(ErrorCode.VALIDATION_ERROR, err_hint) from None
         try:
             parsed = json.loads(text[start : end + 1])
         except json.JSONDecodeError as exc:
@@ -265,6 +259,15 @@ def _parse_ollama_json(raw_text: str) -> dict[str, Any]:
             ErrorCode.VALIDATION_ERROR,
             "JSON trả về không phải đối tượng (object) hợp lệ.",
         )
+    return parsed
+
+
+def _parse_ollama_json(raw_text: str) -> dict[str, Any]:
+    """Trích xuất JSON object từ phản hồi của LLM (hỗ trợ bỏ code fence)."""
+    parsed = _extract_json_dict(
+        raw_text,
+        err_hint="Phản hồi của AI không đúng định dạng JSON SemanticQueryIntent.",
+    )
     status = str(parsed.get("intent_status") or "READY").strip().upper()
     if status in ("CLARIFY", "UNSUPPORTED"):
         return parsed
@@ -276,8 +279,6 @@ def _parse_ollama_json(raw_text: str) -> dict[str, Any]:
     return parsed
 
 
-_MAX_SAMPLE_VALUES_PER_FIELD = 5
-_MAX_SAMPLE_CHARS_TOTAL = 500
 _MAX_VERIFIED_QUERIES_IN_PROMPT = 3
 _MAX_VERIFIED_CHARS_TOTAL = 1500
 _MAX_HISTORY_CHARS_TOTAL = 1800
@@ -351,7 +352,6 @@ def _verified_queries_block(
 def _fields_block(fields: list[dict[str, Any]]) -> str:
     lines: list[str] = []
     current_table: str | None = None
-    sample_budget = _MAX_SAMPLE_CHARS_TOTAL
     for f in fields:
         table = str(f.get("table") or "")
         if table != current_table:
@@ -363,38 +363,42 @@ def _fields_block(fields: list[dict[str, Any]]) -> str:
             line += f"|syn:{f['synonyms']}"
         if f.get("ai_preferred"):
             line += "|ai_preferred"
-        samples = [str(v).strip()[:32] for v in (f.get("samples") or [])[:_MAX_SAMPLE_VALUES_PER_FIELD] if str(v).strip()]
-        if samples and sample_budget > 0:
-            sample_text = ",".join(samples)
-            if len(sample_text) > sample_budget:
-                kept: list[str] = []
-                for value in samples:
-                    extra = len(value) + (1 if kept else 0)
-                    if extra > sample_budget:
-                        break
-                    kept.append(value)
-                    sample_budget -= extra
-                samples = kept
-                sample_text = ",".join(samples)
-            else:
-                sample_budget -= len(sample_text)
-            if sample_text:
-                line += f"|samples:{sample_text}"
         lines.append(line)
     return "\n".join(lines)
 
 
 _ADV_CAPABILITY_HINTS: dict[str, tuple[str, ...]] = {
     "filter_group": ("hoac", " or ", "mot trong", "khong thuoc", "ngoai tru"),
-    "having": ("lon hon", "nho hon", "tren ", "duoi ", "it nhat", "toi thieu", "vuot ", "nhieu hon"),
+    "having": (
+        ">",
+        "<",
+        ">=",
+        "<=",
+        "lon hon",
+        "nho hon",
+        "tren ",
+        "duoi ",
+        "it nhat",
+        "toi thieu",
+        "toi da",
+        "vuot ",
+        "nhieu hon",
+        "cao hon",
+        "thap hon",
+        "khong vuot",
+    ),
     "calculations": (
         "ti trong",
         "ty trong",
         "phan tram",
         "%",
+        "so sanh",
         "so voi",
         "tang truong",
         "ky truoc",
+        "thang truoc",
+        "quy truoc",
+        "nam truoc",
         "cung ky",
         "bien dong",
         "chenh lech",
@@ -474,14 +478,16 @@ def _build_system_prompt(
         )
         measure_hint = '{"measure_id":1}'
         measure_rule = (
-            'Ưu tiên {"measure_id":id} có sẵn; chỉ dùng '
-            '{"field_id":id,"aggregation":"SUM|AVG|MIN|MAX|COUNT|COUNT_DISTINCT"} khi chưa có measure (không gộp cả hai).'
+            'Ưu tiên {"measure_id":id}; chưa có dùng '
+            '{"field_id":id,"aggregation":"SUM|AVG|MIN|MAX|COUNT|COUNT_DISTINCT"} (duy nhất=COUNT_DISTINCT).'
         )
         measures_block = f"MEASURES id|code|label|agg:\n{measures_lines}\n"
     else:
         measure_hint = '{"field_id":1,"aggregation":"SUM"}'
-        measure_rule = 'Dùng {"field_id":id,"aggregation":"SUM|AVG|MIN|MAX|COUNT|COUNT_DISTINCT"}.'
-        measures_block = "MEASURES: chưa có measure sẵn; dùng field_id+aggregation.\n"
+        measure_rule = (
+            'measures dùng {"field_id":id,"aggregation":"SUM|AVG|MIN|MAX|COUNT|COUNT_DISTINCT"} (duy nhất=COUNT_DISTINCT).'
+        )
+        measures_block = "MEASURES: trống (dùng field_id+aggregation).\n"
 
     prev_block = ""
     if previous_intent:
@@ -497,26 +503,32 @@ def _build_system_prompt(
     if "filter_group" in caps:
         adv_parts.append('filter_group={"logic":"AND|OR","conditions":[filter|filter_group]}')
     if "having" in caps:
-        adv_parts.append('having=[{"measure_id":1,"operator":">","value":1}] lọc sau tổng hợp')
+        if measures:
+            adv_parts.append(
+                'having=[{"measure_id":1,"operator":">","value":1}]|{"field_id":1,"aggregation":"SUM",...}'
+            )
+        else:
+            adv_parts.append('having=[{"field_id":1,"aggregation":"SUM","operator":">","value":1}]')
     if "calculations" in caps:
         adv_parts.append(
             'calculations=[{"calc_type":"PCT_OF_TOTAL|PERIOD_OVER_PERIOD","measure_alias":"a","alias":"b",'
-            '"partition_by":[],"compare_mode":"PREVIOUS_PERIOD|SAME_PERIOD_LAST_YEAR","output_metric":"PCT_CHANGE|DIFF|PREVIOUS_VALUE"}]'
+            '"partition_by":[],"compare_mode":"PREVIOUS_PERIOD|SAME_PERIOD_LAST_YEAR","output_metric":"PCT_CHANGE|DIFF|PREVIOUS_VALUE"}] '
+            "(so sánh các kỳ: dimensions có date_part, sorts ASC thời gian, thêm PERIOD_OVER_PERIOD cho DIFF và PCT_CHANGE)"
         )
     if "rank_spec" in caps:
         adv_parts.append(
             'rank_spec={"partition_by":["dim_alias"],"order_by_alias":"a","direction":"DESC|ASC","top_n":3} Top N/nhóm'
         )
     if "filtered_measure" in caps or "filter_group" in caps or "calculations" in caps:
-        adv_parts.append('measure.filter={"field_id":1,"operator":"=","value":"..."} cho tổng/đếm có điều kiện')
-    adv_block = f"Khóa nâng cao: {'; '.join(adv_parts)}.\n" if adv_parts else ""
+        adv_parts.append('measure.filter={"field_id":1,"operator":"=","value":"..."} lọc cục bộ')
+    adv_block = f"Nâng cao:{'; '.join(adv_parts)}.\n" if adv_parts else ""
 
     operators = "|".join(FILTER_OPERATORS)
     relative_dates = "|".join(RELATIVE_DATE_VALUES)
     return (
         f"Trợ lý AI Phân tích Dữ liệu cho '{model_summary['model_name']}'. "
         f"Hôm nay là {today_str} (Tháng {cur_month}, Quý {ref_now.year}-Q{cur_quarter}, giờ Việt Nam). "
-        "Trả 1 JSON object hợp lệ, không SQL/markdown.\n"
+        "Trả 1 JSON hợp lệ, không viết raw SQL/markdown.\n"
         '{"intent_status":"READY","clarify_message":null,'
         '"intent":{"dimensions":[{"field_id":1}],'
         f'"measures":[{measure_hint}],'
@@ -525,17 +537,18 @@ def _build_system_prompt(
         '"visual_type":"TABLE","limit":10000},'
         '"chart_spec":{"chart_type":"table","title":"...","x_field":"CODE","y_fields":["CODE"]},'
         '"summary":"<=1 câu"}\n'
+        "SQL: dimensions=GROUP BY (không đưa measure; hỏi đủ thông tin chọn đủ cột cùng cấp); "
+        "filters/filter_group=WHERE, having=HAVING (lọc tổng sau GROUP BY, vd hóa đơn > X dùng having). "
         f"{measure_rule} "
         "limit mặc định 10000; chỉ đặt nhỏ hơn khi user hỏi rõ Top N hoặc giới hạn số dòng. "
-        "alias ASCII không dấu A-Z,0-9,_ (vd tong_doanh_thu). "
-        "visual_type: TABLE|MATRIX|BAR|LINE|PIE|KPI; chart_type: table|matrix|bar|line|pie|kpi (MATRIX/matrix khi hỏi ma trận/bảng chéo >=2 chiều+measure). "
-        "x_field/y_fields: code/alias cột. Bỏ khóa rỗng/null.\n"
+        "alias ASCII không dấu. "
+        "visual_type:TABLE|MATRIX|BAR|LINE|PIE|KPI; chart_type:table|matrix|bar|line|pie|kpi (MATRIX/matrix khi hỏi ma trận/bảng chéo). "
+        "x_field/y_fields:code/alias. Bỏ rỗng.\n"
         f"{adv_block}"
-        f"Ops: {operators}. RELATIVE_DATE: {relative_dates}. BETWEEN: [from,to]. "
-        "date_part (DAY|MONTH|QUARTER|YEAR) chỉ cho DATE/DATETIME; không đưa measure vào dimensions. "
-        "Khớp samples; trùng nhãn ưu tiên ai_preferred/synonyms. "
-        "Mơ hồ/ngoài mô hình: CLARIFY|UNSUPPORTED + clarify_message. "
-        "Chỉ dùng id dưới đây:\n"
+        f"Ops:{operators}. RELATIVE_DATE:{relative_dates}. BETWEEN:[from,to]. "
+        "date_part(DAY|MONTH|QUARTER|YEAR) cho DATE/DATETIME. "
+        "Ưu tiên ai_preferred/synonyms. "
+        "Mơ hồ/ngoài mô hình:CLARIFY|UNSUPPORTED+clarify_message.\n"
         f"FIELDS id|code|label|type:\n{_fields_block(list(model_summary.get('fields') or []))}\n"
         f"{measures_block}"
         f"{_verified_queries_block(verified_queries, question)}"
@@ -841,17 +854,52 @@ def _sanitize_intent_dict(
             op_h = "="
         elif op_h in ("NEQ", "NOT_EQUALS", "<>"):
             op_h = "!="
+        elif op_h == "GT":
+            op_h = ">"
+        elif op_h == "LT":
+            op_h = "<"
+        elif op_h == "GTE":
+            op_h = ">="
+        elif op_h == "LTE":
+            op_h = "<="
         item_h: dict[str, Any] = {"operator": op_h, "value": h.get("value")}
-        if h.get("measure_id") is not None:
-            item_h["measure_id"] = int(h["measure_id"])
-        elif h.get("field_id") is not None:
-            item_h["field_id"] = int(h["field_id"])
+        h_mid = h.get("measure_id")
+        h_fid = h.get("field_id")
+        if h_mid is not None and int(h_mid) in valid_measure_ids:
+            item_h["measure_id"] = int(h_mid)
+        elif h_fid is not None:
+            item_h["field_id"] = int(h_fid)
             agg_h = str(h.get("aggregation") or "SUM").strip().upper()
             item_h["aggregation"] = agg_h if agg_h in AGGREGATIONS else "SUM"
+        elif h_mid is not None:
+            item_h["measure_id"] = int(h_mid)
         else:
             continue
         clean_having.append(item_h)
     out["having"] = clean_having
+
+    if clean_dims and not clean_having and clean_filters:
+        summed_fids = {
+            int(m["field_id"])
+            for m in clean_measures
+            if m.get("field_id") is not None and str(m.get("aggregation") or "").upper() == "SUM"
+        }
+        for flt in clean_filters:
+            fid_f = int(flt["field_id"])
+            op_f = str(flt["operator"])
+            val_f = flt.get("value")
+            if (
+                fid_f in summed_fids
+                and field_types.get(fid_f) == "NUMBER"
+                and op_f in (">", ">=", "<", "<=")
+                and isinstance(val_f, (int, float))
+                and not isinstance(val_f, bool)
+                and val_f > 0
+            ):
+                warnings.append(
+                    f"Lưu ý: điều kiện '{field_labels.get(fid_f, fid_f)} {op_f} {val_f}' đang lọc theo từng dòng chi tiết (WHERE) "
+                    "trước khi cộng SUM, không phải tổng sau khi gom nhóm (HAVING)."
+                )
 
     if out.get("calculations"):
         clean_calcs: list[dict[str, Any]] = []
@@ -1084,6 +1132,238 @@ def explain_compiled_sql(
     return "; ".join(parts)
 
 
+def _invoke_llm_chat(
+    client: OllamaRuntimeClient | BaseLLMProvider,
+    *,
+    model_name: str,
+    messages: list[dict[str, Any]],
+    thinking_level: ThinkingLevel | None = None,
+    disable_think: bool | None = None,
+    max_tokens: int = 1536,
+    ollama_num_predict: int = 800,
+) -> tuple[str, dict[str, Any]]:
+    """Gọi chat completion thống nhất cho cả BaseLLMProvider và OllamaRuntimeClient."""
+    if isinstance(client, BaseLLMProvider):
+        think_kw: dict[str, Any] = {}
+        if thinking_level is not None:
+            think_kw["think_level"] = thinking_level
+        return client.chat_completion(
+            messages,
+            temperature=0.1,
+            max_tokens=max_tokens,
+            **think_kw,
+        )
+    chat_kwargs: dict[str, Any] = {
+        "model": model_name,
+        "messages": messages,
+        "format_schema": "json",
+        "options": {"temperature": 0.1, "num_predict": ollama_num_predict, "num_ctx": 6144},
+        "keep_alive": "10m",
+    }
+    if thinking_level == "off":
+        eff_ollama_think: bool | str | None = False
+    elif thinking_level in ("low", "medium", "high"):
+        eff_ollama_think = thinking_level
+    else:
+        eff_ollama_think = disable_think
+    if eff_ollama_think is not None:
+        chat_kwargs["think"] = eff_ollama_think
+    resp = client.chat(**chat_kwargs)
+    metrics_obj = getattr(resp, "metrics", None)
+    metrics_dict = metrics_obj.to_dict() if metrics_obj is not None and hasattr(metrics_obj, "to_dict") else {}
+    metrics_dict.setdefault("thinking_level", thinking_level or "auto")
+    raw_resp_dict = getattr(resp, "raw", None)
+    if isinstance(raw_resp_dict, dict):
+        raw_msg_obj = raw_resp_dict.get("message")
+        if isinstance(raw_msg_obj, dict) and raw_msg_obj.get("thinking"):
+            metrics_dict["thoughts_preview"] = str(raw_msg_obj["thinking"]).strip()[:2000]
+    return resp.content, metrics_dict
+
+
+@dataclass
+class SqlReviewResult:
+    """Kết quả rà soát SQL của Chuyên gia SQL Reviewer (tùy chọn per LLM Provider)."""
+
+    approved: bool
+    revised_intent: dict[str, Any] | None = None
+    issues: list[str] = field(default_factory=list)
+    reason: str = ""
+    warnings: list[str] = field(default_factory=list)
+    duration_ms: int = 0
+    metrics: dict[str, Any] = field(default_factory=dict)
+    raw_output: str = ""
+    error_message: str | None = None
+    error_code: str | None = None
+    error_details: dict[str, Any] | None = None
+
+
+def _build_sql_reviewer_prompt(model_summary: dict[str, Any]) -> str:
+    """System prompt gọn cho Chuyên gia SQL Reviewer đối chiếu câu hỏi với SQL đã biên dịch."""
+    measures = list(model_summary.get("measures") or [])
+    if measures:
+        m_lines = "\n".join(f"{m['measure_id']}|{m['code']}|{m['label']}|{m.get('agg') or ''}" for m in measures)
+        m_block = f"MEASURES id|code|label|agg:\n{m_lines}\n"
+        having_hint = '{"measure_id":1,"operator":">","value":1} hoặc {"field_id":1,"aggregation":"SUM","operator":">","value":1}'
+    else:
+        m_block = "MEASURES: trống (dùng field_id+aggregation).\n"
+        having_hint = '{"field_id":1,"aggregation":"SUM","operator":">","value":1}'
+
+    return (
+        f"Chuyên gia SQL Reviewer cho mô hình '{model_summary['model_name']}'. "
+        "Đối chiếu câu hỏi người dùng với câu SQL đã biên dịch và JSON SemanticQueryIntent để phát hiện lỗi logic SQL. "
+        "KHÔNG viết raw SQL; chỉ trả 1 JSON object hợp lệ:\n"
+        '- Nếu SQL đã đúng: {"approved":true,"reason":"<=1 câu"}\n'
+        '- Nếu SQL sai logic: {"approved":false,"reason":"<=1 câu","issues":["lỗi cụ thể"],"revised_intent":{...SemanticQueryIntent đã sửa...}}\n'
+        "Tiêu chí kiểm tra bắt buộc:\n"
+        "1. WHERE vs HAVING: Khi câu hỏi lọc theo tổng tiền/tổng số lượng/số đếm của từng nhóm (vd hóa đơn có số tiền > 100,000,000 trên bảng chi tiết nhiều dòng), "
+        f"điều kiện PHẢI nằm ở `having` ({having_hint}) tạo HAVING SUM(...), TUYỆT ĐỐI không nằm ở `filters` (WHERE) gây mất dòng hoặc sai tổng.\n"
+        "2. GROUP BY & phạm vi cột: Khi hỏi 'tất cả/đủ thông tin' của một đối tượng (vd hóa đơn), kiểm tra đã có đủ các cột thuộc tính cùng cấp và cột tiền liên quan (NET/VAT/TOTAL) chưa; không đưa cột tiền vào dimensions.\n"
+        "3. Hàm tổng hợp: Đếm đối tượng duy nhất dùng COUNT_DISTINCT thay vì COUNT dòng chi tiết.\n"
+        "4. Khoảng ngày và bộ lọc: Kiểm tra biên ngày BETWEEN/RELATIVE_DATE và điều kiện lọc hợp lệ.\n"
+        "5. So sánh kỳ (PoP): Khi câu hỏi so sánh chỉ số giữa các kỳ (vd tháng 10 và tháng 11, kỳ trước, cùng kỳ), "
+        "kiểm tra đã có dimensions thời gian có date_part, sorts ASC theo thời gian và `calculations` dạng PERIOD_OVER_PERIOD (DIFF và PCT_CHANGE) chưa.\n"
+        "Chỉ dùng id hợp lệ dưới đây trong revised_intent (giữ nguyên cấu trúc SemanticQueryIntent hợp lệ):\n"
+        f"FIELDS id|code|label|type:\n{_fields_block(list(model_summary.get('fields') or []))}\n"
+        f"{m_block}"
+    )
+
+
+def review_compiled_sql_with_llm(
+    client: OllamaRuntimeClient | BaseLLMProvider,
+    *,
+    model_name: str,
+    question: str,
+    bundle: dict[str, Any],
+    intent_dict: dict[str, Any],
+    compiled_sql: str,
+    binds: dict[str, Any],
+    allowed_field_codes: list[str] | set[str] | None = None,
+    sample_values_map: dict[int, list[str]] | None = None,
+    thinking_level: ThinkingLevel | None = None,
+) -> SqlReviewResult:
+    """Rà soát SQL biên dịch bằng LLM Chuyên gia SQL; chỉ trả về SemanticQueryIntent đã kiểm chứng (0 Raw SQL)."""
+    t0 = time.perf_counter()
+    version = bundle.get("version") or {}
+    version_id = int(version.get("id") or 0)
+    model_summary = summarize_semantic_model_for_ai(
+        bundle,
+        question=question,
+        allowed_field_codes=allowed_field_codes,
+        sample_values_map=sample_values_map,
+    )
+    sys_prompt = _build_sql_reviewer_prompt(model_summary)
+    user_payload = (
+        f"Câu hỏi người dùng: {question.strip()}\n"
+        f"SQL đã biên dịch:\n{compiled_sql}\n"
+        f"Binds: {json.dumps(binds, ensure_ascii=False, default=str)}\n"
+        f"Intent hiện tại: {_compact_intent_json(intent_dict, max_chars=1600)}"
+    )
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": user_payload},
+    ]
+    model_lower = model_name.strip().lower()
+    disable_think: bool | None = False if any(h in model_lower for h in _REASONING_MODEL_HINTS) else None
+    try:
+        raw_content, metrics_dict = _invoke_llm_chat(
+            client,
+            model_name=model_name,
+            messages=messages,
+            thinking_level=thinking_level,
+            disable_think=disable_think,
+            max_tokens=1536,
+            ollama_num_predict=900,
+        )
+    except (OllamaClientError, OcrLlmError) as exc:
+        dur = int((time.perf_counter() - t0) * 1000)
+        err_msg = getattr(exc, "message", str(exc))
+        err_code = str(getattr(exc, "code", "") or "")
+        err_details = getattr(exc, "details", None)
+        return SqlReviewResult(
+            approved=True,
+            reason="Không thể gọi Chuyên gia SQL Reviewer; giữ nguyên truy vấn đã biên dịch.",
+            warnings=[f"Chuyên gia SQL Reviewer tạm thời không phản hồi ({err_msg[:180]}); đã dùng truy vấn gốc."],
+            duration_ms=dur,
+            error_message=err_msg,
+            error_code=err_code or None,
+            error_details=dict(err_details) if isinstance(err_details, dict) else None,
+        )
+
+    dur = int((time.perf_counter() - t0) * 1000)
+    try:
+        parsed = _extract_json_dict(raw_content, err_hint="Phản hồi Chuyên gia SQL Reviewer không phải JSON hợp lệ.")
+    except ServiceError as exc:
+        return SqlReviewResult(
+            approved=True,
+            reason="Phản hồi Chuyên gia SQL Reviewer không đúng JSON; giữ nguyên truy vấn gốc.",
+            warnings=[f"Bỏ qua rà soát SQL do phản hồi không phải JSON hợp lệ ({exc.message})."],
+            duration_ms=dur,
+            metrics=metrics_dict,
+            raw_output=(raw_content or "")[:4000],
+            error_message=exc.message,
+        )
+
+    approved = bool(parsed.get("approved", True))
+    reason = str(parsed.get("reason") or "").strip()[:400]
+    raw_issues = parsed.get("issues")
+    issues = [str(x).strip()[:240] for x in raw_issues if str(x).strip()] if isinstance(raw_issues, list) else []
+    if approved:
+        return SqlReviewResult(
+            approved=True,
+            reason=reason or "Câu SQL khớp đúng yêu cầu nghiệp vụ.",
+            issues=issues,
+            duration_ms=dur,
+            metrics=metrics_dict,
+            raw_output=(raw_content or "")[:4000],
+        )
+
+    rev_raw = parsed.get("revised_intent")
+    if isinstance(rev_raw, dict) and isinstance(rev_raw.get("intent"), dict):
+        rev_raw = rev_raw["intent"]
+    if not isinstance(rev_raw, dict):
+        issue_txt = "; ".join(issues) or reason or "phát hiện cần điều chỉnh"
+        return SqlReviewResult(
+            approved=True,
+            issues=issues,
+            reason=reason,
+            warnings=[f"Chuyên gia SQL lưu ý ({issue_txt}) nhưng không trả revised_intent; giữ nguyên truy vấn gốc."],
+            duration_ms=dur,
+            metrics=metrics_dict,
+            raw_output=(raw_content or "")[:4000],
+        )
+
+    try:
+        sanitized, san_warnings = _sanitize_intent_dict(rev_raw, bundle, version_id)
+        validated = SemanticQueryIntent.model_validate(sanitized)
+        resolved = resolve_semantic_plan(validated, bundle)
+    except (ValidationError, ServiceError) as exc:
+        err_txt = exc.message if isinstance(exc, ServiceError) else str(exc)[:220]
+        return SqlReviewResult(
+            approved=True,
+            issues=issues,
+            reason=reason,
+            warnings=[
+                f"Chuyên gia SQL đề xuất chỉnh sửa nhưng không vượt qua kiểm chứng Semantic ({err_txt}); giữ nguyên truy vấn gốc."
+            ],
+            duration_ms=dur,
+            metrics=metrics_dict,
+            raw_output=(raw_content or "")[:4000],
+            error_message=err_txt,
+        )
+
+    all_warnings = [*san_warnings, *resolved.warnings]
+    return SqlReviewResult(
+        approved=False,
+        revised_intent=validated.model_dump(mode="json"),
+        issues=issues,
+        reason=reason or "Chuyên gia SQL đã điều chỉnh truy vấn chính xác hơn.",
+        warnings=all_warnings,
+        duration_ms=dur,
+        metrics=metrics_dict,
+        raw_output=(raw_content or "")[:4000],
+    )
+
+
 def plan_question_with_ollama(
     client: OllamaRuntimeClient | BaseLLMProvider,
     *,
@@ -1195,44 +1475,15 @@ def plan_question_with_ollama(
 
         t_call = time.perf_counter()
         try:
-            if isinstance(client, BaseLLMProvider):
-                think_kw: dict[str, Any] = {}
-                if thinking_level is not None:
-                    think_kw["think_level"] = thinking_level
-                raw_content, metrics_dict = client.chat_completion(
-                    messages,
-                    temperature=0.1,
-                    max_tokens=1536,
-                    **think_kw,
-                )
-            else:
-                chat_kwargs: dict[str, Any] = {
-                    "model": model_name,
-                    "messages": messages,
-                    "format_schema": "json",
-                    "options": {"temperature": 0.1, "num_predict": 800, "num_ctx": 6144},
-                    "keep_alive": "10m",
-                }
-                if thinking_level == "off":
-                    eff_ollama_think: bool | str | None = False
-                elif thinking_level in ("low", "medium", "high"):
-                    eff_ollama_think = thinking_level
-                else:
-                    eff_ollama_think = disable_think
-                if eff_ollama_think is not None:
-                    chat_kwargs["think"] = eff_ollama_think
-                resp = client.chat(**chat_kwargs)
-                raw_content = resp.content
-                metrics_obj = getattr(resp, "metrics", None)
-                metrics_dict = (
-                    metrics_obj.to_dict() if metrics_obj is not None and hasattr(metrics_obj, "to_dict") else {}
-                )
-                metrics_dict.setdefault("thinking_level", thinking_level or "auto")
-                raw_resp_dict = getattr(resp, "raw", None)
-                if isinstance(raw_resp_dict, dict):
-                    raw_msg_obj = raw_resp_dict.get("message")
-                    if isinstance(raw_msg_obj, dict) and raw_msg_obj.get("thinking"):
-                        metrics_dict["thoughts_preview"] = str(raw_msg_obj["thinking"]).strip()[:2000]
+            raw_content, metrics_dict = _invoke_llm_chat(
+                client,
+                model_name=model_name,
+                messages=messages,
+                thinking_level=thinking_level,
+                disable_think=disable_think,
+                max_tokens=1536,
+                ollama_num_predict=800,
+            )
         except (OllamaClientError, OcrLlmError) as exc:
             call_ms = int((time.perf_counter() - t_call) * 1000)
             err_msg = getattr(exc, "message", str(exc))

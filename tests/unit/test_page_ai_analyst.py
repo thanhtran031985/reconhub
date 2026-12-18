@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 
 from app.core.context import Ctx, Role
@@ -63,6 +65,18 @@ def test_ai_analyst_layout_uses_chat_master_detail_and_tabs(monkeypatch: pytest.
         "get_model_ai_fields_config",
         lambda _ctx, _mid, _vid: ServiceResult.success({"total_fields": 5, "selected_codes": ["BRANCH_NAME"]}),
     )
+    monkeypatch.setattr(
+        page,
+        "get_model_sample_questions_cfg",
+        lambda _ctx, _mid: ServiceResult.success(
+            {
+                "model_id": 10,
+                "questions": ["Câu hỏi mẫu A", "Câu hỏi mẫu B"],
+                "custom_questions": ["Câu hỏi mẫu A", "Câu hỏi mẫu B"],
+                "is_custom": True,
+            }
+        ),
+    )
 
     node = page.layout()
     rendered = str(node)
@@ -78,6 +92,10 @@ def test_ai_analyst_layout_uses_chat_master_detail_and_tabs(monkeypatch: pytest.
     assert "Cuộc trò chuyện mới" in rendered
     assert "ai-analyst-btn-open-fields" in rendered
     assert "Trường LLM (1/5)" in rendered
+    assert "ai-analyst-btn-open-samples" in rendered
+    assert "Câu hỏi mẫu (2)" in rendered
+    assert "ai-analyst-samples-modal" in rendered
+    assert "Câu hỏi mẫu A" in rendered
     assert "ai-analyst-fields-count-badge" in rendered
     assert "Tôi là Trợ lý AI Dữ liệu, tôi có thể giúp gì cho bạn?" in rendered
     assert "Sẵn sàng hỏi đáp dữ liệu" not in rendered
@@ -411,3 +429,159 @@ def test_all_chart_types_render_chip_controls_for_multi_measure_and_multi_dim() 
         assert "ai-analyst-matrix-chip" in s
         for lbl in expected_labels:
             assert lbl in s
+
+
+def test_poll_skips_redundant_dom_update_and_visual_slot_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Poll khi RUNNING khong thay doi phai tra no_update (khong giat DOM); visual slot tach rieng tung msg."""
+    from dash import no_update
+
+    import app.ui.pages.ai_analyst as page
+    from app.schemas.errors import ServiceResult
+
+    msg_running = {
+        "id": 77,
+        "role": "ASSISTANT",
+        "status": "RUNNING",
+        "content": "Đang phân tích...",
+        "trace": {"started_at_ms": 1000, "steps": [{"step": 1, "key": "llm_1", "status": "RUNNING", "detail": "Đợi LLM"}]},
+    }
+    sig1 = page._trace_poll_signature(msg_running)
+    assert sig1 == page._trace_poll_signature(dict(msg_running))
+    assert "ai-analyst-msg-visual-slot" not in str(page._render_single_message_item(msg_running, None))
+
+    msg_done = {
+        "id": 77,
+        "role": "ASSISTANT",
+        "status": "OK",
+        "content": "Xong",
+        "row_count": 0,
+        "trace": {"steps": [{"step": 1, "key": "llm_1", "status": "OK", "detail": "Xong"}]},
+    }
+    assert "ai-analyst-msg-visual-slot" in str(page._render_single_message_item(msg_done, 77))
+
+    ctx = Ctx(user_id=1, username="admin", full_name="Admin", role=Role.ADMIN)
+    monkeypatch.setattr(page, "get_current_ctx", lambda: ctx)
+    monkeypatch.setattr(page, "get_running_message_progress", lambda _ctx, _mid: ServiceResult.success(msg_running))
+
+    # Poll cung signature -> tra no_update cho DOM & SQL panel.
+    dis, new_sig, live_dom, sql_dom, done_seq = page.on_analyst_poll(
+        1,
+        {"running_msg_id": 77, "live_user_msg": {"id": 76, "role": "USER", "content": "Hỏi"}},
+        sig1,
+        0,
+    )
+    assert dis is False
+    assert new_sig is no_update
+    assert live_dom is no_update
+    assert sql_dom is no_update
+    assert done_seq is no_update
+
+    # Khi job hoan tat -> dung interval va tang job_done_seq.
+    monkeypatch.setattr(page, "get_running_message_progress", lambda _ctx, _mid: ServiceResult.success(msg_done))
+    dis2, new_sig2, _live2, _sql2, done_seq2 = page.on_analyst_poll(2, {"running_msg_id": 77}, sig1, 4)
+    assert dis2 is True
+    assert new_sig2 is None
+    assert done_seq2 == 5
+
+
+def test_samples_modal_and_dynamic_welcome_chips(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Modal khai báo câu hỏi mẫu cho phép mở, thêm, di chuyển, xóa, lưu, khôi phục mặc định và cập nhật chip màn chào."""
+    from types import SimpleNamespace
+
+    import app.ui.pages.ai_analyst as page
+    from app.schemas.ai_analyst import DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS
+    from app.schemas.errors import ServiceResult
+
+    ctx = Ctx(user_id=1, username="admin", full_name="Admin", role=Role.ADMIN)
+    monkeypatch.setattr(page, "get_current_ctx", lambda: ctx)
+
+    rows_ui, badge_txt = page._render_samples_editor_rows(["Q1", "Q2"])
+    assert badge_txt == "2 / 20 câu hỏi"
+    assert "ai-analyst-sample-item-input" in str(rows_ui)
+
+    fake_trig = SimpleNamespace(triggered_id=None, triggered=[])
+    monkeypatch.setattr(page.dash, "ctx", fake_trig)
+
+    # 1. Mở modal -> tải cấu hình hiện tại
+    saved_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        page,
+        "get_model_sample_questions_cfg",
+        lambda _ctx, mid: ServiceResult.success(
+            {"model_id": mid, "questions": ["Mẫu 1", "Mẫu 2"], "custom_questions": ["Mẫu 1", "Mẫu 2"], "is_custom": True}
+        ),
+    )
+    fake_trig.triggered_id = "ai-analyst-btn-open-samples"
+    fake_trig.triggered = [{"prop_id": "ai-analyst-btn-open-samples.n_clicks", "value": 1}]
+    opened, _list, draft, badge, new_val, _btn_lbl, _active_s, _hist = page.on_samples_modal_action(
+        1, 0, 0, 0, 0, "10:100", [], [], False, [], "", [], {"session_id": None}
+    )
+    assert opened is True
+    assert draft == ["Mẫu 1", "Mẫu 2"]
+    assert badge == "2 / 20 câu hỏi"
+    assert new_val == ""
+
+    # 2. Thêm câu hỏi mới
+    fake_trig.triggered_id = "ai-analyst-btn-sample-add"
+    fake_trig.triggered = [{"prop_id": "ai-analyst-btn-sample-add.n_clicks", "value": 1}]
+    opened, _list, draft, badge, new_val, _btn_lbl, _active_s, _hist = page.on_samples_modal_action(
+        1, 1, 0, 0, 0, "10:100", [], [], True, ["Mẫu 1", "Mẫu 2"], "  Mẫu 3 mới  ", ["Mẫu 1", "Mẫu 2"], {"session_id": None}
+    )
+    assert opened is True
+    assert draft == ["Mẫu 1", "Mẫu 2", "Mẫu 3 mới"]
+    assert badge == "3 / 20 câu hỏi"
+    assert new_val == ""
+
+    # 3. Di chuyển item index 2 lên trên
+    fake_trig.triggered_id = {"type": "ai-analyst-sample-move", "idx": 2, "dir": "up"}
+    fake_trig.triggered = [{"prop_id": '{"dir":"up","idx":2,"type":"ai-analyst-sample-move"}.n_clicks', "value": 1}]
+    _opened, _list, draft, _badge, _new_val, _btn_lbl, _active_s, _hist = page.on_samples_modal_action(
+        1, 1, 0, 0, 0, "10:100", [0, 0, 1], [], True, draft, "", draft, {"session_id": None}
+    )
+    assert draft == ["Mẫu 1", "Mẫu 3 mới", "Mẫu 2"]
+
+    # 4. Xóa item index 0
+    fake_trig.triggered_id = {"type": "ai-analyst-sample-del", "idx": 0}
+    fake_trig.triggered = [{"prop_id": '{"idx":0,"type":"ai-analyst-sample-del"}.n_clicks', "value": 1}]
+    _opened, _list, draft, badge, _new_val, _btn_lbl, _active_s, _hist = page.on_samples_modal_action(
+        1, 1, 0, 0, 0, "10:100", [], [1], True, draft, "", draft, {"session_id": None}
+    )
+    assert draft == ["Mẫu 3 mới", "Mẫu 2"]
+    assert badge == "2 / 20 câu hỏi"
+
+    # 5. Lưu cấu hình -> đóng modal, cập nhật badge nút, active store và chip ở màn chào
+    def _fake_save(_ctx: object, payload: Any) -> ServiceResult:
+        data = payload.model_dump() if hasattr(payload, "model_dump") else dict(payload)
+        saved_calls.append(data)
+        qs = list(data["questions"])
+        return ServiceResult.success(
+            {"model_id": data["model_id"], "questions": qs, "custom_questions": qs, "is_custom": bool(qs)}
+        )
+
+    monkeypatch.setattr(page, "save_model_sample_questions_cfg", _fake_save)
+    fake_trig.triggered_id = "ai-analyst-btn-samples-save"
+    opened, _list, draft, _badge, _new_val, btn_lbl, active_s, hist = page.on_samples_modal_action(
+        1, 1, 1, 0, 0, "10:100", [], [], True, draft, "", ["Mẫu 3 mới", "Mẫu 2"], {"session_id": None}
+    )
+    assert opened is False
+    assert saved_calls == [{"model_id": 10, "questions": ["Mẫu 3 mới", "Mẫu 2"]}]
+    assert btn_lbl == "Câu hỏi mẫu (2)"
+    assert active_s == ["Mẫu 3 mới", "Mẫu 2"]
+    assert "Mẫu 3 mới" in str(hist)
+
+    # 6. Click chip đọc đúng active store
+    fake_trig.triggered_id = {"type": "ai-analyst-sample-chip", "idx": 0}
+    assert page.on_sample_chip_click([1, None], active_s) == "Mẫu 3 mới"
+
+    # 7. Khôi phục mặc định
+    fake_trig.triggered_id = "ai-analyst-btn-samples-reset"
+    opened, _list, draft, _badge, _new_val, btn_lbl, active_s, hist = page.on_samples_modal_action(
+        1, 1, 1, 1, 0, "10:100", [], [], True, draft, "", draft, {"session_id": None}
+    )
+    assert opened is False
+    assert saved_calls[-1] == {"model_id": 10, "questions": []}
+    assert btn_lbl == "Câu hỏi mẫu"
+    assert active_s == list(DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS)
+    assert DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS[0] in str(hist)
+
+

@@ -6000,6 +6000,40 @@ tr.menus-drop-into > td {
   gap: var(--space-8);
 }
 
+.ai-analyst-main-chat .chat-composer-row {
+  align-items: center;
+}
+
+.ai-analyst-main-chat .chat-textarea {
+  padding: 0;
+  min-height: 0;
+  overflow: visible;
+  display: flex;
+  align-items: center;
+}
+
+.ai-analyst-main-chat .chat-textarea .mantine-Textarea-wrapper {
+  width: 100%;
+  margin: 0;
+}
+
+.ai-analyst-main-chat .chat-textarea textarea {
+  display: block;
+  width: 100%;
+  min-height: 36px;
+  padding: var(--space-8) var(--space-6);
+  line-height: 1.45;
+  font-family: var(--font-ui);
+  font-size: var(--type-body-size);
+  color: var(--ink);
+  box-sizing: border-box;
+}
+
+.ai-analyst-main-chat .chat-send-circle-btn {
+  align-self: center;
+  line-height: 1;
+}
+
 .chat-send-circle-btn.is-sending {
   opacity: 0.65;
   pointer-events: none;

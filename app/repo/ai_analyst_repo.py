@@ -229,21 +229,45 @@ def update_message_execution(
         conn.execute(update(recon_ai_analyst_msg).where(recon_ai_analyst_msg.c.ID == int(msg_id)).values(**vals))
 
 
-def get_model_field_cfg(conn: Connection, model_id: int) -> list[str] | None:
+def _get_model_cfg_row(conn: Connection, model_id: int) -> dict[str, Any] | None:
     row = (
         conn.execute(
-            select(recon_ai_analyst_model_cfg.c.ALLOWED_FIELD_CODES_JSON).where(
-                recon_ai_analyst_model_cfg.c.MODEL_ID == int(model_id)
-            )
+            select(
+                recon_ai_analyst_model_cfg.c.MODEL_ID,
+                recon_ai_analyst_model_cfg.c.ALLOWED_FIELD_CODES_JSON,
+                recon_ai_analyst_model_cfg.c.SAMPLE_QUESTIONS_JSON,
+            ).where(recon_ai_analyst_model_cfg.c.MODEL_ID == int(model_id))
         )
         .mappings()
         .first()
     )
+    return dict(row) if row is not None else None
+
+
+def get_model_field_cfg(conn: Connection, model_id: int) -> list[str] | None:
+    row = _get_model_cfg_row(conn, model_id)
     if row is None or not row["ALLOWED_FIELD_CODES_JSON"]:
         return None
     try:
         data = json.loads(str(row["ALLOWED_FIELD_CODES_JSON"]))
-        return [str(c) for c in data if c] if isinstance(data, list) else None
+        if not isinstance(data, list):
+            return None
+        codes = [str(c) for c in data if c]
+        return codes if codes else None
+    except Exception:
+        return None
+
+
+def get_model_sample_questions(conn: Connection, model_id: int) -> list[str] | None:
+    row = _get_model_cfg_row(conn, model_id)
+    if row is None or not row.get("SAMPLE_QUESTIONS_JSON"):
+        return None
+    try:
+        data = json.loads(str(row["SAMPLE_QUESTIONS_JSON"]))
+        if not isinstance(data, list):
+            return None
+        qs = [str(q).strip() for q in data if str(q or "").strip()]
+        return qs if qs else None
     except Exception:
         return None
 
@@ -257,14 +281,26 @@ def upsert_model_field_cfg(
     now: datetime,
 ) -> None:
     clean_codes = [str(c).strip() for c in field_codes if str(c).strip()]
+    row = _get_model_cfg_row(conn, model_id)
+    has_samples = bool(row and row.get("SAMPLE_QUESTIONS_JSON"))
     if not clean_codes:
-        conn.execute(
-            delete(recon_ai_analyst_model_cfg).where(recon_ai_analyst_model_cfg.c.MODEL_ID == int(model_id))
-        )
+        if row is not None and has_samples:
+            conn.execute(
+                update(recon_ai_analyst_model_cfg)
+                .where(recon_ai_analyst_model_cfg.c.MODEL_ID == int(model_id))
+                .values(
+                    ALLOWED_FIELD_CODES_JSON="[]",
+                    UPDATED_BY=updated_by,
+                    UPDATED_AT=now,
+                )
+            )
+        elif row is not None:
+            conn.execute(
+                delete(recon_ai_analyst_model_cfg).where(recon_ai_analyst_model_cfg.c.MODEL_ID == int(model_id))
+            )
         return
     payload = json.dumps(clean_codes, ensure_ascii=False)
-    existing = get_model_field_cfg(conn, model_id)
-    if existing is None:
+    if row is None:
         conn.execute(
             recon_ai_analyst_model_cfg.insert().values(
                 MODEL_ID=int(model_id),
@@ -279,6 +315,56 @@ def upsert_model_field_cfg(
             .where(recon_ai_analyst_model_cfg.c.MODEL_ID == int(model_id))
             .values(
                 ALLOWED_FIELD_CODES_JSON=payload,
+                UPDATED_BY=updated_by,
+                UPDATED_AT=now,
+            )
+        )
+
+
+def upsert_model_sample_questions(
+    conn: Connection,
+    *,
+    model_id: int,
+    questions: list[str],
+    updated_by: str,
+    now: datetime,
+) -> None:
+    clean_qs = [str(q).strip()[:500] for q in questions if str(q or "").strip()]
+    row = _get_model_cfg_row(conn, model_id)
+    has_fields = bool(get_model_field_cfg(conn, model_id))
+    if not clean_qs:
+        if row is not None and has_fields:
+            conn.execute(
+                update(recon_ai_analyst_model_cfg)
+                .where(recon_ai_analyst_model_cfg.c.MODEL_ID == int(model_id))
+                .values(
+                    SAMPLE_QUESTIONS_JSON=None,
+                    UPDATED_BY=updated_by,
+                    UPDATED_AT=now,
+                )
+            )
+        elif row is not None:
+            conn.execute(
+                delete(recon_ai_analyst_model_cfg).where(recon_ai_analyst_model_cfg.c.MODEL_ID == int(model_id))
+            )
+        return
+    payload = json.dumps(clean_qs, ensure_ascii=False)
+    if row is None:
+        conn.execute(
+            recon_ai_analyst_model_cfg.insert().values(
+                MODEL_ID=int(model_id),
+                ALLOWED_FIELD_CODES_JSON="[]",
+                SAMPLE_QUESTIONS_JSON=payload,
+                UPDATED_BY=updated_by,
+                UPDATED_AT=now,
+            )
+        )
+    else:
+        conn.execute(
+            update(recon_ai_analyst_model_cfg)
+            .where(recon_ai_analyst_model_cfg.c.MODEL_ID == int(model_id))
+            .values(
+                SAMPLE_QUESTIONS_JSON=payload,
                 UPDATED_BY=updated_by,
                 UPDATED_AT=now,
             )

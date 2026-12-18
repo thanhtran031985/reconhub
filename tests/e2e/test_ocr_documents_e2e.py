@@ -821,22 +821,35 @@ def test_ocr_documents_full_e2e(
         _select_dmc_option(page, "#ocr-pv-ollama-keep-alive", "30 phút")
         _assert_ui_responsive(page, "tab3:select-ollama-model-and-keep-alive")
 
+        # Nhập danh sách model fallback (TagsInput) qua phím Enter và kiểm tra badge hiển thị
+        fb_input = page.locator("#ocr-pv-fallback-models")
+        fb_input.fill("llama3.2:3b")
+        fb_input.press("Enter")
+        fb_input.fill("qwen2.5vl:7b")
+        fb_input.press("Enter")
+
         page.locator("#ocr-btn-save-provider").click()
         pv_card = page.locator("#ocr-provider-list button", has_text="OLLAMA_E2E")
         pv_card.wait_for(state="visible", timeout=10000)
+        assert "+2 fallback" in pv_card.inner_text().lower()
         _assert_ui_responsive(page, "tab3:btn-save-provider")
 
-        # F5 tải lại trang xác nhận Provider Ollama + extra_config lưu bền vững trong DB
+        # F5 tải lại trang xác nhận Provider Ollama + fallback_models + extra_config lưu bền vững trong DB
         page.reload(wait_until="domcontentloaded")
         page.locator("#ocr-main-tabs").wait_for(state="visible", timeout=15000)
         page.get_by_role("tab", name="Cấu hình Multi-LLM Provider").click()
         pv_card = page.locator("#ocr-provider-list button", has_text="OLLAMA_E2E")
         pv_card.wait_for(state="visible", timeout=10000)
+        assert "+2 fallback" in pv_card.inner_text().lower()
         pv_card.click()
         page.wait_for_function(
             "() => (document.getElementById('ocr-pv-model-name')?.value || '') === 'qwen2.5:7b'",
             timeout=8000,
         )
+        fb_wrap_text = page.locator("#ocr-pv-fallback-models").locator(
+            "xpath=ancestor::*[contains(@class,'mantine-TagsInput-root')]"
+        ).inner_text()
+        assert "llama3.2:3b" in fb_wrap_text and "qwen2.5vl:7b" in fb_wrap_text
         _assert_ui_responsive(page, "tab3:reload-persist-ollama-provider")
 
         # Ping thử kết nối thật tới mock Ollama -> xác nhận Ping thành công v0.6.5

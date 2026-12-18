@@ -704,3 +704,78 @@ def test_gemini_chat_thinking_budget_by_model_and_override(
     else:
         assert generation["thinkingConfig"] == {"thinkingBudget": expected_budget}
     assert metrics["thoughts_tokens"] == 7
+
+
+def test_fallback_models_helpers_fast_429_and_cooldown() -> None:
+    """Chuẩn hóa danh sách fallback_models, cắt retry 429 khi còn model dự phòng, và sắp xếp cooldown."""
+    from app.engine.ocr_llm import (
+        clear_model_cooldowns,
+        expand_provider_model_configs,
+        is_limit_or_overload_error,
+        mark_model_rate_limited,
+        order_candidates_with_cooldown,
+    )
+    from app.schemas.ocr import normalize_fallback_models
+
+    clear_model_cooldowns()
+    assert normalize_fallback_models(
+        "gemini-2.5-flash, gemini-2.5-flash-lite; GEMINI-2.5-FLASH-LITE\ngemini-2.0-flash",
+        primary_model="gemini-2.5-flash",
+    ) == ["gemini-2.5-flash-lite", "gemini-2.0-flash"]
+
+    base_cfg = LlmProviderConfig(
+        code="GEM_FB",
+        name="Gemini FB",
+        provider_type="GEMINI",
+        base_url="https://generativelanguage.googleapis.com/v1beta",
+        model_name="gemini-2.5-flash",
+        api_key="k-secret",
+        extra_config={"fallback_models": ["gemini-2.5-flash-lite", "gemini-2.0-flash"]},
+    )
+    cands = expand_provider_model_configs(base_cfg)
+    assert [c.model_name for c in cands] == ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
+    assert cands[0].extra_config.get("_has_fallback_models") is True
+    assert cands[1].extra_config.get("_has_fallback_models") is True
+    assert "_has_fallback_models" not in cands[2].extra_config
+
+    mark_model_rate_limited("GEM_FB", "gemini-2.5-flash", cooldown_sec=30.0)
+    ordered = order_candidates_with_cooldown(cands, key_fn=lambda c: (c.code, c.model_name))
+    assert [c.model_name for c in ordered] == ["gemini-2.5-flash-lite", "gemini-2.0-flash", "gemini-2.5-flash"]
+
+    # Khi _has_fallback_models=True: gặp HTTP 429 RPM (không phải per day) chỉ gọi 1 lần HTTP, không retry 3 lần.
+    http_calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        http_calls.append(str(request.url))
+        if "gemini-2.5-flash:" in str(request.url):
+            return httpx.Response(429, json={"error": {"message": "Rate limit exceeded"}})
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "{}"}]}}]},
+        )
+
+    p0 = build_llm_provider(
+        cands[0],
+        transport=httpx.MockTransport(handler),
+        resolver=_PUBLIC_IP_RESOLVER,
+    )
+    with pytest.raises(OcrLlmError) as exc_info:
+        p0.chat_completion([{"role": "user", "content": "hi"}])
+    assert len(http_calls) == 1
+    assert is_limit_or_overload_error(exc_info.value) is True
+
+    # with_model giữ nguyên transport & resolver, nhảy sang model fallback 1 và thành công.
+    p1 = p0.with_model("gemini-2.5-flash-lite", has_more_fallbacks=True)
+    text, _metrics = p1.chat_completion([{"role": "user", "content": "hi"}])
+    assert text == "{}"
+    assert "gemini-2.5-flash-lite:generateContent" in http_calls[-1]
+
+    # Lỗi 401 Unauthorized không được phép coi là lỗi limit để fallback
+    assert (
+        is_limit_or_overload_error(
+            OcrLlmError("HTTP 401 Unauthorized", details={"status_code": 401, "error_preview": "invalid api key"})
+        )
+        is False
+    )
+    clear_model_cooldowns()
+

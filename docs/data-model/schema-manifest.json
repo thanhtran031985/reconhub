@@ -1,7 +1,7 @@
 {
   "database": "sqlite",
   "generated": true,
-  "generated_at": "2026-12-16T14:58:52.572198+00:00",
+  "generated_at": "2026-12-18T04:02:35.861840+00:00",
   "generator": "schema-introspect",
   "schema": "main",
   "tables": [
@@ -21,6 +21,15 @@
           "foreign_key": null,
           "name": "ALLOWED_FIELD_CODES_JSON",
           "nullable": false,
+          "primary_key": false,
+          "type": "TEXT",
+          "unique": false
+        },
+        {
+          "default": null,
+          "foreign_key": null,
+          "name": "SAMPLE_QUESTIONS_JSON",
+          "nullable": true,
           "primary_key": false,
           "type": "TEXT",
           "unique": false
@@ -19392,6 +19401,6 @@
       ]
     }
   ],
-  "version": "0049_inbound_data_api",
+  "version": "0050_ai_analyst_sample_questions",
   "warnings": []
 }

@@ -42,7 +42,12 @@ from app.engine.ocr_llm import (
     OcrLlmError,
     OllamaLocalProvider,
     build_llm_provider,
+    clear_model_cooldowns,
+    expand_provider_model_configs,
     extract_with_self_correction,
+    is_limit_or_overload_error,
+    mark_model_rate_limited,
+    order_candidates_with_cooldown,
 )
 from app.engine.ocr_parsers import extract_direct_content
 from app.engine.ocr_prompt import build_ocr_prompt
@@ -68,6 +73,7 @@ from app.schemas.ocr import (
     OcrProviderCreateDTO,
     OcrProviderUpdateDTO,
     OllamaExtensionConfig,
+    normalize_fallback_models,
     parse_decimal_opt,
 )
 from app.services import service
@@ -447,6 +453,11 @@ def create_ocr_provider(
         )
         extra_cfg_create = dict(dto.extra_config or {})
         extra_cfg_create["thinking_level"] = dto.thinking_level
+        extra_cfg_create["enable_sql_reviewer"] = bool(dto.enable_sql_reviewer)
+        extra_cfg_create["fallback_models"] = normalize_fallback_models(
+            dto.fallback_models,
+            primary_model=dto.model_name,
+        )
         new_id = ocr_repo.create_provider(
             conn,
             {
@@ -480,7 +491,12 @@ def create_ocr_provider(
             new_id,
             "CREATE",
             ctx.username,
-            new_data={"code": dto.code, "provider_type": dto.provider_type, "model_name": dto.model_name},
+            new_data={
+                "code": dto.code,
+                "provider_type": dto.provider_type,
+                "model_name": dto.model_name,
+                "fallback_models": extra_cfg_create["fallback_models"],
+            },
             now=now,
         )
         return created
@@ -527,7 +543,13 @@ def update_ocr_provider(
             values["FALLBACK_PROVIDER_ID"] = dto.fallback_provider_id
         if dto.allow_private_net is not None:
             values["ALLOW_PRIVATE_NET"] = "Y" if dto.allow_private_net else "N"
-        if dto.extra_config is not None or dto.thinking_level is not None:
+        if (
+            dto.extra_config is not None
+            or dto.thinking_level is not None
+            or dto.enable_sql_reviewer is not None
+            or dto.fallback_models is not None
+            or dto.model_name is not None
+        ):
             merged_extra = (
                 dict(dto.extra_config)
                 if dto.extra_config is not None
@@ -535,6 +557,15 @@ def update_ocr_provider(
             )
             if dto.thinking_level is not None:
                 merged_extra["thinking_level"] = dto.thinking_level
+            if dto.enable_sql_reviewer is not None:
+                merged_extra["enable_sql_reviewer"] = bool(dto.enable_sql_reviewer)
+            eff_primary = str(values.get("MODEL_NAME") if "MODEL_NAME" in values else (existing.get("model_name") or ""))
+            raw_fb_list = (
+                dto.fallback_models
+                if dto.fallback_models is not None
+                else merged_extra.get("fallback_models")
+            )
+            merged_extra["fallback_models"] = normalize_fallback_models(raw_fb_list, primary_model=eff_primary)
             values["EXTRA_CONFIG_JSON"] = merged_extra
         if dto.is_default is not None:
             if dto.is_default:
@@ -562,10 +593,22 @@ def update_ocr_provider(
             provider_id,
             "UPDATE",
             ctx.username,
-            old_data={"code": existing["code"], "provider_type": existing["provider_type"]},
-            new_data={"code": updated["code"], "provider_type": updated["provider_type"], "is_default": updated["is_default"]},
+            old_data={
+                "code": existing["code"],
+                "provider_type": existing["provider_type"],
+                "model_name": existing["model_name"],
+                "fallback_models": existing.get("fallback_models") or [],
+            },
+            new_data={
+                "code": updated["code"],
+                "provider_type": updated["provider_type"],
+                "model_name": updated["model_name"],
+                "fallback_models": updated.get("fallback_models") or [],
+                "is_default": updated["is_default"],
+            },
             now=now,
         )
+        clear_model_cooldowns()
         return updated
 
 
@@ -1382,8 +1425,14 @@ def _run_doc_extraction_pipeline(
             )
             resolved_type = rule_preview.doc_type_code if target_type == "AUTO" else target_type
             dt_spec = doc_types_by_code.get(resolved_type) or next(iter(doc_types_by_code.values()))
+            fb_provider_cfgs: list[LlmProviderConfig] = []
             with eng.connect() as conn:
                 hints = ocr_repo.list_partner_hints(conn, doc_type_code=dt_spec["code"], only_active=True)
+                fb_id = raw_provider.get("FALLBACK_PROVIDER_ID")
+                if fb_id is not None and int(fb_id) != int(raw_provider["ID"]):
+                    fb_raw = ocr_repo.get_provider_raw_by_id(conn, int(fb_id))
+                    if fb_raw is not None and str(fb_raw.get("IS_ACTIVE") or "N").upper() == "Y":
+                        fb_provider_cfgs.append(_build_provider_config(fb_raw))
             raw_steps.append(
                 {
                     "code": "PREPARE_SCHEMA_HINTS",
@@ -1394,49 +1443,90 @@ def _run_doc_extraction_pipeline(
                 }
             )
             cfg = _build_provider_config(raw_provider)
-            try:
-                if pv_type == "OLLAMA_LOCAL":
-                    result, ol_warnings, ollama_metrics, ol_steps = _run_ollama_extraction(
-                        cfg,
-                        dt_spec=dt_spec,
-                        hints=hints,
-                        raw_text=raw_text,
-                        page_images_b64=page_images_b64,
-                        transport=transport,
-                    )
-                    warnings.extend(ol_warnings)
-                    raw_steps.extend(ol_steps)
+            candidates = expand_provider_model_configs(cfg, fallback_provider_cfgs=fb_provider_cfgs)
+            ordered_cands = order_candidates_with_cooldown(
+                candidates,
+                key_fn=lambda c: (c.code, c.model_name),
+            )
+            prepared_cands: list[LlmProviderConfig] = []
+            for idx, cand in enumerate(ordered_cands):
+                ex = dict(cand.extra_config or {})
+                if idx + 1 < len(ordered_cands):
+                    ex["_has_fallback_models"] = True
                 else:
+                    ex.pop("_has_fallback_models", None)
+                prepared_cands.append(replace(cand, extra_config=ex))
+
+            try:
+                for idx, cand_cfg in enumerate(prepared_cands):
+                    has_next = idx + 1 < len(prepared_cands)
                     t_llm = time.perf_counter()
-                    built_prompt = build_ocr_prompt(
-                        doc_type_code=dt_spec["code"],
-                        doc_type_name=dt_spec["name"],
-                        header_schema=dt_spec["header_schema"],
-                        line_schema=dt_spec["line_schema"],
-                        prompt_addendum=dt_spec["prompt_addendum"],
-                        partner_hints=hints,
-                        raw_text=raw_text,
-                        exec_mode=str(raw_provider.get("EXEC_MODE") or "TEXT_ONLY"),
-                        ollama_extension=dt_spec["ollama_extension"],
-                    )
-                    llm_provider = build_llm_provider(cfg, transport=transport)
-                    result, llm_errs = extract_with_self_correction(
-                        llm_provider,
-                        built_prompt,
-                        validation_rules=dt_spec["validation_rules"],
-                        images_b64=page_images_b64 if cfg.exec_mode == "VISION" else None,
-                        max_retries=1,
-                    )
-                    warnings.extend(llm_errs)
-                    raw_steps.append(
-                        {
-                            "code": f"LLM_{pv_type}",
-                            "label": f"Trích xuất JSON qua {cfg.name} ({cfg.model_name})",
-                            "duration_ms": int((time.perf_counter() - t_llm) * 1000),
-                            "status": "ok",
-                            "detail": f"Chế độ {cfg.exec_mode} · {len(result.lines)} dòng hàng",
-                        }
-                    )
+                    try:
+                        if cand_cfg.provider_type == "OLLAMA_LOCAL":
+                            result, ol_warnings, ollama_metrics, ol_steps = _run_ollama_extraction(
+                                cand_cfg,
+                                dt_spec=dt_spec,
+                                hints=hints,
+                                raw_text=raw_text,
+                                page_images_b64=page_images_b64,
+                                transport=transport,
+                            )
+                            warnings.extend(ol_warnings)
+                            raw_steps.extend(ol_steps)
+                        else:
+                            built_prompt = build_ocr_prompt(
+                                doc_type_code=dt_spec["code"],
+                                doc_type_name=dt_spec["name"],
+                                header_schema=dt_spec["header_schema"],
+                                line_schema=dt_spec["line_schema"],
+                                prompt_addendum=dt_spec["prompt_addendum"],
+                                partner_hints=hints,
+                                raw_text=raw_text,
+                                exec_mode=cand_cfg.exec_mode,
+                                ollama_extension=dt_spec["ollama_extension"],
+                            )
+                            llm_provider = build_llm_provider(cand_cfg, transport=transport)
+                            result, llm_errs = extract_with_self_correction(
+                                llm_provider,
+                                built_prompt,
+                                validation_rules=dt_spec["validation_rules"],
+                                images_b64=page_images_b64 if cand_cfg.exec_mode == "VISION" else None,
+                                max_retries=1,
+                            )
+                            warnings.extend(llm_errs)
+                            fb_tag = (
+                                " (Fallback)"
+                                if cand_cfg.model_name != cfg.model_name or cand_cfg.code != cfg.code
+                                else ""
+                            )
+                            raw_steps.append(
+                                {
+                                    "code": f"LLM_{cand_cfg.provider_type}",
+                                    "label": f"Trích xuất JSON qua {cand_cfg.name} ({cand_cfg.model_name}){fb_tag}",
+                                    "duration_ms": int((time.perf_counter() - t_llm) * 1000),
+                                    "status": "ok",
+                                    "detail": f"Chế độ {cand_cfg.exec_mode} · {len(result.lines)} dòng hàng",
+                                }
+                            )
+                        break
+                    except OcrLlmError as step_exc:
+                        if has_next and is_limit_or_overload_error(step_exc):
+                            next_cfg = prepared_cands[idx + 1]
+                            mark_model_rate_limited(cand_cfg.code, cand_cfg.model_name)
+                            warnings.append(
+                                f"Model '{cand_cfg.model_name}' chạm ngưỡng limit — tự động chuyển sang '{next_cfg.model_name}'."
+                            )
+                            raw_steps.append(
+                                {
+                                    "code": "LLM_MODEL_FALLBACK",
+                                    "label": f"Chuyển model dự phòng: {cand_cfg.model_name} → {next_cfg.model_name}",
+                                    "duration_ms": int((time.perf_counter() - t_llm) * 1000),
+                                    "status": "fallback",
+                                    "detail": step_exc.message[:180],
+                                }
+                            )
+                            continue
+                        raise
             except OcrLlmError as llm_exc:
                 # Fallback an toàn sang Offline Rule kèm cảnh báo rõ ràng khi LLM/Ollama lỗi hoặc chưa chạy
                 warnings.append(f"[{llm_exc.code}] {llm_exc.message} — Đã tự chuyển sang chế độ Offline Rule.")

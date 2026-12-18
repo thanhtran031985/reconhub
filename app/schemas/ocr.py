@@ -19,6 +19,48 @@ OcrProviderType = Literal["OFFLINE_RULE", "OPENAI_COMPATIBLE", "GEMINI", "ANTHRO
 OcrExecMode = Literal["TEXT_ONLY", "VISION"]
 ThinkingLevel = Literal["auto", "off", "low", "medium", "high"]
 VALID_THINKING_LEVELS: tuple[str, ...] = ("auto", "off", "low", "medium", "high")
+MAX_FALLBACK_MODELS = 10
+_FALLBACK_SPLIT_RE = re.compile(r"[,;\n\r]+")
+
+
+def normalize_fallback_models(
+    raw: Any,
+    *,
+    primary_model: str | None = None,
+    max_items: int = MAX_FALLBACK_MODELS,
+) -> list[str]:
+    """Chuẩn hóa danh sách model fallback (giữ thứ tự ưu tiên, bỏ rỗng/trùng và tối đa max_items)."""
+    if raw is None:
+        return []
+    tokens: list[str] = []
+    if isinstance(raw, str):
+        tokens = _FALLBACK_SPLIT_RE.split(raw)
+    elif isinstance(raw, (list, tuple, set)):
+        for item in raw:
+            if isinstance(item, str):
+                tokens.extend(_FALLBACK_SPLIT_RE.split(item))
+            elif item is not None:
+                tokens.append(str(item))
+    else:
+        return []
+
+    primary_norm = (primary_model or "").strip().casefold()
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for tok in tokens:
+        val = tok.strip()[:120]
+        if not val:
+            continue
+        key = val.casefold()
+        if primary_norm and key == primary_norm:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        cleaned.append(val)
+        if len(cleaned) >= max(1, int(max_items)):
+            break
+    return cleaned
 
 
 def normalize_thinking_level(raw: Any, *, default: ThinkingLevel = "auto") -> ThinkingLevel:
@@ -214,9 +256,16 @@ class OcrProviderCreateDTO(BaseModel):
     fallback_provider_id: int | None = None
     allow_private_net: bool = False
     thinking_level: ThinkingLevel = "auto"
+    enable_sql_reviewer: bool = False
+    fallback_models: list[str] = Field(default_factory=list)
     extra_config: dict[str, Any] = Field(default_factory=dict)
     is_default: bool = False
     is_active: bool = True
+
+    @field_validator("fallback_models", mode="before")
+    @classmethod
+    def _validate_fallback_models_create(cls, v: Any) -> list[str]:
+        return normalize_fallback_models(v)
 
     @field_validator("thinking_level", mode="before")
     @classmethod
@@ -245,7 +294,16 @@ class OcrProviderUpdateDTO(BaseModel):
     fallback_provider_id: int | None = None
     allow_private_net: bool | None = None
     thinking_level: ThinkingLevel | None = None
+    enable_sql_reviewer: bool | None = None
+    fallback_models: list[str] | None = None
     extra_config: dict[str, Any] | None = None
+
+    @field_validator("fallback_models", mode="before")
+    @classmethod
+    def _validate_fallback_models_update(cls, v: Any) -> list[str] | None:
+        if v is None:
+            return None
+        return normalize_fallback_models(v)
 
     @field_validator("thinking_level", mode="before")
     @classmethod

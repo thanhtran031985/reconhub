@@ -144,6 +144,7 @@ def test_ocr_page_menu_code_and_layout_renders(monkeypatch: Any) -> None:
         "ocr-pv-exec-mode",
         "ocr-pv-base-url",
         "ocr-pv-model-name",
+        "ocr-pv-fallback-models",
         "ocr-pv-thinking-level",
         "ocr-pv-api-key",
         "ocr-pv-headers-json",
@@ -152,6 +153,7 @@ def test_ocr_page_menu_code_and_layout_renders(monkeypatch: Any) -> None:
         "ocr-pv-allow-private",
         "ocr-pv-is-default",
         "ocr-pv-is-active",
+        "ocr-pv-enable-sql-reviewer",
         "ocr-pv-ollama-panel",
         "ocr-btn-ollama-sync-models",
         "ocr-btn-ollama-unload",
@@ -776,3 +778,26 @@ def test_ocr_page_has_no_direct_repo_or_engine_import_and_uses_service_options(m
     u_opts, p_opts = page._load_delegation_dropdown_options(op_ctx)
     assert u_opts == [{"value": "2", "label": "op_01 — Operator 1"}]
     assert p_opts == [{"value": "10", "label": "WF_OCR — Quy trình OCR"}]
+
+
+def test_render_provider_cards_shows_fallback_models_badge() -> None:
+    """Card Provider hiển thị số lượng model fallback đã khai báo."""
+    import app.ui.pages.ocr_documents as page
+
+    cards = page._render_provider_list_cards(
+        [
+            {
+                "id": 1,
+                "code": "GEM",
+                "name": "Gemini",
+                "provider_type": "GEMINI",
+                "model_name": "gemini-2.5-flash",
+                "fallback_models": ["gemini-2.5-flash-lite", "gemini-2.0-flash"],
+                "is_default": True,
+                "is_active": True,
+            }
+        ],
+        selected_id=1,
+    )
+    assert "+2 fallback" in str(cards)
+

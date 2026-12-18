@@ -27,9 +27,18 @@ from app.engine.ai_analyst_planner import (
     _strip_accents,
     explain_compiled_sql,
     plan_question_with_ollama,
+    review_compiled_sql_with_llm,
     select_relevant_fields_for_question,
 )
-from app.engine.ocr_llm import BaseLLMProvider, build_llm_provider
+from app.engine.ocr_llm import (
+    BaseLLMProvider,
+    OcrLlmError,
+    build_llm_provider,
+    extract_fallback_models,
+    is_limit_or_overload_error,
+    mark_model_rate_limited,
+    order_candidates_with_cooldown,
+)
 from app.engine.ollama_client import DEFAULT_OLLAMA_BASE_URL, OllamaClientError, OllamaRuntimeClient
 from app.engine.semantic_planner import resolve_semantic_plan
 from app.engine.semantic_sql import compile_semantic_query
@@ -41,6 +50,7 @@ from app.repo.ai_analyst_repo import (
     find_verified_query_by_key,
     get_message,
     get_model_field_cfg,
+    get_model_sample_questions,
     get_session,
     get_verified_query,
     insert_message,
@@ -52,13 +62,16 @@ from app.repo.ai_analyst_repo import (
     update_message_execution,
     update_message_retest,
     upsert_model_field_cfg,
+    upsert_model_sample_questions,
     upsert_verified_query,
 )
 from app.schemas.ai_analyst import (
+    DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS,
     AiAnalystAskDTO,
     AiAnalystChartSpecDTO,
     AiAnalystModelFieldCfgDTO,
     AiAnalystRetestDTO,
+    AiAnalystSampleQuestionsCfgDTO,
     AiAnalystSessionCreateDTO,
 )
 from app.schemas.errors import ErrorCode, ServiceError
@@ -470,7 +483,14 @@ def _mark_orphaned_running_messages(eng: Any, msgs: list[dict[str, Any]]) -> lis
 def _cache_live_query_result(msg_id: int, username: str, qdata: dict[str, Any]) -> None:
     key = (int(msg_id), str(username or ""))
     with _LIVE_RESULT_LOCK:
-        _LIVE_QUERY_RESULTS[key] = qdata
+        prev = _LIVE_QUERY_RESULTS.get(key)
+        merged = dict(qdata)
+        if isinstance(prev, dict):
+            if "chart_prefetch_rows" not in merged and prev.get("chart_prefetch_rows"):
+                merged["chart_prefetch_rows"] = prev["chart_prefetch_rows"]
+            if "matrix_source_rows_list" not in merged and prev.get("matrix_source_rows_list"):
+                merged["matrix_source_rows_list"] = prev["matrix_source_rows_list"]
+        _LIVE_QUERY_RESULTS[key] = merged
         _LIVE_QUERY_RESULTS.move_to_end(key)
         while len(_LIVE_QUERY_RESULTS) > 100:
             _LIVE_QUERY_RESULTS.popitem(last=False)
@@ -1585,6 +1605,7 @@ def list_ollama_models_for_analyst(
                     "is_default": str(r.get("IS_DEFAULT") or "N") == "Y",
                     "timeout_sec": max(int(cfg["timeout_sec"]), int(r.get("TIMEOUT_SEC") or 0)),
                     "thinking_level": t_lvl,
+                    "enable_sql_reviewer": bool(extra_cfg.get("enable_sql_reviewer", False)),
                 }
             )
     except Exception:
@@ -1689,6 +1710,19 @@ def get_session_detail(ctx: Ctx, session_id: int) -> dict[str, Any]:
         "session": _serialize_session(sess),
         "messages": [_serialize_message(m) for m in msgs],
     }
+
+
+@service
+@requires_menu("ai_analyst")
+def get_message_detail(ctx: Ctx, msg_id: int) -> dict[str, Any]:
+    """Đọc 1 message theo ID sau khi kiểm tra quyền sở hữu phiên (dùng cho thao tác visual cục bộ)."""
+    eng = get_recon_engine()
+    with eng.connect() as conn:
+        msg = get_message(conn, msg_id)
+        if msg is None:
+            raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy kết quả hỏi đáp.")
+        _check_session_owner(ctx, get_session(conn, int(msg["SESSION_ID"])))
+    return _serialize_message(msg)
 
 
 @service
@@ -1825,7 +1859,105 @@ def remove_verified_query(ctx: Ctx, vq_id: int) -> dict[str, Any]:
     return {"deleted_id": int(vq_id)}
 
 
-def _run_planner_with_optional_fallback(
+def _expand_llm_candidates(
+    client: OllamaRuntimeClient | BaseLLMProvider,
+    model_name: str,
+    needs_cpu_lock: bool,
+    fallback: tuple[BaseLLMProvider, str, bool] | None,
+) -> list[dict[str, Any]]:
+    """Tạo chuỗi ứng viên LLM theo thứ tự: model chính -> fallback_models -> fallback provider (kèm cooldown)."""
+    raw_items: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _append_source(
+        src_client: OllamaRuntimeClient | BaseLLMProvider,
+        src_label: str,
+        src_lock: bool,
+        *,
+        is_primary_provider: bool,
+    ) -> None:
+        if isinstance(src_client, BaseLLMProvider):
+            cfg = src_client.config
+            p_key = (cfg.code or "PROVIDER").strip().upper()
+            p_model = (cfg.model_name or "").strip()
+            models_seq = ([p_model] if p_model else []) + extract_fallback_models(
+                cfg.extra_config,
+                primary_model=p_model,
+            )
+            if not models_seq:
+                models_seq = [""]
+            for idx, m_name in enumerate(models_seq):
+                m_key = m_name.strip().casefold()
+                dedup = (p_key, m_key)
+                if dedup in seen:
+                    continue
+                seen.add(dedup)
+                lbl = src_label if (idx == 0 and m_name == p_model) else f"{cfg.name} · {m_name or cfg.provider_type}"
+                raw_items.append(
+                    {
+                        "client": src_client,
+                        "base_model": m_name,
+                        "label": lbl,
+                        "needs_lock": src_lock,
+                        "provider_key": p_key,
+                        "model_key": m_name,
+                        "is_primary_provider": is_primary_provider,
+                        "is_original_primary": (len(raw_items) == 0),
+                    }
+                )
+        else:
+            dedup = ("RAW", src_label.strip().casefold())
+            if dedup not in seen:
+                seen.add(dedup)
+                raw_items.append(
+                    {
+                        "client": src_client,
+                        "base_model": None,
+                        "label": src_label,
+                        "needs_lock": src_lock,
+                        "provider_key": "RAW",
+                        "model_key": src_label,
+                        "is_primary_provider": is_primary_provider,
+                        "is_original_primary": (len(raw_items) == 0),
+                    }
+                )
+
+    _append_source(client, model_name, needs_cpu_lock, is_primary_provider=True)
+    if fallback is not None:
+        fb_client, fb_name, fb_lock = fallback
+        _append_source(fb_client, fb_name, fb_lock, is_primary_provider=False)
+
+    ordered = order_candidates_with_cooldown(
+        raw_items,
+        key_fn=lambda it: (str(it["provider_key"]), str(it["model_key"])),
+    )
+    total = len(ordered)
+    prepared: list[dict[str, Any]] = []
+    for idx, it in enumerate(ordered):
+        item = dict(it)
+        c_obj = item["client"]
+        b_model = item["base_model"]
+        if total > 1 and isinstance(c_obj, BaseLLMProvider) and b_model is not None:
+            item["client"] = c_obj.with_model(str(b_model), has_more_fallbacks=(idx + 1 < total))
+        prepared.append(item)
+    return prepared
+
+
+def _should_fallback_ai_step(exc: BaseException, *, current_item: dict[str, Any], next_item: dict[str, Any]) -> bool:
+    same_provider = (
+        current_item["provider_key"] != "RAW"
+        and current_item["provider_key"] == next_item["provider_key"]
+    )
+    if same_provider:
+        return is_limit_or_overload_error(exc)
+    raw_code = getattr(exc, "code", None)
+    code_str = str(getattr(raw_code, "value", raw_code) or "")
+    if code_str in (ErrorCode.OCR_PROVIDER_CALL_FAILED.value, ErrorCode.OCR_OLLAMA_UNREACHABLE.value):
+        return True
+    return is_limit_or_overload_error(exc)
+
+
+def _run_planner_with_candidates(
     client: OllamaRuntimeClient | BaseLLMProvider,
     fallback: tuple[BaseLLMProvider, str, bool] | None,
     *,
@@ -1840,7 +1972,7 @@ def _run_planner_with_optional_fallback(
     thinking_level: ThinkingLevel | None = None,
     needs_cpu_lock: bool,
     on_progress: Any,
-) -> tuple[Any, str]:
+) -> tuple[Any, str, int, list[dict[str, Any]]]:
     def _invoke(c: Any, m: str, lock: bool) -> Any:
         if lock:
             with _AI_ANALYST_OLLAMA_LOCK:
@@ -1871,31 +2003,81 @@ def _run_planner_with_optional_fallback(
             on_progress=on_progress,
         )
 
-    try:
-        return _invoke(client, model_name, needs_cpu_lock), model_name
-    except ServiceError as exc:
-        if fallback is None or exc.code not in (
-            ErrorCode.OCR_PROVIDER_CALL_FAILED,  # gồm HTTP 429 từ provider
-            ErrorCode.OCR_OLLAMA_UNREACHABLE,  # gồm timeout/không kết nối được
-        ):
-            raise
-        fb_client, fb_name, fb_lock = fallback
-        plan_fb = _invoke(fb_client, fb_name, fb_lock)
-        fb_steps = [
-            {
-                "step": 0,
-                "key": "fallback_provider",
-                "title": f"Chuyển sang nhà cung cấp dự phòng ({fb_name})",
-                "status": "OK",
-                "duration_ms": 0,
-                "detail": f"Nhà cung cấp chính gặp lỗi ({exc.message}); tự động chuyển sang {fb_name}.",
-            },
-            *plan_fb.trace_steps,
-        ]
-        for idx, st in enumerate(fb_steps, start=1):
-            st["step"] = idx
-        plan_fb.trace_steps = fb_steps
-        return plan_fb, fb_name
+    candidates = _expand_llm_candidates(client, model_name, needs_cpu_lock, fallback)
+    switched_notes: list[str] = []
+    for idx, cand in enumerate(candidates):
+        try:
+            plan_res = _invoke(cand["client"], str(cand["label"]), bool(cand["needs_lock"]))
+            if not cand.get("is_original_primary", idx == 0):
+                fb_steps = [
+                    {
+                        "step": 0,
+                        "key": "fallback_provider",
+                        "title": f"Chuyển sang model dự phòng ({cand['label']})",
+                        "status": "OK",
+                        "duration_ms": 0,
+                        "detail": "; ".join(switched_notes)
+                        or f"{model_name} đang trong cửa sổ giới hạn limit; tự động chuyển sang {cand['label']}.",
+                    },
+                    *plan_res.trace_steps,
+                ]
+                for step_idx, st in enumerate(fb_steps, start=1):
+                    st["step"] = step_idx
+                plan_res.trace_steps = fb_steps
+            return plan_res, str(cand["label"]), idx, candidates
+        except ServiceError as exc:
+            has_next = idx + 1 < len(candidates)
+            if not has_next or not _should_fallback_ai_step(
+                exc, current_item=cand, next_item=candidates[idx + 1]
+            ):
+                raise
+            if cand["provider_key"] != "RAW" and is_limit_or_overload_error(exc):
+                mark_model_rate_limited(str(cand["provider_key"]), str(cand["model_key"]))
+            next_lbl = str(candidates[idx + 1]["label"])
+            switched_notes.append(f"{cand['label']} lỗi ({exc.message[:140]}) → {next_lbl}")
+            continue
+    raise ServiceError(ErrorCode.OCR_PROVIDER_CALL_FAILED, "Không còn model LLM khả dụng.")
+
+
+def _run_planner_with_optional_fallback(
+    client: OllamaRuntimeClient | BaseLLMProvider,
+    fallback: tuple[BaseLLMProvider, str, bool] | None,
+    *,
+    model_name: str,
+    question: str,
+    bundle: dict[str, Any],
+    history_ctx: list[dict[str, str]],
+    previous_intent: dict[str, Any] | None,
+    allowed_field_codes: list[str] | None,
+    sample_values_map: dict[int, list[str]] | None,
+    verified_queries: list[dict[str, Any]] | None,
+    thinking_level: ThinkingLevel | None = None,
+    needs_cpu_lock: bool,
+    on_progress: Any,
+) -> tuple[Any, str]:
+    plan_res, used_label, _idx, _cands = _run_planner_with_candidates(
+        client,
+        fallback,
+        model_name=model_name,
+        question=question,
+        bundle=bundle,
+        history_ctx=history_ctx,
+        previous_intent=previous_intent,
+        allowed_field_codes=allowed_field_codes,
+        sample_values_map=sample_values_map,
+        verified_queries=verified_queries,
+        thinking_level=thinking_level,
+        needs_cpu_lock=needs_cpu_lock,
+        on_progress=on_progress,
+    )
+    return plan_res, used_label
+
+
+def _provider_enables_sql_reviewer(client: OllamaRuntimeClient | BaseLLMProvider) -> bool:
+    if isinstance(client, BaseLLMProvider):
+        extra = client.config.extra_config or {}
+        return bool(extra.get("enable_sql_reviewer", False))
+    return False
 
 
 def _execute_ask_pipeline(
@@ -1912,6 +2094,7 @@ def _execute_ask_pipeline(
     sample_values_map: dict[int, list[str]] | None = None,
     verified_queries: list[dict[str, Any]] | None = None,
     thinking_level: ThinkingLevel | None = None,
+    enable_sql_reviewer: bool | None = None,
     asst_msg_id: int,
     started_at_ms: int,
     client: OllamaRuntimeClient | BaseLLMProvider,
@@ -1955,17 +2138,9 @@ def _execute_ask_pipeline(
     _register_active_job(asst_msg_id)
     active_model_label = ollama_model
     try:
-        eff_samples = (
-            sample_values_map
-            if sample_values_map is not None
-            else sample_dimension_values(
-                bundle,
-                question=question,
-                allowed_field_codes=allowed_field_codes,
-                ctx=ctx,
-            )
-        )
-        plan_dto, active_model_label = _run_planner_with_optional_fallback(
+        # Hướng B: không quét SELECT DISTINCT trên Data Source và không nhồi sample values vào prompt LLM.
+        eff_samples: dict[int, list[str]] = dict(sample_values_map) if sample_values_map else {}
+        plan_dto, active_model_label, active_cand_idx, ordered_cands = _run_planner_with_candidates(
             client,
             fallback_client,
             model_name=ollama_model,
@@ -1980,6 +2155,8 @@ def _execute_ask_pipeline(
             needs_cpu_lock=needs_cpu_lock,
             on_progress=lambda st, ex: _save_progress(st, ex),
         )
+        active_cand = ordered_cands[active_cand_idx]
+        active_client: OllamaRuntimeClient | BaseLLMProvider = active_cand["client"]
         trace_steps = list(plan_dto.trace_steps)
         trace_extra = {
             "llm_model": active_model_label,
@@ -2032,6 +2209,140 @@ def _execute_ask_pipeline(
                 "detail": sql_explanation,
             }
         )
+
+        eff_sql_reviewer = (
+            bool(enable_sql_reviewer)
+            if enable_sql_reviewer is not None
+            else _provider_enables_sql_reviewer(active_client)
+        )
+        if eff_sql_reviewer:
+            review_step_idx = len(trace_steps) + 1
+            trace_steps.append(
+                {
+                    "step": review_step_idx,
+                    "key": "sql_expert_review",
+                    "title": f"Chuyên gia SQL Reviewer rà soát truy vấn ({active_model_label})",
+                    "status": "RUNNING",
+                    "started_at_ms": int(time.time() * 1000),
+                    "duration_ms": 0,
+                    "detail": "Đang đối chiếu câu hỏi gốc với câu SQL đã biên dịch (WHERE/HAVING, GROUP BY, hàm tổng hợp)...",
+                }
+            )
+            _save_progress(trace_steps, trace_extra, compiled_sql=compiled_sql, binds=binds)
+
+            review_res: Any = None
+            reviewer_notes: list[str] = []
+            for rev_idx in range(active_cand_idx, len(ordered_cands)):
+                rev_cand = ordered_cands[rev_idx]
+                rev_client = rev_cand["client"]
+                rev_label = str(rev_cand["label"])
+                if bool(rev_cand["needs_lock"]):
+                    with _AI_ANALYST_OLLAMA_LOCK:
+                        cand_rev = review_compiled_sql_with_llm(
+                            rev_client,
+                            model_name=rev_label,
+                            question=question,
+                            bundle=bundle,
+                            intent_dict=plan_dto.intent,
+                            compiled_sql=compiled_sql,
+                            binds=binds,
+                            allowed_field_codes=allowed_field_codes,
+                            sample_values_map=eff_samples,
+                            thinking_level=thinking_level,
+                        )
+                else:
+                    cand_rev = review_compiled_sql_with_llm(
+                        rev_client,
+                        model_name=rev_label,
+                        question=question,
+                        bundle=bundle,
+                        intent_dict=plan_dto.intent,
+                        compiled_sql=compiled_sql,
+                        binds=binds,
+                        allowed_field_codes=allowed_field_codes,
+                        sample_values_map=eff_samples,
+                        thinking_level=thinking_level,
+                    )
+                review_res = cand_rev
+                has_next_rev = rev_idx + 1 < len(ordered_cands)
+                if cand_rev.error_message and has_next_rev:
+                    rev_err_obj = OcrLlmError(
+                        cand_rev.error_message,
+                        code=cand_rev.error_code or ErrorCode.OCR_PROVIDER_CALL_FAILED.value,
+                        details=cand_rev.error_details,
+                    )
+                    if _should_fallback_ai_step(
+                        rev_err_obj,
+                        current_item=rev_cand,
+                        next_item=ordered_cands[rev_idx + 1],
+                    ):
+                        if is_limit_or_overload_error(rev_err_obj):
+                            mark_model_rate_limited(str(rev_cand["provider_key"]), str(rev_cand["model_key"]))
+                        next_rev_lbl = str(ordered_cands[rev_idx + 1]["label"])
+                        reviewer_notes.append(f"{rev_label} chạm giới hạn → chuyển SQL Reviewer sang {next_rev_lbl}")
+                        active_model_label = next_rev_lbl
+                        continue
+                active_model_label = rev_label
+                break
+            assert review_res is not None
+            if reviewer_notes:
+                trace_extra["llm_model"] = active_model_label
+                review_res.warnings = [*reviewer_notes, *list(review_res.warnings or [])]
+
+            trace_extra["sql_review"] = {
+                "approved": review_res.approved,
+                "revised": review_res.revised_intent is not None,
+                "issues": list(review_res.issues),
+                "reason": review_res.reason,
+                "duration_ms": review_res.duration_ms,
+                "metrics": review_res.metrics,
+            }
+            if review_res.revised_intent is not None:
+                try:
+                    revised_intent_obj = SemanticQueryIntent.model_validate(review_res.revised_intent)
+                    t_recomp = time.perf_counter()
+                    rev_sql, rev_binds, rev_explanation = _compile_sql_preview(bundle, revised_intent_obj, ctx=ctx)
+                except (ServiceError, ValueError) as rev_exc:
+                    rev_err = rev_exc.message if isinstance(rev_exc, ServiceError) else str(rev_exc)[:200]
+                    trace_extra["warnings"] = [
+                        *list(trace_extra.get("warnings") or []),
+                        f"Chuyên gia SQL đề xuất chỉnh sửa nhưng biên dịch SQL lỗi ({rev_err}); giữ nguyên truy vấn gốc.",
+                    ]
+                    trace_steps[-1] = {
+                        "step": review_step_idx,
+                        "key": "sql_expert_review",
+                        "title": f"Chuyên gia SQL Reviewer rà soát truy vấn ({active_model_label})",
+                        "status": "OK",
+                        "duration_ms": review_res.duration_ms,
+                        "detail": f"Giữ nguyên truy vấn gốc do bản đề xuất không biên dịch được ({rev_err}).",
+                    }
+                else:
+                    compiled_sql, binds, sql_explanation = rev_sql, rev_binds, rev_explanation
+                    intent = revised_intent_obj
+                    plan_dto.intent = review_res.revised_intent
+                    issue_summary = "; ".join(review_res.issues[:3]) if review_res.issues else review_res.reason
+                    trace_steps[-1] = {
+                        "step": review_step_idx,
+                        "key": "sql_expert_review",
+                        "title": f"Chuyên gia SQL Reviewer đã hiệu chỉnh truy vấn ({active_model_label})",
+                        "status": "OK",
+                        "duration_ms": review_res.duration_ms + int((time.perf_counter() - t_recomp) * 1000),
+                        "detail": f"Đã phát hiện và sửa logic SQL: {issue_summary}. {sql_explanation}",
+                    }
+                    trace_extra["warnings"] = list(review_res.warnings)
+            else:
+                detail_txt = review_res.reason or "Câu SQL đã khớp yêu cầu."
+                if review_res.warnings:
+                    trace_extra["warnings"] = [*list(trace_extra.get("warnings") or []), *review_res.warnings]
+                trace_steps[-1] = {
+                    "step": review_step_idx,
+                    "key": "sql_expert_review",
+                    "title": f"Chuyên gia SQL Reviewer rà soát truy vấn ({active_model_label})",
+                    "status": "OK",
+                    "duration_ms": review_res.duration_ms,
+                    "detail": detail_txt,
+                }
+
         trace_steps.append(
             {
                 "step": len(trace_steps) + 1,
@@ -2089,7 +2400,15 @@ def _execute_ask_pipeline(
         }
         summary_text = plan_dto.summary or "Đã thực thi truy vấn dữ liệu thành công."
         if total_rows == 0:
-            zero_hint = _build_zero_row_suggestion(intent, eff_samples or {}, bundle)
+            zero_samples = eff_samples
+            if not zero_samples and (intent.filters or intent.filter_group is not None):
+                zero_samples = sample_dimension_values(
+                    bundle,
+                    question=question,
+                    allowed_field_codes=allowed_field_codes,
+                    ctx=ctx,
+                )
+            zero_hint = _build_zero_row_suggestion(intent, zero_samples or {}, bundle)
             if zero_hint:
                 summary_text = f"{summary_text}\nGợi ý: {zero_hint}"
                 trace_extra["warnings"] = [*list(trace_extra.get("warnings") or []), zero_hint]
@@ -2456,6 +2775,63 @@ def save_model_ai_fields_config(ctx: Ctx, payload: AiAnalystModelFieldCfgDTO | d
 
 @service
 @requires_menu("ai_analyst")
+def get_model_sample_questions_cfg(ctx: Ctx, model_id: int) -> dict[str, Any]:
+    """Lấy danh sách câu hỏi mẫu gợi ý của Semantic Model (fallback 3 câu mặc định nếu chưa khai báo)."""
+    _ = ctx
+    eng = get_recon_engine()
+    with eng.connect() as conn:
+        custom = get_model_sample_questions(conn, int(model_id))
+    effective = list(custom) if custom else list(DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS)
+    return {
+        "model_id": int(model_id),
+        "questions": effective,
+        "custom_questions": list(custom) if custom else [],
+        "is_custom": bool(custom),
+    }
+
+
+@service
+@requires_menu("ai_analyst")
+def save_model_sample_questions_cfg(
+    ctx: Ctx,
+    payload: AiAnalystSampleQuestionsCfgDTO | dict[str, Any],
+) -> dict[str, Any]:
+    """Lưu danh sách câu hỏi mẫu gợi ý theo Semantic Model và ghi Audit Log (mảng rỗng = khôi phục mặc định)."""
+    dto = (
+        payload
+        if isinstance(payload, AiAnalystSampleQuestionsCfgDTO)
+        else AiAnalystSampleQuestionsCfgDTO.model_validate(payload)
+    )
+    eng = get_recon_engine()
+    now = utc_now_naive()
+    with eng.begin() as conn:
+        upsert_model_sample_questions(
+            conn,
+            model_id=dto.model_id,
+            questions=dto.questions,
+            updated_by=ctx.username,
+            now=now,
+        )
+        write_audit_log(
+            conn,
+            entity="AI_ANALYST_MODEL_CFG",
+            entity_id=str(dto.model_id),
+            action="AI_ANALYST_SAVE_SAMPLE_QUESTIONS",
+            actor=ctx.username,
+            new_data={"count": len(dto.questions), "questions": dto.questions[:10]},
+            now=now,
+        )
+    effective = list(dto.questions) if dto.questions else list(DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS)
+    return {
+        "model_id": dto.model_id,
+        "questions": effective,
+        "custom_questions": list(dto.questions),
+        "is_custom": bool(dto.questions),
+    }
+
+
+@service
+@requires_menu("ai_analyst")
 def switch_message_chart_view(ctx: Ctx, msg_id: int, chart_type: str) -> dict[str, Any]:
     """Đổi kiểu hiển thị của 1 message; riêng Matrix nạp tối đa 1000 dòng tổng hợp để pivot đủ."""
     clean_type = (chart_type or "table").strip().lower()
@@ -2467,27 +2843,42 @@ def switch_message_chart_view(ctx: Ctx, msg_id: int, chart_type: str) -> dict[st
         if msg is None:
             raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy tin nhắn kết quả.")
         sess = _check_session_owner(ctx, get_session(conn, int(msg["SESSION_ID"])))
-        bundle = load_bundle_cached(conn, int(sess["MODEL_VERSION_ID"])) if clean_type in ("matrix", "bar", "line", "pie") else None
     spec = json.loads(str(msg["CHART_SPEC_JSON"])) if msg.get("CHART_SPEC_JSON") else {}
-    trace = json.loads(str(msg["TRACE_JSON"])) if msg.get("TRACE_JSON") else {}
+    trace: dict[str, Any] | None = None
+
+    def _get_trace() -> dict[str, Any]:
+        nonlocal trace
+        if trace is None:
+            trace = json.loads(str(msg["TRACE_JSON"])) if msg.get("TRACE_JSON") else {}
+        return trace
+
+    trace_dirty = False
     if clean_type == "matrix":
         if not msg.get("INTENT_JSON"):
             raise ServiceError(ErrorCode.VALIDATION_ERROR, "Tin nhắn này không có dữ liệu truy vấn.")
         intent = SemanticQueryIntent.model_validate(json.loads(str(msg["INTENT_JSON"])))
-        qdata = _execute_analyst_query_page(ctx, int(sess["MODEL_VERSION_ID"]), intent, page=1, page_size=_MATRIX_FETCH_ROWS)
-        assert bundle is not None
-        qdata["columns"] = _enrich_column_labels(list(qdata.get("columns") or []), bundle, intent)
+        cached_live = get_cached_query_result(msg_id, ctx.username)
+        cached_matrix_rows = list((cached_live or {}).get("matrix_source_rows_list") or [])
+        if cached_live is not None and cached_matrix_rows:
+            qdata = dict(cached_live)
+            qdata["rows"] = cached_matrix_rows
+        else:
+            with eng.connect() as conn:
+                bundle = load_bundle_cached(conn, int(sess["MODEL_VERSION_ID"]))
+            qdata = _execute_analyst_query_page(ctx, int(sess["MODEL_VERSION_ID"]), intent, page=1, page_size=_MATRIX_FETCH_ROWS)
+            qdata["columns"] = _enrich_column_labels(list(qdata.get("columns") or []), bundle, intent)
         raw_mt = qdata.get("total")
         total_rows = int(raw_mt) if raw_mt is not None else int(qdata.get("row_count") or 0)
         saved_m_opts = spec.get("matrix_options") if isinstance(spec.get("matrix_options"), dict) else None
         matrix_warning = _apply_matrix_preview(qdata, intent, total_rows=total_rows, matrix_options=saved_m_opts)
         if not qdata.get("pivot"):
             clean_type = "table"
+        tr = _get_trace()
         if matrix_warning:
-            warnings = [str(w) for w in (trace.get("warnings") or [])]
+            warnings = [str(w) for w in (tr.get("warnings") or [])]
             if matrix_warning not in warnings:
-                trace["warnings"] = [*warnings, matrix_warning]
-        preview = dict(trace.get("preview_data") or {})
+                tr["warnings"] = [*warnings, matrix_warning]
+        preview = dict(tr.get("preview_data") or {})
         preview.update(
             {
                 "columns": list(qdata.get("columns") or []),
@@ -2505,20 +2896,23 @@ def switch_message_chart_view(ctx: Ctx, msg_id: int, chart_type: str) -> dict[st
         else:
             preview.pop("pivot", None)
             preview.pop("truncated", None)
-        trace["preview_data"] = preview
+        tr["preview_data"] = preview
+        trace_dirty = True
         _cache_live_query_result(msg_id, ctx.username, qdata)
     elif clean_type in ("bar", "line", "pie") and msg.get("INTENT_JSON"):
-        preview = dict(trace.get("preview_data") or {})
         cached_live = get_cached_query_result(msg_id, ctx.username)
-        prefetched = list((cached_live or {}).get("chart_prefetch_rows") or [])
+        prefetched = list((cached_live or {}).get("chart_prefetch_rows") or (cached_live or {}).get("matrix_source_rows_list") or [])
+        tr = _get_trace()
+        preview = dict(tr.get("preview_data") or {})
         prev_rows = prefetched if len(prefetched) > len(list(preview.get("rows") or [])) else list(preview.get("rows") or [])
         prev_total = int(preview.get("total") or msg.get("row_count") or 0)
         if prev_total > len(prev_rows) and len(prev_rows) < _CHART_FETCH_ROWS:
             intent = SemanticQueryIntent.model_validate(json.loads(str(msg["INTENT_JSON"])))
+            with eng.connect() as conn:
+                bundle = load_bundle_cached(conn, int(sess["MODEL_VERSION_ID"]))
             qdata = _execute_analyst_query_page(
                 ctx, int(sess["MODEL_VERSION_ID"]), intent, page=1, page_size=_CHART_FETCH_ROWS
             )
-            assert bundle is not None
             qdata["columns"] = _enrich_column_labels(list(qdata.get("columns") or []), bundle, intent)
             raw_ct = qdata.get("total")
             total_rows = int(raw_ct) if raw_ct is not None else int(qdata.get("row_count") or 0)
@@ -2533,13 +2927,13 @@ def switch_message_chart_view(ctx: Ctx, msg_id: int, chart_type: str) -> dict[st
                 }
             )
             preview.pop("pivot", None)
-            trace["preview_data"] = preview
+            tr["preview_data"] = preview
+            trace_dirty = True
             _cache_live_query_result(msg_id, ctx.username, qdata)
         elif prefetched and cached_live is not None:
-            chart_qdata = {**cached_live, "rows": prefetched[:_CHART_FETCH_ROWS], "row_count": len(prefetched[:_CHART_FETCH_ROWS])}
-            preview.update({"rows": chart_qdata["rows"], "row_count": chart_qdata["row_count"]})
-            preview.pop("pivot", None)
-            trace["preview_data"] = preview
+            chart_rows = prefetched[:_CHART_FETCH_ROWS]
+            chart_qdata = {**cached_live, "rows": chart_rows, "row_count": len(chart_rows)}
+            chart_qdata.pop("pivot", None)
             _cache_live_query_result(msg_id, ctx.username, chart_qdata)
     spec["chart_type"] = clean_type
     with eng.begin() as conn:
@@ -2547,7 +2941,7 @@ def switch_message_chart_view(ctx: Ctx, msg_id: int, chart_type: str) -> dict[st
             conn,
             msg_id,
             chart_spec_json=json.dumps(spec, ensure_ascii=False),
-            trace_json=json.dumps(trace, ensure_ascii=False, default=str),
+            trace_json=json.dumps(trace, ensure_ascii=False, default=str) if trace_dirty and trace is not None else None,
         )
         updated = get_message(conn, msg_id)
     assert updated is not None

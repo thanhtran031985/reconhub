@@ -2930,6 +2930,7 @@ recon_ai_analyst_model_cfg = Table(
         primary_key=True,
     ),
     Column("ALLOWED_FIELD_CODES_JSON", Text, nullable=False),
+    Column("SAMPLE_QUESTIONS_JSON", Text, nullable=True),
     Column("UPDATED_BY", String(60), nullable=False),
     Column("UPDATED_AT", DateTime, nullable=False),
 )

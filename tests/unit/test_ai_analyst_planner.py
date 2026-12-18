@@ -704,7 +704,7 @@ def test_tc_fn_10_synonyms_ai_preferred_samples_and_verified_few_shot_in_prompt(
     branch_entry = next(f for f in summary["fields"] if f["code"] == "BRANCH_NAME")
     assert branch_entry["synonyms"] == "đơn vị, chi nhánh phụ"
     assert branch_entry["ai_preferred"] is True
-    assert branch_entry["samples"] == ["Hà Nội", "GML"]
+    assert "samples" not in branch_entry
     assert summary["measures"][0]["synonyms"] == "doanh số"
     # Field không khai synonyms thì không bị gắn ai_preferred.
     date_entry = next(f for f in summary["fields"] if f["code"] == "TX_DATE")
@@ -729,7 +729,8 @@ def test_tc_fn_10_synonyms_ai_preferred_samples_and_verified_few_shot_in_prompt(
     assert "syn:đơn vị, chi nhánh phụ" in prompt
     assert "ai_preferred" in prompt
     assert "syn:doanh số" in prompt
-    assert "samples:Hà Nội,GML" in prompt
+    assert "samples:" not in prompt
+    assert "Hà Nội,GML" not in prompt
     assert "VÍ DỤ MẪU ĐÃ KIỂM CHỨNG" in prompt
     assert "Doanh thu theo đơn vị?" in prompt
     assert '{"dimensions":[{"field_id":11}],"measures":[{"measure_id":21}]}' in prompt
@@ -767,7 +768,8 @@ def test_prompt_budget_22_fields_and_optional_blocks_are_capped() -> None:
     prompt = _build_system_prompt(summary)
     assert len(prompt) < 3600
     assert prompt.count("Doanh thu hóa đơn") == 1
-    assert "giá-trị-0-5" not in prompt  # tối đa 5 sample/field trong prompt
+    assert "samples:" not in prompt
+    assert "giá-trị-0-" not in prompt  # Hướng B: không nhồi sample vào prompt LLM
     for token in ("filter_group", "having", "calculations", "rank_spec", "RELATIVE_DATE", "CLARIFY"):
         assert token in prompt
     assert "limit mặc định 10000; chỉ đặt nhỏ hơn khi user hỏi rõ Top N hoặc giới hạn số dòng" in prompt
@@ -918,3 +920,283 @@ def test_alias_collision_after_normalization_gets_suffix() -> None:
     aliases = [d["alias"] for d in plan.intent["dimensions"]] + [plan.intent["measures"][0]["alias"]]
     assert aliases == ["chi_nhanh", "chi_nhanh_2", "chi_nhanh_3"]
     assert plan.intent["sorts"][0]["alias"] == "chi_nhanh"
+
+
+def test_system_prompt_includes_sql_expert_role_and_mapping_rules() -> None:
+    """Prompt 1 giu vai Tro ly AI + quy tac anh xa GROUP BY/WHERE/HAVING; vai Chuyen gia SQL chi o Reviewer."""
+    from app.engine.ai_analyst_planner import (
+        _build_sql_reviewer_prompt,
+        _build_system_prompt,
+        _detect_needed_capabilities,
+    )
+
+    summary = summarize_semantic_model_for_ai(_sample_bundle())
+    question = "lấy cho tôi tất cả thông tin về hóa đơn của tất cả đơn vị trong tháng 11/2026 mà có số tiền > 100,000,000"
+    assert "having" in _detect_needed_capabilities(question, None)
+
+    prompt = _build_system_prompt(summary, question=question)
+    assert "Trợ lý AI Phân tích Dữ liệu" in prompt
+    assert "Chuyên gia SQL" not in prompt
+    assert "không viết raw SQL" in prompt
+    assert "dimensions=GROUP BY" in prompt
+    assert "COUNT_DISTINCT" in prompt
+    assert "filters/filter_group=WHERE" in prompt
+    assert "having=HAVING" in prompt
+    assert "having=[" in prompt
+    assert len(prompt) < 3600
+
+    reviewer_prompt = _build_sql_reviewer_prompt(summary)
+    assert "Chuyên gia SQL Reviewer" in reviewer_prompt
+
+    # Khi model chua khai bao measure san (nhu 'Doanh Thu'), prompt HAVING phai goi y field_id + aggregation.
+    bundle_no_measures = _sample_bundle()
+    bundle_no_measures["measures"] = []
+    summary_no_m = summarize_semantic_model_for_ai(bundle_no_measures)
+    prompt_no_m = _build_system_prompt(summary_no_m, question=question)
+    assert 'having=[{"field_id":1,"aggregation":"SUM","operator":">","value":1}]' in prompt_no_m
+
+
+def test_invoice_having_sum_vs_where_warning_and_sqlite_execution() -> None:
+    """Hoa don nhieu dong chi tiet: HAVING SUM > 100M dung tong; loc WHERE tren cot SUM co canh bao minh bach."""
+    import sqlite3
+
+    from app.engine.semantic_planner import resolve_semantic_plan
+    from app.engine.semantic_sql import compile_semantic_query
+    from app.schemas.semantic_query import SemanticQueryIntent
+    from app.services.semantic_query import _prepare_binds
+
+    bundle = _sample_bundle()
+    bundle["measures"] = []
+
+    # 1) Neu LLM van nham dat filter > 100M vao WHERE tren cung cot dang SUM -> canh bao ro rang, khong am tham doi nghia.
+    where_intent = {
+        "dimensions": [{"field_id": 11}],
+        "measures": [{"field_id": 14, "aggregation": "SUM"}],
+        "filters": [
+            {"field_id": 12, "operator": "BETWEEN", "value": ["2026-11-01", "2026-11-30"]},
+            {"field_id": 14, "operator": ">", "value": 100000000},
+        ],
+        "visual_type": "TABLE",
+    }
+    plan_where = plan_question_with_ollama(
+        _FakeOllamaClient([_ready_payload(where_intent, chart_type="table")]),  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Lấy hóa đơn tháng 11/2026 có số tiền > 100,000,000",
+        bundle=bundle,
+    )
+    assert len(plan_where.intent["filters"]) == 2  # khong tu y sua nghia
+    assert any("WHERE" in w and "HAVING" in w for w in plan_where.warnings)
+
+    # 2) Khi LLM dung HAVING SUM (hoac toan tu GT duoc chuan hoa) -> SQLite tra dung tong hoa don nhieu dong.
+    having_intent = {
+        "dimensions": [{"field_id": 11}],
+        "measures": [{"field_id": 14, "aggregation": "SUM"}],
+        "filters": [{"field_id": 12, "operator": "BETWEEN", "value": ["2026-11-01", "2026-11-30"]}],
+        "having": [{"field_id": 14, "aggregation": "SUM", "operator": "GT", "value": 100000000}],
+        "sorts": [{"target_type": "MEASURE", "id": 14, "direction": "DESC"}],
+        "visual_type": "TABLE",
+    }
+    plan_having = plan_question_with_ollama(
+        _FakeOllamaClient([_ready_payload(having_intent, chart_type="table")]),  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Lấy hóa đơn tháng 11/2026 có số tiền > 100,000,000",
+        bundle=bundle,
+    )
+    assert plan_having.intent["having"] == [
+        {"measure_id": None, "field_id": 14, "aggregation": "SUM", "operator": ">", "value": 100000000}
+    ]
+    intent_obj = SemanticQueryIntent.model_validate(plan_having.intent)
+    compiled = compile_semantic_query(resolve_semantic_plan(intent_obj, bundle), intent_obj, username="admin", dialect="SQLITE")
+    assert "HAVING SUM(" in compiled.sql
+
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE FACT_SALES (BRANCH_NAME TEXT, TX_DATE TEXT, AMOUNT NUMBER)")
+    con.executemany(
+        "INSERT INTO FACT_SALES VALUES (?, ?, ?)",
+        [
+            # HD1: 3 dong x 50M = 150M (WHERE > 100M se bo sot, HAVING SUM > 100M phai lay du 150M)
+            ("HD1", "2026-11-10 09:00:00", 50_000_000),
+            ("HD1", "2026-11-10 09:00:00", 50_000_000),
+            ("HD1", "2026-11-10 09:00:00", 50_000_000),
+            # HD2: 120M + 20M = 140M (WHERE > 100M tinh sai thanh 120M, HAVING SUM tinh dung 140M)
+            ("HD2", "2026-11-15 10:00:00", 120_000_000),
+            ("HD2", "2026-11-15 10:00:00", 20_000_000),
+            # HD3: 40M + 40M = 80M (khong dat > 100M)
+            ("HD3", "2026-11-20 11:00:00", 40_000_000),
+            ("HD3", "2026-11-20 11:00:00", 40_000_000),
+            # HD4: thang 12 (ngoai thang 11/2026)
+            ("HD4", "2026-12-01 00:00:00", 200_000_000),
+        ],
+    )
+    rows = con.execute(compiled.sql, _prepare_binds("SQLITE", compiled.binds, compiled.bind_types)).fetchall()
+    assert rows == [("HD1", 150_000_000), ("HD2", 140_000_000)]
+
+
+def test_sql_reviewer_approves_revises_and_fails_safe() -> None:
+    """Chuyen gia SQL Reviewer duyet/hieu chinh WHERE->HAVING va fail-safe khi loi JSON hoac field sai."""
+    from app.engine.ai_analyst_planner import review_compiled_sql_with_llm
+
+    bundle = _sample_bundle()
+    bundle["measures"] = []
+    bad_intent = {
+        "model_version_id": 100,
+        "dimensions": [{"field_id": 11}],
+        "measures": [{"field_id": 14, "aggregation": "SUM"}],
+        "filters": [
+            {"field_id": 12, "operator": "BETWEEN", "value": ["2026-11-01", "2026-11-30"]},
+            {"field_id": 14, "operator": ">", "value": 100000000},
+        ],
+        "visual_type": "TABLE",
+    }
+    bad_sql = 'SELECT t0."BRANCH_NAME", SUM(t0."AMOUNT") FROM "FACT_SALES" t0 WHERE t0."AMOUNT" > :b2 GROUP BY t0."BRANCH_NAME"'
+
+    # 1) Reviewer phat hien WHERE tren tong tien -> tra revised_intent dung HAVING SUM.
+    revised_resp = json.dumps(
+        {
+            "approved": False,
+            "reason": "Điều kiện số tiền > 100,000,000 phải lọc ở HAVING SUM thay vì WHERE.",
+            "issues": ["Đặt lọc tổng tiền ở WHERE gây thiếu dòng chi tiết của hóa đơn"],
+            "revised_intent": {
+                "dimensions": [{"field_id": 11}],
+                "measures": [{"field_id": 14, "aggregation": "SUM"}],
+                "filters": [{"field_id": 12, "operator": "BETWEEN", "value": ["2026-11-01", "2026-11-30"]}],
+                "having": [{"field_id": 14, "aggregation": "SUM", "operator": ">", "value": 100000000}],
+                "visual_type": "TABLE",
+            },
+        },
+        ensure_ascii=False,
+    )
+    res_rev = review_compiled_sql_with_llm(
+        _FakeOllamaClient([revised_resp]),  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Lấy hóa đơn tháng 11/2026 có số tiền > 100,000,000",
+        bundle=bundle,
+        intent_dict=bad_intent,
+        compiled_sql=bad_sql,
+        binds={"b2": 100000000},
+    )
+    assert res_rev.approved is False
+    assert res_rev.revised_intent is not None
+    assert len(res_rev.revised_intent["filters"]) == 1
+    assert res_rev.revised_intent["having"] == [
+        {"measure_id": None, "field_id": 14, "aggregation": "SUM", "operator": ">", "value": 100000000}
+    ]
+
+    # 2) Reviewer approved=True -> giu nguyen intent.
+    ok_resp = json.dumps({"approved": True, "reason": "SQL đã khớp hoàn toàn."}, ensure_ascii=False)
+    res_ok = review_compiled_sql_with_llm(
+        _FakeOllamaClient([ok_resp]),  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Doanh thu theo chi nhánh?",
+        bundle=bundle,
+        intent_dict=bad_intent,
+        compiled_sql=bad_sql,
+        binds={},
+    )
+    assert res_ok.approved is True
+    assert res_ok.revised_intent is None
+
+    # 3) Reviewer de xuat field HIDDEN (13) -> fail-safe, khong crash va ghi warning.
+    hidden_resp = json.dumps(
+        {
+            "approved": False,
+            "reason": "Thử chọn cột ẩn",
+            "issues": ["Chọn cột 13"],
+            "revised_intent": {
+                "dimensions": [{"field_id": 13}],
+                "measures": [{"field_id": 14, "aggregation": "SUM"}],
+                "visual_type": "TABLE",
+            },
+        },
+        ensure_ascii=False,
+    )
+    res_fail_safe = review_compiled_sql_with_llm(
+        _FakeOllamaClient([hidden_resp]),  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question="Doanh thu theo chi nhánh?",
+        bundle=bundle,
+        intent_dict=bad_intent,
+        compiled_sql=bad_sql,
+        binds={},
+    )
+    assert res_fail_safe.approved is True
+    assert res_fail_safe.revised_intent is None
+    assert any("giữ nguyên truy vấn gốc" in w for w in res_fail_safe.warnings)
+
+
+def test_compare_months_triggers_calculations_and_pop_diff_pct() -> None:
+    """Cau hoi 'So sanh tong doanh thu thang 10 va thang 11' phai bat capabilities calculations va tinh DIFF/PCT_CHANGE."""
+    import sqlite3
+
+    from app.engine.ai_analyst_planner import (
+        _build_sql_reviewer_prompt,
+        _build_system_prompt,
+        _detect_needed_capabilities,
+    )
+    from app.engine.semantic_planner import resolve_semantic_plan
+    from app.engine.semantic_sql import compile_semantic_query
+    from app.schemas.semantic_query import SemanticQueryIntent
+    from app.services.semantic_query import _prepare_binds
+
+    q = "So sánh tổng doanh thu tháng 10 và tháng 11 năm 2026 của đơn vị BDP."
+    caps = _detect_needed_capabilities(q, None)
+    assert "calculations" in caps
+
+    summary = summarize_semantic_model_for_ai(_sample_bundle())
+    prompt = _build_system_prompt(summary, question=q)
+    assert "PERIOD_OVER_PERIOD" in prompt
+    assert "so sánh các kỳ" in prompt
+    assert "So sánh kỳ (PoP)" in _build_sql_reviewer_prompt(summary)
+
+    bundle = _sample_bundle()
+    bundle["measures"] = []
+    pop_intent = {
+        "dimensions": [{"field_id": 12, "date_part": "MONTH", "alias": "thang"}],
+        "measures": [{"field_id": 14, "aggregation": "SUM", "alias": "doanh_thu"}],
+        "filters": [
+            {"field_id": 11, "operator": "=", "value": "BDP"},
+            {"field_id": 12, "operator": "BETWEEN", "value": ["2026-10-01", "2026-11-30"]},
+        ],
+        "calculations": [
+            {
+                "calc_type": "PERIOD_OVER_PERIOD",
+                "measure_alias": "doanh_thu",
+                "alias": "chenh_lech",
+                "compare_mode": "PREVIOUS_PERIOD",
+                "output_metric": "DIFF",
+            },
+            {
+                "calc_type": "PERIOD_OVER_PERIOD",
+                "measure_alias": "doanh_thu",
+                "alias": "tang_truong_pct",
+                "compare_mode": "PREVIOUS_PERIOD",
+                "output_metric": "PCT_CHANGE",
+            },
+        ],
+        "sorts": [{"target_type": "FIELD", "alias": "thang", "direction": "ASC"}],
+        "visual_type": "TABLE",
+    }
+    plan = plan_question_with_ollama(
+        _FakeOllamaClient([_ready_payload(pop_intent, chart_type="table")]),  # type: ignore[arg-type]
+        model_name="qwen2.5:7b",
+        question=q,
+        bundle=bundle,
+    )
+    intent_obj = SemanticQueryIntent.model_validate(plan.intent)
+    compiled = compile_semantic_query(resolve_semantic_plan(intent_obj, bundle), intent_obj, username="admin", dialect="SQLITE")
+
+    con = sqlite3.connect(":memory:")
+    con.execute("CREATE TABLE FACT_SALES (BRANCH_NAME TEXT, TX_DATE TEXT, AMOUNT NUMBER)")
+    con.executemany(
+        "INSERT INTO FACT_SALES VALUES (?, ?, ?)",
+        [
+            ("BDP", "2026-10-15 10:00:00", 200),
+            ("BDP", "2026-11-15 10:00:00", 150),
+        ],
+    )
+    rows = con.execute(compiled.sql, _prepare_binds("SQLITE", compiled.binds, compiled.bind_types)).fetchall()
+    assert rows == [("2026-10", 200, None, None), ("2026-11", 150, -50, -25.0)]
+
+
+
+

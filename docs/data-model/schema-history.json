@@ -1951,5 +1951,14 @@
     "migration_id": "0049_inbound_data_api",
     "task_id": null,
     "timestamp": "2026-12-16T14:58:52.992124+00:00"
+  },
+  {
+    "after": "TEXT, nullable=True",
+    "before": null,
+    "change_type": "COLUMN_ADDED",
+    "entity": "RECON_AI_ANALYST_MODEL_CFG.SAMPLE_QUESTIONS_JSON",
+    "migration_id": "0050_ai_analyst_sample_questions",
+    "task_id": null,
+    "timestamp": "2026-12-18T04:02:36.349440+00:00"
   }
 ]

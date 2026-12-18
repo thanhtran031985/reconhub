@@ -99,11 +99,11 @@ class _MockOllamaHandler(BaseHTTPRequestHandler):
                     "measures": [{"measure_id": 21}],
                     "filters": [],
                     "sorts": [{"target_type": "MEASURE", "id": 21, "direction": "DESC"}],
-                    "visual_type": "BAR",
+                    "visual_type": "TABLE",
                     "limit": 100,
                 },
                 "chart_spec": {
-                    "chart_type": "bar",
+                    "chart_type": "table",
                     "title": "Tổng doanh thu theo chi nhánh",
                     "x_field": "BRANCH_NAME",
                     "y_fields": ["TOTAL_AMOUNT"],
@@ -344,6 +344,16 @@ def test_ai_analyst_full_e2e_and_2d_scroll(e2e_analyst_env: dict[str, str]) -> N
         page.goto(f"{base_url}/ai-analyst", wait_until="domcontentloaded")
         page.locator("#ai-analyst-page-root").wait_for(state="visible", timeout=15000)
         _assert_ui_responsive(page, "initial_load")
+        # Nút gửi tròn phải canh giữa theo chiều dọc với ô nhập câu hỏi (không lệch xuống dưới)
+        align_diff = page.evaluate("""() => {
+            const inp = document.getElementById('ai-analyst-question-input');
+            const btn = document.getElementById('ai-analyst-btn-send');
+            if (!inp || !btn) return 999;
+            const ri = inp.getBoundingClientRect();
+            const rb = btn.getBoundingClientRect();
+            return Math.abs((ri.top + ri.height / 2) - (rb.top + rb.height / 2));
+        }""")
+        assert align_diff <= 2.5, f"Nút gửi lệch tâm dọc so với ô chat: {align_diff}px"
         # Slider Kiểm chứng & SQL mặc định ẩn
         assert page.locator("#ai-analyst-sql-slider.ai-analyst-slider-closed").count() == 1
 
@@ -358,6 +368,19 @@ def test_ai_analyst_full_e2e_and_2d_scroll(e2e_analyst_env: dict[str, str]) -> N
         page.locator("#ai-analyst-btn-fields-save").click()
         _assert_ui_responsive(page, "save_fields_cfg")
         assert "Trường LLM (2/2)" in page.locator("#ai-analyst-btn-open-fields").inner_text()
+
+        # 2c. Phương án A: mở modal Câu hỏi mẫu, thêm câu hỏi tùy chỉnh, lưu -> hiển thị chip mới trên màn chào
+        page.locator("#ai-analyst-btn-open-samples").click()
+        page.locator("#ai-analyst-btn-samples-save").wait_for(state="visible", timeout=10000)
+        _assert_ui_responsive(page, "open_samples_modal")
+        page.locator("#ai-analyst-sample-new-input").fill("Doanh thu tùy chỉnh E2E")
+        page.locator("#ai-analyst-btn-sample-add").click()
+        _assert_ui_responsive(page, "add_custom_sample")
+        assert "4 / 20 câu hỏi" in (page.locator("#ai-analyst-samples-count-badge").text_content() or "")
+        page.locator("#ai-analyst-btn-samples-save").click()
+        _assert_ui_responsive(page, "save_samples_cfg")
+        assert "Câu hỏi mẫu (4)" in page.locator("#ai-analyst-btn-open-samples").inner_text()
+        assert "Doanh thu tùy chỉnh E2E" in page.locator("#ai-analyst-messages-pane").inner_text()
 
         # 3. Bấm Cuộc trò chuyện mới (Gemini/Claude style) -> KHÔNG tạo phiên rỗng 'Phân tích dữ liệu mới'
         page.locator("#ai-analyst-btn-new-session").click()

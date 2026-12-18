@@ -135,7 +135,7 @@ def test_get_data_model_returns_manifest_and_drift(dm_env):
     assert res.data["drift"]["status"] == "SYNCED"
     assert res.data["drift"]["drifts"] == []
     assert isinstance(res.data["history"], list)
-    assert len(res.data["history"]) == 217  # + 0049 inbound data api
+    assert len(res.data["history"]) == 218  # + 0050 sample questions
 
 
 def test_get_data_model_forbidden_without_menu(dm_env):
@@ -859,8 +859,8 @@ def test_filter_history_by_type_table_query(dm_manifest):
 
     history = dm_manifest["history"]
     assert (
-        len(page.filter_history(history, "", "COLUMN_ADDED", None)) == 83
-    )  # + 2 cot (0047) + 4 bang RECON_RELAY_* (0048)
+        len(page.filter_history(history, "", "COLUMN_ADDED", None)) == 84
+    )  # + 1 cot SAMPLE_QUESTIONS_JSON (0050)
     assert len(page.filter_history(history, "", "all", "RECON_RUN")) == 3
     assert len(page.filter_history(history, "0006", "all", None)) == 12
     assert len(page.filter_history(history, "menu_permission", "all", None)) == 9
@@ -1764,7 +1764,7 @@ def test_build_workspace_spec_compact_and_relations(dm_manifest):
     assert len(spec_rel["explorer"]["groups"]) == 4
     assert len(spec_rel["canvas"]["entities"]) == 114
     assert len(spec_rel["canvas"]["lines"]) == 149
-    assert sum(len(e["columns"]) for e in spec_rel["canvas"]["entities"]) == 1654
+    assert sum(len(e["columns"]) for e in spec_rel["canvas"]["entities"]) == 1655
     spec_kb = len(json.dumps(spec_rel, separators=(",", ":")).encode("utf-8")) / 1024
     assert spec_kb < 280, f"Workspace spec JSON quá lớn: {spec_kb:.1f} KB"
 

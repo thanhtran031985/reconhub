@@ -12,6 +12,11 @@ VALID_ANALYST_CHART_TYPES: tuple[str, ...] = ("bar", "line", "pie", "kpi", "tabl
 VALID_ANALYST_MSG_ROLES: tuple[str, ...] = ("USER", "ASSISTANT")
 VALID_ANALYST_MSG_STATUSES: tuple[str, ...] = ("OK", "ERROR", "RUNNING", "CANCELLED")
 VALID_ANALYST_INTENT_STATUSES: tuple[str, ...] = ("READY", "CLARIFY", "UNSUPPORTED")
+DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS: tuple[str, ...] = (
+    "Tổng doanh thu theo chi nhánh",
+    "Xu hướng số lượng giao dịch theo tháng",
+    "Top 5 đơn vị có giá trị cao nhất",
+)
 
 
 class AiAnalystSessionCreateDTO(BaseModel):
@@ -96,3 +101,33 @@ class AiAnalystModelFieldCfgDTO(BaseModel):
 
     model_id: int = Field(gt=0)
     field_codes: list[str] = Field(default_factory=list, max_length=120)
+
+
+class AiAnalystSampleQuestionsCfgDTO(BaseModel):
+    """Cấu hình danh sách câu hỏi mẫu gợi ý theo Semantic Model."""
+
+    model_id: int = Field(gt=0)
+    questions: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("questions", mode="before")
+    @classmethod
+    def _clean_questions(cls, v: Any) -> list[str]:
+        if v is None:
+            return []
+        if not isinstance(v, list):
+            raise ValueError("Danh sách câu hỏi mẫu phải là mảng.")
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in v:
+            s = str(item or "").strip()
+            if not s:
+                continue
+            s = s[:500]
+            key = s.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(s)
+        if len(out) > 20:
+            raise ValueError("Mỗi Semantic Model chỉ cấu hình tối đa 20 câu hỏi mẫu.")
+        return out

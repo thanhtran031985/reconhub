@@ -23,9 +23,11 @@ from dash_iconify import DashIconify
 
 from app.core.session import get_current_ctx
 from app.schemas.ai_analyst import (
+    DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS,
     AiAnalystAskDTO,
     AiAnalystModelFieldCfgDTO,
     AiAnalystRetestDTO,
+    AiAnalystSampleQuestionsCfgDTO,
     AiAnalystSessionCreateDTO,
 )
 from app.services.ai_analyst import (
@@ -37,8 +39,10 @@ from app.services.ai_analyst import (
     create_session,
     delete_session,
     get_cached_query_result,
+    get_message_detail,
     get_message_table_page,
     get_model_ai_fields_config,
+    get_model_sample_questions_cfg,
     get_running_message_progress,
     get_session_detail,
     list_active_models_for_analyst,
@@ -47,6 +51,7 @@ from app.services.ai_analyst import (
     normalize_matrix_options,
     retest_message,
     save_model_ai_fields_config,
+    save_model_sample_questions_cfg,
     start_ask_job,
     switch_message_chart_view,
 )
@@ -71,11 +76,7 @@ dash.register_page(  # type: ignore[no-untyped-call]
     title="Trợ lý AI Dữ liệu — ReconHub",
 )
 
-_SAMPLE_QUESTIONS: tuple[str, ...] = (
-    "Tổng doanh thu theo chi nhánh",
-    "Xu hướng số lượng giao dịch theo tháng",
-    "Top 5 đơn vị có giá trị cao nhất",
-)
+_SAMPLE_QUESTIONS: tuple[str, ...] = DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS
 _TABLE_PAGE_SIZE = 20
 
 _ANALYST_THINKING_OPTIONS: list[dict[str, str]] = [
@@ -1156,6 +1157,47 @@ def _render_msg_warnings_block(msg: dict[str, Any]) -> Any:
         children.append(dmc.Text(w, size="xs", c="dimmed"))
     return html.Div(children, className="ai-analyst-msg-warnings")
 
+def _render_msg_visual_slot_children(msg: dict[str, Any], *, username: str = "") -> list[Any]:
+    """Dựng vùng cảnh báo + bảng/biểu đồ kết quả của 1 bong bóng assistant (cập nhật cục bộ khi đổi chart)."""
+    status = str(msg.get("status") or "OK")
+    mid = int(msg["id"])
+    warnings_node = _render_msg_warnings_block(msg)
+    inline_card: Any = None
+    if status == "OK" and msg.get("intent"):
+        qdata = _preview_data_for_msg(msg, username)
+        chart_spec = msg.get("chart_spec") or {}
+        if qdata is not None:
+            raw_total = qdata.get("total")
+            total_val = int(raw_total if raw_total is not None else (msg.get("row_count") or 0))
+            page_val = int(qdata.get("page") or 1)
+            psize_val = int(qdata.get("page_size") or _TABLE_PAGE_SIZE)
+            inline_card = html.Div(
+                className="ai-analyst-result-card",
+                children=render_output_visual(
+                    chart_spec=chart_spec,
+                    columns=list(qdata.get("columns") or []),
+                    rows=list(qdata.get("rows") or []),
+                    total_rows=total_val,
+                    msg_id=mid,
+                    page=page_val,
+                    page_size=psize_val,
+                    pivot=qdata.get("pivot") if isinstance(qdata.get("pivot"), dict) else None,
+                    truncated=bool(qdata.get("truncated")),
+                    intent=msg.get("intent") if isinstance(msg.get("intent"), dict) else None,
+                ),
+            )
+        else:
+            inline_card = html.Div(
+                className="ai-analyst-result-card",
+                children=dmc.Text(
+                    "Phiên bản cũ chưa có cache hiển thị. Bấm Kiểm chứng & SQL -> Chạy lại Test để nạp kết quả.",
+                    size="xs",
+                    c="dimmed",
+                ),
+            )
+    return [warnings_node, inline_card]
+
+
 def _render_single_message_item(msg: dict[str, Any], active_msg_id: int | None, *, username: str = "") -> Any:
     """Dựng 1 bong bóng tin nhắn (USER hoặc ASSISTANT kèm trace/visual/footer)."""
     is_user = str(msg.get("role") or "") == "USER"
@@ -1193,40 +1235,15 @@ def _render_single_message_item(msg: dict[str, Any], active_msg_id: int | None, 
 
     status = str(msg.get("status") or "OK")
     is_selected = active_msg_id == mid
-    inline_card: Any = None
-
-    if status == "OK" and msg.get("intent"):
-        qdata = _preview_data_for_msg(msg, username)
-        chart_spec = msg.get("chart_spec") or {}
-        if qdata is not None:
-            raw_total = qdata.get("total")
-            total_val = int(raw_total if raw_total is not None else (msg.get("row_count") or 0))
-            page_val = int(qdata.get("page") or 1)
-            psize_val = int(qdata.get("page_size") or _TABLE_PAGE_SIZE)
-            inline_card = html.Div(
-                className="ai-analyst-result-card",
-                children=render_output_visual(
-                    chart_spec=chart_spec,
-                    columns=list(qdata.get("columns") or []),
-                    rows=list(qdata.get("rows") or []),
-                    total_rows=total_val,
-                    msg_id=mid,
-                    page=page_val,
-                    page_size=psize_val,
-                    pivot=qdata.get("pivot") if isinstance(qdata.get("pivot"), dict) else None,
-                    truncated=bool(qdata.get("truncated")),
-                    intent=msg.get("intent") if isinstance(msg.get("intent"), dict) else None,
-                ),
-            )
-        else:
-            inline_card = html.Div(
-                className="ai-analyst-result-card",
-                children=dmc.Text(
-                    "Phiên bản cũ chưa có cache hiển thị. Bấm Kiểm chứng & SQL -> Chạy lại Test để nạp kết quả.",
-                    size="xs",
-                    c="dimmed",
-                ),
-            )
+    slot_children = _render_msg_visual_slot_children(msg, username=username)
+    visual_slot: Any = (
+        html.Div(slot_children)
+        if status == "RUNNING"
+        else html.Div(
+            id={"type": "ai-analyst-msg-visual-slot", "msg_id": mid},
+            children=slot_children,
+        )
+    )
 
     foot_parts: list[Any] = []
     if status == "RUNNING":
@@ -1264,11 +1281,10 @@ def _render_single_message_item(msg: dict[str, Any], active_msg_id: int | None, 
                                 children=[
                                     html.Div("Trợ lý AI Dữ liệu", className="chat-msg-sender"),
                                     html.Div(str(msg.get("content") or ""), className="chat-msg-body"),
-                                    _render_msg_warnings_block(msg),
                                     _render_trace_steps_block(
                                         msg, open_by_default=(status in ("RUNNING", "ERROR") or is_selected)
                                     ),
-                                    inline_card,
+                                    visual_slot,
                                     html.Div(foot_parts, className="chat-msg-foot"),
                                 ],
                             )
@@ -1295,9 +1311,17 @@ def _render_live_progress_bubbles(user_msg: dict[str, Any] | None, asst_msg: dic
     )
 
 
-def _render_chat_messages(messages: list[dict[str, Any]], active_msg_id: int | None, *, user_name: str = "", username: str = "") -> Any:
+def _render_chat_messages(
+    messages: list[dict[str, Any]],
+    active_msg_id: int | None,
+    *,
+    user_name: str = "",
+    username: str = "",
+    sample_questions: list[str] | tuple[str, ...] | None = None,
+) -> Any:
     if not messages:
         hello_name = (user_name or "").strip() or "bạn"
+        chips_src = list(sample_questions) if sample_questions else list(DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS)
         return html.Div(
             className="chat-stream-inner",
             children=[
@@ -1323,7 +1347,7 @@ def _render_chat_messages(messages: list[dict[str, Any]], active_msg_id: int | N
                             id={"type": "ai-analyst-sample-chip", "idx": idx},
                             className="ai-analyst-sample-chip",
                         )
-                        for idx, q in enumerate(_SAMPLE_QUESTIONS)
+                        for idx, q in enumerate(chips_src)
                     ],
                     className="ai-analyst-samples-row",
                 ),
@@ -1510,6 +1534,76 @@ def _field_btn_label(ctx: Any, model_val: str | None) -> str:
     return f"Trường LLM (tự động/{total})"
 
 
+def _sample_questions_for_model(ctx: Any, model_val: str | None) -> tuple[list[str], bool]:
+    if not model_val or ":" not in model_val:
+        return list(DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS), False
+    mid_s, _vid_s = model_val.split(":", 1)
+    try:
+        res = get_model_sample_questions_cfg(ctx, int(mid_s))
+    except Exception:
+        return list(DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS), False
+    if not res.ok or not isinstance(res.data, dict):
+        return list(DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS), False
+    qs = [str(q).strip() for q in (res.data.get("questions") or []) if str(q or "").strip()]
+    return (qs if qs else list(DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS)), bool(res.data.get("is_custom"))
+
+
+def _samples_btn_label(questions: list[str], is_custom: bool) -> str:
+    return f"Câu hỏi mẫu ({len(questions)})" if is_custom else "Câu hỏi mẫu"
+
+
+def _render_samples_editor_rows(questions: list[str]) -> tuple[Any, str]:
+    total = len(questions)
+    badge_txt = f"{total} / 20 câu hỏi"
+    if not questions:
+        return empty_state(title="Chưa có câu hỏi mẫu", description="Nhập câu hỏi mới ở ô phía trên để thêm."), badge_txt
+    rows: list[Any] = []
+    for idx, q in enumerate(questions):
+        rows.append(
+            dmc.Group(
+                gap="xs",
+                align="center",
+                wrap="nowrap",
+                children=[
+                    dmc.Badge(str(idx + 1), size="xs", variant="light", color="gray", w=24),
+                    dmc.TextInput(
+                        id={"type": "ai-analyst-sample-item-input", "idx": idx},
+                        value=q,
+                        size="xs",
+                        style={"flex": "1 1 0%"},
+                    ),
+                    dmc.ActionIcon(
+                        DashIconify(icon="lucide:arrow-up", width=13),
+                        id={"type": "ai-analyst-sample-move", "idx": idx, "dir": "up"},
+                        size="sm",
+                        variant="subtle",
+                        color="gray",
+                        disabled=(idx == 0),
+                        **cast(dict[str, Any], {"aria-label": f"Đưa câu hỏi {idx + 1} lên"}),
+                    ),
+                    dmc.ActionIcon(
+                        DashIconify(icon="lucide:arrow-down", width=13),
+                        id={"type": "ai-analyst-sample-move", "idx": idx, "dir": "down"},
+                        size="sm",
+                        variant="subtle",
+                        color="gray",
+                        disabled=(idx == total - 1),
+                        **cast(dict[str, Any], {"aria-label": f"Đưa câu hỏi {idx + 1} xuống"}),
+                    ),
+                    dmc.ActionIcon(
+                        DashIconify(icon="lucide:trash-2", width=13),
+                        id={"type": "ai-analyst-sample-del", "idx": idx},
+                        size="sm",
+                        variant="subtle",
+                        color="red",
+                        **cast(dict[str, Any], {"aria-label": f"Xóa câu hỏi {idx + 1}"}),
+                    ),
+                ],
+            )
+        )
+    return dmc.Stack(gap="xs", children=rows), badge_txt
+
+
 def layout(**_kwargs: Any) -> Any:
     ctx = get_current_ctx()
     if ctx is None or MENU_CODE not in effective_menus(ctx):
@@ -1575,24 +1669,28 @@ def layout(**_kwargs: Any) -> Any:
     conn_badge_cls = "chat-conn-badge " + ("chat-conn-online" if ollama_online else "chat-conn-offline")
     conn_label = "LLM sẵn sàng" if ollama_online else "LLM ngoại tuyến"
     fields_btn_label = _field_btn_label(ctx, default_model_val)
+    init_samples, init_samples_custom = _sample_questions_for_model(ctx, default_model_val)
+    samples_btn_label = _samples_btn_label(init_samples, init_samples_custom)
 
     return html.Div(
         id="ai-analyst-page-root",
         className="ai-analyst-page-root",
         children=[
             dcc.Store(id="ai-analyst-provider-meta-store", data=provider_meta_map),
+            dcc.Store(id="ai-analyst-active-samples-store", data=init_samples),
+            dcc.Store(id="ai-analyst-samples-draft-store", data=init_samples),
             dcc.Store(
                 id="ai-analyst-state-store",
                 data={
                     "session_id": default_sess_id,
                     "active_msg_id": init_active_mid,
                     "running_msg_id": None,
-                    "sidebar_open": True,
-                    "slider_open": False,
                     "preferred_view": "table",
                     "table_pages": {},
                 },
             ),
+            dcc.Store(id="ai-analyst-live-sig-store", data=None),
+            dcc.Store(id="ai-analyst-job-done-seq", data=0),
             dcc.Interval(id="ai-analyst-poll-interval", interval=1800, disabled=True),
             html.Div(
                 className="chat-workspace ai-analyst-workspace",
@@ -1732,6 +1830,14 @@ def layout(**_kwargs: Any) -> Any:
                                                 variant="default",
                                                 disabled=default_model_val is None,
                                             ),
+                                            dmc.Button(
+                                                samples_btn_label,
+                                                id="ai-analyst-btn-open-samples",
+                                                leftSection=DashIconify(icon="lucide:message-square-plus", width=14),
+                                                size="xs",
+                                                variant="default",
+                                                disabled=default_model_val is None,
+                                            ),
                                         ],
                                     ),
                                 ],
@@ -1759,6 +1865,7 @@ def layout(**_kwargs: Any) -> Any:
                                                             init_active_mid,
                                                             user_name=ctx.full_name or ctx.username,
                                                             username=ctx.username,
+                                                            sample_questions=init_samples,
                                                         ),
                                                     ),
                                                     html.Div(id="ai-analyst-live-progress-host"),
@@ -1924,6 +2031,89 @@ def layout(**_kwargs: Any) -> Any:
                     )
                 ],
             ),
+            # Modal khai báo câu hỏi mẫu gợi ý theo Semantic Model (Phương án A)
+            dmc.Modal(
+                id="ai-analyst-samples-modal",
+                title="Câu hỏi mẫu gợi ý theo Semantic Model",
+                opened=False,
+                size="lg",
+                children=[
+                    dmc.Stack(
+                        gap="sm",
+                        children=[
+                            dmc.Group(
+                                justify="space-between",
+                                children=[
+                                    dmc.Text(
+                                        "Các câu hỏi này hiển thị thành nút gợi ý nhanh khi bắt đầu cuộc trò chuyện mới trên Semantic Model đang chọn.",
+                                        size="xs",
+                                        c="dimmed",
+                                    ),
+                                    dmc.Badge(
+                                        f"{len(init_samples)} / 20 câu hỏi",
+                                        id="ai-analyst-samples-count-badge",
+                                        color="blue",
+                                        variant="light",
+                                        size="sm",
+                                    ),
+                                ],
+                            ),
+                            dmc.Group(
+                                gap="xs",
+                                align="center",
+                                children=[
+                                    dmc.TextInput(
+                                        id="ai-analyst-sample-new-input",
+                                        placeholder="Nhập câu hỏi mẫu mới (vd: So sánh doanh thu tháng này và tháng trước)...",
+                                        size="xs",
+                                        style={"flex": "1 1 0%"},
+                                    ),
+                                    dmc.Button(
+                                        "Thêm",
+                                        id="ai-analyst-btn-sample-add",
+                                        leftSection=DashIconify(icon="lucide:plus", width=13),
+                                        size="xs",
+                                        variant="light",
+                                    ),
+                                ],
+                            ),
+                            html.Div(
+                                id="ai-analyst-samples-list-wrap",
+                                className="ai-analyst-fields-scroll",
+                                children=_render_samples_editor_rows(init_samples)[0],
+                            ),
+                            dmc.Group(
+                                justify="space-between",
+                                children=[
+                                    dmc.Button(
+                                        "Khôi phục mặc định",
+                                        id="ai-analyst-btn-samples-reset",
+                                        variant="subtle",
+                                        size="xs",
+                                        color="gray",
+                                    ),
+                                    dmc.Group(
+                                        gap="xs",
+                                        children=[
+                                            dmc.Button(
+                                                "Đóng",
+                                                id="ai-analyst-btn-samples-cancel",
+                                                variant="default",
+                                                size="xs",
+                                            ),
+                                            dmc.Button(
+                                                "Lưu câu hỏi mẫu",
+                                                id="ai-analyst-btn-samples-save",
+                                                size="xs",
+                                            ),
+                                        ],
+                                    ),
+                                ],
+                            ),
+                        ],
+                    )
+                ],
+            ),
         ],
     )
 
@@ -1956,17 +2146,149 @@ def on_llm_provider_select_change(
 @callback(
     Output("ai-analyst-question-input", "value", allow_duplicate=True),
     Input({"type": "ai-analyst-sample-chip", "idx": ALL}, "n_clicks"),
+    State("ai-analyst-active-samples-store", "data"),
     prevent_initial_call=True,
 )
-def on_sample_chip_click(clicks: list[int | None]) -> Any:
+def on_sample_chip_click(clicks: list[int | None], active_samples: list[str] | None) -> Any:
     if not any(clicks or []):
         return no_update
     trig = dash.ctx.triggered_id
+    src = list(active_samples) if active_samples else list(DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS)
     if isinstance(trig, dict) and "idx" in trig:
         idx = int(trig["idx"])
-        if 0 <= idx < len(_SAMPLE_QUESTIONS):
-            return _SAMPLE_QUESTIONS[idx]
+        if 0 <= idx < len(src):
+            return src[idx]
     return no_update
+
+
+@callback(
+    Output("ai-analyst-samples-modal", "opened"),
+    Output("ai-analyst-samples-list-wrap", "children"),
+    Output("ai-analyst-samples-draft-store", "data"),
+    Output("ai-analyst-samples-count-badge", "children"),
+    Output("ai-analyst-sample-new-input", "value"),
+    Output("ai-analyst-btn-open-samples", "children"),
+    Output("ai-analyst-active-samples-store", "data"),
+    Output("ai-analyst-messages-history", "children", allow_duplicate=True),
+    Input("ai-analyst-btn-open-samples", "n_clicks"),
+    Input("ai-analyst-btn-sample-add", "n_clicks"),
+    Input("ai-analyst-btn-samples-save", "n_clicks"),
+    Input("ai-analyst-btn-samples-reset", "n_clicks"),
+    Input("ai-analyst-btn-samples-cancel", "n_clicks"),
+    Input("ai-analyst-model-select", "value"),
+    Input({"type": "ai-analyst-sample-move", "idx": ALL, "dir": ALL}, "n_clicks"),
+    Input({"type": "ai-analyst-sample-del", "idx": ALL}, "n_clicks"),
+    State("ai-analyst-samples-modal", "opened"),
+    State("ai-analyst-samples-draft-store", "data"),
+    State("ai-analyst-sample-new-input", "value"),
+    State({"type": "ai-analyst-sample-item-input", "idx": ALL}, "value"),
+    State("ai-analyst-state-store", "data"),
+    prevent_initial_call=True,
+)
+def on_samples_modal_action(
+    _open_clicks: int | None,
+    _add_clicks: int | None,
+    _save_clicks: int | None,
+    _reset_clicks: int | None,
+    _cancel_clicks: int | None,
+    model_val: str | None,
+    move_clicks: list[int | None],
+    del_clicks: list[int | None],
+    is_opened: bool | None,
+    draft_data: list[str] | None,
+    new_question: str | None,
+    item_inputs: list[str | None] | None,
+    state_data: dict[str, Any] | None,
+) -> tuple[Any, ...]:
+    ctx = get_current_ctx()
+    if ctx is None or not model_val or ":" not in model_val:
+        return (False, no_update, no_update, no_update, no_update, "Câu hỏi mẫu", list(DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS), no_update)
+
+    mid_s, _vid_s = model_val.split(":", 1)
+    model_id = int(mid_s)
+    trig = dash.ctx.triggered_id
+    state = dict(state_data or {})
+    on_welcome = state.get("session_id") is None
+
+    if trig == "ai-analyst-btn-samples-cancel":
+        return False, no_update, no_update, no_update, no_update, no_update, no_update, no_update
+
+    if trig == "ai-analyst-model-select":
+        qs, is_custom = _sample_questions_for_model(ctx, model_val)
+        rows_ui, badge_txt = _render_samples_editor_rows(qs)
+        hist_upd: Any = (
+            _render_chat_messages([], None, user_name=ctx.full_name or ctx.username, username=ctx.username, sample_questions=qs)
+            if on_welcome
+            else no_update
+        )
+        return False, rows_ui, qs, badge_txt, "", _samples_btn_label(qs, is_custom), qs, hist_upd
+
+    if trig == "ai-analyst-btn-open-samples":
+        qs, _is_custom = _sample_questions_for_model(ctx, model_val)
+        rows_ui, badge_txt = _render_samples_editor_rows(qs)
+        return True, rows_ui, qs, badge_txt, "", no_update, no_update, no_update
+
+    if not is_opened:
+        return (no_update,) * 8
+
+    current = list(draft_data or [])
+    if item_inputs is not None and len(item_inputs) == len(current):
+        current = [str(x or "").strip() for x in item_inputs if str(x or "").strip()]
+
+    if trig == "ai-analyst-btn-sample-add":
+        cand = (new_question or "").strip()[:500]
+        if cand and cand.casefold() not in {q.casefold() for q in current} and len(current) < 20:
+            current.append(cand)
+        rows_ui, badge_txt = _render_samples_editor_rows(current)
+        return True, rows_ui, current, badge_txt, "", no_update, no_update, no_update
+
+    if isinstance(trig, dict) and trig.get("type") == "ai-analyst-sample-move":
+        trig_items = list(dash.ctx.triggered or [])
+        trig_val = trig_items[0].get("value") if trig_items else None
+        if not trig_val or not any(move_clicks or []):
+            return (no_update,) * 8
+        idx = int(trig["idx"])
+        direction = str(trig.get("dir") or "")
+        if direction == "up" and 0 < idx < len(current):
+            current[idx - 1], current[idx] = current[idx], current[idx - 1]
+        elif direction == "down" and 0 <= idx < len(current) - 1:
+            current[idx + 1], current[idx] = current[idx], current[idx + 1]
+        rows_ui, badge_txt = _render_samples_editor_rows(current)
+        return True, rows_ui, current, badge_txt, no_update, no_update, no_update, no_update
+
+    if isinstance(trig, dict) and trig.get("type") == "ai-analyst-sample-del":
+        trig_items = list(dash.ctx.triggered or [])
+        trig_val = trig_items[0].get("value") if trig_items else None
+        if not trig_val or not any(del_clicks or []):
+            return (no_update,) * 8
+        idx = int(trig["idx"])
+        if 0 <= idx < len(current):
+            current.pop(idx)
+        rows_ui, badge_txt = _render_samples_editor_rows(current)
+        return True, rows_ui, current, badge_txt, no_update, no_update, no_update, no_update
+
+    if trig == "ai-analyst-btn-samples-reset":
+        sres = save_model_sample_questions_cfg(ctx, AiAnalystSampleQuestionsCfgDTO(model_id=model_id, questions=[]))
+        qs_out = list((sres.data or {}).get("questions") or DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS) if sres.ok else list(DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS)
+        hist_upd = (
+            _render_chat_messages([], None, user_name=ctx.full_name or ctx.username, username=ctx.username, sample_questions=qs_out)
+            if on_welcome
+            else no_update
+        )
+        return False, no_update, qs_out, no_update, "", _samples_btn_label(qs_out, False), qs_out, hist_upd
+
+    if trig == "ai-analyst-btn-samples-save":
+        sres = save_model_sample_questions_cfg(ctx, AiAnalystSampleQuestionsCfgDTO(model_id=model_id, questions=current))
+        qs_out = list((sres.data or {}).get("questions") or DEFAULT_AI_ANALYST_SAMPLE_QUESTIONS) if sres.ok else current
+        is_custom_out = bool((sres.data or {}).get("is_custom")) if sres.ok else bool(current)
+        hist_upd = (
+            _render_chat_messages([], None, user_name=ctx.full_name or ctx.username, username=ctx.username, sample_questions=qs_out)
+            if on_welcome
+            else no_update
+        )
+        return False, no_update, qs_out, no_update, "", _samples_btn_label(qs_out, is_custom_out), qs_out, hist_upd
+
+    return (no_update,) * 8
 
 
 @callback(
@@ -2067,38 +2389,200 @@ def on_fields_modal_action(
     return True, tree_nodes, active_val, count_text, no_update
 
 
+def _trace_poll_signature(msg: dict[str, Any]) -> str:
+    """Chữ ký gọn của trạng thái RUNNING để chỉ re-render DOM khi có bước tiến triển thực sự."""
+    tr = msg.get("trace") or {}
+    steps = list(tr.get("steps") or [])
+    last_st = steps[-1] if steps else {}
+    return (
+        f"{msg.get('status')}|{len(steps)}|"
+        f"{last_st.get('key', '')}:{last_st.get('status', '')}:{len(str(last_st.get('detail') or ''))}|"
+        f"{bool(msg.get('compiled_sql'))}"
+    )
+
+
 @callback(
-    Output("ai-analyst-state-store", "data"),
-    Output("ai-analyst-poll-interval", "disabled"),
-    Output("ai-analyst-sidebar", "className"),
-    Output("ai-analyst-sql-slider", "className"),
-    Output("ai-analyst-session-list-wrap", "children"),
-    Output("ai-analyst-top-toolbar-host", "children"),
-    Output("ai-analyst-messages-history", "children"),
-    Output("ai-analyst-live-progress-host", "children"),
-    Output("ai-analyst-panel-sql", "children"),
-    Output("ai-analyst-btn-retest", "disabled"),
-    Output("ai-analyst-btn-send", "disabled"),
-    Output("ai-analyst-chat-feedback", "children"),
-    Output("ai-analyst-question-input", "value"),
-    Input("ai-analyst-btn-new-session", "n_clicks"),
-    Input("ai-analyst-btn-toggle-sidebar", "n_clicks"),
-    Input("ai-analyst-btn-toggle-sql-slider", "n_clicks"),
-    Input("ai-analyst-btn-close-sql-slider", "n_clicks"),
-    Input("ai-analyst-btn-send", "n_clicks"),
+    Output("ai-analyst-poll-interval", "disabled", allow_duplicate=True),
+    Output("ai-analyst-live-sig-store", "data", allow_duplicate=True),
+    Output("ai-analyst-live-progress-host", "children", allow_duplicate=True),
+    Output("ai-analyst-panel-sql", "children", allow_duplicate=True),
+    Output("ai-analyst-job-done-seq", "data"),
     Input("ai-analyst-poll-interval", "n_intervals"),
-    Input("ai-analyst-btn-retest", "n_clicks"),
+    State("ai-analyst-state-store", "data"),
+    State("ai-analyst-live-sig-store", "data"),
+    State("ai-analyst-job-done-seq", "data"),
+    prevent_initial_call=True,
+)
+def on_analyst_poll(
+    _n_intervals: int | None,
+    state_data: dict[str, Any] | None,
+    prev_sig: str | None,
+    done_seq: int | None,
+) -> tuple[Any, Any, Any, Any, Any]:
+    ctx = get_current_ctx()
+    if ctx is None:
+        return True, no_update, no_update, no_update, no_update
+    state = dict(state_data or {})
+    running_msg_id = state.get("running_msg_id")
+    if running_msg_id is None:
+        return True, None, None, no_update, no_update
+    pres = get_running_message_progress(ctx, int(running_msg_id))
+    if pres.ok and isinstance(pres.data, dict) and str(pres.data.get("status") or "") == "RUNNING":
+        live_msg = pres.data
+        sig = _trace_poll_signature(live_msg)
+        if sig == prev_sig:
+            # Không có bước tiến triển mới -> không chạm DOM để giữ thao tác UI/cuộn trang mượt tuyệt đối.
+            return False, no_update, no_update, no_update, no_update
+        live_user_msg = state.get("live_user_msg")
+        return (
+            False,
+            sig,
+            _render_live_progress_bubbles(live_user_msg, live_msg, username=ctx.username),
+            _render_sql_panel(live_msg),
+            no_update,
+        )
+    return True, None, no_update, no_update, int(done_seq or 0) + 1
+
+
+@callback(
+    Output("ai-analyst-state-store", "data", allow_duplicate=True),
+    Output("ai-analyst-top-toolbar-host", "children", allow_duplicate=True),
+    Output({"type": "ai-analyst-msg-visual-slot", "msg_id": ALL}, "children"),
+    Output("ai-analyst-chat-feedback", "children", allow_duplicate=True),
     Input("ai-analyst-tb-view-bar", "n_clicks"),
     Input("ai-analyst-tb-view-line", "n_clicks"),
     Input("ai-analyst-tb-view-pie", "n_clicks"),
     Input("ai-analyst-tb-view-table", "n_clicks"),
     Input("ai-analyst-tb-view-matrix", "n_clicks"),
     Input("ai-analyst-tb-view-kpi", "n_clicks"),
+    Input({"type": "ai-analyst-table-page", "msg_id": ALL, "dir": ALL}, "n_clicks"),
+    Input({"type": "ai-analyst-matrix-chip", "msg_id": ALL, "axis": ALL, "idx": ALL}, "n_clicks"),
+    State("ai-analyst-state-store", "data"),
+    State({"type": "ai-analyst-msg-visual-slot", "msg_id": ALL}, "id"),
+    prevent_initial_call=True,
+)
+def on_analyst_visual_action(
+    _tb_bar: int | None,
+    _tb_line: int | None,
+    _tb_pie: int | None,
+    _tb_table: int | None,
+    _tb_matrix: int | None,
+    _tb_kpi: int | None,
+    table_page_clicks: list[int | None],
+    matrix_chip_clicks: list[int | None],
+    state_data: dict[str, Any] | None,
+    slot_ids: list[dict[str, Any]] | None,
+) -> tuple[Any, Any, list[Any], Any]:
+    """Đổi biểu đồ / phân trang / chip Ma trận cục bộ trên đúng 1 bong bóng kết quả (0ms re-render lịch sử)."""
+    n_slots = len(slot_ids or [])
+    no_slots = [no_update] * n_slots
+    ctx = get_current_ctx()
+    if ctx is None:
+        return no_update, no_update, no_slots, no_update
+
+    trig = dash.ctx.triggered_id
+    state = dict(state_data or {})
+    active_msg_id: int | None = state.get("active_msg_id")
+    preferred_view: str = str(state.get("preferred_view") or "table").lower()
+    table_pages: dict[str, int] = {str(k): int(v) for k, v in dict(state.get("table_pages") or {}).items()}
+    trig_items = list(dash.ctx.triggered or [])
+    trig_val = trig_items[0].get("value") if trig_items else None
+    if not trig_val:
+        return no_update, no_update, no_slots, no_update
+
+    def _slot_updates(target_mid: int, msg_obj: dict[str, Any]) -> list[Any]:
+        children = _render_msg_visual_slot_children(msg_obj, username=ctx.username)
+        return [
+            children if int(sid.get("msg_id") or 0) == int(target_mid) else no_update
+            for sid in (slot_ids or [])
+        ]
+
+    if isinstance(trig, str) and trig.startswith("ai-analyst-tb-view-"):
+        target_mode = trig.removeprefix("ai-analyst-tb-view-")
+        if target_mode not in ("table", "matrix", "bar", "line", "pie", "kpi"):
+            return no_update, no_update, no_slots, no_update
+        new_state = {**state, "preferred_view": target_mode}
+        if not active_msg_id:
+            return new_state, _render_top_toolbar(None, preferred_view=target_mode), no_slots, no_update
+        sw_res = switch_message_chart_view(ctx, int(active_msg_id), target_mode)
+        if not sw_res.ok or not isinstance(sw_res.data, dict):
+            return no_update, no_update, no_slots, error_state(title="Không đổi được hiển thị", message=sw_res.message or "Lỗi đổi chế độ xem.")
+        updated_msg = sw_res.data
+        return (
+            new_state,
+            _render_top_toolbar(updated_msg, preferred_view=target_mode),
+            _slot_updates(int(active_msg_id), updated_msg),
+            None,
+        )
+
+    if isinstance(trig, dict) and trig.get("type") == "ai-analyst-table-page":
+        if not any(table_page_clicks or []):
+            return no_update, no_update, no_slots, no_update
+        target_mid = int(trig["msg_id"])
+        cur_p = int(table_pages.get(str(target_mid), 1))
+        target_page = max(1, cur_p - 1) if str(trig.get("dir") or "") == "prev" else cur_p + 1
+        pg_res = get_message_table_page(ctx, target_mid, page=target_page, page_size=_TABLE_PAGE_SIZE)
+        if not pg_res.ok or not isinstance(pg_res.data, dict):
+            return no_update, no_update, no_slots, error_state(title="Không tải được trang", message=pg_res.message or "Lỗi phân trang dữ liệu.")
+        from app.services.ai_analyst import _cache_live_query_result
+
+        _cache_live_query_result(target_mid, ctx.username, pg_res.data)
+        table_pages[str(target_mid)] = int(pg_res.data.get("page") or target_page)
+        mdet = get_message_detail(ctx, target_mid)
+        if not mdet.ok or not isinstance(mdet.data, dict):
+            return no_update, no_update, no_slots, no_update
+        new_state = {**state, "active_msg_id": target_mid, "table_pages": table_pages}
+        return (
+            new_state,
+            _render_top_toolbar(mdet.data, preferred_view=preferred_view),
+            _slot_updates(target_mid, mdet.data),
+            None,
+        )
+
+    if isinstance(trig, dict) and trig.get("type") == "ai-analyst-matrix-chip":
+        if not any(matrix_chip_clicks or []):
+            return no_update, no_update, no_slots, no_update
+        target_mid = int(trig["msg_id"])
+        axis_str = str(trig.get("axis") or "")
+        idx_str = str(trig.get("idx") or "")
+        m_res = configure_message_matrix_view(ctx, target_mid, axis=axis_str, idx=idx_str)
+        if not m_res.ok or not isinstance(m_res.data, dict):
+            return no_update, no_update, no_slots, error_state(title="Không đổi được cấu hình Ma trận", message=m_res.message or "Lỗi cập nhật Ma trận.")
+        if not m_res.data.get("changed"):
+            return no_update, no_update, no_slots, no_update
+        updated_msg = m_res.data["message"]
+        new_state = {**state, "active_msg_id": target_mid}
+        return (
+            new_state,
+            _render_top_toolbar(updated_msg, preferred_view=preferred_view),
+            _slot_updates(target_mid, updated_msg),
+            None,
+        )
+
+    return no_update, no_update, no_slots, no_update
+
+
+@callback(
+    Output("ai-analyst-state-store", "data", allow_duplicate=True),
+    Output("ai-analyst-poll-interval", "disabled", allow_duplicate=True),
+    Output("ai-analyst-live-sig-store", "data", allow_duplicate=True),
+    Output("ai-analyst-sql-slider", "className"),
+    Output("ai-analyst-session-list-wrap", "children"),
+    Output("ai-analyst-top-toolbar-host", "children", allow_duplicate=True),
+    Output("ai-analyst-messages-history", "children", allow_duplicate=True),
+    Output("ai-analyst-live-progress-host", "children", allow_duplicate=True),
+    Output("ai-analyst-panel-sql", "children", allow_duplicate=True),
+    Output("ai-analyst-btn-retest", "disabled"),
+    Output("ai-analyst-btn-send", "disabled"),
+    Output("ai-analyst-chat-feedback", "children", allow_duplicate=True),
+    Output("ai-analyst-question-input", "value"),
+    Input("ai-analyst-btn-new-session", "n_clicks"),
+    Input("ai-analyst-btn-send", "n_clicks"),
+    Input("ai-analyst-job-done-seq", "data"),
+    Input("ai-analyst-btn-retest", "n_clicks"),
     Input({"type": "ai-analyst-select-session", "session_id": ALL}, "n_clicks"),
     Input({"type": "ai-analyst-del-session", "session_id": ALL}, "n_clicks"),
     Input({"type": "ai-analyst-inspect-msg", "msg_id": ALL}, "n_clicks"),
-    Input({"type": "ai-analyst-table-page", "msg_id": ALL, "dir": ALL}, "n_clicks"),
-    Input({"type": "ai-analyst-matrix-chip", "msg_id": ALL, "axis": ALL, "idx": ALL}, "n_clicks"),
     State("ai-analyst-state-store", "data"),
     State("ai-analyst-model-select", "value"),
     State("ai-analyst-ollama-select", "value"),
@@ -2109,23 +2593,12 @@ def on_fields_modal_action(
 )
 def on_analyst_action(
     _new_clicks: int | None,
-    _toggle_sidebar_clicks: int | None,
-    _toggle_slider_clicks: int | None,
-    _close_slider_clicks: int | None,
     _send_clicks: int | None,
-    _poll_intervals: int | None,
+    _job_done_seq: int | None,
     _retest_clicks: int | None,
-    _tb_bar: int | None,
-    _tb_line: int | None,
-    _tb_pie: int | None,
-    _tb_table: int | None,
-    _tb_matrix: int | None,
-    _tb_kpi: int | None,
     sel_sess_clicks: list[int | None],
     del_sess_clicks: list[int | None],
     inspect_msg_clicks: list[int | None],
-    table_page_clicks: list[int | None],
-    matrix_chip_clicks: list[int | None] | None = None,
     state_data: dict[str, Any] | None = None,
     model_val: str | None = None,
     ollama_val: str | None = None,
@@ -2142,69 +2615,12 @@ def on_analyst_action(
     sess_id: int | None = state.get("session_id")
     active_msg_id: int | None = state.get("active_msg_id")
     running_msg_id: int | None = state.get("running_msg_id")
-    sidebar_open: bool = bool(state.get("sidebar_open", True))
-    slider_open: bool = bool(state.get("slider_open", False))
     preferred_view: str = str(state.get("preferred_view") or "table").lower()
     table_pages: dict[str, int] = {str(k): int(v) for k, v in dict(state.get("table_pages") or {}).items()}
     live_user_msg: dict[str, Any] | None = state.get("live_user_msg")
     feedback: Any = None
     clear_q: Any = no_update
     draft_new = False
-
-    if trig == "ai-analyst-btn-toggle-sidebar":
-        sidebar_open = not sidebar_open
-        new_state = {**state, "sidebar_open": sidebar_open}
-        sb_cls = "ai-analyst-sidebar" if sidebar_open else "ai-analyst-sidebar ai-analyst-sidebar-closed"
-        return (new_state, no_update, sb_cls, no_update, no_update, no_update, no_update, no_update, no_update, no_update, no_update, no_update, no_update)
-
-    if trig == "ai-analyst-btn-toggle-sql-slider":
-        slider_open = not slider_open
-        new_state = {**state, "slider_open": slider_open}
-        sl_cls = "ai-analyst-sql-slider" if slider_open else "ai-analyst-sql-slider ai-analyst-slider-closed"
-        return (new_state, no_update, no_update, sl_cls, no_update, no_update, no_update, no_update, no_update, no_update, no_update, no_update, no_update)
-
-    if trig == "ai-analyst-btn-close-sql-slider":
-        new_state = {**state, "slider_open": False}
-        return (
-            new_state,
-            no_update,
-            no_update,
-            "ai-analyst-sql-slider ai-analyst-slider-closed",
-            no_update,
-            no_update,
-            no_update,
-            no_update,
-            no_update,
-            no_update,
-            no_update,
-            no_update,
-            no_update,
-        )
-
-    # Nhánh poll nhẹ: CHỈ đọc 1 dòng message đang chạy & cập nhật #ai-analyst-live-progress-host,
-    # tuyệt đối không load lại danh sách phiên hay vẽ lại bảng/biểu đồ cũ khi đang chờ Ollama.
-    if trig == "ai-analyst-poll-interval":
-        if running_msg_id is None:
-            return (no_update, True, no_update, no_update, no_update, no_update, no_update, None, no_update, no_update, False, no_update, no_update)
-        pres = get_running_message_progress(ctx, int(running_msg_id))
-        if pres.ok and isinstance(pres.data, dict) and str(pres.data.get("status") or "") == "RUNNING":
-            live_msg = pres.data
-            live_dom = _render_live_progress_bubbles(live_user_msg, live_msg, username=ctx.username)
-            return (
-                no_update,
-                False,
-                no_update,
-                no_update,
-                no_update,
-                no_update,
-                no_update,
-                live_dom,
-                _render_sql_panel(live_msg) if slider_open else no_update,
-                no_update,
-                True,
-                no_update,
-                no_update,
-            )
 
     if trig == "ai-analyst-btn-new-session":
         # Phong cách Gemini / Claude: chỉ đưa về màn hình sẵn sàng, chưa ghi phiên rỗng vào DB
@@ -2298,8 +2714,6 @@ def on_analyst_action(
                 "session_id": sess_id,
                 "active_msg_id": active_msg_id,
                 "running_msg_id": running_msg_id,
-                "sidebar_open": sidebar_open,
-                "slider_open": slider_open,
                 "preferred_view": preferred_view,
                 "table_pages": table_pages,
                 "live_user_msg": live_user_msg,
@@ -2316,34 +2730,24 @@ def on_analyst_action(
             return (
                 new_state_fast,
                 False,
-                no_update,
+                _trace_poll_signature(live_asst_msg),
                 no_update,
                 sb_update,
                 no_update,
                 hist_update,
                 _render_live_progress_bubbles(live_user_msg, live_asst_msg, username=ctx.username),
-                _render_sql_panel(live_asst_msg) if slider_open else no_update,
+                _render_sql_panel(live_asst_msg),
                 True,
                 True,
                 None,
                 "",
             )
 
-    elif isinstance(trig, str) and trig.startswith("ai-analyst-tb-view-"):
-        target_mode = trig.removeprefix("ai-analyst-tb-view-")
-        if target_mode in ("table", "matrix", "bar", "line", "pie", "kpi"):
-            preferred_view = target_mode
-            if active_msg_id:
-                switch_message_chart_view(ctx, int(active_msg_id), target_mode)
-            if not sess_id:
-                draft_new = True
-
     elif isinstance(trig, dict) and trig.get("type") == "ai-analyst-inspect-msg":
         if not any(inspect_msg_clicks or []):
             return (no_update,) * 13
         target_mid = int(trig["msg_id"])
         active_msg_id = target_mid
-        slider_open = True
         inspected_msg: dict[str, Any] | None = None
         messages_insp: list[dict[str, Any]] = []
         if sess_id:
@@ -2351,7 +2755,7 @@ def on_analyst_action(
             if det_insp.ok and isinstance(det_insp.data, dict):
                 messages_insp = list(det_insp.data.get("messages") or [])
                 inspected_msg = next((m for m in messages_insp if int(m["id"]) == target_mid), None)
-        new_state = {**state, "active_msg_id": active_msg_id, "slider_open": True}
+        new_state = {**state, "active_msg_id": active_msg_id}
         can_retest = not (inspected_msg and inspected_msg.get("intent") and not running_msg_id)
         return (
             new_state,
@@ -2368,39 +2772,6 @@ def on_analyst_action(
             no_update,
             no_update,
         )
-
-    elif isinstance(trig, dict) and trig.get("type") == "ai-analyst-table-page":
-        if not any(table_page_clicks or []):
-            return (no_update,) * 13
-        target_mid = int(trig["msg_id"])
-        cur_p = int(table_pages.get(str(target_mid), 1))
-        target_page = max(1, cur_p - 1) if str(trig.get("dir") or "") == "prev" else cur_p + 1
-        pg_res = get_message_table_page(ctx, target_mid, page=target_page, page_size=_TABLE_PAGE_SIZE)
-        if pg_res.ok and isinstance(pg_res.data, dict):
-            from app.services.ai_analyst import _cache_live_query_result
-
-            _cache_live_query_result(target_mid, ctx.username, pg_res.data)
-            table_pages[str(target_mid)] = int(pg_res.data.get("page") or target_page)
-            active_msg_id = target_mid
-        else:
-            feedback = error_state(title="Không tải được trang", message=pg_res.message or "Lỗi phân trang dữ liệu.")
-
-    elif isinstance(trig, dict) and trig.get("type") == "ai-analyst-matrix-chip":
-        # UI-015: kiểm tra giá trị click thực sự > 0 và bỏ qua no-op khi bấm chip đang active để tránh vòng lặp re-render.
-        trig_items = list(dash.ctx.triggered or [])
-        trig_val = trig_items[0].get("value") if trig_items else None
-        if not trig_val or not any(matrix_chip_clicks or []):
-            return (no_update,) * 13
-        target_mid = int(trig["msg_id"])
-        axis_str = str(trig.get("axis") or "")
-        idx_str = str(trig.get("idx") or "")
-        m_res = configure_message_matrix_view(ctx, target_mid, axis=axis_str, idx=idx_str)
-        if not m_res.ok or not isinstance(m_res.data, dict):
-            err_fb = error_state(title="Không đổi được cấu hình Ma trận", message=m_res.message or "Lỗi cập nhật Ma trận.")
-            return (no_update,) * 11 + (err_fb, no_update)
-        if not m_res.data.get("changed"):
-            return (no_update,) * 13
-        active_msg_id = target_mid
 
     elif trig == "ai-analyst-btn-retest" and active_msg_id and not running_msg_id:
         rres = retest_message(ctx, AiAnalystRetestDTO(msg_id=int(active_msg_id)))
@@ -2450,28 +2821,31 @@ def on_analyst_action(
     if not still_running:
         live_user_msg = None
 
-    sb_cls = "ai-analyst-sidebar" if sidebar_open else "ai-analyst-sidebar ai-analyst-sidebar-closed"
-    sl_cls = "ai-analyst-sql-slider" if slider_open else "ai-analyst-sql-slider ai-analyst-slider-closed"
     new_state = {
         "session_id": final_sess_id,
         "active_msg_id": active_msg_id,
         "running_msg_id": running_msg_id,
-        "sidebar_open": sidebar_open,
-        "slider_open": slider_open,
         "preferred_view": preferred_view,
         "table_pages": table_pages,
         "live_user_msg": live_user_msg,
     }
 
     can_retest = not (active_msg and active_msg.get("intent") and not still_running)
+    cur_samples = _sample_questions_for_model(ctx, model_val)[0] if not messages else None
     return (
         new_state,
         not still_running,
-        sb_cls,
-        sl_cls,
+        no_update,
+        no_update,
         _render_sidebar_sessions(sessions, final_sess_id),
         _render_top_toolbar(active_msg, preferred_view=preferred_view),
-        _render_chat_messages(messages, active_msg_id, user_name=ctx.full_name or ctx.username, username=ctx.username),
+        _render_chat_messages(
+            messages,
+            active_msg_id,
+            user_name=ctx.full_name or ctx.username,
+            username=ctx.username,
+            sample_questions=cur_samples,
+        ),
         None,
         _render_sql_panel(active_msg),
         can_retest,

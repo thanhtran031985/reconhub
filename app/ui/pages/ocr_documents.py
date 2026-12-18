@@ -47,6 +47,7 @@ from app.schemas.approval import (
 )
 from app.schemas.ocr import (
     ALLOWED_OCR_EXTENSIONS,
+    MAX_FALLBACK_MODELS,
     OcrDocReviewUpdateDTO,
     OcrDocTypeCreateDTO,
     OcrDocTypeUpdateDTO,
@@ -59,6 +60,7 @@ from app.schemas.ocr import (
     OcrProviderUpdateDTO,
     OcrValidationRules,
     OllamaExtensionConfig,
+    normalize_fallback_models,
 )
 from app.services.approval_workflow import (
     act_on_approval_step,
@@ -572,6 +574,11 @@ def _render_provider_list_cards(providers: list[dict[str, Any]], selected_id: in
         ]
         if pv.get("is_default"):
             badges.append(dmc.Badge("Mặc định", size="xs", variant="light", color="teal"))
+        if pv.get("enable_sql_reviewer"):
+            badges.append(dmc.Badge("SQL Reviewer", size="xs", variant="light", color="violet"))
+        fb_list = pv.get("fallback_models") or []
+        if fb_list:
+            badges.append(dmc.Badge(f"+{len(fb_list)} fallback", size="xs", variant="light", color="indigo"))
         if not pv.get("is_active", True):
             badges.append(dmc.Badge("Đã tắt", size="xs", variant="light", color="gray"))
         cards.append(
@@ -1922,6 +1929,21 @@ def _build_providers_tab(is_admin_user: bool) -> html.Div:
                                     ),
                                 ],
                             ),
+                            dmc.TagsInput(
+                                id="ocr-pv-fallback-models",
+                                label="Model fallback (khi hết limit)",
+                                description=f"Nhập danh sách theo thứ tự ưu tiên, nhấn Enter hoặc dấu phẩy để tách (tối đa {MAX_FALLBACK_MODELS} model).",
+                                placeholder="Nhập tên model rồi nhấn Enter...",
+                                value=[],
+                                splitChars=[",", ";", "\n"],
+                                acceptValueOnBlur=True,
+                                allowDuplicates=False,
+                                maxTags=MAX_FALLBACK_MODELS,
+                                clearable=True,
+                                size="xs",
+                                disabled=disabled_edit,
+                                className="ocr-mono-input",
+                            ),
                             dmc.PasswordInput(
                                 id="ocr-pv-api-key",
                                 label="API Key (mã hóa Fernet khi lưu)",
@@ -1988,6 +2010,15 @@ def _build_providers_tab(is_admin_user: bool) -> html.Div:
                                             label="Đang kích hoạt",
                                             size="xs",
                                             checked=True,
+                                            disabled=disabled_edit,
+                                        )
+                                    ),
+                                    _inline_switch(
+                                        dmc.Switch(
+                                            id="ocr-pv-enable-sql-reviewer",
+                                            label="Planner + Chuyên gia SQL Reviewer",
+                                            size="xs",
+                                            checked=False,
                                             disabled=disabled_edit,
                                         )
                                     ),
@@ -5267,6 +5298,7 @@ def select_provider_card(
     Output("ocr-pv-exec-mode", "value"),
     Output("ocr-pv-base-url", "value"),
     Output("ocr-pv-model-name", "value"),
+    Output("ocr-pv-fallback-models", "value"),
     Output("ocr-pv-thinking-level", "value"),
     Output("ocr-pv-api-key", "value"),
     Output("ocr-pv-api-key", "placeholder"),
@@ -5276,6 +5308,7 @@ def select_provider_card(
     Output("ocr-pv-allow-private", "checked"),
     Output("ocr-pv-is-default", "checked"),
     Output("ocr-pv-is-active", "checked"),
+    Output("ocr-pv-enable-sql-reviewer", "checked"),
     Output("ocr-pv-ollama-keep-alive", "value"),
     Output("ocr-pv-ollama-privacy", "checked"),
     Output("ocr-pv-ollama-vision-fallback", "checked"),
@@ -5299,6 +5332,7 @@ def populate_provider_form(
             "TEXT_ONLY",
             "",
             "",
+            [],
             "auto",
             "",
             "Nhập API Key mới",
@@ -5308,6 +5342,7 @@ def populate_provider_form(
             False,
             False,
             True,
+            False,
             "10m",
             True,
             True,
@@ -5332,6 +5367,10 @@ def populate_provider_form(
         str(target.get("exec_mode") or "TEXT_ONLY"),
         str(target.get("base_url") or ""),
         str(target.get("model_name") or ""),
+        normalize_fallback_models(
+            target.get("fallback_models") or extra.get("fallback_models"),
+            primary_model=str(target.get("model_name") or ""),
+        ),
         str(target.get("thinking_level") or "auto"),
         "",
         key_placeholder,
@@ -5341,6 +5380,7 @@ def populate_provider_form(
         bool(target.get("allow_private_net")),
         bool(target.get("is_default")),
         bool(target.get("is_active", True)),
+        bool(target.get("enable_sql_reviewer", extra.get("enable_sql_reviewer", False))),
         keep_alive_val,
         bool(extra.get("local_privacy_mode", True)),
         bool(extra.get("enable_vision_fallback", True)),
@@ -5514,6 +5554,7 @@ def handle_ollama_runtime_actions(
     State("ocr-pv-exec-mode", "value"),
     State("ocr-pv-base-url", "value"),
     State("ocr-pv-model-name", "value"),
+    State("ocr-pv-fallback-models", "value"),
     State("ocr-pv-thinking-level", "value"),
     State("ocr-pv-api-key", "value"),
     State("ocr-pv-headers-json", "value"),
@@ -5522,6 +5563,7 @@ def handle_ollama_runtime_actions(
     State("ocr-pv-allow-private", "checked"),
     State("ocr-pv-is-default", "checked"),
     State("ocr-pv-is-active", "checked"),
+    State("ocr-pv-enable-sql-reviewer", "checked"),
     State("ocr-pv-ollama-keep-alive", "value"),
     State("ocr-pv-ollama-privacy", "checked"),
     State("ocr-pv-ollama-vision-fallback", "checked"),
@@ -5541,6 +5583,7 @@ def handle_provider_crud(
     exec_mode: str | None,
     base_url: str | None,
     model_name: str | None,
+    fallback_models: list[str] | str | None,
     thinking_level: str | None,
     api_key: str | None,
     headers_json_str: str | None,
@@ -5549,6 +5592,7 @@ def handle_provider_crud(
     allow_private: bool | None,
     is_default: bool | None,
     is_active: bool | None,
+    enable_sql_reviewer: bool | None,
     ollama_keep_alive: str | None,
     ollama_privacy: bool | None,
     ollama_vision_fallback: bool | None,
@@ -5572,9 +5616,15 @@ def handle_provider_crud(
         else "auto"
     )
 
-    extra_cfg: dict[str, Any] = {"thinking_level": t_level}
+    clean_fallbacks = normalize_fallback_models(fallback_models, primary_model=model_name)
+    extra_cfg: dict[str, Any] = {
+        "thinking_level": t_level,
+        "enable_sql_reviewer": bool(enable_sql_reviewer),
+        "fallback_models": clean_fallbacks,
+    }
     if p_type == "OLLAMA_LOCAL":
         extra_cfg = {
+            **extra_cfg,
             "local_privacy_mode": True if ollama_privacy is None else bool(ollama_privacy),
             "enable_vision_fallback": True if ollama_vision_fallback is None else bool(ollama_vision_fallback),
             "auto_lightweight_fallback": True if ollama_lightweight_fallback is None else bool(ollama_lightweight_fallback),
@@ -5651,6 +5701,8 @@ def handle_provider_crud(
                 priority=int(priority or 10),
                 allow_private_net=bool(allow_private),
                 thinking_level=t_level,
+                enable_sql_reviewer=bool(enable_sql_reviewer),
+                fallback_models=clean_fallbacks,
                 extra_config=merged_extra,
                 is_default=bool(is_default),
                 is_active=bool(is_active),
@@ -5678,6 +5730,8 @@ def handle_provider_crud(
             priority=int(priority or 10),
             allow_private_net=bool(allow_private),
             thinking_level=t_level,
+            enable_sql_reviewer=bool(enable_sql_reviewer),
+            fallback_models=clean_fallbacks,
             extra_config=extra_cfg,
             is_default=bool(is_default),
             is_active=bool(is_active),
