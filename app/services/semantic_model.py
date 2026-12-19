@@ -328,17 +328,18 @@ def load_version_bundle(conn: Connection, version_id: int) -> dict[str, Any]:
     table_ids = [int(t["ID"]) for t in table_rows]
     fields_by_table: dict[int, list[dict[str, Any]]] = {tid: [] for tid in table_ids}
     if table_ids:
-        field_rows = (
-            conn.execute(
-                select(recon_rpt_model_field)
-                .where(recon_rpt_model_field.c.TABLE_ID.in_(table_ids))
-                .order_by(recon_rpt_model_field.c.DISPLAY_ORDER, recon_rpt_model_field.c.ID)
+        for batch in chunked_ints(table_ids):
+            field_rows = (
+                conn.execute(
+                    select(recon_rpt_model_field)
+                    .where(recon_rpt_model_field.c.TABLE_ID.in_(batch))
+                    .order_by(recon_rpt_model_field.c.DISPLAY_ORDER, recon_rpt_model_field.c.ID)
+                )
+                .mappings()
+                .all()
             )
-            .mappings()
-            .all()
-        )
-        for fr in field_rows:
-            fields_by_table[int(fr["TABLE_ID"])].append(_field_dict(fr))
+            for fr in field_rows:
+                fields_by_table[int(fr["TABLE_ID"])].append(_field_dict(fr))
 
     tables = [_table_dict(tr, fields_by_table.get(int(tr["ID"]), [])) for tr in table_rows]
     _remap_tables_runtime_owner(tables, ds_info, is_fallback_ds)
@@ -817,6 +818,54 @@ def get_model_version_detail(ctx: Ctx, version_id: int) -> dict[str, Any]:
     engine = get_recon_engine()
     with engine.connect() as conn:
         return load_version_bundle(conn, version_id)
+
+
+@service
+@requires_menu("report_model")
+def get_model_studio_bundle(ctx: Ctx, model_id: int) -> dict[str, Any]:
+    """Nạp gói phiên bản hiển thị cho Model Studio trong 1 connection DB duy nhất.
+
+    Ưu tiên Draft/Validated đang mở; nếu không giữ nguyên ACTIVE chỉ đọc; nếu model
+    chưa có version nào (chưa archived) thì tạo Draft qua ``open_or_create_draft``.
+    """
+    engine = get_recon_engine()
+    need_create_draft = False
+    with engine.connect() as conn:
+        model = _load_model_row(conn, model_id)
+        vers = (
+            conn.execute(
+                select(recon_rpt_model_ver)
+                .where(recon_rpt_model_ver.c.MODEL_ID == model_id)
+                .order_by(recon_rpt_model_ver.c.VERSION_NO.desc())
+            )
+            .mappings()
+            .all()
+        )
+        target_vid: int | None = None
+        if model["IS_ARCHIVED"] != "Y":
+            draft_row = next(
+                (v for v in vers if str(v["STATUS"] or "").upper() in ("DRAFT", "VALIDATED")),
+                None,
+            )
+            if draft_row is not None:
+                target_vid = int(draft_row["ID"])
+            elif model["ACTIVE_VERSION_ID"] is not None:
+                target_vid = int(model["ACTIVE_VERSION_ID"])
+            else:
+                need_create_draft = True
+        else:
+            if not vers:
+                raise ServiceError(ErrorCode.NOT_FOUND, "Mô hình chưa có phiên bản.")
+            target_vid = int(model["ACTIVE_VERSION_ID"] or vers[0]["ID"])
+
+        if target_vid is not None:
+            return load_version_bundle(conn, target_vid)
+
+    assert need_create_draft
+    res = open_or_create_draft(ctx, model_id)
+    if not res.ok or not res.data:
+        raise ServiceError(res.code or ErrorCode.INTERNAL_ERROR, res.message or "Không mở được bản nháp mô hình.")
+    return dict(res.data)
 
 
 @service

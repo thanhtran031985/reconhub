@@ -42,6 +42,7 @@ from app.services.inbound_api import (
     dry_run_inbound_api,
     get_inbound_api,
     get_inbound_log_detail,
+    get_inbound_studio_bundle,
     list_inbound_apis,
     list_inbound_logs,
     list_inbound_studio_metadata,
@@ -627,29 +628,30 @@ def layout(**_: Any) -> Any:
     can_operate = perms["can_operate"]
     is_admin_user = perms["is_admin"]
 
-    # Tải dữ liệu khởi tạo an toàn
-    meta_res = list_inbound_studio_metadata(ctx)
+    # Tải trọn gói dữ liệu Tab 1 trong 1 kết nối DB duy nhất (giảm overhead NullPool SQLite)
+    bundle_res = get_inbound_studio_bundle(ctx)
+    bundle_data: Mapping[str, Any] = bundle_res.data if bundle_res.ok and isinstance(bundle_res.data, Mapping) else {}
+    raw_meta = bundle_data.get("metadata")
     meta_data: dict[str, Any] = (
-        dict(meta_res.data)
-        if meta_res.ok and isinstance(meta_res.data, Mapping)
+        dict(raw_meta)
+        if isinstance(raw_meta, Mapping)
         else {"datasets": [], "lookup_types": [], "hooks": []}
     )
     dataset_map = _dataset_map_from_meta(meta_data)
 
-    apis_res = list_inbound_apis(ctx)
-    apis_raw = list(apis_res.data or []) if apis_res.ok and isinstance(apis_res.data, list) else []
+    raw_apis = bundle_data.get("apis")
+    apis_raw = list(raw_apis) if isinstance(raw_apis, list) else []
     api_rows = _normalize_api_grid_rows(apis_raw)
     api_select_opts = _build_api_select_options(apis_raw, include_all=False)
     api_filter_opts = _build_api_select_options(apis_raw, include_all=True)
 
     initial_api_id: int | None = int(apis_raw[0]["id"]) if apis_raw else None
     initial_api_detail: dict[str, Any] = _blank_api_detail()
-    if initial_api_id is not None:
-        det_res = get_inbound_api(ctx, initial_api_id)
-        if det_res.ok and isinstance(det_res.data, Mapping):
-            sanitized = _strip_api_secrets(det_res.data)
-            if sanitized is not None:
-                initial_api_detail = sanitized
+    raw_initial_api = bundle_data.get("initial_api")
+    if isinstance(raw_initial_api, Mapping):
+        sanitized = _strip_api_secrets(raw_initial_api)
+        if sanitized is not None:
+            initial_api_detail = sanitized
 
     initial_rules = _normalize_rules_dict(initial_api_detail.get("validation_rules"))
     initial_targets = list(initial_api_detail.get("targets") or [])
@@ -672,16 +674,10 @@ def layout(**_: Any) -> Any:
     dr_preset_opts, dr_preset_val, dr_method_val, dr_payload_val = _preset_select_options(initial_dr_api_code)
     initial_dr_active = bool(initial_api_detail.get("is_active", False)) and initial_api_id is not None
 
-    # Tab 3 khởi tạo
-    logs_res = list_inbound_logs(ctx, limit=100)
-    logs_raw = list(logs_res.data or []) if logs_res.ok and isinstance(logs_res.data, list) else []
-    log_rows = _normalize_log_grid_rows(logs_raw)
-    initial_log_id: int | None = int(logs_raw[0]["id"]) if logs_raw else None
+    # Tab 3 (Nhật ký & Hàng đợi): lazy-load khi người dùng chuyển sang tab logs
+    log_rows: list[dict[str, Any]] = []
+    initial_log_id: int | None = None
     initial_log_detail: dict[str, Any] | None = None
-    if initial_log_id is not None:
-        ld_res = get_inbound_log_detail(ctx, initial_log_id)
-        if ld_res.ok and isinstance(ld_res.data, Mapping):
-            initial_log_detail = dict(ld_res.data)
 
     # Header 1 hàng gọn chuẩn Fluent Compact
     header_actions: list[Any] = [
@@ -1718,7 +1714,7 @@ def layout(**_: Any) -> Any:
             ),
             dcc.Store(
                 id="ia-logs-grid-store",
-                data={"rows": log_rows, "selected_id": initial_log_id},
+                data={"rows": log_rows, "selected_id": initial_log_id, "loaded": False},
             ),
             dcc.Store(id="ia-api-row-action-trigger", data=None),
             dcc.Store(id="ia-log-row-action-trigger", data=None),
@@ -1785,14 +1781,15 @@ clientside_callback(
     """
     function(apisPayload, logsPayload, activeTab) {
         function syncAll() {
+            var tab = activeTab || "config";
             if (window.inboundApiListCtrl && apisPayload && Array.isArray(apisPayload.rows)) {
                 window.inboundApiListCtrl.mountOrUpdate(apisPayload);
             }
-            if (window.inboundApiLogsCtrl && logsPayload && Array.isArray(logsPayload.rows)) {
+            if (tab === "logs" && window.inboundApiLogsCtrl && logsPayload && Array.isArray(logsPayload.rows) && logsPayload.loaded !== false) {
                 window.inboundApiLogsCtrl.mountOrUpdate(logsPayload);
             }
             if (typeof window.reconInboundRedrawActive === "function") {
-                window.reconInboundRedrawActive(activeTab || "config");
+                window.reconInboundRedrawActive(tab);
             }
         }
         if (window.reconLazy && typeof window.reconLazy.ensureTabulator === "function") {
@@ -2975,28 +2972,40 @@ def cb_clear_log_filters(n_clicks: int | None) -> tuple[Any, Any, Any, Any]:
     Input("ia-btn-log-apply", "n_clicks"),
     Input("ia-btn-log-clear", "n_clicks"),
     Input("ia-refresh-nonce", "data"),
+    Input("ia-main-tabs", "value"),
     State("ia-log-filter-api", "value"),
     State("ia-log-filter-status", "value"),
     State("ia-log-filter-from", "value"),
     State("ia-log-filter-to", "value"),
     State("ia-selected-log-id-store", "data"),
+    State("ia-logs-grid-store", "data"),
     prevent_initial_call=True,
 )
 def cb_load_logs_grid(
     _apply_clicks: int | None,
     _clear_clicks: int | None,
     _nonce: int | None,
+    active_tab: str | None,
     api_id_raw: str | None,
     status_raw: str | None,
     date_from: str | None,
     date_to: str | None,
     selected_log_id: int | None,
+    logs_store: Mapping[str, Any] | None = None,
 ) -> tuple[Any, Any]:
+    trig = dash_ctx.triggered_id
+    already_loaded = bool((logs_store or {}).get("loaded", False))
+    if trig == "ia-main-tabs":
+        if active_tab != "logs" or already_loaded:
+            return no_update, no_update
+    elif trig == "ia-refresh-nonce" and active_tab != "logs" and not already_loaded:
+        return no_update, no_update
+
     ctx = get_current_ctx()
     if ctx is None:
         return no_update, no_update
 
-    is_clear = dash_ctx.triggered_id == "ia-btn-log-clear"
+    is_clear = trig == "ia-btn-log-clear"
     eff_api_id: int | None = None
     if not is_clear and api_id_raw and str(api_id_raw).strip().isdigit():
         eff_api_id = int(str(api_id_raw).strip())
@@ -3019,7 +3028,7 @@ def cb_load_logs_grid(
     row_ids = [r["id"] for r in rows]
     next_sel = selected_log_id if selected_log_id in row_ids else (row_ids[0] if row_ids else None)
     sel_out: Any = no_update if next_sel == selected_log_id else next_sel
-    return {"rows": rows, "selected_id": next_sel}, sel_out
+    return {"rows": rows, "selected_id": next_sel, "loaded": True}, sel_out
 
 
 @callback(

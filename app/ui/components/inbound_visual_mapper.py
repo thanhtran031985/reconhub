@@ -610,27 +610,6 @@ def render_inbound_visual_mapper_modal() -> html.Div:
 # ---------------------------------------------------------------------------
 
 
-@callback(
-    Output("ivm-modal", "opened", allow_duplicate=True),
-    Output("ivm-init-store", "data"),
-    Output("ivm-btn-apply", "disabled"),
-    Output("ivm-preview-method", "value"),
-    Input("ia-btn-open-visual-mapper", "n_clicks"),
-    Input({"type": "ia-mv-open-target-btn", "idx": ALL}, "n_clicks"),
-    State("ia-selected-api-store", "data"),
-    State("ia-rules-store", "data"),
-    State("ia-targets-store", "data"),
-    State("ia-post-action-store", "data"),
-    State("ia-meta-store", "data"),
-    State("ia-perms-store", "data"),
-    State("ia-f-code", "value"),
-    State("ia-f-delete-policy", "value"),
-    State("ia-f-event-version-col", "value"),
-    State("ia-f-action-mode", "value"),
-    State("ia-f-action-field", "value"),
-    State("ia-f-default-action", "value"),
-    prevent_initial_call=True,
-)
 def cb_open_visual_mapper_modal(
     open_clicks: int | None,
     _target_clicks: list[int | None] | None,
@@ -710,6 +689,113 @@ def cb_open_visual_mapper_modal(
     return True, init_payload, locked, "POST"
 
 
+# Tách callback tĩnh và callback pattern-matching ALL (CAND-UI-005)
+@callback(
+    Output("ivm-modal", "opened", allow_duplicate=True),
+    Output("ivm-init-store", "data", allow_duplicate=True),
+    Output("ivm-btn-apply", "disabled", allow_duplicate=True),
+    Output("ivm-preview-method", "value", allow_duplicate=True),
+    Input("ia-btn-open-visual-mapper", "n_clicks"),
+    State("ia-selected-api-store", "data"),
+    State("ia-rules-store", "data"),
+    State("ia-targets-store", "data"),
+    State("ia-post-action-store", "data"),
+    State("ia-meta-store", "data"),
+    State("ia-perms-store", "data"),
+    State("ia-f-code", "value"),
+    State("ia-f-delete-policy", "value"),
+    State("ia-f-event-version-col", "value"),
+    State("ia-f-action-mode", "value"),
+    State("ia-f-action-field", "value"),
+    State("ia-f-default-action", "value"),
+    prevent_initial_call=True,
+)
+def _cb_open_visual_mapper_static(
+    open_clicks: int | None,
+    detail: Mapping[str, Any] | None,
+    rules: Mapping[str, Any] | None,
+    targets: Sequence[Mapping[str, Any]] | None,
+    post_action: Mapping[str, Any] | None,
+    meta: Mapping[str, Any] | None,
+    perms: Mapping[str, Any] | None,
+    code_val: str | None,
+    delete_policy_val: str | None,
+    ev_col_val: str | None,
+    action_mode_val: str | None,
+    action_field_val: str | None,
+    default_action_val: str | None,
+) -> tuple[Any, Any, Any, Any]:
+    return cb_open_visual_mapper_modal(
+        open_clicks,
+        None,
+        detail,
+        rules,
+        targets,
+        post_action,
+        meta,
+        perms,
+        code_val,
+        delete_policy_val,
+        ev_col_val,
+        action_mode_val,
+        action_field_val,
+        default_action_val,
+    )
+
+
+@callback(
+    Output("ivm-modal", "opened", allow_duplicate=True),
+    Output("ivm-init-store", "data", allow_duplicate=True),
+    Output("ivm-btn-apply", "disabled", allow_duplicate=True),
+    Output("ivm-preview-method", "value", allow_duplicate=True),
+    Input({"type": "ia-mv-open-target-btn", "idx": ALL}, "n_clicks"),
+    State("ia-selected-api-store", "data"),
+    State("ia-rules-store", "data"),
+    State("ia-targets-store", "data"),
+    State("ia-post-action-store", "data"),
+    State("ia-meta-store", "data"),
+    State("ia-perms-store", "data"),
+    State("ia-f-code", "value"),
+    State("ia-f-delete-policy", "value"),
+    State("ia-f-event-version-col", "value"),
+    State("ia-f-action-mode", "value"),
+    State("ia-f-action-field", "value"),
+    State("ia-f-default-action", "value"),
+    prevent_initial_call=True,
+)
+def _cb_open_visual_mapper_target(
+    target_clicks: list[int | None] | None,
+    detail: Mapping[str, Any] | None,
+    rules: Mapping[str, Any] | None,
+    targets: Sequence[Mapping[str, Any]] | None,
+    post_action: Mapping[str, Any] | None,
+    meta: Mapping[str, Any] | None,
+    perms: Mapping[str, Any] | None,
+    code_val: str | None,
+    delete_policy_val: str | None,
+    ev_col_val: str | None,
+    action_mode_val: str | None,
+    action_field_val: str | None,
+    default_action_val: str | None,
+) -> tuple[Any, Any, Any, Any]:
+    return cb_open_visual_mapper_modal(
+        None,
+        target_clicks,
+        detail,
+        rules,
+        targets,
+        post_action,
+        meta,
+        perms,
+        code_val,
+        delete_policy_val,
+        ev_col_val,
+        action_mode_val,
+        action_field_val,
+        default_action_val,
+    )
+
+
 clientside_callback(
     """
     function(initData) {
@@ -746,6 +832,7 @@ clientside_callback(
     Input("ivm-btn-run-preview", "n_clicks"),
     State("ivm-latest-draft-store", "data"),
     State("ivm-preview-method", "value"),
+    State("ivm-modal", "opened"),
     prevent_initial_call=True,
 )
 def cb_run_visual_mapper_live_preview(
@@ -753,7 +840,10 @@ def cb_run_visual_mapper_live_preview(
     _run_clicks: int | None,
     latest_draft: Mapping[str, Any] | None,
     method_val: str | None,
+    modal_opened: bool | None = True,
 ) -> Any:
+    if not modal_opened:
+        return no_update
     ctx = get_current_ctx()
     if ctx is None:
         return no_update

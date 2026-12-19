@@ -50,6 +50,7 @@ R = TypeVar("R")
 _REVISION_CACHE: dict[str, Any] = {"value": 0, "at": 0.0}
 _REVISION_TTL_S = 1.0
 _MENUS_CACHE: dict[tuple[int, int], tuple[set[str], float]] = {}
+_ROLES_CACHE: dict[tuple[str, int, int], tuple[bool, bool, set[str], float]] = {}
 _MENUS_TTL_S = 5.0
 _TABLES_EXIST_CACHE: dict[str, bool] = {}
 _CACHE_CLEAR_HOOKS: list[Callable[[], None]] = []
@@ -75,6 +76,7 @@ def clear_perm_cache() -> None:
     _REVISION_CACHE["value"] = 0
     _REVISION_CACHE["at"] = 0.0
     _MENUS_CACHE.clear()
+    _ROLES_CACHE.clear()
     _TABLES_EXIST_CACHE.clear()
     for hook in list(_CACHE_CLEAR_HOOKS):
         try:
@@ -229,6 +231,20 @@ def bump_perm_revision(conn: Connection, actor: str = "system") -> int:
     return revision
 
 
+def _cached_active_user_roles(engine: Engine, user_id: int) -> tuple[bool, bool, set[str]]:
+    """Cache kết quả ``_query_active_user_roles`` theo ``(engine_key, user_id, PERM_REVISION)`` trong 5 giây."""
+    revision = get_perm_revision(engine)
+    key = (engine_cache_key(engine), int(user_id), revision)
+    now = time.monotonic()
+    cached = _ROLES_CACHE.get(key)
+    if cached is not None and now - cached[3] < _MENUS_TTL_S:
+        return cached[0], cached[1], set(cached[2])
+    with engine.connect() as conn:
+        exists, active, roles = _query_active_user_roles(conn, int(user_id))
+    _ROLES_CACHE[key] = (exists, active, set(roles), now)
+    return exists, active, roles
+
+
 def user_role_codes(ctx: Ctx | None, engine: Engine | None = None) -> set[str]:
     """Mã các vai trò đang kích hoạt của user, tra từ DB (không dùng phiên).
 
@@ -240,8 +256,7 @@ def user_role_codes(ctx: Ctx | None, engine: Engine | None = None) -> set[str]:
     engine = engine or get_recon_engine()
     if not _tables_exist(engine):
         return {str(r) for r in ctx.roles}
-    with engine.connect() as conn:
-        exists, active, roles = _query_active_user_roles(conn, int(ctx.user_id))
+    exists, active, roles = _cached_active_user_roles(engine, int(ctx.user_id))
     if not exists:
         return {str(r) for r in ctx.roles}
     if not active:
@@ -297,8 +312,7 @@ def is_admin(ctx: Ctx | None, engine: Engine | None = None) -> bool:
     engine = engine or get_recon_engine()
     if not _tables_exist(engine):
         return ctx.has_role("ADMIN")
-    with engine.connect() as conn:
-        exists, active, roles = _query_active_user_roles(conn, int(ctx.user_id))
+    exists, active, roles = _cached_active_user_roles(engine, int(ctx.user_id))
     if not exists:
         return ctx.has_role("ADMIN")
     if not active:

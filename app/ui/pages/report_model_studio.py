@@ -7,7 +7,7 @@ from typing import Any
 
 import dash
 import dash_mantine_components as dmc
-from dash import ALL, Input, Output, State, callback, clientside_callback, dcc, html
+from dash import ALL, ClientsideFunction, Input, Output, State, callback, clientside_callback, dcc, html
 from dash.exceptions import PreventUpdate
 from dash_iconify import DashIconify
 
@@ -21,7 +21,7 @@ from app.services.semantic_model import (
     delete_rls_policy,
     diff_model_versions,
     discover_source_objects,
-    get_model,
+    get_model_studio_bundle,
     get_model_version_detail,
     impact_analysis,
     open_or_create_draft,
@@ -103,39 +103,10 @@ def _fmt_int(val: int | None) -> str:
 
 def load_studio_bundle(ctx: Ctx, model_id: int) -> tuple[dict[str, Any] | None, str | None]:
     """Tải phiên bản hiển thị cho Model Studio: ưu tiên Draft/Validated đang mở, nếu không giữ nguyên ACTIVE chỉ đọc."""
-    model_res = get_model(ctx, model_id)
-    if not model_res.ok or not model_res.data:
-        return None, model_res.message or "Không tìm thấy mô hình."
-    model = model_res.data
-    versions = list(model.get("versions") or [])
-
-    if not model.get("is_archived"):
-        draft_ver = model.get("draft_version")
-        if isinstance(draft_ver, dict) and draft_ver.get("id"):
-            ver_res = get_model_version_detail(ctx, int(draft_ver["id"]))
-            if ver_res.ok and ver_res.data:
-                return ver_res.data, None
-            return None, ver_res.message or "Không tải được bản nháp mô hình."
-
-        active_vid = model.get("active_version_id")
-        if active_vid:
-            ver_res = get_model_version_detail(ctx, int(active_vid))
-            if ver_res.ok and ver_res.data:
-                return ver_res.data, None
-            return None, ver_res.message or "Không tải được phiên bản đang hoạt động."
-
-        draft_res = open_or_create_draft(ctx, model_id)
-        if draft_res.ok and draft_res.data:
-            return draft_res.data, None
-        return None, draft_res.message or "Không mở được bản nháp mô hình."
-
-    if not versions:
-        return None, "Mô hình chưa có phiên bản."
-    ver_id = int(model.get("active_version_id") or versions[0]["id"])
-    ver_res = get_model_version_detail(ctx, ver_id)
-    if not ver_res.ok or not ver_res.data:
-        return None, ver_res.message or "Không tải được phiên bản mô hình."
-    return ver_res.data, None
+    res = get_model_studio_bundle(ctx, model_id)
+    if not res.ok or not res.data:
+        return None, res.message or "Không tìm thấy mô hình."
+    return res.data, None
 
 
 def render_studio_header(
@@ -419,19 +390,19 @@ def render_explorer_panel(
                     )
                     col_rows.append(
                         html.Button(
-                            dmc.Group(
+                            html.Span(
                                 [
                                     DashIconify(icon=icon_name, width=12),
-                                    dmc.Text(
+                                    html.Span(
                                         str(fld.get("source_column") or fld.get("field_code")),
-                                        size="xs",
-                                        className="rh-code",
-                                        style={"flex": 1, "overflow": "hidden", "textOverflow": "ellipsis", "whiteSpace": "nowrap"},
+                                        className="rh-code rms-exp-col-name",
                                     ),
-                                    dmc.Text(str(fld.get("data_type") or ""), size="xs", c="dimmed"),
+                                    html.Span(
+                                        str(fld.get("data_type") or ""),
+                                        className="rms-exp-col-type",
+                                    ),
                                 ],
-                                gap=6,
-                                style={"width": "100%", "minWidth": 0, "flexWrap": "nowrap"},
+                                className="rms-exp-col-row",
                             ),
                             id={"type": "rms-exp-field-btn", "id": fid, "table_id": tid},
                             className=f_cls,
@@ -644,6 +615,7 @@ def render_canvas_panel(
     selection: dict[str, Any] | None = None,
     zoom: float = 1.0,
     focus_token: str = "",
+    render_inner: bool = True,
 ) -> Any:
     """Dựng vùng Canvas Model Studio (Toolbar + Container HTML/SVG)."""
     toolbar = html.Div(
@@ -731,7 +703,11 @@ def render_canvas_panel(
         className="rms-canvas-toolbar",
     )
 
-    canvas_inner = render_model_canvas_inner(bundle, selection=selection, zoom=zoom, focus_token=focus_token)
+    canvas_inner = (
+        render_model_canvas_inner(bundle, selection=selection, zoom=zoom, focus_token=focus_token)
+        if render_inner
+        else None
+    )
 
     return html.Div(
         [
@@ -1047,11 +1023,11 @@ def layout(model_id: str | None = None) -> Any:
             dcc.Store(id="rms-layout-history-store", data=[]),
             dcc.Store(id="rms-drag-pos-store", data=None),
             dcc.Store(id="rms-connect-draft-store", data=None),
-            dcc.Store(id="rms-canvas-click-store", data=None),
-            dcc.Store(id="rms-canvas-dblclick-store", data=None),
             dcc.Store(id="rms-del-target-store", data=None),
             dcc.Store(id="rms-val-issues-store", data=[]),
             dcc.Store(id="rms-focus-seq-store", data=0),
+            html.Div(id="rms-js-sink-explorer", style={"display": "none"}),
+            html.Div(id="rms-js-sink-canvas", style={"display": "none"}),
             dmc.NotificationContainer(id="rms-studio-notif", position="top-right", **{"aria-live": "polite"}),
             html.Div(render_studio_header(bundle, dirty=False), id="rms-header-wrap"),
             html.Div(
@@ -1096,7 +1072,6 @@ def layout(model_id: str | None = None) -> Any:
                                 style={"borderBottom": "1px solid var(--line)"},
                             ),
                             html.Div(
-                                render_explorer_panel(bundle, selection=None, query="", expanded_tables=[]),
                                 id="rms-explorer-body",
                                 className="rms-explorer-scroll",
                             ),
@@ -1105,7 +1080,7 @@ def layout(model_id: str | None = None) -> Any:
                         className="rms-explorer",
                     ),
                     html.Div(
-                        render_canvas_panel(bundle, selection=None, zoom=1.0),
+                        render_canvas_panel(bundle, selection=None, zoom=1.0, render_inner=False),
                         id="rms-canvas-wrap",
                         className="rms-canvas-col",
                     ),
@@ -1165,7 +1140,7 @@ def layout(model_id: str | None = None) -> Any:
                 opened=False,
                 size="lg",
                 radius="md",
-                children=html.Div(render_publish_modal_body(bundle, None), id="rms-publish-modal-content"),
+                children=html.Div(id="rms-publish-modal-content"),
             ),
         ],
         id="rms-page",
@@ -1208,16 +1183,51 @@ clientside_callback(
 )
 
 
-@callback(
-    Output("rms-explorer-body", "children", allow_duplicate=True),
-    Output("rms-explorer-search", "value"),
+clientside_callback(
+    ClientsideFunction(namespace="rms_studio", function_name="renderExplorer"),
+    Output("rms-js-sink-explorer", "children"),
+    Input("rms-bundle-store", "data"),
+    Input("rms-selection-store", "data"),
     Input("rms-explorer-search", "value"),
-    Input({"type": "rms-exp-clear-btn", "k": ALL}, "n_clicks"),
+    Input("rms-expanded-tables-store", "data"),
+)
+
+clientside_callback(
+    ClientsideFunction(namespace="rms_studio", function_name="renderCanvas"),
+    Output("rms-js-sink-canvas", "children"),
+    Input("rms-bundle-store", "data"),
+    Input("rms-selection-store", "data"),
+    Input("rms-zoom-store", "data"),
+    Input("rms-focus-seq-store", "data"),
+)
+
+clientside_callback(
+    ClientsideFunction(namespace="rms_studio", function_name="handleZoomButtons"),
+    Output("rms-zoom-store", "data"),
+    Input("rms-zoom-in-btn", "n_clicks"),
+    Input("rms-zoom-out-btn", "n_clicks"),
+    Input("rms-zoom-fit-btn", "n_clicks"),
+    State("rms-zoom-store", "data"),
     State("rms-bundle-store", "data"),
-    State("rms-selection-store", "data"),
-    State("rms-expanded-tables-store", "data"),
     prevent_initial_call=True,
 )
+
+
+@callback(
+    Output("rms-properties-body", "children", allow_duplicate=True),
+    Input("rms-selection-store", "data"),
+    State("rms-bundle-store", "data"),
+    prevent_initial_call=True,
+)
+def handle_selection_props_sync(
+    selection: dict[str, Any] | None,
+    bundle: dict[str, Any] | None,
+) -> Any:
+    if not bundle:
+        raise PreventUpdate
+    return render_properties_panel(bundle, selection=selection)
+
+
 def handle_explorer_search(
     query: str | None,
     _clear_clicks: list[Any],
@@ -1238,22 +1248,6 @@ def handle_explorer_search(
     return render_explorer_panel(bundle, selection=selection, query=query or "", expanded_tables=exp_list), dash.no_update
 
 
-@callback(
-    Output("rms-selection-store", "data", allow_duplicate=True),
-    Output("rms-expanded-tables-store", "data", allow_duplicate=True),
-    Output("rms-explorer-body", "children", allow_duplicate=True),
-    Output("rms-canvas-wrap", "children", allow_duplicate=True),
-    Output("rms-properties-body", "children", allow_duplicate=True),
-    Input({"type": "rms-exp-table-btn", "id": ALL}, "n_clicks"),
-    Input({"type": "rms-exp-field-btn", "id": ALL, "table_id": ALL}, "n_clicks"),
-    Input({"type": "rms-exp-rel-btn", "id": ALL}, "n_clicks"),
-    Input({"type": "rms-exp-meas-btn", "id": ALL}, "n_clicks"),
-    State("rms-bundle-store", "data"),
-    State("rms-explorer-search", "value"),
-    State("rms-zoom-store", "data"),
-    State("rms-expanded-tables-store", "data"),
-    prevent_initial_call=True,
-)
 def handle_explorer_select(
     _tbl_clicks: list[Any],
     _fld_clicks: list[Any],
@@ -1298,14 +1292,14 @@ def handle_explorer_select(
         sel,
         new_exp,
         render_explorer_panel(bundle, selection=sel, query=query or "", expanded_tables=new_exp),
-        render_canvas_panel(bundle, selection=sel, zoom=z),
+        render_model_canvas_inner(bundle, selection=sel, zoom=z),
         render_properties_panel(bundle, selection=sel),
     )
 
 
 clientside_callback(
     """
-    function (openC, _emptyC, refreshC, closeC, cachedObjs) {
+    function (openC, refreshC, closeC, cachedObjs) {
         var ctx = window.dash_clientside && window.dash_clientside.callback_context;
         var no = window.dash_clientside.no_update;
         if (!ctx || !ctx.triggered || !ctx.triggered.length) {
@@ -1329,7 +1323,6 @@ clientside_callback(
     Output("rms-picker-progress-wrap", "style"),
     Output("rms-picker-fetch-req", "data"),
     Input("rms-add-table-btn", "n_clicks"),
-    Input({"type": "rms-empty-add-btn", "src": ALL}, "n_clicks"),
     Input("rms-picker-refresh-btn", "n_clicks"),
     Input("rms-picker-close-btn", "n_clicks"),
     State("rms-source-objects-store", "data"),
@@ -1434,34 +1427,24 @@ def handle_filter_picker_list(
 
 @callback(
     Output("rms-bundle-store", "data", allow_duplicate=True),
-    Output("rms-explorer-body", "children", allow_duplicate=True),
-    Output("rms-canvas-wrap", "children", allow_duplicate=True),
     Output("rms-status-wrap", "children", allow_duplicate=True),
     Output("rms-picker-list", "children", allow_duplicate=True),
     Output("rms-studio-notif", "sendNotifications", allow_duplicate=True),
     Input({"type": "rms-picker-add-btn", "object": ALL, "obj_type": ALL, "schema": ALL}, "n_clicks"),
     State("rms-bundle-store", "data"),
     State("rms-source-objects-store", "data"),
-    State("rms-selection-store", "data"),
-    State("rms-explorer-search", "value"),
     State("rms-picker-search", "value"),
     State("rms-picker-type", "value"),
-    State("rms-zoom-store", "data"),
     State("rms-picker-limit-store", "data"),
-    State("rms-expanded-tables-store", "data"),
     prevent_initial_call=True,
 )
 def handle_picker_add_table(
     _clicks: list[Any],
     bundle: dict[str, Any] | None,
     objects: list[dict[str, Any]] | None,
-    selection: dict[str, Any] | None,
-    exp_query: str | None,
     pick_q: str | None,
     pick_type: str | None,
-    zoom: float | None,
     pick_limit: int | None = 60,
-    expanded_tables: list[int] | None = None,
 ) -> tuple[Any, ...]:
     if not bundle or not dash.callback_context.triggered:
         raise PreventUpdate
@@ -1491,15 +1474,13 @@ def handle_picker_add_table(
     )
     no = dash.no_update
     if not res.ok:
-        return no, no, no, no, no, [toast_error(res.message or "Không thêm được bảng.")]
+        return no, no, no, [toast_error(res.message or "Không thêm được bảng.")]
 
     refreshed = get_model_version_detail(ctx, ver_id)
     new_bundle = refreshed.data if refreshed.ok and refreshed.data else bundle
     existing = {str(t["source_object"]).upper() for t in (new_bundle.get("tables") or [])}
     return (
         new_bundle,
-        render_explorer_panel(new_bundle, selection=selection, query=exp_query or "", expanded_tables=list(expanded_tables or [])),
-        render_canvas_panel(new_bundle, selection=selection, zoom=float(zoom or 1.0)),
         render_status_bar(new_bundle, dirty=False),
         render_source_picker_list(
             list(objects or []),
@@ -1532,18 +1513,6 @@ def _col_select_options(bundle: dict[str, Any] | None, table_id: str | int | Non
     ]
 
 
-@callback(
-    Output("rms-zoom-store", "data"),
-    Output("rms-canvas-wrap", "children", allow_duplicate=True),
-    Input("rms-zoom-in-btn", "n_clicks"),
-    Input("rms-zoom-out-btn", "n_clicks"),
-    Input("rms-zoom-fit-btn", "n_clicks"),
-    Input("rms-canvas-dblclick-store", "data"),
-    State("rms-zoom-store", "data"),
-    State("rms-bundle-store", "data"),
-    State("rms-selection-store", "data"),
-    prevent_initial_call=True,
-)
 def handle_canvas_zoom_or_dblclick(
     zoom_in: int | None,
     zoom_out: int | None,
@@ -1552,7 +1521,7 @@ def handle_canvas_zoom_or_dblclick(
     cur_zoom: float | None,
     bundle: dict[str, Any] | None,
     selection: dict[str, Any] | None,
-) -> tuple[float, Any]:
+) -> tuple[float, str, Any]:
     if not bundle:
         raise PreventUpdate
     trig = dash.callback_context.triggered_id
@@ -1577,14 +1546,13 @@ def handle_canvas_zoom_or_dblclick(
         new_sel = {"kind": "table", "id": int(dblclick["id"])}
     else:
         raise PreventUpdate
-    return new_z, render_canvas_panel(bundle, selection=new_sel, zoom=new_z)
+    return new_z, f"{int(round(new_z * 100))}%", render_model_canvas_inner(bundle, selection=new_sel, zoom=new_z)
 
 
 @callback(
     Output("rms-bundle-store", "data", allow_duplicate=True),
     Output("rms-layout-history-store", "data"),
     Output("rms-dirty-store", "data", allow_duplicate=True),
-    Output("rms-canvas-wrap", "children", allow_duplicate=True),
     Output("rms-header-wrap", "children", allow_duplicate=True),
     Output("rms-status-wrap", "children", allow_duplicate=True),
     Output("rms-studio-notif", "sendNotifications", allow_duplicate=True),
@@ -1592,8 +1560,6 @@ def handle_canvas_zoom_or_dblclick(
     Input("rms-undo-layout-btn", "n_clicks"),
     State("rms-bundle-store", "data"),
     State("rms-layout-history-store", "data"),
-    State("rms-selection-store", "data"),
-    State("rms-zoom-store", "data"),
     prevent_initial_call=True,
 )
 def handle_auto_layout_or_undo(
@@ -1601,8 +1567,6 @@ def handle_auto_layout_or_undo(
     undo_c: int | None,
     bundle: dict[str, Any] | None,
     history: list[dict[str, list[int]]] | None,
-    selection: dict[str, Any] | None,
-    zoom: float | None,
 ) -> tuple[Any, ...]:
     if not bundle:
         raise PreventUpdate
@@ -1628,7 +1592,7 @@ def handle_auto_layout_or_undo(
         toast = [toast_success("Đã sắp xếp Star Schema (bấm Undo vị trí nếu muốn hoàn tác).")]
     elif trig == "rms-undo-layout-btn":
         if not undo_c or not hist:
-            return no, no, no, no, no, no, [toast_error("Chưa có thao tác sắp xếp trước đó để hoàn tác.")]
+            return no, no, no, no, no, [toast_error("Chưa có thao tác sắp xếp trước đó để hoàn tác.")]
         snapshot = hist.pop()
         for t in new_bundle["tables"]:
             coords = snapshot.get(str(t["id"]))
@@ -1642,7 +1606,6 @@ def handle_auto_layout_or_undo(
         new_bundle,
         hist,
         True,
-        render_canvas_panel(new_bundle, selection=selection, zoom=float(zoom or 1.0)),
         render_studio_header(new_bundle, dirty=True),
         render_status_bar(new_bundle, dirty=True),
         toast,
@@ -1685,19 +1648,6 @@ def handle_card_drag_end(
     )
 
 
-@callback(
-    Output("rms-selection-store", "data", allow_duplicate=True),
-    Output("rms-expanded-tables-store", "data", allow_duplicate=True),
-    Output("rms-explorer-body", "children", allow_duplicate=True),
-    Output("rms-canvas-wrap", "children", allow_duplicate=True),
-    Output("rms-properties-body", "children", allow_duplicate=True),
-    Input("rms-canvas-click-store", "data"),
-    State("rms-bundle-store", "data"),
-    State("rms-explorer-search", "value"),
-    State("rms-zoom-store", "data"),
-    State("rms-expanded-tables-store", "data"),
-    prevent_initial_call=True,
-)
 def handle_canvas_click(
     click_data: dict[str, Any] | None,
     bundle: dict[str, Any] | None,
@@ -1730,7 +1680,7 @@ def handle_canvas_click(
         sel,
         new_exp,
         render_explorer_panel(bundle, selection=sel, query=exp_query or "", expanded_tables=new_exp),
-        render_canvas_panel(bundle, selection=sel, zoom=float(zoom or 1.0)),
+        render_model_canvas_inner(bundle, selection=sel, zoom=float(zoom or 1.0)),
         render_properties_panel(bundle, selection=sel),
     )
 
@@ -1831,8 +1781,6 @@ def handle_rel_modal_table_change(
     Output("rms-rel-modal-alert", "children", allow_duplicate=True),
     Output("rms-bundle-store", "data", allow_duplicate=True),
     Output("rms-selection-store", "data", allow_duplicate=True),
-    Output("rms-explorer-body", "children", allow_duplicate=True),
-    Output("rms-canvas-wrap", "children", allow_duplicate=True),
     Output("rms-properties-body", "children", allow_duplicate=True),
     Output("rms-status-wrap", "children", allow_duplicate=True),
     Output("rms-studio-notif", "sendNotifications", allow_duplicate=True),
@@ -1845,8 +1793,6 @@ def handle_rel_modal_table_change(
     State("rms-rel-m-to-col", "value"),
     State("rms-rel-m-card", "value"),
     State("rms-rel-m-join", "value"),
-    State("rms-explorer-search", "value"),
-    State("rms-zoom-store", "data"),
     State("rms-dirty-store", "data"),
     prevent_initial_call=True,
 )
@@ -1860,8 +1806,6 @@ def handle_rel_modal_submit(
     to_col: str | None,
     cardinality: str | None,
     join_type: str | None,
-    exp_query: str | None,
-    zoom: float | None,
     dirty: bool | None,
 ) -> tuple[Any, ...]:
     if not n_clicks or not bundle:
@@ -1871,7 +1815,7 @@ def handle_rel_modal_submit(
         raise PreventUpdate
     no = dash.no_update
     if not name or not from_tid or not from_col or not to_tid or not to_col:
-        return True, alert_box(message="Vui lòng chọn đầy đủ bảng, cột nguồn/đích và tên quan hệ.", tone="crit"), no, no, no, no, no, no, no
+        return True, alert_box(message="Vui lòng chọn đầy đủ bảng, cột nguồn/đích và tên quan hệ.", tone="crit"), no, no, no, no, no
 
     ver_id = int((bundle.get("version") or {}).get("id") or 0)
     res = upsert_relationship(
@@ -1890,7 +1834,7 @@ def handle_rel_modal_submit(
         },
     )
     if not res.ok or not res.data:
-        return True, alert_box(message=res.message or "Không tạo được quan hệ.", tone="crit"), no, no, no, no, no, no, no
+        return True, alert_box(message=res.message or "Không tạo được quan hệ.", tone="crit"), no, no, no, no, no
 
     refreshed = get_model_version_detail(ctx, ver_id)
     new_bundle = refreshed.data if refreshed.ok and refreshed.data else bundle
@@ -1900,8 +1844,6 @@ def handle_rel_modal_submit(
         None,
         new_bundle,
         new_sel,
-        render_explorer_panel(new_bundle, selection=new_sel, query=exp_query or ""),
-        render_canvas_panel(new_bundle, selection=new_sel, zoom=float(zoom or 1.0)),
         render_properties_panel(new_bundle, selection=new_sel),
         render_status_bar(new_bundle, dirty=bool(dirty)),
         [toast_success(f"Đã tạo quan hệ {name}.")],
@@ -2200,8 +2142,6 @@ def sync_pending_table_form(
     Output("rms-prop-tbl-alert", "children"),
     Output("rms-bundle-store", "data", allow_duplicate=True),
     Output("rms-pending-tbl-draft-store", "data", allow_duplicate=True),
-    Output("rms-explorer-body", "children", allow_duplicate=True),
-    Output("rms-canvas-wrap", "children", allow_duplicate=True),
     Output("rms-properties-body", "children", allow_duplicate=True),
     Output("rms-status-wrap", "children", allow_duplicate=True),
     Output("rms-studio-notif", "sendNotifications", allow_duplicate=True),
@@ -2215,10 +2155,7 @@ def sync_pending_table_form(
     State("rms-prop-tbl-grain-keys", "value"),
     State("rms-prop-tbl-date-fld", "value"),
     State("rms-prop-tbl-hidden", "checked"),
-    State("rms-explorer-search", "value"),
-    State("rms-zoom-store", "data"),
     State("rms-dirty-store", "data"),
-    State("rms-expanded-tables-store", "data"),
     prevent_initial_call=True,
 )
 def handle_save_table_props(
@@ -2232,10 +2169,7 @@ def handle_save_table_props(
     grain_keys: list[str] | None,
     date_fld: str | None,
     is_hidden: bool | None,
-    exp_q: str | None,
-    zoom: float | None,
     dirty: bool | None,
-    expanded_tables: list[int] | None = None,
 ) -> tuple[Any, ...]:
     if not n_clicks or not bundle or not selection or selection.get("kind") != "table":
         raise PreventUpdate
@@ -2254,13 +2188,11 @@ def handle_save_table_props(
     )
     no = dash.no_update
     if err or not new_bundle:
-        return alert_box(message=err or "Lỗi lưu bảng.", tone="crit"), no, no, no, no, no, no, no
+        return alert_box(message=err or "Lỗi lưu bảng.", tone="crit"), no, no, no, no, no
     return (
         None,
         new_bundle,
         None,
-        render_explorer_panel(new_bundle, selection=selection, query=exp_q or "", expanded_tables=list(expanded_tables or [])),
-        render_canvas_panel(new_bundle, selection=selection, zoom=float(zoom or 1.0)),
         render_properties_panel(new_bundle, selection=selection),
         render_status_bar(new_bundle, dirty=bool(dirty)),
         [toast] if toast else dash.no_update,
@@ -2361,8 +2293,6 @@ def handle_delete_rls(
 @callback(
     Output("rms-prop-fld-alert", "children"),
     Output("rms-bundle-store", "data", allow_duplicate=True),
-    Output("rms-explorer-body", "children", allow_duplicate=True),
-    Output("rms-canvas-wrap", "children", allow_duplicate=True),
     Output("rms-properties-body", "children", allow_duplicate=True),
     Output("rms-studio-notif", "sendNotifications", allow_duplicate=True),
     Input("rms-prop-fld-save", "n_clicks"),
@@ -2380,8 +2310,6 @@ def handle_delete_rls(
     State("rms-prop-fld-date-hier", "checked"),
     State("rms-prop-fld-sens", "value"),
     State("rms-prop-fld-desc", "value"),
-    State("rms-explorer-search", "value"),
-    State("rms-zoom-store", "data"),
     prevent_initial_call=True,
 )
 def handle_save_field_props(
@@ -2400,8 +2328,6 @@ def handle_save_field_props(
     date_hier: bool | None,
     sensitivity: str | None,
     desc: str | None,
-    exp_q: str | None,
-    zoom: float | None,
 ) -> tuple[Any, ...]:
     if not n_clicks or not bundle or not selection or selection.get("kind") != "field":
         raise PreventUpdate
@@ -2425,12 +2351,10 @@ def handle_save_field_props(
     )
     no = dash.no_update
     if err or not new_bundle:
-        return alert_box(message=err or "Không lưu được thuộc tính cột.", tone="crit"), no, no, no, no, no
+        return alert_box(message=err or "Không lưu được thuộc tính cột.", tone="crit"), no, no, no
     return (
         None,
         new_bundle,
-        render_explorer_panel(new_bundle, selection=selection, query=exp_q or ""),
-        render_canvas_panel(new_bundle, selection=selection, zoom=float(zoom or 1.0)),
         render_properties_panel(new_bundle, selection=selection),
         [toast] if toast else dash.no_update,
     )
@@ -2457,8 +2381,6 @@ def handle_prop_rel_table_change(
 @callback(
     Output("rms-prop-rel-alert", "children"),
     Output("rms-bundle-store", "data", allow_duplicate=True),
-    Output("rms-explorer-body", "children", allow_duplicate=True),
-    Output("rms-canvas-wrap", "children", allow_duplicate=True),
     Output("rms-properties-body", "children", allow_duplicate=True),
     Output("rms-status-wrap", "children", allow_duplicate=True),
     Output("rms-studio-notif", "sendNotifications", allow_duplicate=True),
@@ -2473,8 +2395,6 @@ def handle_prop_rel_table_change(
     State("rms-prop-rel-card", "value"),
     State("rms-prop-rel-join", "value"),
     State("rms-prop-rel-active", "checked"),
-    State("rms-explorer-search", "value"),
-    State("rms-zoom-store", "data"),
     State("rms-dirty-store", "data"),
     prevent_initial_call=True,
 )
@@ -2490,8 +2410,6 @@ def handle_prop_rel_save(
     card: str | None,
     join_type: str | None,
     is_active: bool | None,
-    exp_q: str | None,
-    zoom: float | None,
     dirty: bool | None,
 ) -> tuple[Any, ...]:
     if not n_clicks or not bundle or not selection or selection.get("kind") != "relationship":
@@ -2518,13 +2436,11 @@ def handle_prop_rel_save(
     )
     no = dash.no_update
     if not res.ok:
-        return alert_box(message=res.message or "Không cập nhật được quan hệ.", tone="crit"), no, no, no, no, no, no
+        return alert_box(message=res.message or "Không cập nhật được quan hệ.", tone="crit"), no, no, no, no
     new_bundle = _refresh_bundle(ctx, bundle)
     return (
         None,
         new_bundle,
-        render_explorer_panel(new_bundle, selection=selection, query=exp_q or ""),
-        render_canvas_panel(new_bundle, selection=selection, zoom=float(zoom or 1.0)),
         render_properties_panel(new_bundle, selection=selection),
         render_status_bar(new_bundle, dirty=bool(dirty)),
         [toast_success("Đã áp dụng thay đổi cho quan hệ.")],
@@ -2534,12 +2450,10 @@ def handle_prop_rel_save(
 @callback(
     Output("rms-prop-rel-val-result", "children"),
     Output("rms-bundle-store", "data", allow_duplicate=True),
-    Output("rms-canvas-wrap", "children", allow_duplicate=True),
     Input("rms-prop-rel-val1", "n_clicks"),
     Input("rms-prop-rel-val2", "n_clicks"),
     State("rms-bundle-store", "data"),
     State("rms-selection-store", "data"),
-    State("rms-zoom-store", "data"),
     prevent_initial_call=True,
 )
 def handle_rel_validation_buttons(
@@ -2547,8 +2461,7 @@ def handle_rel_validation_buttons(
     c2: int | None,
     bundle: dict[str, Any] | None,
     selection: dict[str, Any] | None,
-    zoom: float | None,
-) -> tuple[Any, Any, Any]:
+) -> tuple[Any, Any]:
     if not bundle or not selection or selection.get("kind") != "relationship":
         raise PreventUpdate
     trig = dash.callback_context.triggered_id
@@ -2562,7 +2475,7 @@ def handle_rel_validation_buttons(
         checks = [{"status": i["severity"], "message": i["message"]} for i in rel_issues] or [
             {"status": "PASS", "message": "Cấu trúc, kiểu dữ liệu và đồ thị quan hệ hợp lệ (không loop/ambiguous path)."}
         ]
-        return render_rel_validation_result({"status": st, "checks": checks}), no, no
+        return render_rel_validation_result({"status": st, "checks": checks}), no
 
     if trig == "rms-prop-rel-val2":
         if not c2:
@@ -2572,13 +2485,9 @@ def handle_rel_validation_buttons(
             raise PreventUpdate
         res = run_relationship_tier2_profile(ctx, rel_id)
         if not res.ok or not res.data:
-            return alert_box(message=res.message or "Không chạy được profiling mẫu.", tone="crit"), no, no
+            return alert_box(message=res.message or "Không chạy được profiling mẫu.", tone="crit"), no
         new_bundle = _refresh_bundle(ctx, bundle)
-        return (
-            render_rel_validation_result(res.data),
-            new_bundle,
-            render_canvas_panel(new_bundle, selection=selection, zoom=float(zoom or 1.0)),
-        )
+        return render_rel_validation_result(res.data), new_bundle
     raise PreventUpdate
 
 
@@ -2644,7 +2553,6 @@ def handle_measure_ast_preview(
     Output("rms-prop-meas-alert", "children"),
     Output("rms-bundle-store", "data", allow_duplicate=True),
     Output("rms-selection-store", "data", allow_duplicate=True),
-    Output("rms-explorer-body", "children", allow_duplicate=True),
     Output("rms-properties-body", "children", allow_duplicate=True),
     Output("rms-status-wrap", "children", allow_duplicate=True),
     Output("rms-studio-notif", "sendNotifications", allow_duplicate=True),
@@ -2671,7 +2579,6 @@ def handle_measure_ast_preview(
     State("rms-prop-meas-digits", "value"),
     State("rms-prop-meas-format", "value"),
     State("rms-prop-meas-folder", "value"),
-    State("rms-explorer-search", "value"),
     State("rms-dirty-store", "data"),
     prevent_initial_call=True,
 )
@@ -2699,7 +2606,6 @@ def handle_save_measure(
     digits: int | float | None,
     fmt: str | None,
     folder: str | None,
-    exp_q: str | None,
     dirty: bool | None,
 ) -> tuple[Any, ...]:
     if not n_clicks or not bundle:
@@ -2738,14 +2644,13 @@ def handle_save_measure(
     )
     no = dash.no_update
     if err or not new_bundle:
-        return alert_box(message=err or "Không lưu được Measure.", tone="crit"), no, no, no, no, no, no
+        return alert_box(message=err or "Không lưu được Measure.", tone="crit"), no, no, no, no, no
     saved_m = next((m for m in new_bundle.get("measures") or [] if m["code"] == str(code or "").strip().upper()), None)
     new_sel = {"kind": "measure", "id": int(saved_m["id"])} if saved_m else selection
     return (
         None,
         new_bundle,
         new_sel,
-        render_explorer_panel(new_bundle, selection=new_sel, query=exp_q or ""),
         render_properties_panel(new_bundle, selection=new_sel),
         render_status_bar(new_bundle, dirty=bool(dirty)),
         [toast] if toast else dash.no_update,
@@ -2798,8 +2703,6 @@ def handle_open_delete_modal(
     Output("rms-del-modal", "opened", allow_duplicate=True),
     Output("rms-bundle-store", "data", allow_duplicate=True),
     Output("rms-selection-store", "data", allow_duplicate=True),
-    Output("rms-explorer-body", "children", allow_duplicate=True),
-    Output("rms-canvas-wrap", "children", allow_duplicate=True),
     Output("rms-properties-body", "children", allow_duplicate=True),
     Output("rms-status-wrap", "children", allow_duplicate=True),
     Output("rms-studio-notif", "sendNotifications", allow_duplicate=True),
@@ -2807,8 +2710,6 @@ def handle_open_delete_modal(
     Input("rms-del-modal-cancel", "n_clicks"),
     State("rms-del-target-store", "data"),
     State("rms-bundle-store", "data"),
-    State("rms-explorer-search", "value"),
-    State("rms-zoom-store", "data"),
     State("rms-dirty-store", "data"),
     prevent_initial_call=True,
 )
@@ -2817,14 +2718,12 @@ def handle_confirm_delete(
     cancel_c: int | None,
     target: dict[str, Any] | None,
     bundle: dict[str, Any] | None,
-    exp_q: str | None,
-    zoom: float | None,
     dirty: bool | None,
 ) -> tuple[Any, ...]:
     trig = dash.callback_context.triggered_id
     no = dash.no_update
     if trig == "rms-del-modal-cancel":
-        return False, no, no, no, no, no, no, no
+        return False, no, no, no, no, no
     if not conf_c or not target or not bundle:
         raise PreventUpdate
     ctx = get_current_ctx()
@@ -2841,14 +2740,12 @@ def handle_confirm_delete(
     else:
         raise PreventUpdate
     if not res.ok:
-        return False, no, no, no, no, no, no, [toast_error(res.message or "Không xóa được.")]
+        return False, no, no, no, no, [toast_error(res.message or "Không xóa được.")]
     new_bundle = _refresh_bundle(ctx, bundle)
     return (
         False,
         new_bundle,
         None,
-        render_explorer_panel(new_bundle, selection=None, query=exp_q or ""),
-        render_canvas_panel(new_bundle, selection=None, zoom=float(zoom or 1.0)),
         render_properties_panel(new_bundle, selection=None),
         render_status_bar(new_bundle, dirty=bool(dirty)),
         [toast_success("Đã xóa khỏi bản nháp.")],
@@ -2966,22 +2863,17 @@ def publish_from_studio(
     Output("rms-validate-drawer-body", "children"),
     Output("rms-val-issues-store", "data"),
     Output("rms-bundle-store", "data", allow_duplicate=True),
-    Output("rms-canvas-wrap", "children", allow_duplicate=True),
     Output("rms-header-wrap", "children", allow_duplicate=True),
     Output("rms-status-wrap", "children", allow_duplicate=True),
     Output("rms-studio-notif", "sendNotifications", allow_duplicate=True),
     Input("rms-validate-btn", "n_clicks"),
     State("rms-bundle-store", "data"),
-    State("rms-selection-store", "data"),
-    State("rms-zoom-store", "data"),
     State("rms-dirty-store", "data"),
     prevent_initial_call=True,
 )
 def handle_validate_model(
     n_clicks: int | None,
     bundle: dict[str, Any] | None,
-    selection: dict[str, Any] | None,
-    zoom: float | None,
     dirty: bool | None,
 ) -> tuple[Any, ...]:
     if not n_clicks or not bundle:
@@ -2990,7 +2882,7 @@ def handle_validate_model(
     new_bundle, val_data, err = run_full_model_validation(ctx, bundle)
     no = dash.no_update
     if err or new_bundle is None or val_data is None:
-        return True, alert_box(title="Lỗi kiểm tra mô hình", message=err or "Thất bại.", tone="crit"), [], no, no, no, no, no
+        return True, alert_box(title="Lỗi kiểm tra mô hình", message=err or "Thất bại.", tone="crit"), [], no, no, no, no
     issues = list(val_data.get("issues") or [])
     err_cnt = int((val_data.get("summary") or {}).get("error_count") or 0)
     toast = (
@@ -3003,7 +2895,6 @@ def handle_validate_model(
         render_validation_drawer_body(new_bundle, val_data),
         issues,
         new_bundle,
-        render_canvas_panel(new_bundle, selection=selection, zoom=float(zoom or 1.0)),
         render_studio_header(new_bundle, dirty=bool(dirty)),
         render_status_bar(new_bundle, dirty=bool(dirty)),
         toast,
@@ -3015,14 +2906,10 @@ def handle_validate_model(
     Output("rms-selection-store", "data", allow_duplicate=True),
     Output("rms-expanded-tables-store", "data", allow_duplicate=True),
     Output("rms-focus-seq-store", "data"),
-    Output("rms-explorer-body", "children", allow_duplicate=True),
-    Output("rms-canvas-wrap", "children", allow_duplicate=True),
     Output("rms-properties-body", "children", allow_duplicate=True),
     Input({"type": "rms-val-issue-btn", "idx": ALL}, "n_clicks"),
     State("rms-val-issues-store", "data"),
     State("rms-bundle-store", "data"),
-    State("rms-explorer-search", "value"),
-    State("rms-zoom-store", "data"),
     State("rms-focus-seq-store", "data"),
     State("rms-expanded-tables-store", "data"),
     prevent_initial_call=True,
@@ -3031,8 +2918,6 @@ def handle_validation_issue_click(
     clicks: list[Any],
     issues: list[dict[str, Any]] | None,
     bundle: dict[str, Any] | None,
-    exp_q: str | None,
-    zoom: float | None,
     focus_seq: int | None,
     expanded_tables: list[int] | None = None,
 ) -> tuple[Any, ...]:
@@ -3061,13 +2946,6 @@ def handle_validation_issue_click(
         sel,
         new_exp,
         next_seq,
-        render_explorer_panel(bundle, selection=sel, query=exp_q or "", expanded_tables=new_exp),
-        render_canvas_panel(
-            bundle,
-            selection=sel,
-            zoom=float(zoom or 1.0),
-            focus_token=f"issue-{next_seq}",
-        ),
         render_properties_panel(bundle, selection=sel),
     )
 
@@ -3077,8 +2955,6 @@ def handle_validation_issue_click(
     Output("rms-dirty-store", "data", allow_duplicate=True),
     Output("rms-pending-tbl-draft-store", "data", allow_duplicate=True),
     Output("rms-header-wrap", "children", allow_duplicate=True),
-    Output("rms-explorer-body", "children", allow_duplicate=True),
-    Output("rms-canvas-wrap", "children", allow_duplicate=True),
     Output("rms-properties-body", "children", allow_duplicate=True),
     Output("rms-status-wrap", "children", allow_duplicate=True),
     Output("rms-stale-modal", "opened"),
@@ -3088,9 +2964,6 @@ def handle_validation_issue_click(
     State("rms-bundle-store", "data"),
     State("rms-pending-tbl-draft-store", "data"),
     State("rms-selection-store", "data"),
-    State("rms-explorer-search", "value"),
-    State("rms-zoom-store", "data"),
-    State("rms-expanded-tables-store", "data"),
     prevent_initial_call=True,
 )
 def handle_save_draft(
@@ -3116,14 +2989,12 @@ def handle_save_draft(
             no,
             no,
             no,
-            no,
-            no,
             True,
             render_stale_conflict_body(res.message or "Bản nháp đã thay đổi trên phiên khác.", srv_rv),
             [toast_error(res.message or "Xung đột phiên bản bản nháp.")],
         )
     if not res.ok or saved_bundle is None:
-        return no, no, no, no, no, no, no, no, False, no, [toast_error(res.message or "Không lưu được bản nháp.")]
+        return no, no, no, no, no, no, False, no, [toast_error(res.message or "Không lưu được bản nháp.")]
 
     if (
         isinstance(pending_tbl, dict)
@@ -3144,18 +3015,14 @@ def handle_save_draft(
             is_hidden=bool(pending_tbl.get("is_hidden")),
         )
         if tbl_err or tbl_bundle is None:
-            return no, no, no, no, no, no, no, no, False, no, [toast_error(tbl_err or "Không lưu được thuộc tính bảng.")]
+            return no, no, no, no, no, no, False, no, [toast_error(tbl_err or "Không lưu được thuộc tính bảng.")]
         saved_bundle = tbl_bundle
 
-    z = float(zoom or 1.0)
-    exp_list = list(expanded_tables or [])
     return (
         saved_bundle,
         False,
         None,
         render_studio_header(saved_bundle, dirty=False),
-        render_explorer_panel(saved_bundle, selection=selection, query=exp_q or "", expanded_tables=exp_list),
-        render_canvas_panel(saved_bundle, selection=selection, zoom=z),
         render_properties_panel(saved_bundle, selection=selection),
         render_status_bar(saved_bundle, dirty=False),
         False,
@@ -3170,31 +3037,25 @@ def handle_save_draft(
     Output("rms-dirty-store", "data", allow_duplicate=True),
     Output("rms-selection-store", "data", allow_duplicate=True),
     Output("rms-header-wrap", "children", allow_duplicate=True),
-    Output("rms-explorer-body", "children", allow_duplicate=True),
-    Output("rms-canvas-wrap", "children", allow_duplicate=True),
     Output("rms-properties-body", "children", allow_duplicate=True),
     Output("rms-status-wrap", "children", allow_duplicate=True),
     Output("rms-studio-notif", "sendNotifications", allow_duplicate=True),
     Input("rms-stale-reload-btn", "n_clicks"),
     Input("rms-stale-keep-btn", "n_clicks"),
     State("rms-bundle-store", "data"),
-    State("rms-explorer-search", "value"),
-    State("rms-zoom-store", "data"),
     prevent_initial_call=True,
 )
 def handle_stale_conflict_action(
     reload_c: int | None,
     keep_c: int | None,
     bundle: dict[str, Any] | None,
-    exp_q: str | None,
-    zoom: float | None,
 ) -> tuple[Any, ...]:
     trig = dash.callback_context.triggered_id
     no = dash.no_update
     if trig == "rms-stale-keep-btn":
         if not keep_c:
             raise PreventUpdate
-        return False, no, no, no, no, no, no, no, no, [toast_success("Đang giữ phiên bản bạn đang sửa.")]
+        return False, no, no, no, no, no, no, [toast_success("Đang giữ phiên bản bạn đang sửa.")]
     if trig != "rms-stale-reload-btn" or not reload_c or not bundle:
         raise PreventUpdate
     ctx = get_current_ctx()
@@ -3203,16 +3064,13 @@ def handle_stale_conflict_action(
     model_id = int((bundle.get("model") or {}).get("id") or 0)
     fresh_bundle, err = load_studio_bundle(ctx, model_id)
     if err or fresh_bundle is None:
-        return False, no, no, no, no, no, no, no, no, [toast_error(err or "Không tải lại được bản nháp.")]
-    z = float(zoom or 1.0)
+        return False, no, no, no, no, no, no, [toast_error(err or "Không tải lại được bản nháp.")]
     return (
         False,
         fresh_bundle,
         False,
         None,
         render_studio_header(fresh_bundle, dirty=False),
-        render_explorer_panel(fresh_bundle, selection=None, query=exp_q or ""),
-        render_canvas_panel(fresh_bundle, selection=None, zoom=z),
         render_properties_panel(fresh_bundle, selection=None),
         render_status_bar(fresh_bundle, dirty=False),
         [toast_success("Đã tải lại bản nháp mới nhất từ máy chủ.")],
@@ -3223,21 +3081,13 @@ def handle_stale_conflict_action(
     Output("rms-publish-modal", "opened"),
     Output("rms-publish-modal-content", "children"),
     Input("rms-publish-btn", "n_clicks"),
-    Input("rms-pub-cancel-btn", "n_clicks"),
     State("rms-bundle-store", "data"),
     prevent_initial_call=True,
 )
 def handle_open_publish_modal(
     pub_c: int | None,
-    cancel_c: int | None,
     bundle: dict[str, Any] | None,
 ) -> tuple[bool, Any]:
-    trig = dash.callback_context.triggered_id
-    no = dash.no_update
-    if trig == "rms-pub-cancel-btn":
-        if not cancel_c:
-            raise PreventUpdate
-        return False, no
     if not pub_c or not bundle:
         raise PreventUpdate
     ctx = get_current_ctx()
@@ -3249,13 +3099,22 @@ def handle_open_publish_modal(
 
 @callback(
     Output("rms-publish-modal", "opened", allow_duplicate=True),
+    Input("rms-pub-cancel-btn", "n_clicks"),
+    prevent_initial_call=True,
+)
+def handle_cancel_publish_modal(cancel_c: int | None) -> bool:
+    if not cancel_c:
+        raise PreventUpdate
+    return False
+
+
+@callback(
+    Output("rms-publish-modal", "opened", allow_duplicate=True),
     Output("rms-pub-modal-alert", "children"),
     Output("rms-bundle-store", "data", allow_duplicate=True),
     Output("rms-dirty-store", "data", allow_duplicate=True),
     Output("rms-selection-store", "data", allow_duplicate=True),
     Output("rms-header-wrap", "children", allow_duplicate=True),
-    Output("rms-explorer-body", "children", allow_duplicate=True),
-    Output("rms-canvas-wrap", "children", allow_duplicate=True),
     Output("rms-properties-body", "children", allow_duplicate=True),
     Output("rms-status-wrap", "children", allow_duplicate=True),
     Output("rms-stale-modal", "opened", allow_duplicate=True),
@@ -3265,8 +3124,6 @@ def handle_open_publish_modal(
     State("rms-pub-change-note", "value"),
     State("rms-bundle-store", "data"),
     State("rms-dirty-store", "data"),
-    State("rms-explorer-search", "value"),
-    State("rms-zoom-store", "data"),
     prevent_initial_call=True,
 )
 def handle_confirm_publish(
@@ -3274,8 +3131,6 @@ def handle_confirm_publish(
     change_note: str | None,
     bundle: dict[str, Any] | None,
     dirty: bool | None,
-    exp_q: str | None,
-    zoom: float | None,
 ) -> tuple[Any, ...]:
     if not conf_c or not bundle:
         raise PreventUpdate
@@ -3295,22 +3150,19 @@ def handle_confirm_publish(
                 no,
                 no,
                 no,
-                no,
-                no,
                 True,
                 render_stale_conflict_body(save_res.message or "Bản nháp đã thay đổi trên phiên khác.", srv_rv),
                 [toast_error(save_res.message or "Xung đột phiên bản bản nháp.")],
             )
         if not save_res.ok or saved is None:
-            return no, alert_box(title="Không lưu được bản nháp trước khi phát hành", message=save_res.message or "Lỗi.", tone="crit"), no, no, no, no, no, no, no, no, False, no, no
+            return no, alert_box(title="Không lưu được bản nháp trước khi phát hành", message=save_res.message or "Lỗi.", tone="crit"), no, no, no, no, no, no, False, no, no
         cur_bundle = saved
 
     active_bundle, pub_err = publish_from_studio(ctx, cur_bundle, change_note=change_note or "")
     if pub_err or active_bundle is None:
-        return no, alert_box(title="Không phát hành được mô hình", message=pub_err or "Kiểm tra lại điều kiện phát hành.", tone="crit"), no, no, no, no, no, no, no, no, False, no, no
+        return no, alert_box(title="Không phát hành được mô hình", message=pub_err or "Kiểm tra lại điều kiện phát hành.", tone="crit"), no, no, no, no, no, no, False, no, no
 
     ver_no = int((active_bundle.get("version") or {}).get("version_no") or 1)
-    z = float(zoom or 1.0)
     return (
         False,
         None,
@@ -3318,8 +3170,6 @@ def handle_confirm_publish(
         False,
         None,
         render_studio_header(active_bundle, dirty=False),
-        render_explorer_panel(active_bundle, selection=None, query=exp_q or ""),
-        render_canvas_panel(active_bundle, selection=None, zoom=z),
         render_properties_panel(active_bundle, selection=None),
         render_status_bar(active_bundle, dirty=False),
         False,
@@ -3333,22 +3183,16 @@ def handle_confirm_publish(
     Output("rms-dirty-store", "data", allow_duplicate=True),
     Output("rms-selection-store", "data", allow_duplicate=True),
     Output("rms-header-wrap", "children", allow_duplicate=True),
-    Output("rms-explorer-body", "children", allow_duplicate=True),
-    Output("rms-canvas-wrap", "children", allow_duplicate=True),
     Output("rms-properties-body", "children", allow_duplicate=True),
     Output("rms-status-wrap", "children", allow_duplicate=True),
     Output("rms-studio-notif", "sendNotifications", allow_duplicate=True),
     Input("rms-new-draft-btn", "n_clicks"),
     State("rms-bundle-store", "data"),
-    State("rms-explorer-search", "value"),
-    State("rms-zoom-store", "data"),
     prevent_initial_call=True,
 )
 def handle_create_new_draft(
     n_clicks: int | None,
     bundle: dict[str, Any] | None,
-    exp_q: str | None,
-    zoom: float | None,
 ) -> tuple[Any, ...]:
     if not n_clicks or not bundle:
         raise PreventUpdate
@@ -3359,16 +3203,13 @@ def handle_create_new_draft(
     res = open_or_create_draft(ctx, model_id)
     no = dash.no_update
     if not res.ok or not res.data:
-        return no, no, no, no, no, no, no, no, [toast_error(res.message or "Không tạo được bản nháp mới.")]
+        return no, no, no, no, no, no, [toast_error(res.message or "Không tạo được bản nháp mới.")]
     new_bundle = res.data
-    z = float(zoom or 1.0)
     return (
         new_bundle,
         False,
         None,
         render_studio_header(new_bundle, dirty=False),
-        render_explorer_panel(new_bundle, selection=None, query=exp_q or ""),
-        render_canvas_panel(new_bundle, selection=None, zoom=z),
         render_properties_panel(new_bundle, selection=None),
         render_status_bar(new_bundle, dirty=False),
         [toast_success("Đã mở bản nháp mới để chỉnh sửa.")],

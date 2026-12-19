@@ -63,6 +63,7 @@ from app.services.ai_playbook import (
     compile_kb_item_prompt,
     create_kb_item,
     delete_kb_item,
+    get_kb_initial_page_data,
     get_kb_item_detail,
     get_kb_task_artifact_files,
     import_kb_bundle,
@@ -2119,17 +2120,27 @@ def layout(**_: Any) -> Any:
         )
 
     assert ctx is not None
-    can_edit = _can_edit_kb(ctx)
-
-    overview_res = list_kb_overview(ctx)
-    if overview_res.ok and isinstance(overview_res.data, dict):
-        ov_data = overview_res.data
+    init_res = get_kb_initial_page_data(ctx)
+    if init_res.ok and isinstance(init_res.data, dict):
+        ov_data = init_res.data
         projects = list(ov_data.get("projects") or [])
         items = list(ov_data.get("items") or [])
         stats = dict(ov_data.get("stats") or {})
         drift = dict(ov_data.get("drift") or {})
         stack_profiles = list(ov_data.get("stack_profiles") or [])
-        can_edit = bool(ov_data.get("can_edit", can_edit))
+        can_edit = bool(ov_data.get("can_edit", False))
+        initial_item = dict(ov_data["initial_item"]) if isinstance(ov_data.get("initial_item"), dict) else None
+        initial_revisions = list(ov_data.get("initial_revisions") or [])
+        initial_prompt_data = ov_data.get("initial_prompt") if isinstance(ov_data.get("initial_prompt"), dict) else None
+        initial_ai_data = (
+            ov_data.get("initial_ai_preview") if isinstance(ov_data.get("initial_ai_preview"), dict) else None
+        )
+        initial_screen_ctx = _compact_screen_context(
+            ov_data.get("initial_screen_context")
+            if isinstance(ov_data.get("initial_screen_context"), Mapping)
+            else {},
+            initial_item,
+        )
         overview_err: str | None = None
     else:
         projects = []
@@ -2137,55 +2148,26 @@ def layout(**_: Any) -> Any:
         stats = {}
         drift = {}
         stack_profiles = []
-        overview_err = _clean_msg(overview_res.message or "Không thể tải danh sách kho tri thức.")
+        can_edit = False
+        initial_item = None
+        initial_revisions = []
+        initial_prompt_data = None
+        initial_ai_data = None
+        initial_screen_ctx = _compact_screen_context({}, None)
+        overview_err = _clean_msg(init_res.message or "Không thể tải danh sách kho tri thức.")
 
     grid_rows = build_master_grid_rows(items)
-    initial_selected_id: int | None = int(grid_rows[0]["id"]) if grid_rows else None
+    initial_selected_id: int | None = int(initial_item["id"]) if initial_item is not None else (
+        int(grid_rows[0]["id"]) if grid_rows else None
+    )
     project_filter_opts = build_project_filter_options(projects)
     project_select_opts = build_project_select_options(projects)
     stack_options = build_stack_profile_options(stack_profiles)
 
-    initial_item: dict[str, Any] | None = None
-    initial_revisions: list[dict[str, Any]] = []
-    initial_prompt_text = ""
-    initial_prompt_stats = "0 ký tự"
-    initial_ai_path = ""
-    initial_ai_code = ""
-
-    if initial_selected_id is not None:
-        det_res = get_kb_item_detail(ctx, initial_selected_id)
-        if det_res.ok and isinstance(det_res.data, dict):
-            initial_item = dict(det_res.data.get("item") or {})
-            initial_revisions = list(det_res.data.get("revisions") or [])
-
-            prompt_res = compile_kb_item_prompt(
-                ctx,
-                KbPromptCompileRequestDTO(
-                    item_id=initial_selected_id,
-                    target_stack="python-dash-mantine",
-                    variables={
-                        "project_name": "NewProject",
-                        "entity_name": "Entity",
-                        "db_dialect": "PostgreSQL",
-                    },
-                    include_business_pitfalls=True,
-                    include_tech_pitfalls=True,
-                ),
-            )
-            if prompt_res.ok and isinstance(prompt_res.data, dict):
-                initial_prompt_text = str(prompt_res.data.get("prompt_md") or "")
-                initial_prompt_stats = _format_prompt_stats(prompt_res.data)
-
-            ai_res = preview_kb_item_ai_format(
-                ctx,
-                initial_selected_id,
-                "antigravity",
-                project_name="NewProject",
-                target_stack="python-dash-mantine",
-            )
-            if ai_res.ok and isinstance(ai_res.data, dict):
-                initial_ai_path = str(ai_res.data.get("file_path") or "")
-                initial_ai_code = str(ai_res.data.get("content") or "")
+    initial_prompt_text = str((initial_prompt_data or {}).get("prompt_md") or "")
+    initial_prompt_stats = _format_prompt_stats(initial_prompt_data) if initial_prompt_data else "0 ký tự"
+    initial_ai_path = str((initial_ai_data or {}).get("file_path") or "")
+    initial_ai_code = str((initial_ai_data or {}).get("content") or "")
 
     drift_text, drift_style = _render_drift_chip_props(drift)
     admin_style: dict[str, str] = {} if can_edit else {"display": "none"}
@@ -2196,7 +2178,6 @@ def layout(**_: Any) -> Any:
     )
     promote_style: dict[str, str] = {} if show_promote else {"display": "none"}
     has_item = initial_item is not None
-    initial_screen_ctx = _fetch_screen_context(ctx, initial_selected_id, initial_item)
     (
         initial_task_opts,
         initial_task_val,
@@ -3070,6 +3051,7 @@ def load_kb_overview_cb(
         scope_tier=eff_tier,
         project_code=eff_proj,
         view_mode=eff_view,
+        include_detail_fields=False,
     )
     if not res.ok or not isinstance(res.data, dict):
         # Giữ nguyên dữ liệu cũ khi gặp lỗi (4-state UI)

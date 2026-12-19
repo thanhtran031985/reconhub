@@ -540,6 +540,38 @@ def create_inbound_api(
     return data
 
 
+def _get_inbound_api_in_conn(conn: Connection, api_id: int) -> dict[str, Any]:
+    row = (
+        conn.execute(select(recon_inbound_api).where(recon_inbound_api.c.ID == int(api_id)))
+        .mappings()
+        .first()
+    )
+    if row is None:
+        raise ServiceError(ErrorCode.INGEST_API_NOT_FOUND, f"Không tìm thấy Inbound API id={api_id}.")
+    targets = _load_targets_with_datasets(conn, int(api_id))
+    return _serialize_api_row(row, targets=targets)
+
+
+def _list_inbound_apis_in_conn(conn: Connection, *, active_only: bool = False) -> list[dict[str, Any]]:
+    stmt = select(recon_inbound_api).order_by(recon_inbound_api.c.ID.desc())
+    if active_only:
+        stmt = stmt.where(recon_inbound_api.c.IS_ACTIVE == "Y")
+    rows = conn.execute(stmt).mappings().all()
+    if not rows:
+        return []
+    api_ids = [int(r["ID"]) for r in rows]
+    counts: dict[int, int] = {}
+    for chunk in chunked_ints(api_ids):
+        crows = conn.execute(
+            select(recon_inbound_api_target.c.API_ID, func.count(recon_inbound_api_target.c.ID))
+            .where(recon_inbound_api_target.c.API_ID.in_(chunk))
+            .group_by(recon_inbound_api_target.c.API_ID)
+        ).all()
+        for aid, cnt in crows:
+            counts[int(aid)] = int(cnt)
+    return [_serialize_api_row(r, target_count=counts.get(int(r["ID"]), 0)) for r in rows]
+
+
 @service
 def get_inbound_api(
     ctx: Ctx,
@@ -550,15 +582,7 @@ def get_inbound_api(
     eng = engine if engine is not None else get_recon_engine()
     _require_inbound_menu(ctx, eng)
     with eng.connect() as conn:
-        row = (
-            conn.execute(select(recon_inbound_api).where(recon_inbound_api.c.ID == int(api_id)))
-            .mappings()
-            .first()
-        )
-        if row is None:
-            raise ServiceError(ErrorCode.INGEST_API_NOT_FOUND, f"Không tìm thấy Inbound API id={api_id}.")
-        targets = _load_targets_with_datasets(conn, int(api_id))
-        return _serialize_api_row(row, targets=targets)
+        return _get_inbound_api_in_conn(conn, int(api_id))
 
 
 @service
@@ -571,23 +595,7 @@ def list_inbound_apis(
     eng = engine if engine is not None else get_recon_engine()
     _require_inbound_menu(ctx, eng)
     with eng.connect() as conn:
-        stmt = select(recon_inbound_api).order_by(recon_inbound_api.c.ID.desc())
-        if active_only:
-            stmt = stmt.where(recon_inbound_api.c.IS_ACTIVE == "Y")
-        rows = conn.execute(stmt).mappings().all()
-        if not rows:
-            return []
-        api_ids = [int(r["ID"]) for r in rows]
-        counts: dict[int, int] = {}
-        for chunk in chunked_ints(api_ids):
-            crows = conn.execute(
-                select(recon_inbound_api_target.c.API_ID, func.count(recon_inbound_api_target.c.ID))
-                .where(recon_inbound_api_target.c.API_ID.in_(chunk))
-                .group_by(recon_inbound_api_target.c.API_ID)
-            ).all()
-            for aid, cnt in crows:
-                counts[int(aid)] = int(cnt)
-        return [_serialize_api_row(r, target_count=counts.get(int(r["ID"]), 0)) for r in rows]
+        return _list_inbound_apis_in_conn(conn, active_only=active_only)
 
 
 @service
@@ -3415,77 +3423,68 @@ def _to_naive_utc(dt: datetime | None) -> datetime | None:
     return dt
 
 
-@service
-def list_inbound_studio_metadata(
-    ctx: Ctx,
-    *,
-    engine: Engine | None = None,
-) -> dict[str, Any]:
-    """Nạp metadata Dataset (kèm danh sách cột) và Lookup Types đang hoạt động cho Studio (0 N+1)."""
-    eng = engine if engine is not None else get_recon_engine()
-    _require_inbound_menu(ctx, eng)
-    with eng.connect() as conn:
-        ds_rows = (
+def _load_inbound_studio_metadata_in_conn(conn: Connection) -> dict[str, Any]:
+    ds_rows = (
+        conn.execute(
+            select(
+                recon_dataset.c.ID,
+                recon_dataset.c.CODE,
+                recon_dataset.c.NAME,
+                recon_dataset.c.TABLE_NAME,
+                recon_dataset.c.BUSINESS_KEYS_JSON,
+            )
+            .where(recon_dataset.c.IS_ACTIVE == "Y")
+            .order_by(recon_dataset.c.CODE.asc())
+        )
+        .mappings()
+        .all()
+    )
+    ds_ids = [int(r["ID"]) for r in ds_rows]
+    cols_by_ds: dict[int, list[dict[str, Any]]] = {did: [] for did in ds_ids}
+    for chunk in chunked_ints(ds_ids):
+        col_rows = (
             conn.execute(
                 select(
-                    recon_dataset.c.ID,
-                    recon_dataset.c.CODE,
-                    recon_dataset.c.NAME,
-                    recon_dataset.c.TABLE_NAME,
-                    recon_dataset.c.BUSINESS_KEYS_JSON,
+                    recon_dataset_col.c.DATASET_ID,
+                    recon_dataset_col.c.COL_NAME,
+                    recon_dataset_col.c.LABEL,
+                    recon_dataset_col.c.DATA_TYPE,
+                    recon_dataset_col.c.IS_REQUIRED,
+                    recon_dataset_col.c.IS_BUSINESS_KEY,
                 )
-                .where(recon_dataset.c.IS_ACTIVE == "Y")
-                .order_by(recon_dataset.c.CODE.asc())
+                .where(recon_dataset_col.c.DATASET_ID.in_(chunk))
+                .order_by(
+                    recon_dataset_col.c.DATASET_ID.asc(),
+                    recon_dataset_col.c.DISPLAY_ORDER.asc(),
+                    recon_dataset_col.c.ID.asc(),
+                )
             )
             .mappings()
             .all()
         )
-        ds_ids = [int(r["ID"]) for r in ds_rows]
-        cols_by_ds: dict[int, list[dict[str, Any]]] = {did: [] for did in ds_ids}
-        for chunk in chunked_ints(ds_ids):
-            col_rows = (
-                conn.execute(
-                    select(
-                        recon_dataset_col.c.DATASET_ID,
-                        recon_dataset_col.c.COL_NAME,
-                        recon_dataset_col.c.LABEL,
-                        recon_dataset_col.c.DATA_TYPE,
-                        recon_dataset_col.c.IS_REQUIRED,
-                        recon_dataset_col.c.IS_BUSINESS_KEY,
-                    )
-                    .where(recon_dataset_col.c.DATASET_ID.in_(chunk))
-                    .order_by(
-                        recon_dataset_col.c.DATASET_ID.asc(),
-                        recon_dataset_col.c.DISPLAY_ORDER.asc(),
-                        recon_dataset_col.c.ID.asc(),
-                    )
-                )
-                .mappings()
-                .all()
+        for c in col_rows:
+            cols_by_ds[int(c["DATASET_ID"])].append(
+                {
+                    "col_name": str(c["COL_NAME"]),
+                    "label": str(c["LABEL"]),
+                    "data_type": str(c["DATA_TYPE"]),
+                    "is_required": str(c["IS_REQUIRED"]).upper() == "Y",
+                    "is_business_key": str(c["IS_BUSINESS_KEY"]).upper() == "Y",
+                }
             )
-            for c in col_rows:
-                cols_by_ds[int(c["DATASET_ID"])].append(
-                    {
-                        "col_name": str(c["COL_NAME"]),
-                        "label": str(c["LABEL"]),
-                        "data_type": str(c["DATA_TYPE"]),
-                        "is_required": str(c["IS_REQUIRED"]).upper() == "Y",
-                        "is_business_key": str(c["IS_BUSINESS_KEY"]).upper() == "Y",
-                    }
-                )
 
-        lt_rows = (
-            conn.execute(
-                select(
-                    recon_lookup_type.c.LOOKUP_TYPE,
-                    recon_lookup_type.c.TYPE_NAME,
-                )
-                .where(recon_lookup_type.c.IS_ACTIVE == "Y")
-                .order_by(recon_lookup_type.c.LOOKUP_TYPE.asc())
+    lt_rows = (
+        conn.execute(
+            select(
+                recon_lookup_type.c.LOOKUP_TYPE,
+                recon_lookup_type.c.TYPE_NAME,
             )
-            .mappings()
-            .all()
+            .where(recon_lookup_type.c.IS_ACTIVE == "Y")
+            .order_by(recon_lookup_type.c.LOOKUP_TYPE.asc())
         )
+        .mappings()
+        .all()
+    )
 
     datasets_out: list[dict[str, Any]] = []
     for r in ds_rows:
@@ -3514,6 +3513,41 @@ def list_inbound_studio_metadata(
         "datasets": datasets_out,
         "lookup_types": lookup_types_out,
         "hooks": list_inbound_hooks(),
+    }
+
+
+@service
+def list_inbound_studio_metadata(
+    ctx: Ctx,
+    *,
+    engine: Engine | None = None,
+) -> dict[str, Any]:
+    """Nạp metadata Dataset (kèm danh sách cột) và Lookup Types đang hoạt động cho Studio (0 N+1)."""
+    eng = engine if engine is not None else get_recon_engine()
+    _require_inbound_menu(ctx, eng)
+    with eng.connect() as conn:
+        return _load_inbound_studio_metadata_in_conn(conn)
+
+
+@service
+def get_inbound_studio_bundle(
+    ctx: Ctx,
+    *,
+    engine: Engine | None = None,
+) -> dict[str, Any]:
+    """Nạp trọn gói dữ liệu khởi tạo Tab 1 trong 1 kết nối DB duy nhất (giảm overhead NullPool SQLite)."""
+    eng = engine if engine is not None else get_recon_engine()
+    _require_inbound_menu(ctx, eng)
+    with eng.connect() as conn:
+        metadata = _load_inbound_studio_metadata_in_conn(conn)
+        apis = _list_inbound_apis_in_conn(conn)
+        initial_api: dict[str, Any] | None = None
+        if apis:
+            initial_api = _get_inbound_api_in_conn(conn, int(apis[0]["id"]))
+    return {
+        "metadata": metadata,
+        "apis": apis,
+        "initial_api": initial_api,
     }
 
 

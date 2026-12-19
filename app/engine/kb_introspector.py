@@ -554,6 +554,24 @@ def _call_name(node: ast.Call) -> str:
     return ""
 
 
+def scan_dash_page_entries(repo_root: Path) -> list[dict[str, Any]]:
+    """Quét nhanh danh sách file trang Dash trong `app/ui/pages/*.py` mà không parse AST."""
+    pages_dir = repo_root / "app" / "ui" / "pages"
+    if not pages_dir.is_dir():
+        return []
+    page_paths, _sig = _scandir_files_sig(
+        pages_dir, suffix=".py", exclude_names=frozenset({"__init__.py"})
+    )
+    return [
+        {
+            "page_file": _to_posix(path, repo_root),
+            "module_name": path.stem,
+            "is_auth_utility": path.stem in AUTH_UTILITY_MODULES,
+        }
+        for path in page_paths
+    ]
+
+
 def scan_dash_pages(repo_root: Path) -> list[dict[str, Any]]:
     """Quét AST toàn bộ file trang Dash trong `app/ui/pages/*.py` mà không import Dash."""
     pages_dir = repo_root / "app" / "ui" / "pages"

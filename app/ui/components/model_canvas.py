@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from typing import Any
 
-import dash_mantine_components as dmc
 from dash import html
 from dash_iconify import DashIconify
 
@@ -304,18 +303,18 @@ def render_model_canvas_inner(
 
             markers: list[Any] = []
             if fld.get("is_pk"):
-                markers.append(dmc.Badge("PK", size="xs", variant="light", color="blue"))
+                markers.append(html.Span("PK", className="rms-col-badge is-pk"))
             if fld.get("is_fk"):
-                markers.append(dmc.Badge("FK", size="xs", variant="light", color="orange"))
+                markers.append(html.Span("FK", className="rms-col-badge is-fk"))
             if not markers and fld.get("field_role") == "MEASURE_CANDIDATE":
-                markers.append(dmc.Badge("Σ", size="xs", variant="light", color="purple"))
+                markers.append(html.Span("Σ", className="rms-col-badge is-meas"))
             if not fld.get("is_visible", True):
                 markers.append(DashIconify(icon="lucide:eye-off", width=11))
 
             col_nodes.append(
                 html.Div(
                     [
-                        dmc.Group(
+                        html.Div(
                             [
                                 html.Span(
                                     className="rms-port-dot rms-port-left",
@@ -323,27 +322,20 @@ def render_model_canvas_inner(
                                     **{"data-table-id": str(tid), "data-column": col_name},  # type: ignore[arg-type]
                                 ),
                                 *markers,
-                                dmc.Text(
-                                    col_name,
-                                    size="xs",
-                                    className="rh-code",
-                                    style={"overflow": "hidden", "textOverflow": "ellipsis", "whiteSpace": "nowrap"},
-                                ),
+                                html.Span(col_name, className="rh-code rms-col-name"),
                             ],
-                            gap=4,
-                            style={"minWidth": 0, "flex": 1, "flexWrap": "nowrap"},
+                            className="rms-col-left",
                         ),
-                        dmc.Group(
+                        html.Div(
                             [
-                                dmc.Text(str(fld.get("data_type") or ""), size="xs", c="dimmed", className="rh-code"),
+                                html.Span(str(fld.get("data_type") or ""), className="rh-code rms-col-type"),
                                 html.Span(
                                     className="rms-port-dot rms-port-right",
                                     title=f"Kéo nối từ {tbl.get('alias')}.{col_name}",
                                     **{"data-table-id": str(tid), "data-column": col_name},  # type: ignore[arg-type]
                                 ),
                             ],
-                            gap=4,
-                            style={"flexShrink": 0, "flexWrap": "nowrap"},
+                            className="rms-col-right",
                         ),
                     ],
                     className=col_cls,
@@ -352,32 +344,25 @@ def render_model_canvas_inner(
             )
         if len(fields) > MAX_CARD_COLS:
             col_nodes.append(
-                dmc.Text(
+                html.Div(
                     f"+{len(fields) - MAX_CARD_COLS} cột nữa (xem ở Explorer)",
-                    size="xs",
-                    c="dimmed",
-                    px=8,
-                    py=2,
+                    className="rms-col-more",
                 )
             )
 
+        role_cls = role_color_map.get(role, "gray")
         cards.append(
             html.Div(
                 [
                     html.Div(
                         [
-                            dmc.Text(
+                            html.Span(
                                 str(tbl.get("alias") or tbl.get("source_object")),
-                                size="xs",
-                                fw=700,
-                                className="rh-code",
-                                style={"overflow": "hidden", "textOverflow": "ellipsis", "whiteSpace": "nowrap", "flex": 1},
+                                className="rh-code rms-card-title",
                             ),
-                            dmc.Badge(
+                            html.Span(
                                 role_short_map.get(role, role),
-                                size="xs",
-                                variant="light",
-                                color=role_color_map.get(role, "gray"),
+                                className=f"rms-card-role-badge role-{role_cls}",
                             ),
                         ],
                         className="rms-entity-header",

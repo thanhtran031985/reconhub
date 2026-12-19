@@ -15,7 +15,7 @@ from typing import Any
 from sqlalchemy import Connection, and_, case, delete, desc, func, or_, select
 
 from app.core.time import to_iso
-from app.db.helpers import pk_from_insert
+from app.db.helpers import chunked_ints, pk_from_insert
 from app.db.metadata import (
     recon_audit_log,
     recon_kb_item,
@@ -109,6 +109,7 @@ def serialize_project(row: Any) -> dict[str, Any]:
 def serialize_item(row: Any) -> dict[str, Any]:
     has_content = "CONTENT_MD" in row
     has_prompt = "PROMPT_CORE_MD" in row
+    has_meta = "META_JSON" in row
     return {
         "id": int(row["ID"]),
         "code": str(row["CODE"]),
@@ -125,7 +126,7 @@ def serialize_item(row: Any) -> dict[str, Any]:
         ),
         "business_pitfalls": _parse_json_list(row["BUSINESS_PITFALLS_JSON"]),
         "tech_pitfalls": _parse_json_list(row["TECH_PITFALLS_JSON"]),
-        "meta": _parse_json_dict(row["META_JSON"]),
+        "meta": _parse_json_dict(row["META_JSON"]) if has_meta else {},
         "source_ref": str(row["SOURCE_REF"]) if row["SOURCE_REF"] else None,
         "item_version": int(row["ITEM_VERSION"] or 1),
         "is_active": str(row["IS_ACTIVE"] or "Y").upper() == "Y",
@@ -227,6 +228,12 @@ _LIGHT_META_JSON_COL = case(
     else_=recon_kb_item.c.META_JSON,
 ).label("META_JSON")
 
+_CONTEXT_META_JSON_COL = case(
+    (recon_kb_item.c.ARCHETYPE_CODE == "TASK_ARTIFACT", None),
+    (recon_kb_item.c.CATEGORY == "SCREEN_BLUEPRINT", None),
+    else_=recon_kb_item.c.META_JSON,
+).label("META_JSON")
+
 _OVERVIEW_COLUMNS = (
     recon_kb_item.c.ID,
     recon_kb_item.c.CODE,
@@ -251,6 +258,28 @@ _OVERVIEW_COLUMNS = (
     recon_kb_item.c.ROW_VERSION,
 )
 
+_UI_OVERVIEW_COLUMNS = (
+    recon_kb_item.c.ID,
+    recon_kb_item.c.CODE,
+    recon_kb_item.c.PROJECT_CODE,
+    recon_kb_item.c.TITLE,
+    recon_kb_item.c.CATEGORY,
+    recon_kb_item.c.SCOPE_TIER,
+    recon_kb_item.c.STACK_PACK_CODE,
+    recon_kb_item.c.ARCHETYPE_CODE,
+    recon_kb_item.c.SUMMARY,
+    recon_kb_item.c.BUSINESS_PITFALLS_JSON,
+    recon_kb_item.c.TECH_PITFALLS_JSON,
+    recon_kb_item.c.SOURCE_REF,
+    recon_kb_item.c.ITEM_VERSION,
+    recon_kb_item.c.IS_ACTIVE,
+    recon_kb_item.c.CREATED_BY,
+    recon_kb_item.c.CREATED_AT,
+    recon_kb_item.c.UPDATED_BY,
+    recon_kb_item.c.UPDATED_AT,
+    recon_kb_item.c.ROW_VERSION,
+)
+
 
 def list_items(
     conn: Connection,
@@ -263,6 +292,8 @@ def list_items(
     only_active: bool = True,
     view_mode: str | None = None,
     include_content: bool = True,
+    include_meta: bool = True,
+    include_prompt: bool = True,
 ) -> list[dict[str, Any]]:
     conditions: list[Any] = []
     if only_active:
@@ -340,7 +371,17 @@ def list_items(
         (recon_kb_item.c.SCOPE_TIER == "STACK_PACK", 1),
         else_=2,
     )
-    stmt = select(recon_kb_item) if include_content else select(*_OVERVIEW_COLUMNS)
+    if include_content:
+        stmt = select(recon_kb_item)
+    elif not include_meta and not include_prompt:
+        stmt = select(*_UI_OVERVIEW_COLUMNS)
+    else:
+        cols = list(_OVERVIEW_COLUMNS)
+        if not include_prompt:
+            cols.remove(recon_kb_item.c.PROMPT_CORE_MD)
+        if not include_meta:
+            cols.remove(_LIGHT_META_JSON_COL)
+        stmt = select(*cols)
     if conditions:
         stmt = stmt.where(and_(*conditions))
     stmt = stmt.order_by(
@@ -400,11 +441,95 @@ def list_overview_stats_and_blueprints(
     return stats, blueprints
 
 
+def list_overview_stats_and_blueprint_versions(
+    conn: Connection,
+) -> tuple[dict[str, int], list[dict[str, Any]]]:
+    """Truy vấn rất nhẹ lấy thống kê và ``(ID, CODE, ROW_VERSION)`` của Screen Blueprint (không đọc ``META_JSON``)."""
+    stmt = select(
+        recon_kb_item.c.ID,
+        recon_kb_item.c.CODE,
+        recon_kb_item.c.CATEGORY,
+        recon_kb_item.c.SCOPE_TIER,
+        recon_kb_item.c.ROW_VERSION,
+    ).where(recon_kb_item.c.IS_ACTIVE == "Y")
+    rows = conn.execute(stmt).mappings().all()
+    stats = {
+        "total": len(rows),
+        "universal": 0,
+        "stack_pack": 0,
+        "project_local": 0,
+        "blueprints": 0,
+        "standards": 0,
+    }
+    bp_versions: list[dict[str, Any]] = []
+    for r in rows:
+        tier = str(r["SCOPE_TIER"] or "").upper()
+        cat = str(r["CATEGORY"] or "").upper()
+        if tier == "UNIVERSAL":
+            stats["universal"] += 1
+        elif tier == "STACK_PACK":
+            stats["stack_pack"] += 1
+        elif tier == "PROJECT_LOCAL":
+            stats["project_local"] += 1
+        if cat == "SCREEN_BLUEPRINT":
+            stats["blueprints"] += 1
+            bp_versions.append(
+                {
+                    "id": int(r["ID"]),
+                    "code": str(r["CODE"] or ""),
+                    "row_version": int(r["ROW_VERSION"] or 1),
+                }
+            )
+        else:
+            stats["standards"] += 1
+    return stats, bp_versions
+
+
+def list_blueprint_meta_by_ids(
+    conn: Connection,
+    item_ids: list[int],
+) -> dict[int, dict[str, Any]]:
+    """Đọc ``META_JSON`` theo lô ID (chia lô Oracle-safe qua ``chunked_ints``)."""
+    out: dict[int, dict[str, Any]] = {}
+    for batch in chunked_ints(item_ids):
+        stmt = select(recon_kb_item.c.ID, recon_kb_item.c.META_JSON).where(
+            recon_kb_item.c.ID.in_(batch)
+        )
+        for r in conn.execute(stmt).mappings().all():
+            out[int(r["ID"])] = _parse_json_dict(r["META_JSON"])
+    return out
+
+
+def list_reconhub_blueprint_meta_rows(conn: Connection) -> list[dict[str, Any]]:
+    """Đọc ``CODE, META_JSON`` của ``SCREEN_BLUEPRINT`` thuộc ``RECONHUB`` trong 1 truy vấn duy nhất."""
+    stmt = select(
+        recon_kb_item.c.ID,
+        recon_kb_item.c.CODE,
+        recon_kb_item.c.ROW_VERSION,
+        recon_kb_item.c.META_JSON,
+    ).where(
+        and_(
+            recon_kb_item.c.PROJECT_CODE == "RECONHUB",
+            recon_kb_item.c.CATEGORY == "SCREEN_BLUEPRINT",
+        )
+    )
+    rows = conn.execute(stmt).mappings().all()
+    return [
+        {
+            "id": int(r["ID"]),
+            "code": str(r["CODE"] or ""),
+            "row_version": int(r["ROW_VERSION"] or 1),
+            "meta": _parse_json_dict(r["META_JSON"]),
+        }
+        for r in rows
+    ]
+
+
 def list_project_context_candidates(
     conn: Connection,
     project_code: str,
 ) -> list[dict[str, Any]]:
-    """Truy vấn nhẹ chỉ mục tài liệu dự án & Task Artifact (không nạp CONTENT_MD hay task_files)."""
+    """Truy vấn nhẹ chỉ mục tài liệu dự án & Task Artifact (không nạp CONTENT_MD, task_files hay META_JSON của SCREEN_BLUEPRINT)."""
     norm_proj = project_code.strip().upper()
     stmt = (
         select(
@@ -414,7 +539,7 @@ def list_project_context_candidates(
             recon_kb_item.c.CATEGORY,
             recon_kb_item.c.ARCHETYPE_CODE,
             recon_kb_item.c.SOURCE_REF,
-            _LIGHT_META_JSON_COL,
+            _CONTEXT_META_JSON_COL,
         )
         .where(
             and_(

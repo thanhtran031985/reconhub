@@ -42,7 +42,7 @@ from app.engine.kb_cross_ai_exporter import (
 from app.engine.kb_introspector import (
     detect_screen_drift,
     introspect_reconhub_repo,
-    scan_dash_pages,
+    scan_dash_page_entries,
     scan_screen_screenshots_manifest,
 )
 from app.engine.kb_prompt_compiler import (
@@ -67,11 +67,12 @@ from app.services.perm import is_admin, requires_menu
 
 _DEFAULT_REPO_ROOT: Path = Path(__file__).resolve().parents[2]
 
-# Cache nhẹ kết quả AST scan app/ui/pages theo (repo_root, chữ ký mtime các file .py)
-_PAGES_SCAN_CACHE: dict[str, tuple[tuple[tuple[str, int], ...], list[dict[str, Any]]]] = {}
-
 # Cache RAM chữ ký đã kiểm tra backfill theo engine_key -> (count_items, ver_sum, blueprint_specs_count)
 _BACKFILL_VERIFIED_CACHE: dict[str, tuple[int, int, int]] = {}
+
+# Cache nhẹ danh sách page_files của SCREEN_BLUEPRINT theo (engine_key, item_id, row_version)
+# để màn hình tổng quan/lọc không phải nạp 1.5 MB META_JSON lặp lại.
+_BLUEPRINT_PAGE_FILES_CACHE: dict[tuple[str, int, int], list[str]] = {}
 
 
 def _engine_cache_key(engine: Engine) -> str:
@@ -80,11 +81,15 @@ def _engine_cache_key(engine: Engine) -> str:
 
 
 def invalidate_kb_backfill_cache(engine: Engine | None = None) -> None:
-    """Xóa cờ cache kiểm tra backfill khi có thay đổi CRUD / Đồng bộ / Nhập gói."""
+    """Xóa cờ cache kiểm tra backfill và cache page_files khi có thay đổi CRUD / Đồng bộ / Nhập gói."""
     if engine is None:
         _BACKFILL_VERIFIED_CACHE.clear()
+        _BLUEPRINT_PAGE_FILES_CACHE.clear()
     else:
-        _BACKFILL_VERIFIED_CACHE.pop(_engine_cache_key(engine), None)
+        ekey = _engine_cache_key(engine)
+        _BACKFILL_VERIFIED_CACHE.pop(ekey, None)
+        for cache_key in [k for k in _BLUEPRINT_PAGE_FILES_CACHE if k[0] == ekey]:
+            _BLUEPRINT_PAGE_FILES_CACHE.pop(cache_key, None)
 
 _AUTO_SCANNED_BLUEPRINT_META_KEYS: tuple[str, ...] = (
     "routes",
@@ -166,24 +171,45 @@ def _build_item_snapshot(item: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def _scan_pages_cached(repo_root: Path) -> list[dict[str, Any]]:
-    pages_dir = repo_root / "app" / "ui" / "pages"
-    if not pages_dir.is_dir():
+def _drift_blueprints_with_cache(
+    conn: Connection,
+    engine: Engine,
+    bp_versions: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Lấy danh sách ``page_files`` của Screen Blueprint có cache theo ``(engine, id, row_version)``."""
+    if not bp_versions:
         return []
-    sig = tuple(
-        sorted(
-            (p.name, p.stat().st_mtime_ns)
-            for p in pages_dir.glob("*.py")
-            if p.name != "__init__.py"
-        )
-    )
-    key = str(repo_root.resolve())
-    cached = _PAGES_SCAN_CACHE.get(key)
-    if cached is not None and cached[0] == sig:
-        return cached[1]
-    scanned = scan_dash_pages(repo_root)
-    _PAGES_SCAN_CACHE[key] = (sig, scanned)
-    return scanned
+    ekey = _engine_cache_key(engine)
+    missing_ids: list[int] = []
+    version_by_id: dict[int, int] = {}
+    for bp in bp_versions:
+        bid = int(bp["id"])
+        rver = int(bp.get("row_version") or 1)
+        version_by_id[bid] = rver
+        if (ekey, bid, rver) not in _BLUEPRINT_PAGE_FILES_CACHE:
+            missing_ids.append(bid)
+
+    if missing_ids:
+        loaded_meta = kb_repo.list_blueprint_meta_by_ids(conn, missing_ids)
+        for bid in missing_ids:
+            rver = version_by_id[bid]
+            meta = loaded_meta.get(bid) or {}
+            raw_pfs = meta.get("page_files") or []
+            pfs = [str(pf).strip() for pf in raw_pfs if isinstance(pf, str) and pf.strip()]
+            _BLUEPRINT_PAGE_FILES_CACHE[(ekey, bid, rver)] = pfs
+
+    return [
+        {
+            "code": str(bp.get("code") or ""),
+            "category": "SCREEN_BLUEPRINT",
+            "meta": {
+                "page_files": list(
+                    _BLUEPRINT_PAGE_FILES_CACHE.get((ekey, int(bp["id"]), version_by_id[int(bp["id"])]), [])
+                )
+            },
+        }
+        for bp in bp_versions
+    ]
 
 
 def _compute_screen_drift(
@@ -191,7 +217,7 @@ def _compute_screen_drift(
     repo_root: Path | None = None,
 ) -> dict[str, Any]:
     root = repo_root or _DEFAULT_REPO_ROOT
-    scanned_pages = _scan_pages_cached(root)
+    scanned_pages = scan_dash_page_entries(root)
     if not scanned_pages:
         return {
             "covered_pages": [],
@@ -209,17 +235,16 @@ def _needs_deep_catalog_backfill(conn: Connection) -> bool:
     """Kiểm tra DB đã seed từ phiên bản cũ còn thiếu SCREEN_BLUEPRINT mới hoặc thiếu ``deep_anatomy``, ``related_tasks``, ``screenshots``."""
     if kb_repo.get_project_by_code(conn, "RECONHUB") is None:
         return False
-    if kb_repo.has_reconhub_blueprint_missing_deep_anatomy(conn):
-        return True
-    blueprints = kb_repo.list_items(
-        conn,
-        project_code="RECONHUB",
-        category="SCREEN_BLUEPRINT",
-        only_active=False,
-        include_content=False,
-    )
+    blueprints = kb_repo.list_reconhub_blueprint_meta_rows(conn)
     if not blueprints:
         return False
+    required_keys = ("deep_anatomy", "related_tasks", "screenshots")
+    if any(
+        not isinstance(bp.get("meta"), Mapping)
+        or any(k not in bp["meta"] for k in required_keys)
+        for bp in blueprints
+    ):
+        return True
     expected_bp_codes = {
         str(s.get("code") or "").strip().upper()
         for s in _blueprint_specs()
@@ -235,12 +260,7 @@ def _needs_deep_catalog_backfill(conn: Connection) -> bool:
         deleted_bp_codes = kb_repo.list_deleted_reconhub_blueprint_codes(conn)
         if missing_bp_codes - deleted_bp_codes:
             return True
-    required_keys = ("deep_anatomy", "related_tasks", "screenshots")
-    return any(
-        not isinstance(bp.get("meta"), Mapping)
-        or any(k not in bp["meta"] for k in required_keys)
-        for bp in blueprints
-    )
+    return False
 
 
 def _backfill_deep_catalog_in_tx(
@@ -592,6 +612,7 @@ def list_kb_overview(
     stack_pack_code: str | None = None,
     view_mode: str | None = None,
     include_inactive: bool = False,
+    include_detail_fields: bool = True,
 ) -> dict[str, Any]:
     """Lấy tổng quan kho tri thức (tự động lazy-seed lần đầu nếu bảng trống)."""
     eng = get_recon_engine()
@@ -622,10 +643,22 @@ def list_kb_overview(
                 only_active=not include_inactive,
                 view_mode=view_mode,
                 include_content=False,
+                include_meta=include_detail_fields,
+                include_prompt=include_detail_fields,
             )
-            stats, drift_items = kb_repo.list_overview_stats_and_blueprints(conn)
+            if include_detail_fields:
+                stats, drift_items = kb_repo.list_overview_stats_and_blueprints(conn)
+            else:
+                stats, bp_versions = kb_repo.list_overview_stats_and_blueprint_versions(conn)
+                drift_items = _drift_blueprints_with_cache(conn, eng, bp_versions)
         else:
-            items = kb_repo.list_items(conn, only_active=True, include_content=False)
+            items = kb_repo.list_items(
+                conn,
+                only_active=True,
+                include_content=False,
+                include_meta=include_detail_fields,
+                include_prompt=include_detail_fields,
+            )
             stats = {
                 "total": len(items),
                 "universal": sum(1 for it in items if it["scope_tier"] == "UNIVERSAL"),
@@ -634,7 +667,19 @@ def list_kb_overview(
                 "blueprints": sum(1 for it in items if it["category"] == "SCREEN_BLUEPRINT"),
                 "standards": sum(1 for it in items if it["category"] != "SCREEN_BLUEPRINT"),
             }
-            drift_items = items
+            if include_detail_fields:
+                drift_items = items
+            else:
+                bp_versions = [
+                    {
+                        "id": int(it["id"]),
+                        "code": str(it.get("code") or ""),
+                        "row_version": int(it.get("row_version") or 1),
+                    }
+                    for it in items
+                    if it["category"] == "SCREEN_BLUEPRINT"
+                ]
+                drift_items = _drift_blueprints_with_cache(conn, eng, bp_versions)
 
     drift = _compute_screen_drift(drift_items)
 
@@ -1831,142 +1876,137 @@ def get_kb_task_artifact_files(
     }
 
 
-@service
-@requires_menu("ai_playbook")
-def get_kb_screen_context(ctx: Ctx, item_id: int) -> dict[str, Any]:
-    """Nạp lười ngữ cảnh liên kết của màn hình (`related_tasks`, `project_docs`, `screenshots`)."""
-    eng = get_recon_engine()
-    _ensure_seeded(eng, actor=ctx.username)
+def _build_screen_context_in_conn(
+    conn: Connection,
+    item: Mapping[str, Any],
+    *,
+    repo_root: Path = _DEFAULT_REPO_ROOT,
+) -> dict[str, Any]:
+    """Dựng ngữ cảnh liên kết màn hình từ 1 ``Connection`` đang mở và ``item`` đã tải."""
+    project_code = str(item.get("project_code") or "RECONHUB").strip().upper()
+    raw_item_meta = item.get("meta")
+    meta: Mapping[str, Any] = raw_item_meta if isinstance(raw_item_meta, Mapping) else {}
 
-    with eng.connect() as conn:
-        item = kb_repo.get_item_by_id(conn, int(item_id))
-        if item is None:
-            raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy mục tri thức.")
+    proj_candidates = kb_repo.list_project_context_candidates(conn, project_code)
 
-        project_code = str(item.get("project_code") or "RECONHUB").strip().upper()
-        raw_item_meta = item.get("meta")
-        meta: Mapping[str, Any] = raw_item_meta if isinstance(raw_item_meta, Mapping) else {}
+    task_by_code: dict[str, dict[str, Any]] = {}
+    task_by_dir: dict[str, dict[str, Any]] = {}
+    project_docs: list[dict[str, Any]] = []
 
-        proj_candidates = kb_repo.list_project_context_candidates(conn, project_code)
+    for p_it in proj_candidates:
+        raw_p_meta = p_it.get("meta")
+        p_meta: Mapping[str, Any] = raw_p_meta if isinstance(raw_p_meta, Mapping) else {}
+        is_task = (
+            str(p_it.get("archetype_code") or "").strip().upper() == "TASK_ARTIFACT"
+            or str(p_meta.get("artifact_kind") or "").strip().upper() == "TASK_ARTIFACT"
+        )
+        if is_task:
+            t_code = str(p_it.get("code") or "").strip().upper()
+            t_dir = str(
+                p_meta.get("task_dir")
+                or _extract_task_dir_from_ref(p_it.get("source_ref"))
+                or ""
+            ).strip()
+            p_entry = dict(p_it)
+            p_entry["_task_dir"] = t_dir
+            if t_code:
+                task_by_code[t_code] = p_entry
+            if t_dir:
+                task_by_dir[t_dir] = p_entry
+            continue
 
-        task_by_code: dict[str, dict[str, Any]] = {}
-        task_by_dir: dict[str, dict[str, Any]] = {}
-        project_docs: list[dict[str, Any]] = []
-
-        for p_it in proj_candidates:
-            raw_p_meta = p_it.get("meta")
-            p_meta: Mapping[str, Any] = raw_p_meta if isinstance(raw_p_meta, Mapping) else {}
-            is_task = (
-                str(p_it.get("archetype_code") or "").strip().upper() == "TASK_ARTIFACT"
-                or str(p_meta.get("artifact_kind") or "").strip().upper() == "TASK_ARTIFACT"
+        doc_role = str(p_meta.get("doc_role") or "").strip().upper()
+        p_cat = str(p_it.get("category") or "").strip().upper()
+        if (
+            doc_role in {"PRD", "DESIGN_SYSTEM", "SPEC", "PROMPT"}
+            or p_cat == "PROMPT_TEMPLATE"
+            or bool(p_meta.get("is_living_doc"))
+            or bool(p_meta.get("is_project_doc"))
+        ):
+            project_docs.append(
+                {
+                    "id": int(p_it["id"]),
+                    "code": str(p_it["code"]),
+                    "title": str(p_it["title"]),
+                    "doc_role": doc_role or None,
+                    "category": p_cat,
+                }
             )
-            if is_task:
-                t_code = str(p_it.get("code") or "").strip().upper()
-                t_dir = str(
-                    p_meta.get("task_dir")
-                    or _extract_task_dir_from_ref(p_it.get("source_ref"))
-                    or ""
-                ).strip()
-                p_entry = dict(p_it)
-                p_entry["_task_dir"] = t_dir
-                if t_code:
-                    task_by_code[t_code] = p_entry
-                if t_dir:
-                    task_by_dir[t_dir] = p_entry
+
+    related_tasks: list[dict[str, Any]] = []
+    seen_task_keys: set[str] = set()
+    raw_related = meta.get("related_tasks")
+    if isinstance(raw_related, list):
+        for entry in raw_related:
+            req_num: Any = None
+            if isinstance(entry, Mapping):
+                req_code = str(entry.get("code") or "").strip().upper()
+                req_dir = str(entry.get("task_dir") or "").strip()
+                req_num = entry.get("task_num")
+            else:
+                req_code = ""
+                req_dir = str(entry or "").strip()
+            matched = (task_by_code.get(req_code) if req_code else None) or (
+                task_by_dir.get(req_dir) if req_dir else None
+            )
+            if matched is None:
                 continue
+            dedup_key = str(matched["code"]).upper()
+            if dedup_key in seen_task_keys:
+                continue
+            seen_task_keys.add(dedup_key)
 
-            doc_role = str(p_meta.get("doc_role") or "").strip().upper()
-            p_cat = str(p_it.get("category") or "").strip().upper()
-            if (
-                doc_role in {"PRD", "DESIGN_SYSTEM", "SPEC", "PROMPT"}
-                or p_cat == "PROMPT_TEMPLATE"
-                or bool(p_meta.get("is_living_doc"))
-                or bool(p_meta.get("is_project_doc"))
-            ):
-                project_docs.append(
-                    {
-                        "id": int(p_it["id"]),
-                        "code": str(p_it["code"]),
-                        "title": str(p_it["title"]),
-                        "doc_role": doc_role or None,
-                        "category": p_cat,
-                    }
-                )
-
-        related_tasks: list[dict[str, Any]] = []
-        seen_task_keys: set[str] = set()
-        raw_related = meta.get("related_tasks")
-        if isinstance(raw_related, list):
-            for entry in raw_related:
-                req_num: Any = None
-                if isinstance(entry, Mapping):
-                    req_code = str(entry.get("code") or "").strip().upper()
-                    req_dir = str(entry.get("task_dir") or "").strip()
-                    req_num = entry.get("task_num")
-                else:
-                    req_code = ""
-                    req_dir = str(entry or "").strip()
-                matched = (task_by_code.get(req_code) if req_code else None) or (
-                    task_by_dir.get(req_dir) if req_dir else None
-                )
-                if matched is None:
+            eff_dir = str(matched.get("_task_dir") or req_dir)
+            is_first = len(related_tasks) == 0
+            if is_first:
+                full_first = kb_repo.get_item_by_id(conn, int(matched["id"]))
+                if full_first is not None:
+                    raw_f_meta = full_first.get("meta")
+                    f_meta: Mapping[str, Any] = raw_f_meta if isinstance(raw_f_meta, Mapping) else {}
+                    task_files, available_files = _extract_task_files_dict(full_first)
+                    related_tasks.append(
+                        {
+                            "id": int(matched["id"]),
+                            "code": str(matched["code"]),
+                            "task_dir": str(f_meta.get("task_dir") or eff_dir),
+                            "task_id": str(f_meta.get("task_dir") or eff_dir),
+                            "task_slug": str(f_meta.get("task_dir") or eff_dir),
+                            "task_num": f_meta.get("task_num") if f_meta.get("task_num") is not None else req_num,
+                            "title": str(matched.get("title") or ""),
+                            "status": "ACTIVE",
+                            "available_files": available_files,
+                            "files_loaded": True,
+                            "task_files": task_files,
+                        }
+                    )
                     continue
-                dedup_key = str(matched["code"]).upper()
-                if dedup_key in seen_task_keys:
-                    continue
-                seen_task_keys.add(dedup_key)
 
-                eff_dir = str(matched.get("_task_dir") or req_dir)
-                is_first = len(related_tasks) == 0
-                if is_first:
-                    full_first = kb_repo.get_item_by_id(conn, int(matched["id"]))
-                    if full_first is not None:
-                        raw_f_meta = full_first.get("meta")
-                        f_meta: Mapping[str, Any] = raw_f_meta if isinstance(raw_f_meta, Mapping) else {}
-                        task_files, available_files = _extract_task_files_dict(full_first)
-                        related_tasks.append(
-                            {
-                                "id": int(matched["id"]),
-                                "code": str(matched["code"]),
-                                "task_dir": str(f_meta.get("task_dir") or eff_dir),
-                                "task_id": str(f_meta.get("task_dir") or eff_dir),
-                                "task_slug": str(f_meta.get("task_dir") or eff_dir),
-                                "task_num": f_meta.get("task_num") if f_meta.get("task_num") is not None else req_num,
-                                "title": str(matched.get("title") or ""),
-                                "status": "ACTIVE",
-                                "available_files": available_files,
-                                "files_loaded": True,
-                                "task_files": task_files,
-                            }
-                        )
-                        continue
+            related_tasks.append(
+                {
+                    "id": int(matched["id"]),
+                    "code": str(matched["code"]),
+                    "task_dir": eff_dir,
+                    "task_id": eff_dir,
+                    "task_slug": eff_dir,
+                    "task_num": req_num,
+                    "title": str(matched.get("title") or ""),
+                    "status": "ACTIVE",
+                    "available_files": ["task.md", "plan.md", "decisions.md", "checklist.md"],
+                    "files_loaded": False,
+                }
+            )
 
-                related_tasks.append(
-                    {
-                        "id": int(matched["id"]),
-                        "code": str(matched["code"]),
-                        "task_dir": eff_dir,
-                        "task_id": eff_dir,
-                        "task_slug": eff_dir,
-                        "task_num": req_num,
-                        "title": str(matched.get("title") or ""),
-                        "status": "ACTIVE",
-                        "available_files": ["task.md", "plan.md", "decisions.md", "checklist.md"],
-                        "files_loaded": False,
-                    }
-                )
-
-    manifest_shots = scan_screen_screenshots_manifest(_DEFAULT_REPO_ROOT).get(str(item["code"]), [])
+    manifest_shots = scan_screen_screenshots_manifest(repo_root).get(str(item["code"]), [])
     raw_db_shots = meta.get("screenshots")
     db_shots_list = list(raw_db_shots) if isinstance(raw_db_shots, list) else []
     effective_shots = _select_effective_screenshots(
         item,
         db_shots_list,
         manifest_shots,
-        _DEFAULT_REPO_ROOT,
+        repo_root,
     )
 
-    screenshots_base = (_DEFAULT_REPO_ROOT / "docs" / "ai-playbook" / "screenshots").resolve()
+    screenshots_base = (repo_root / "docs" / "ai-playbook" / "screenshots").resolve()
     screenshots: list[dict[str, Any]] = []
     for shot in effective_shots:
         if not isinstance(shot, Mapping):
@@ -1989,6 +2029,119 @@ def get_kb_screen_context(ctx: Ctx, item_id: int) -> dict[str, Any]:
         "related_tasks": related_tasks,
         "project_docs": project_docs,
         "screenshots": screenshots,
+    }
+
+
+@service
+@requires_menu("ai_playbook")
+def get_kb_screen_context(ctx: Ctx, item_id: int) -> dict[str, Any]:
+    """Nạp lười ngữ cảnh liên kết của màn hình (`related_tasks`, `project_docs`, `screenshots`)."""
+    eng = get_recon_engine()
+    _ensure_seeded(eng, actor=ctx.username)
+
+    with eng.connect() as conn:
+        item = kb_repo.get_item_by_id(conn, int(item_id))
+        if item is None:
+            raise ServiceError(ErrorCode.NOT_FOUND, "Không tìm thấy mục tri thức.")
+        return _build_screen_context_in_conn(conn, item)
+
+
+@service
+@requires_menu("ai_playbook")
+def get_kb_initial_page_data(
+    ctx: Ctx,
+    *,
+    target_stack: str = DEFAULT_STACK_CODE,
+    ai_target: str = "antigravity",
+    project_name: str = "NewProject",
+    entity_name: str = "Entity",
+    db_dialect: str = "PostgreSQL",
+) -> dict[str, Any]:
+    """Nạp toàn bộ dữ liệu khởi tạo trang `/ai-playbook` trong 1 connection DB duy nhất."""
+    eng = get_recon_engine()
+    _ensure_seeded(eng, actor=ctx.username)
+
+    initial_item: dict[str, Any] | None = None
+    initial_revisions: list[dict[str, Any]] = []
+    initial_screen_context: dict[str, Any] = {}
+
+    with eng.connect() as conn:
+        projects = kb_repo.list_projects(conn)
+        items = kb_repo.list_items(
+            conn,
+            only_active=True,
+            include_content=False,
+            include_meta=False,
+            include_prompt=False,
+        )
+        stats = {
+            "total": len(items),
+            "universal": sum(1 for it in items if it["scope_tier"] == "UNIVERSAL"),
+            "stack_pack": sum(1 for it in items if it["scope_tier"] == "STACK_PACK"),
+            "project_local": sum(1 for it in items if it["scope_tier"] == "PROJECT_LOCAL"),
+            "blueprints": sum(1 for it in items if it["category"] == "SCREEN_BLUEPRINT"),
+            "standards": sum(1 for it in items if it["category"] != "SCREEN_BLUEPRINT"),
+        }
+        bp_versions = [
+            {
+                "id": int(it["id"]),
+                "code": str(it.get("code") or ""),
+                "row_version": int(it.get("row_version") or 1),
+            }
+            for it in items
+            if it["category"] == "SCREEN_BLUEPRINT"
+        ]
+        drift_items = _drift_blueprints_with_cache(conn, eng, bp_versions)
+
+        if items:
+            first_id = int(items[0]["id"])
+            initial_item = kb_repo.get_item_by_id(conn, first_id)
+            if initial_item is not None:
+                initial_revisions = kb_repo.list_revisions(conn, first_id, limit=30)
+                initial_screen_context = _build_screen_context_in_conn(conn, initial_item)
+
+    drift = _compute_screen_drift(drift_items)
+
+    prompt_compiled: dict[str, Any] | None = None
+    ai_preview: dict[str, str] | None = None
+    if initial_item is not None:
+        prompt_compiled = compile_prompt(
+            initial_item,
+            target_stack=target_stack,
+            variables={
+                "project_name": project_name,
+                "entity_name": entity_name,
+                "db_dialect": db_dialect,
+            },
+            include_business_pitfalls=True,
+            include_tech_pitfalls=True,
+        )
+        prompt_compiled["item_id"] = int(initial_item["id"])
+        prompt_compiled["code"] = initial_item["code"]
+        prompt_compiled["title"] = initial_item["title"]
+        try:
+            ai_preview = preview_item_for_ai_target(
+                initial_item,
+                ai_target,
+                project_name=project_name,
+                target_stack=target_stack,
+            )
+        except ValueError:
+            ai_preview = None
+
+    return {
+        "projects": projects,
+        "items": items,
+        "stats": stats,
+        "drift": drift,
+        "stack_profiles": list_stack_profiles(),
+        "ai_targets": list_ai_targets(),
+        "can_edit": is_admin(ctx, engine=eng),
+        "initial_item": initial_item,
+        "initial_revisions": initial_revisions,
+        "initial_screen_context": initial_screen_context,
+        "initial_prompt": prompt_compiled,
+        "initial_ai_preview": ai_preview,
     }
 
 

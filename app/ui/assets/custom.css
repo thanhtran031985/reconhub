@@ -1375,6 +1375,253 @@ tr.menus-drop-into > td {
   outline-offset: -1px;
 }
 
+.rms-card-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.rms-card-role-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.02em;
+  background-color: var(--surface-3);
+  color: var(--ink-soft);
+}
+
+.rms-card-role-badge.role-blue {
+  background-color: var(--primary-soft);
+  color: var(--primary);
+}
+
+.rms-card-role-badge.role-teal {
+  background-color: var(--ok-soft);
+  color: var(--ok);
+}
+
+.rms-card-role-badge.role-grape {
+  background-color: var(--purple-soft, var(--primary-soft));
+  color: var(--purple, var(--primary));
+}
+
+.rms-col-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: nowrap;
+}
+
+.rms-col-right {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+}
+
+.rms-col-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--ink);
+}
+
+.rms-col-type {
+  font-size: 11px;
+  color: var(--ink-soft);
+  white-space: nowrap;
+}
+
+.rms-col-badge {
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  height: 15px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.rms-col-badge.is-pk {
+  background-color: var(--primary-soft);
+  color: var(--primary);
+}
+
+.rms-col-badge.is-fk {
+  background-color: var(--warn-soft);
+  color: var(--warn);
+}
+
+.rms-col-badge.is-meas {
+  background-color: var(--purple-soft, var(--primary-soft));
+  color: var(--purple, var(--primary));
+}
+
+.rms-col-more {
+  padding: 2px 8px;
+  font-size: 11px;
+  color: var(--ink-soft);
+}
+
+.rms-exp-col-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.rms-exp-col-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.rms-exp-col-type {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--ink-soft);
+}
+
+.rms-exp-root {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+}
+
+.rms-exp-pad {
+  padding: 8px;
+}
+
+.rms-exp-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rms-exp-section-title {
+  padding: 6px 6px 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-soft);
+}
+
+.rms-exp-section-mt {
+  padding-top: 8px;
+}
+
+.rms-exp-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rms-exp-tbl-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  min-width: 0;
+  gap: 6px;
+}
+
+.rms-exp-tbl-left {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+
+.rms-exp-tbl-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.rms-exp-col-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.rms-exp-empty-line {
+  padding: 0 6px;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.rms-inline-icon {
+  flex-shrink: 0;
+}
+
+.rms-empty-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 20px 14px;
+  text-align: center;
+}
+
+.rms-empty-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.rms-empty-desc {
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+
+.rms-empty-action-btn {
+  margin-top: 4px;
+  padding: 4px 12px;
+  border-radius: 4px;
+  border: 1px solid var(--primary);
+  background-color: var(--primary);
+  color: var(--surface);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rms-empty-action-btn:hover {
+  opacity: 0.9;
+}
+
+.rms-card-role-badge.role-gray {
+  background-color: var(--surface-3);
+  color: var(--ink-soft);
+}
+
 .rms-port-dot {
   width: 8px;
   height: 8px;
