@@ -125,10 +125,11 @@ Sau khi xử lý một lỗi không tầm thường:
 4. Tuyệt đối không lưu secret, thông tin xác thực hoặc dữ liệu production nhạy cảm.
 
 ## Skill bổ sung & thứ tự ưu tiên
-- **Ưu tiên quy trình dự án:** Khi làm hoặc đóng task trong `docs/tasks/`, luôn ưu tiên [`AGENTS.md`](AGENTS.md) và các skill nội bộ (`.agents/skills/lam-task`, `dong-task`, `bai-hoc`, `ra-soat-ui`, `tao-task`) cao hơn skill plugin ngoài (giữ đúng luồng `plan.md`, test trước, dừng chờ `"continue"`, chỉ commit khi được đồng ý, không tự tách worktree nếu không được yêu cầu).
+- **Ưu tiên quy trình dự án:** Khi làm hoặc đóng task trong `docs/tasks/`, luôn ưu tiên [`AGENTS.md`](AGENTS.md) và các skill nội bộ (`.agents/skills/lam-task`, `dong-task`, `bai-hoc`, `ra-soat-ui`, `toi-uu-hieu-nang`, `tao-task`) cao hơn skill plugin ngoài (giữ đúng luồng `plan.md`, test trước, dừng chờ `"continue"`, chỉ commit khi được đồng ý, không tự tách worktree nếu không được yêu cầu).
 - **Từ `obra/superpowers`** (cài qua Marketplace plugin `antigravity-plugins-partners/plugin/superpowers`):
   - Dùng bổ trợ trực tiếp: `systematic-debugging` (truy nguyên nhân gốc khi debug), `brainstorming` (chốt thiết kế trước `/tao-task` cho tính năng mới), `requesting-code-review` và `receiving-code-review` (rà soát diff/phản hồi review), `dispatching-parallel-agents` (chạy song song tác vụ độc lập).
   - Các skill trùng vòng đời với `lam-task`/`dong-task` (`using-superpowers`, `writing-plans`, `executing-plans`, `subagent-driven-development`, `test-driven-development`, `using-git-worktrees`, `finishing-a-development-branch`, `verification-before-completion`): chỉ tham khảo kỹ thuật bổ sung, không ghi đè quy trình `docs/tasks/`.
 - **Từ `dietrichgebert/ponytail`** (bổ sung chọn lọc vào workspace, bỏ qua hooks/script POSIX, **tích hợp tự động vào `lam-task` & `dong-task`**):
   - `ponytail-review` ([`.agents/skills/ponytail-review/SKILL.md`](.agents/skills/ponytail-review/SKILL.md)): bắt buộc chạy tự động khi lập `plan.md` (chống viết lặp helper, kiểm soát O(N)/RBAC), sau mỗi bước và khi đóng task (`Must fix` / `Should fix` = 0, `Verdict: Ship.`); rà soát cả caller/callee liên quan theo thứ tự đúng logic, an toàn, chịu tải, đủ test, tốc độ và gọn nhẹ.
+- **Benchmark & tối ưu hiệu năng (`toi-uu-hieu-nang`)** ([`.agents/skills/toi-uu-hieu-nang/SKILL.md`](.agents/skills/toi-uu-hieu-nang/SKILL.md)): đo baseline cô lập bằng `bench_page.py`, chẩn đoán `NullPool` / SQL / `UI-012` / lazy-load tab–modal / `CAND-UI-005` / `rAF`, tối ưu tối thiểu và đo lại Trước → Sau; đã tích hợp vào `lam-task`.
 
