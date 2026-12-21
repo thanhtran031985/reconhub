@@ -20,7 +20,7 @@ description: Làm một task trong docs/tasks theo quy trình từng bước (pl
 ## Lập kế hoạch (khi chưa có plan.md)
 Implementation Plan:
 - Đọc `.agents/skills/ponytail-review/SKILL.md` trước khi chốt thiết kế để đưa kiểm soát **Lean / chống trùng lặp**, **Scale** và **Security** ngay vào kế hoạch.
-- Nếu task tạo/sửa trang UI nhiều bảng/node, `layout()`, callback tần suất cao, asset JS canvas/explorer/grid hoặc service gọi nhiều truy vấn tuần tự: đọc thêm `.agents/skills/toi-uu-hieu-nang/SKILL.md` để đưa chỉ tiêu benchmark (`layout()` warm, số kết nối `NullPool`, `dash_nodes`, lazy-load tab/modal, `rAF`, POST/`204` thừa) vào kế hoạch và đo baseline bằng `bench_page.py`.
+- Nếu task tạo/sửa trang UI nhiều bảng/node, `layout()`, callback tần suất cao, asset JS canvas/explorer/grid hoặc service gọi nhiều truy vấn tuần tự: **bắt buộc tạo subagent riêng** (`invoke_subagent`, `TypeName: "self"`, `Role: "Performance Benchmark Optimizer"`) đọc `.agents/skills/toi-uu-hieu-nang/SKILL.md` để đo baseline (`audit-only`) bằng `bench_page.py` và đề xuất chỉ tiêu benchmark (`layout()` warm, số kết nối `NullPool`, `dash_nodes`, lazy-load tab/modal, `rAF`, POST/`204` thừa). Agent chính không tự chạy benchmark hay tối ưu trong ngữ cảnh code tính năng.
 - Ghi rõ khối tra cứu bài học, đối chiếu Benchmark (Nội bộ + Big Tech) & kiểm soát `ponytail-review` đầu kế hoạch (nếu không có bài học phù hợp, ghi rõ `Không tìm thấy lesson đã xác minh phù hợp với scope hiện tại.`):
   ```text
   Applicable lessons:
@@ -55,7 +55,7 @@ Implementation Plan:
 1. Viết test hành vi trước, chạy thấy đỏ.
 2. Code cho xanh, chỉ trong phạm vi bước.
 3. Chạy đúng lệnh ở "Kiểm tra". Test Oracle bị skip vì thiếu biến môi trường: ghi rõ trong báo cáo và nhờ người dùng chạy `uv run poe test-oracle` khi có VPN.
-4. Tự rà soát diff của bước theo `.agents/skills/ponytail-review/SKILL.md` (theo thứ tự: đúng logic, an toàn, chịu tải, đủ test cho nhánh rủi ro, tốc độ, gọn nhẹ/không copy-paste helper) và sửa dứt điểm trước khi báo cáo. Nếu bước chạm `layout()`, callback tần suất cao, asset JS render lớn hoặc chuỗi query danh sách/bundle, chạy benchmark Trước → Sau theo `.agents/skills/toi-uu-hieu-nang/SKILL.md` (`bench_page.py`).
+4. Tự rà soát diff của bước theo `.agents/skills/ponytail-review/SKILL.md` (theo thứ tự: đúng logic, an toàn, chịu tải, đủ test cho nhánh rủi ro, tốc độ, gọn nhẹ/không copy-paste helper) và sửa dứt điểm trước khi báo cáo. Nếu bước chạm `layout()`, callback tần suất cao, asset JS render lớn hoặc chuỗi query danh sách/bundle, **giao một subagent riêng** (`Performance Benchmark Optimizer`) chạy `.agents/skills/toi-uu-hieu-nang/SKILL.md` để đo benchmark Trước → Sau (và tối ưu nếu được duyệt) thay vì agent code tự chạy.
 5. Cập nhật `progress.md` (dòng của bước + nhật ký: đã làm, lệnh + kết quả, suy ra gì, việc người dùng làm tay).
 6. Chạy `uv run poe tasks-dashboard`.
 7. Báo cáo ngắn + đề xuất commit `NN-slug: step N — <mô tả>`; bước có giao diện đính ảnh chụp.

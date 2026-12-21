@@ -5,7 +5,22 @@ description: Dùng khi kiểm tra, profile, benchmark hoặc tối ưu trang Das
 
 # Kiểm tra & tối ưu benchmark trang Dash (ReconHub)
 
-**Nguyên tắc cốt lõi:** Đo trước khi sửa → xác định đúng nút cổ chai (DB / I/O / payload / callback / DOM) → sửa tối thiểu đúng chỗ → đo lại trước/sau + chạy đủ test & E2E. Không tối ưu mù theo phỏng đoán.
+**Nguyên tắc cốt lõi:** Tách vai bằng **subagent riêng** → đo trước khi sửa → xác định đúng nút cổ chai (DB / I/O / payload / callback / DOM) → sửa tối thiểu đúng chỗ → đo lại trước/sau + chạy đủ test & E2E. Không tối ưu mù theo phỏng đoán.
+
+## 0. Quy tắc bắt buộc: Chạy bằng subagent riêng
+
+**Agent đang code tính năng KHÔNG được tự chạy benchmark/tối ưu hiệu năng trong cùng ngữ cảnh.** Bắt buộc tách ra một subagent độc lập để đo khách quan và không làm loãng context code chính:
+
+- Khi cần kiểm tra, đo baseline, profile hoặc tối ưu hiệu năng (kể cả khi được gọi từ `/lam-task` hay trực tiếp qua `/toi-uu-hieu-nang`), agent chính phải gọi `invoke_subagent` với:
+  - `TypeName`: `"self"`
+  - `Role`: `"Performance Benchmark Optimizer"`
+  - `Model`: `"inherit"`
+  - `Prompt`: bắt buộc đọc `.agents/skills/toi-uu-hieu-nang/SKILL.md` và nêu rõ:
+    - Chế độ: **`audit-only`** (chỉ chạy Bước 1–2, báo cáo số đo & đề xuất, không sửa code) hoặc **`optimize`** (chạy đủ Bước 1–5 sau khi người dùng đã duyệt sửa).
+    - Tham số màn hình: `--route`, `--tables`, `--wait-selector`, `--layout-arg` (nếu có).
+    - Phạm vi file được phép sửa (chỉ ở chế độ `optimize`) và test unit/E2E liên quan.
+- **Nhiệm vụ agent chính sau khi giao:** dừng gọi tool chờ thông báo từ subagent; không tự chạy song song `bench_page.py` hay tự sửa tối ưu trùng phạm vi. Khi subagent trả kết quả, chuyển nguyên bảng Trước → Sau (hoặc bảng chẩn đoán) cho người dùng.
+- Chỉ khi chính **bạn là subagent được giao vai `Performance Benchmark Optimizer`** mới thực thi trực tiếp Mục 2 bên dưới.
 
 ## 1. Khi nào áp dụng (và khi nào dừng)
 
@@ -24,7 +39,7 @@ description: Dùng khi kiểm tra, profile, benchmark hoặc tối ưu trang Das
 | `requestAnimationFrame` (`rAF`) | `< 30 ms` | `≥ 100 ms` (cứng chặn `< 1500 ms` theo `AGENTS.md`) |
 | POST/204 thừa khi mở trang hoặc đổi filter/tab | Không gọi DB/preview khi modal/tab đóng | Bắn dry-run/preview/reload cả tab ẩn lúc mount |
 
-## 2. Quy trình 5 bước
+## 2. Quy trình 5 bước (thực thi bên trong subagent)
 
 ### Bước 1 — Chạy Baseline cô lập
 Không probe server dev `127.0.0.1:8050` bằng `curl`/script và không copy nguyên file `data/recon_app.db` (có thể nặng > 1 GB). Chạy script tiện ích đi kèm để dựng SQLite tạm gọn (~200 KB) và đo cả Python lẫn Chromium:
